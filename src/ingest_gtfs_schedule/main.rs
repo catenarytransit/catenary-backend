@@ -377,8 +377,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         let pool = bb8::Pool::builder()
             .retry_connection(true)
-            .connection_timeout(std::time::Duration::from_secs(600))
-            .idle_timeout(Some(std::time::Duration::from_secs(600)))
+            .connection_timeout(std::time::Duration::from_secs(99999))
+            .idle_timeout(Some(std::time::Duration::from_secs(99999)))
             .build(manager)
             .await
             .unwrap();
