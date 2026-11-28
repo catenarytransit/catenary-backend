@@ -9,3 +9,7 @@ The workflow runs the previous 11 intercity/alpine/landmark routes and six urban
 The experimental sidecar is separate from the production routing index. Setup time includes loading/validating it on each query; this intentionally exposes overhead in the CLI experiment. No production enablement. The preprocessor is invoked using mhypraptor-index TIMETABLE OUTPUT, and the query opts in with EDELWEISS_MHYPRAPTOR_INDEX. Unset for reference routing.
 
 No benchmark or compile result is asserted in this commit.
+
+## OSM inputs and network independence
+
+The default OSM source is now the Swiss OpenStreetMap Association (SOSM) padded Switzerland extract, https://planet.nalps.osm.ch/ (OpenStreetMap contributors, ODbL 1.0). This is an alternative dataset provider, not an identical Geofabrik mirror: the 10 km buffer and publication timestamp may differ. Select `osm_source: geofabrik` in workflow_dispatch or `BENCH_OSM_SOURCE=geofabrik` to reproduce the original provider. Both variants always share the exact same PBF, geometry, graph and compiled timetable. The input manifest includes provider URLs and SHA-256 hashes. All OSM downloads happen before release builds; the native platform-enabled extractor and offline osm_manager fingerprint command then build the graph without further provider access. Graph output is isolated under temp/swiss-raptor/osr-data. No synthetic walking or stop-only routing is substituted. Compare speedups within a run, not absolute timings across different extracts.
