@@ -28,6 +28,10 @@ FEED = "f-u0-switzerland"
 ATLAS = ROOT / "catenary-atlas"
 ATLAS_FEED = Path("feeds/opentransportdata.swiss.dmfr.json")
 OSM_SOURCES = {
+    "bbbike": (
+        "https://data.bbbike.org/osm/region/europe/switzerland/switzerland.json",
+        "https://data.bbbike.org/osm/pbf/region/europe/switzerland.osm.pbf",
+    ),
     "sosm": (
         "https://planet.nalps.osm.ch/switzerland-padded.poly",
         "https://planet.nalps.osm.ch/switzerland-padded.osm.pbf",
@@ -37,6 +41,7 @@ OSM_SOURCES = {
         "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf",
     ),
 }
+AUTO_OSM_SOURCES = ("bbbike", "geofabrik")
 OSR_DATA = WORK / "osr-data"
 OSR_ID = "europe/switzerland"
 OSR = OSR_DATA / "regions" / OSR_ID
@@ -374,6 +379,106 @@ def report(rows, builds, parity_errors):
     print(text)
     dump(OUT / "parity-errors.json", parity_errors)
 
+def osm_candidates():
+    requested = os.environ.get("BENCH_OSM_SOURCE", "auto")
+    if requested == "auto":
+        return AUTO_OSM_SOURCES
+    if requested not in OSM_SOURCES:
+        raise ValueError(f"unknown BENCH_OSM_SOURCE: {requested}")
+    return (requested,)
+
+
+def normalize_boundary(source, destination):
+    if source.suffix == ".poly":
+        geojson_from_poly(source, destination)
+        return
+    value = json.loads(source.read_text())
+    kind = value.get("type")
+    if kind == "FeatureCollection":
+        geometries = [f["geometry"] for f in value["features"]]
+    elif kind == "Feature":
+        geometries = [value["geometry"]]
+    else:
+        geometries = [value]
+    polygons = []
+    for g in geometries:
+        if g["type"] == "Polygon":
+            polygons.append(g["coordinates"])
+        elif g["type"] == "MultiPolygon":
+            polygons.extend(g["coordinates"])
+        else:
+            raise ValueError("OSM boundary is not polygonal")
+    if not polygons or any(not p for p in polygons):
+        raise ValueError("empty OSM boundary")
+    for polygon in polygons:
+        for ring in polygon:
+            if len(ring) < 4 or ring[0] != ring[-1]:
+                raise ValueError("invalid OSM boundary ring")
+            for point in ring:
+                if (len(point) < 2 or not all(math.isfinite(x) for x in point[:2])
+                        or not -180 <= point[0] <= 180 or not -90 <= point[1] <= 90):
+                    raise ValueError("invalid OSM boundary coordinate")
+    dump(destination, {"type": "MultiPolygon", "coordinates": polygons})
+
+
+def prepare_osm():
+    attempts = []
+    for source in osm_candidates():
+        boundary_url, pbf_url = OSM_SOURCES[source]
+        # Store each candidate separately. A rejected provider cannot
+        # accidentally contribute files to the successful provider's pair.
+        folder = WORK / "osm-inputs" / source
+        folder.mkdir(parents=True, exist_ok=True)
+        boundary = folder / ("boundary.poly" if boundary_url.endswith(".poly") else "boundary.json")
+        geojson = folder / "switzerland.geojson"
+        pbf = folder / "switzerland.osm.pbf"
+        checked = folder / "switzerland.checked.osm.pbf"
+        report = OUT / f"osm-integrity-{source}.json"
+        report.unlink(missing_ok=True)
+        try:
+            print(f"Preparing OSM from {source}: {pbf_url}", flush=True)
+            download(boundary_url, boundary)
+            normalize_boundary(boundary, geojson)
+            download(pbf_url, pbf)
+            run([sys.executable, ROOT / "benchmarks/check_swiss_osm.py", pbf, checked, report],
+                f"osm-integrity-{source}.log", timeout=3600)
+            integrity = json.loads(report.read_text())
+            # Never silently accept a failed/incomplete checker report.
+            if integrity["status"] not in ("unchanged", "repaired"):
+                raise ValueError("OSM integrity checker did not accept input")
+            attempts.append({"source": source, "status": "accepted", "integrity": integrity})
+            dump(OUT / "osm-source-attempts.json", attempts)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            attempt = {"source": source, "status": "rejected", "error": str(error)}
+            if report.is_file():
+                attempt["integrity"] = json.loads(report.read_text())
+            attempts.append(attempt)
+            dump(OUT / "osm-source-attempts.json", attempts)
+            print(f"Rejected OSM source {source}: {error}", file=sys.stderr, flush=True)
+            # The rejected PBF can be large. Keep the reports, not the data.
+            checked.unlink(missing_ok=True)
+            pbf.unlink(missing_ok=True)
+            continue
+
+        for src, name in ((boundary, "switzerland.boundary"),
+                          (geojson, "switzerland.geojson"),
+                          (pbf, "switzerland.osm.pbf"),
+                          (checked, "switzerland.checked.osm.pbf")):
+            target = WORK / name
+            target.unlink(missing_ok=True)
+            os.link(src, target)
+        dump(OUT / "osm-integrity.json", integrity)
+        return {"osm_source": source, "osm_attribution": "OpenStreetMap contributors, ODbL 1.0",
+                "pbf_url": pbf_url, "pbf_sha256": digest(pbf),
+                "pbf_bytes": pbf.stat().st_size,
+                "checked_pbf_sha256": digest(checked),
+                "checked_pbf_bytes": checked.stat().st_size,
+                "osm_integrity": integrity,
+                "boundary_url": boundary_url, "boundary_sha256": digest(boundary),
+                "boundary_geojson_sha256": digest(geojson)}
+    raise RuntimeError("All selected OSM providers failed; see osm-source-attempts.json")
+
+
 def prepare_inputs():
     WORK.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(exist_ok=True)
@@ -385,41 +490,14 @@ def prepare_inputs():
         while day.weekday() >= 5:
             day += timedelta(days=1)
     first_day = (day - date(1970, 1, 1)).days - 7
-    # Prepare a complete provider-specific pair before compiling. Never mix
-    # a boundary from one provider with a PBF from another provider.
-    # SOSM's padded extract covers Switzerland plus a 10 km border buffer.
     manifest = OUT / "inputs.json"
     manifest.unlink(missing_ok=True)
-    osm_source = os.environ.get("BENCH_OSM_SOURCE", "sosm")
-    if osm_source not in OSM_SOURCES:
-        raise ValueError(f"unknown BENCH_OSM_SOURCE: {osm_source}")
-    boundary_url, pbf_url = OSM_SOURCES[osm_source]
-    boundary = WORK / "switzerland.poly"
-    geojson = WORK / "switzerland.geojson"
-    pbf = WORK / "switzerland.osm.pbf"
-    print(f"Preparing OSM from {osm_source}: {pbf_url}", flush=True)
-    download(boundary_url, boundary)
-    geojson_from_poly(boundary, geojson)
-    download(pbf_url, pbf)
-    # Check every way's resolved node locations before the expensive builds.
-    # Both variants use the same checked PBF; retain the original checksum too.
-    checked = WORK / "switzerland.checked.osm.pbf"
-    report = OUT / "osm-integrity.json"
-    run([sys.executable, ROOT / "benchmarks/check_swiss_osm.py", pbf, checked, report],
-        "osm-integrity.log", timeout=3600)
+    osm_inputs = prepare_osm()
     archive = WORK / "switzerland.zip"
     snapshot = download_snapshot(ATLAS, archive)
-    dump(manifest, {"feed": FEED, **snapshot,
+    dump(manifest, {"feed": FEED, **snapshot, **osm_inputs,
                     "service_date": day.isoformat(), "first_utc_day": first_day,
-                    "days": 35, "rounds": rounds,
-                    "osm_source": osm_source, "osm_attribution": "OpenStreetMap contributors, ODbL 1.0",
-                    "pbf_url": pbf_url, "pbf_sha256": digest(pbf),
-                    "pbf_bytes": pbf.stat().st_size,
-                    "checked_pbf_sha256": digest(checked),
-                    "checked_pbf_bytes": checked.stat().st_size,
-                    "osm_integrity": json.loads(report.read_text()),
-                    "boundary_url": boundary_url, "boundary_sha256": digest(boundary),
-                    "boundary_geojson_sha256": digest(geojson)})
+                    "days": 35, "rounds": rounds})
 
 
 def prepared_inputs():
@@ -427,12 +505,12 @@ def prepared_inputs():
     for name, field in (("switzerland.zip", "gtfs_sha256"),
                         ("switzerland.osm.pbf", "pbf_sha256"),
                         ("switzerland.checked.osm.pbf", "checked_pbf_sha256"),
-                        ("switzerland.poly", "boundary_sha256"),
+                        ("switzerland.boundary", "boundary_sha256"),
                         ("switzerland.geojson", "boundary_geojson_sha256")):
         if digest(WORK / name) != manifest[field]:
             raise ValueError(f"prepared input changed: {name}")
-    source = os.environ.get("BENCH_OSM_SOURCE", "sosm")
-    if (manifest["feed"] != FEED or manifest["osm_source"] != source
+    source = manifest["osm_source"]
+    if (manifest["feed"] != FEED or source not in osm_candidates()
             or OSM_SOURCES.get(source) != (manifest["boundary_url"], manifest["pbf_url"])):
         raise ValueError("prepared inputs do not match the Swiss benchmark")
     rounds = int(os.environ.get("BENCH_ROUNDS", "5"))
