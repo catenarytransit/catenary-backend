@@ -11,6 +11,8 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import statistics
 import subprocess
 import sys
@@ -25,8 +27,19 @@ WORK = ROOT / "temp" / "swiss-raptor"
 FEED = "f-u0-switzerland"
 ATLAS = ROOT / "catenary-atlas"
 ATLAS_FEED = Path("feeds/opentransportdata.swiss.dmfr.json")
-GEOFABRIK = "https://download.geofabrik.de/europe/switzerland.poly"
-OSR = ROOT / "temp/osr-data/regions/europe/switzerland"
+OSM_SOURCES = {
+    "sosm": (
+        "https://planet.nalps.osm.ch/switzerland-padded.poly",
+        "https://planet.nalps.osm.ch/switzerland-padded.osm.pbf",
+    ),
+    "geofabrik": (
+        "https://download.geofabrik.de/europe/switzerland.poly",
+        "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf",
+    ),
+}
+OSR_DATA = WORK / "osr-data"
+OSR_ID = "europe/switzerland"
+OSR = OSR_DATA / "regions" / OSR_ID
 VARIANTS = ("main", "mhypraptor")
 BASE_URL = os.environ.get("DATABASE_URL", "")
 BIN = ROOT / "target/release"
@@ -142,8 +155,8 @@ database_url = "{url}"
 max_connections = 16
 
 [osm_manager]
-data_dir = "temp/osr-data"
-temp_dir = "temp/osr-working"
+data_dir = "{OSR_DATA}"
+temp_dir = "{WORK / 'osr-working'}"
 osr_extract = "./osr-extract"
 regions = ["europe/switzerland"]
 """)
@@ -156,7 +169,7 @@ def region_config(mode):
 data_dir = "{target.parent}"
 [[regions]]
 id = "switzerland"
-name = "Swiss compression benchmark"
+name = "Swiss multilevel HypRAPTOR benchmark"
 geojson = ["{WORK / 'switzerland.geojson'}"]
 """)
     return target
@@ -372,31 +385,45 @@ def prepare_inputs():
         while day.weekday() >= 5:
             day += timedelta(days=1)
     first_day = (day - date(1970, 1, 1)).days - 7
-    # Resolve the small Geofabrik dependency before downloading the archive.
-    # Remove the manifest first so a partial preparation cannot be reused.
+    # Prepare a complete provider-specific pair before compiling. Never mix
+    # a boundary from one provider with a PBF from another provider.
+    # SOSM's padded extract covers Switzerland plus a 10 km border buffer.
     manifest = OUT / "inputs.json"
     manifest.unlink(missing_ok=True)
+    osm_source = os.environ.get("BENCH_OSM_SOURCE", "sosm")
+    if osm_source not in OSM_SOURCES:
+        raise ValueError(f"unknown BENCH_OSM_SOURCE: {osm_source}")
+    boundary_url, pbf_url = OSM_SOURCES[osm_source]
     boundary = WORK / "switzerland.poly"
     geojson = WORK / "switzerland.geojson"
-    download(GEOFABRIK, boundary)
+    pbf = WORK / "switzerland.osm.pbf"
+    print(f"Preparing OSM from {osm_source}: {pbf_url}", flush=True)
+    download(boundary_url, boundary)
     geojson_from_poly(boundary, geojson)
+    download(pbf_url, pbf)
     archive = WORK / "switzerland.zip"
     snapshot = download_snapshot(ATLAS, archive)
     dump(manifest, {"feed": FEED, **snapshot,
                     "service_date": day.isoformat(), "first_utc_day": first_day,
                     "days": 35, "rounds": rounds,
-                    "boundary_url": GEOFABRIK, "boundary_sha256": digest(boundary),
+                    "osm_source": osm_source, "osm_attribution": "OpenStreetMap contributors, ODbL 1.0",
+                    "pbf_url": pbf_url, "pbf_sha256": digest(pbf),
+                    "pbf_bytes": pbf.stat().st_size,
+                    "boundary_url": boundary_url, "boundary_sha256": digest(boundary),
                     "boundary_geojson_sha256": digest(geojson)})
 
 
 def prepared_inputs():
     manifest = json.loads((OUT / "inputs.json").read_text())
     for name, field in (("switzerland.zip", "gtfs_sha256"),
+                        ("switzerland.osm.pbf", "pbf_sha256"),
                         ("switzerland.poly", "boundary_sha256"),
                         ("switzerland.geojson", "boundary_geojson_sha256")):
         if digest(WORK / name) != manifest[field]:
             raise ValueError(f"prepared input changed: {name}")
-    if manifest["feed"] != FEED or manifest["boundary_url"] != GEOFABRIK:
+    source = os.environ.get("BENCH_OSM_SOURCE", "sosm")
+    if (manifest["feed"] != FEED or manifest["osm_source"] != source
+            or OSM_SOURCES.get(source) != (manifest["boundary_url"], manifest["pbf_url"])):
         raise ValueError("prepared inputs do not match the Swiss benchmark")
     rounds = int(os.environ.get("BENCH_ROUNDS", "5"))
     day = date.fromisoformat(manifest["service_date"])
@@ -404,6 +431,62 @@ def prepared_inputs():
     if rounds != manifest["rounds"] or (explicit_day and day != date.fromisoformat(explicit_day)):
         raise ValueError("prepared input settings differ from benchmark")
     return day, manifest["first_utc_day"], rounds
+
+
+def build_local_osr(cfg):
+    """Extract the prepared PBF once, with no further requests to OSM providers."""
+    inputs = json.loads((OUT / "inputs.json").read_text())
+    geometry = json.loads((WORK / "switzerland.geojson").read_text())
+    if geometry.get("type") != "MultiPolygon":
+        raise ValueError("expected converted MultiPolygon boundary")
+    OSR.parent.mkdir(parents=True, exist_ok=True)
+    # The extractor creates its output directory itself. Use a sibling
+    # temporary parent so a failed extraction does not overwrite an existing graph.
+    with tempfile.TemporaryDirectory(prefix="swiss-osr-", dir=OSR.parent) as tmp:
+        staging = Path(tmp) / "graph"
+        run([ROOT / "osr-extract", "--with_platforms=true",
+             "-i", WORK / "switzerland.osm.pbf", "-o", staging],
+            "osr-extract.log", timeout=7200)
+        for name in ("routing.bin", "node_to_osm.bin", "way_osm_idx.bin"):
+            if (staging / name).stat().st_size <= 0:
+                raise ValueError(f"incomplete OSR graph: {name}")
+        for name in ("node_pos.bin", "node_is_platform.bin", "way_is_platform.bin",
+                     "platform_ref_data.bin", "platform_ref_index.bin",
+                     "platform_names_idx_0.bin", "platform_names_idx_1.bin",
+                     "platform_names_data.bin"):
+            if not (staging / name).is_file():
+                raise ValueError(f"missing OSR platform index: {name}")
+        dump(staging / "boundary.geojson", geometry)
+        revision = "sha256:" + inputs["pbf_sha256"]
+        dump(staging / "manifest.json", {
+            "id": OSR_ID, "pbf_url": inputs["pbf_url"],
+            "revision": revision, "boundary_url": inputs["boundary_url"],
+            "generated_unix_seconds": int(time.time()),
+            "extractor": str(ROOT / "osr-extract"),
+            "with_platforms": True,
+        })
+        if OSR.exists():
+            # Only replace our isolated benchmark graph, never the normal OSR data dir.
+            shutil.rmtree(OSR)
+        staging.rename(OSR)
+    points = [p for polygon in geometry["coordinates"] for ring in polygon for p in ring]
+    bbox = [min(p[0] for p in points), min(p[1] for p in points),
+            max(p[0] for p in points), max(p[1] for p in points)]
+    dump(OSR_DATA / "regions.geojson", {
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature", "bbox": bbox, "geometry": geometry,
+            "properties": {"id": OSR_ID, "directory": "regions/" + OSR_ID,
+                           "pbf_url": inputs["pbf_url"], "revision": revision,
+                           "boundary_url": inputs["boundary_url"]},
+        }],
+    })
+    # Use the existing offline validator/fingerprint command to publish the
+    # same identity as normal osm_manager run. It does not contact Geofabrik.
+    run([ROOT / "src/osm_manager/target/release/osm_manager", "--config", cfg, "fingerprint"],
+        "osr-fingerprint.log", timeout=7200)
+    graph_files = {p.name: p.stat().st_size for p in OSR.iterdir() if p.is_file()}
+    dump(OUT / "osr-sizes.json", graph_files)
 
 
 def main():
@@ -422,12 +505,8 @@ def main():
     if not args.use_prepared_inputs:
         prepare_inputs()
     day, first_day, rounds = prepared_inputs()
-    config(BASE_URL)
-    run([ROOT / "src/osm_manager/target/release/osm_manager", "--config", "catenaryconfig.toml", "run"],
-        "osr-manager.log", timeout=7200)
-    assert (OSR / "routing.bin").stat().st_size > 0
-    graph_files = {p.name: p.stat().st_size for p in OSR.iterdir() if p.is_file()}
-    dump(OUT / "osr-sizes.json", graph_files)
+    cfg = config(BASE_URL)
+    build_local_osr(cfg)
     (WORK / "v2.toml").write_text('feeds = []\n')
     run(["diesel", "migration", "run"], "migration.log")
     # Empty migrated database cloned before ingest: no stale attempts or
