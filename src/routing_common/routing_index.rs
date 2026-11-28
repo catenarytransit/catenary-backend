@@ -504,6 +504,7 @@ pub(crate) fn load(
         maximum: h.importance_maximum,
     };
     Ok(LowerBoundTopology {
+        mhypraptor: None,
         transports: Arc::new(TransportIndex { routes }),
         forward: read_graph(&bytes, h.forward_offsets, h.forward_edges, n)?,
         reverse: read_graph(&bytes, h.reverse_offsets, h.reverse_edges, n)?,

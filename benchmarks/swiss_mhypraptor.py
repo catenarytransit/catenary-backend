@@ -307,6 +307,7 @@ def query(mode, name, request, iteration):
     stats = response["debugOutput"]["raptor"]
     if mode == "mhypraptor":
         assert stats["mhypraptor_allowed_routes"] is not None, f"partition filter not active: {prefix}"
+        assert "MhypRAPTOR fill-in loaded" in log, f"fill-in was not loaded at startup: {prefix}"
     timing.update(routes_scanned=stats["routes_scanned"],
                   stop_events_scanned=stats["stop_events_scanned"],
                   allowed_routes=stats.get("mhypraptor_allowed_routes"),
@@ -358,6 +359,12 @@ def report(rows, builds, parity_errors):
             median = statistics.median(r["raptor_ms"] for r in samples)
             speedup = base / median if median else float("inf")
             lines.append(f"| {route} | {mode} | {len(samples)} | {median:.3f} | {percentile([r['raptor_ms'] for r in samples], .95):.3f} | {statistics.median(r['query_total_ms'] for r in samples):.3f} | {statistics.median(r['cli_wall_ms'] for r in samples):.3f} | {speedup:.2f}x |")
+    lines += ["", "| Route | Median routes scanned (main) | Median routes scanned (fill-in) | Allowed / total | Mask setup ms |",
+              "|---|---:|---:|---:|---:|"]
+    for route in dict.fromkeys(r["route"] for r in rows):
+        base = [r for r in rows if r["route"] == route and r["variant"] == "main"]
+        exp = [r for r in rows if r["route"] == route and r["variant"] == "mhypraptor"]
+        lines.append(f"| {route} | {statistics.median(r['routes_scanned'] for r in base):.0f} | {statistics.median(r['routes_scanned'] for r in exp):.0f} | {statistics.median(r['allowed_routes'] for r in exp):.0f}/{exp[0]['total_routes']} | {statistics.median(r['partition_setup_ms'] for r in exp):.3f} |")
     lines += ["", f"Pareto objective parity mismatches: {len(parity_errors)}.",
               "See builds-and-sizes.json for binary sizes and partition preprocessing.",
               "", "| Group | Routes | Geometric mean RAPTOR speedup | Geometric mean query speedup |",
@@ -714,6 +721,14 @@ def main():
         started = time.perf_counter()
         run([BIN / "mhypraptor-index", WORK / "main" / "switzerland.bin", sidecar],
             "mhypraptor-preprocess.log", timeout=7200)
+        fill = json.loads(sidecar.read_text())
+        fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
+                      "root_routes": len(fill["root"]["routes"]),
+                      "levels": [{"cells": level["cell_count"], "complete_cells": sum(f["complete"] for f in level["fill"]),
+                                  "retained_routes": sum(len(f["routes"]) for f in level["fill"]),
+                                  "cutstops": sum(f["cutstops"] for f in level["fill"]),
+                                  "anchors": sum(f["anchors"] for f in level["fill"])} for level in fill["levels"]]}
+        dump(OUT / "fill-in-stats.json", fill_stats)
         builds["mhypraptor"] = {**builds["main"],
             "partition_seconds": time.perf_counter() - started,
             "partition_bytes": sidecar.stat().st_size,
