@@ -281,6 +281,7 @@ impl Onboard<'_> {
 /// Edges are deliberately optimistic: an intermediate stop need not permit
 /// boarding when a passenger is already on the same vehicle.
 pub(crate) struct LowerBoundTopology {
+    pub(crate) mhypraptor: Option<Arc<super::mhypraptor::Index>>,
     pub(crate) transports: Arc<TransportIndex>,
     pub(crate) forward: CsrGraph,
     pub(crate) reverse: CsrGraph,
@@ -404,6 +405,7 @@ impl LowerBoundTopology {
             transfer_sensitive[rule.to.idx()] = true;
         }
         Self {
+            mhypraptor: None,
             forward,
             reverse,
             stations,
