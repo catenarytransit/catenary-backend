@@ -2,6 +2,7 @@
 """Compare unmodified main against experimental multilevel route partition pruning.
 Both use one Swiss GTFS snapshot, one OSR graph, and one runner.
 """
+import argparse
 import csv
 from datetime import date, datetime, timedelta
 import hashlib
@@ -51,9 +52,22 @@ def sql(url, statement):
                                     "-Atc", statement], text=True).strip()
 
 def download(url, target):
-    subprocess.run(["curl", "-fL", "--retry", "5",
-                    "--connect-timeout", "180", "--max-time", "2400",
-                    "-o", str(target), url], check=True)
+    # Curl's default retry policy does not retry every connection failure
+    # (including some exit-7 failures). Keep partial data out of the final
+    # path and give transient upstream outages time to recover.
+    temporary = target.with_name(target.name + ".download")
+    temporary.unlink(missing_ok=True)
+    try:
+        subprocess.run(["curl", "-fL", "--retry", "8",
+                        "--retry-all-errors", "--retry-connrefused",
+                        "--retry-max-time", "900",
+                        "--connect-timeout", "60", "--max-time", "2400",
+                        "-o", str(temporary), url], check=True)
+        if temporary.stat().st_size == 0:
+            raise ValueError(f"empty download: {url}")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 def dump(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
@@ -159,11 +173,12 @@ def table_counts(mode):
     url = database(mode)
     result = {}
     for table in ("itinerary_pattern", "maple_v2_structure", "maple_v2_trip_major",
-                  "maple_v2_stop", "trips_compressed", "stops"):
+                  "maple_v2_stop_unified", "trips_compressed", "stops"):
         result[table] = int(sql(url, f"SELECT count(*) FROM gtfs.{table} WHERE onestop_feed_id = '{FEED}'"))
     result["database_bytes"] = int(sql(url, "SELECT pg_database_size(current_database())"))
     assert result["trips_compressed"] > 0 and result["stops"] > 0
     assert result["itinerary_pattern"] > 0 and result["maple_v2_trip_major"] == 0
+    assert result["maple_v2_stop_unified"] == 0
     dump(OUT / f"{mode}-database.json", result)
     return result
 
@@ -346,13 +361,9 @@ def report(rows, builds, parity_errors):
     print(text)
     dump(OUT / "parity-errors.json", parity_errors)
 
-def main():
-    if not BASE_URL:
-        raise ValueError("DATABASE_URL is required")
+def prepare_inputs():
     WORK.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(exist_ok=True)
-    for folder in ("temp/gtfs_zip", "temp/gtfs_uncompressed"):
-        (ROOT / folder).mkdir(parents=True, exist_ok=True)
     rounds = int(os.environ.get("BENCH_ROUNDS", "5"))
     assert 1 <= rounds <= 20
     day_text = os.environ.get("BENCH_SERVICE_DATE")
@@ -361,12 +372,56 @@ def main():
         while day.weekday() >= 5:
             day += timedelta(days=1)
     first_day = (day - date(1970, 1, 1)).days - 7
+    # Resolve the small Geofabrik dependency before downloading the archive.
+    # Remove the manifest first so a partial preparation cannot be reused.
+    manifest = OUT / "inputs.json"
+    manifest.unlink(missing_ok=True)
+    boundary = WORK / "switzerland.poly"
+    geojson = WORK / "switzerland.geojson"
+    download(GEOFABRIK, boundary)
+    geojson_from_poly(boundary, geojson)
     archive = WORK / "switzerland.zip"
     snapshot = download_snapshot(ATLAS, archive)
-    dump(OUT / "inputs.json", {"feed": FEED, **snapshot,
-                               "service_date": day.isoformat(), "first_utc_day": first_day, "days": 35, "rounds": rounds})
-    download(GEOFABRIK, WORK / "switzerland.poly")
-    geojson_from_poly(WORK / "switzerland.poly", WORK / "switzerland.geojson")
+    dump(manifest, {"feed": FEED, **snapshot,
+                    "service_date": day.isoformat(), "first_utc_day": first_day,
+                    "days": 35, "rounds": rounds,
+                    "boundary_url": GEOFABRIK, "boundary_sha256": digest(boundary),
+                    "boundary_geojson_sha256": digest(geojson)})
+
+
+def prepared_inputs():
+    manifest = json.loads((OUT / "inputs.json").read_text())
+    for name, field in (("switzerland.zip", "gtfs_sha256"),
+                        ("switzerland.poly", "boundary_sha256"),
+                        ("switzerland.geojson", "boundary_geojson_sha256")):
+        if digest(WORK / name) != manifest[field]:
+            raise ValueError(f"prepared input changed: {name}")
+    if manifest["feed"] != FEED or manifest["boundary_url"] != GEOFABRIK:
+        raise ValueError("prepared inputs do not match the Swiss benchmark")
+    rounds = int(os.environ.get("BENCH_ROUNDS", "5"))
+    day = date.fromisoformat(manifest["service_date"])
+    explicit_day = os.environ.get("BENCH_SERVICE_DATE")
+    if rounds != manifest["rounds"] or (explicit_day and day != date.fromisoformat(explicit_day)):
+        raise ValueError("prepared input settings differ from benchmark")
+    return day, manifest["first_utc_day"], rounds
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--prepare-inputs", action="store_true")
+    modes.add_argument("--use-prepared-inputs", action="store_true")
+    args = parser.parse_args()
+    if args.prepare_inputs:
+        prepare_inputs()
+        return
+    if not BASE_URL:
+        raise ValueError("DATABASE_URL is required")
+    for folder in ("temp/gtfs_zip", "temp/gtfs_uncompressed"):
+        (ROOT / folder).mkdir(parents=True, exist_ok=True)
+    if not args.use_prepared_inputs:
+        prepare_inputs()
+    day, first_day, rounds = prepared_inputs()
     config(BASE_URL)
     run([ROOT / "src/osm_manager/target/release/osm_manager", "--config", "catenaryconfig.toml", "run"],
         "osr-manager.log", timeout=7200)

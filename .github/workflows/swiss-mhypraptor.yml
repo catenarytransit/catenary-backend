@@ -69,6 +69,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Prepare and verify shared Swiss benchmark inputs
+        run: python3 benchmarks/swiss_mhypraptor.py --prepare-inputs
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -115,7 +117,7 @@ jobs:
           cargo test --release --lib routing_common::mhypraptor
           cargo test --release --lib routing_common::routing_index
       - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, partition and benchmark
-        run: python3 benchmarks/swiss_mhypraptor.py
+        run: python3 benchmarks/swiss_mhypraptor.py --use-prepared-inputs
       - name: Upload raw timings, journeys, sizes and logs
         if: always()
         uses: actions/upload-artifact@v4
