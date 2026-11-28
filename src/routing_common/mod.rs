@@ -18,6 +18,7 @@ pub mod realtime_scan;
 pub mod realtime_source;
 pub mod realtime_status;
 pub mod routing_index;
+pub mod mhypraptor;
 pub mod routing_regions;
 pub mod timetable;
 pub mod timetable_mmap;

@@ -88,6 +88,7 @@ pub(crate) struct NigiriRaptor {
     station_mark_: Marks,
     prev_station_mark_: Marks,
     route_mark_: Marks,
+    route_mask: Option<Vec<bool>>,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
     pub(crate) allowed_modes: u16,
@@ -161,6 +162,13 @@ impl NigiriRaptor {
             (&q.access, &q.egress)
         };
         let invalid = if reverse { NEG_INF } else { INF };
+        let mask_started = Instant::now();
+        let route_mask = super::mhypraptor::load_mask(tt, q)?;
+        if let Some(mask) = &route_mask {
+            stats.mhypraptor_allowed_routes = Some(mask.iter().filter(|&&x| x).count() as u64);
+            stats.mhypraptor_total_routes = mask.len() as u64;
+            stats.mhypraptor_setup_ms = mask_started.elapsed().as_secs_f64() * 1000.0;
+        }
         Ok(Self {
             best_: vec![invalid; n],
             tmp_: vec![invalid; n],
@@ -169,6 +177,7 @@ impl NigiriRaptor {
             station_mark_: Marks::new(n),
             prev_station_mark_: Marks::new(n),
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
+            route_mask,
             reverse,
             target,
             allowed_modes: q.allowed_modes,
@@ -210,8 +219,14 @@ impl NigiriRaptor {
             self.lb_.fill(0);
         }
         self.bounds_ = None;
+        self.route_mask = None;
+        self.stats_.mhypraptor_allowed_routes = None;
         self.realtime = Some(region);
         Ok(())
+    }
+
+    pub(crate) fn route_allowed(&self, route: RouteIdx) -> bool {
+        self.route_mask.as_ref().is_none_or(|mask| mask[route.idx()])
     }
 
     pub(crate) fn invalid(&self) -> DeltaTime {
@@ -364,6 +379,7 @@ impl NigiriRaptor {
                     continue;
                 }
                 for &route in tt.routes_at(LocationIdx(stop as u32)) {
+                    if !self.route_allowed(route) { continue; }
                     if !crate::routing_common::mode_filter::allows_route(
                         tt,
                         route,

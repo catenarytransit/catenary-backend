@@ -1,0 +1,11 @@
+# Swiss multilevel HypRAPTOR experiment
+
+Starts from main ac989e41c7f625d95234af175559f6cacabd18b9. Regular GTFS/Maple/Gentian encoding unchanged. Inspired by Delling et al., Faster Transit Routing by Hyper Partitioning (ATMOS 2017), doi:10.4230/OASIcs.ATMOS.2017.8 and transnetlab/transit-routing Algorithms/RAPTOR/hypraptor.py. No upstream code copied.
+
+This is a conservative **prototype**, not a reproduction of timetable-profile fill-in or a published MhypRAPTOR implementation. Recursive weighted route partitions (4/16/64), spatial seed and stop hyperedge refinement, optimistic transfer/cell distances and boundary-distance boarding lower bounds form the route mask. All footpaths and original timetable events remain intact. All access/egress stops contribute cells, both search directions use the same mask, and realtime disables filtering. Exact boundary profile fill-in is future work. No claim of Pareto correctness until differential testing passes; transfer semantics and PONG reconstruction require review.
+
+The workflow runs the previous 11 intercity/alpine/landmark routes and six urban pairs in Zurich, Geneva, Bern, Basel and Lausanne. Same GTFS archive from Atlas, OSR graph, database, timetable, and routing index for both variants. Main SHA pinned to the branch base. Five measured fresh CLI processes by default, alternating order; one warmup each; objective parity mandatory, fail on exhausted budgets. Outputs raw journeys, route/event counts, phase timings, partition setup and preprocessing costs, group geometric-mean speedups. A matching Pareto objective set does not prove all returned paths have the same quality; inspect raw journey legs for long-distance routing.
+
+The experimental sidecar is separate from the production routing index. Setup time includes loading/validating it on each query; this intentionally exposes overhead in the CLI experiment. No production enablement. The preprocessor is invoked using mhypraptor-index TIMETABLE OUTPUT, and the query opts in with EDELWEISS_MHYPRAPTOR_INDEX. Unset for reference routing.
+
+No benchmark or compile result is asserted in this commit.
