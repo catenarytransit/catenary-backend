@@ -401,6 +401,12 @@ def prepare_inputs():
     download(boundary_url, boundary)
     geojson_from_poly(boundary, geojson)
     download(pbf_url, pbf)
+    # Check every way's resolved node locations before the expensive builds.
+    # Both variants use the same checked PBF; retain the original checksum too.
+    checked = WORK / "switzerland.checked.osm.pbf"
+    report = OUT / "osm-integrity.json"
+    run([sys.executable, ROOT / "benchmarks/check_swiss_osm.py", pbf, checked, report],
+        "osm-integrity.log", timeout=3600)
     archive = WORK / "switzerland.zip"
     snapshot = download_snapshot(ATLAS, archive)
     dump(manifest, {"feed": FEED, **snapshot,
@@ -409,6 +415,9 @@ def prepare_inputs():
                     "osm_source": osm_source, "osm_attribution": "OpenStreetMap contributors, ODbL 1.0",
                     "pbf_url": pbf_url, "pbf_sha256": digest(pbf),
                     "pbf_bytes": pbf.stat().st_size,
+                    "checked_pbf_sha256": digest(checked),
+                    "checked_pbf_bytes": checked.stat().st_size,
+                    "osm_integrity": json.loads(report.read_text()),
                     "boundary_url": boundary_url, "boundary_sha256": digest(boundary),
                     "boundary_geojson_sha256": digest(geojson)})
 
@@ -417,6 +426,7 @@ def prepared_inputs():
     manifest = json.loads((OUT / "inputs.json").read_text())
     for name, field in (("switzerland.zip", "gtfs_sha256"),
                         ("switzerland.osm.pbf", "pbf_sha256"),
+                        ("switzerland.checked.osm.pbf", "checked_pbf_sha256"),
                         ("switzerland.poly", "boundary_sha256"),
                         ("switzerland.geojson", "boundary_geojson_sha256")):
         if digest(WORK / name) != manifest[field]:
@@ -444,9 +454,21 @@ def build_local_osr(cfg):
     # temporary parent so a failed extraction does not overwrite an existing graph.
     with tempfile.TemporaryDirectory(prefix="swiss-osr-", dir=OSR.parent) as tmp:
         staging = Path(tmp) / "graph"
-        run([ROOT / "osr-extract", "--with_platforms=true",
-             "-i", WORK / "switzerland.osm.pbf", "-o", staging],
-            "osr-extract.log", timeout=7200)
+        cmd = [ROOT / "osr-extract", "--with_platforms=true",
+               "-i", WORK / "switzerland.checked.osm.pbf", "-o", staging]
+        try:
+            run(cmd, "osr-extract.log", timeout=7200)
+        except RuntimeError:
+            # Preserve the original failure and collect a native stack trace
+            # if the checked input still triggers a bug in the pinned OSR.
+            if shutil.which("gdb"):
+                try:
+                    run(["gdb", "--batch", "-ex", "set pagination off",
+                         "-ex", "run", "-ex", "thread apply all bt 12",
+                         "--args", *cmd], "osr-extract-backtrace.log", timeout=1200)
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+            raise
         for name in ("routing.bin", "node_to_osm.bin", "way_osm_idx.bin"):
             if (staging / name).stat().st_size <= 0:
                 raise ValueError(f"incomplete OSR graph: {name}")
@@ -457,7 +479,7 @@ def build_local_osr(cfg):
             if not (staging / name).is_file():
                 raise ValueError(f"missing OSR platform index: {name}")
         dump(staging / "boundary.geojson", geometry)
-        revision = "sha256:" + inputs["pbf_sha256"]
+        revision = "sha256:" + inputs["checked_pbf_sha256"]
         dump(staging / "manifest.json", {
             "id": OSR_ID, "pbf_url": inputs["pbf_url"],
             "revision": revision, "boundary_url": inputs["boundary_url"],

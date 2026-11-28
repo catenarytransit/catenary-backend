@@ -75,6 +75,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install and test OSM integrity checker
+        run: |
+          python3 -m pip install 'osmium==4.3.2'
+          python3 -m unittest discover -s benchmarks -p test_check_swiss_osm.py -v
       - name: Prepare and verify shared Swiss benchmark inputs
         run: python3 benchmarks/swiss_mhypraptor.py --prepare-inputs
       - uses: dtolnay/rust-toolchain@stable
@@ -88,7 +92,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq gdb
           if ! command -v diesel >/dev/null 2>&1; then
             cargo install diesel_cli --no-default-features --features postgres --locked
           fi
