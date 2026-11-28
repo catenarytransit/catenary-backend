@@ -389,35 +389,103 @@ def osm_candidates():
 
 
 def normalize_boundary(source, destination):
+    """Normalize GeoJSON and bare provider coordinate arrays to MultiPolygon.
+
+    GeoJSON explicitly uses longitude/latitude. A bare array has no CRS or
+    axis declaration: accept either order only when the Swiss extent makes
+    the interpretation unambiguous. Never replace a malformed boundary
+    with a bounding box or silently discard a nonpolygonal member.
+    """
     if source.suffix == ".poly":
         geojson_from_poly(source, destination)
         return
     value = json.loads(source.read_text())
-    kind = value.get("type")
-    if kind == "FeatureCollection":
-        geometries = [f["geometry"] for f in value["features"]]
-    elif kind == "Feature":
-        geometries = [value["geometry"]]
-    else:
-        geometries = [value]
     polygons = []
-    for g in geometries:
-        if g["type"] == "Polygon":
-            polygons.append(g["coordinates"])
-        elif g["type"] == "MultiPolygon":
-            polygons.extend(g["coordinates"])
-        else:
-            raise ValueError("OSM boundary is not polygonal")
-    if not polygons or any(not p for p in polygons):
-        raise ValueError("empty OSM boundary")
-    for polygon in polygons:
-        for ring in polygon:
-            if len(ring) < 4 or ring[0] != ring[-1]:
+
+    def number(v):
+        return type(v) in (int, float) and math.isfinite(v)
+
+    def position(v):
+        return (isinstance(v, list) and len(v) >= 2
+                and all(number(x) for x in v))
+
+    def ring(v):
+        return isinstance(v, list) and bool(v) and all(position(p) for p in v)
+
+    def polygon(v):
+        return isinstance(v, list) and bool(v) and all(ring(r) for r in v)
+
+    def swiss_xy(p):
+        return 4 <= p[0] <= 12 and 44 <= p[1] <= 49
+
+    def add(coords, bare=False):
+        if not polygon(coords):
+            raise ValueError("invalid OSM polygon coordinates")
+        points = [p for r in coords for p in r]
+        if bare:
+            xy = all(swiss_xy(p) for p in points)
+            yx = all(swiss_xy([p[1], p[0]]) for p in points)
+            if xy == yx:
+                raise ValueError("bare boundary array has ambiguous or non-Swiss coordinates")
+            if yx:
+                coords = [[[p[1], p[0], *p[2:]] for p in r] for r in coords]
+        normalized = []
+        for r in coords:
+            # Bare provider rings can omit the repeated closing coordinate.
+            if bare and r[0] != r[-1]:
+                r = r + [r[0].copy()]
+            if len(r) < 4 or r[0] != r[-1] or len({tuple(p[:2]) for p in r[:-1]}) < 3:
                 raise ValueError("invalid OSM boundary ring")
-            for point in ring:
-                if (len(point) < 2 or not all(math.isfinite(x) for x in point[:2])
-                        or not -180 <= point[0] <= 180 or not -90 <= point[1] <= 90):
-                    raise ValueError("invalid OSM boundary coordinate")
+            if not all(-180 <= p[0] <= 180 and -90 <= p[1] <= 90 for p in r):
+                raise ValueError("invalid OSM boundary coordinate")
+            normalized.append(r)
+        polygons.append(normalized)
+
+    def visit(v):
+        if isinstance(v, dict):
+            kind = v.get("type")
+            if kind == "FeatureCollection":
+                features = v.get("features")
+                if not isinstance(features, list) or not features:
+                    raise ValueError("empty or invalid OSM feature collection")
+                for feature in features:
+                    visit(feature)
+            elif kind == "Feature":
+                visit(v.get("geometry"))
+            elif kind == "Polygon":
+                add(v.get("coordinates"))
+            elif kind == "MultiPolygon":
+                coords = v.get("coordinates")
+                if not isinstance(coords, list) or not coords:
+                    raise ValueError("empty or invalid OSM MultiPolygon")
+                for p in coords:
+                    add(p)
+            else:
+                raise ValueError(f"unsupported OSM boundary object: {kind!r}")
+        elif isinstance(v, list) and v:
+            if all(isinstance(item, dict) for item in v):
+                # Some publishers serialize an array of GeoJSON features.
+                # Also accept explicit lat/lon or lat/lng position objects.
+                if all("lat" in item and ("lon" in item or "lng" in item) for item in v):
+                    add([[[item.get("lon", item.get("lng")), item["lat"]] for item in v]], bare=True)
+                else:
+                    for item in v:
+                        visit(item)
+            elif ring(v):
+                add([v], bare=True)
+            elif polygon(v):
+                add(v, bare=True)
+            elif all(polygon(p) for p in v):
+                for p in v:
+                    add(p, bare=True)
+            else:
+                raise ValueError("unsupported OSM boundary array structure")
+        else:
+            raise ValueError("empty or invalid OSM boundary")
+
+    visit(value)
+    if not polygons:
+        raise ValueError("empty OSM boundary")
     dump(destination, {"type": "MultiPolygon", "coordinates": polygons})
 
 
@@ -438,7 +506,10 @@ def prepare_osm():
         try:
             print(f"Preparing OSM from {source}: {pbf_url}", flush=True)
             download(boundary_url, boundary)
-            normalize_boundary(boundary, geojson)
+            try:
+                normalize_boundary(boundary, geojson)
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+                raise ValueError(f"invalid {source} boundary: {error}") from error
             download(pbf_url, pbf)
             run([sys.executable, ROOT / "benchmarks/check_swiss_osm.py", pbf, checked, report],
                 f"osm-integrity-{source}.log", timeout=3600)
@@ -451,7 +522,10 @@ def prepare_osm():
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             attempt = {"source": source, "status": "rejected", "error": str(error)}
             if report.is_file():
-                attempt["integrity"] = json.loads(report.read_text())
+                try:
+                    attempt["integrity"] = json.loads(report.read_text())
+                except (OSError, ValueError) as report_error:
+                    attempt["integrity_report_error"] = str(report_error)
             attempts.append(attempt)
             dump(OUT / "osm-source-attempts.json", attempts)
             print(f"Rejected OSM source {source}: {error}", file=sys.stderr, flush=True)
