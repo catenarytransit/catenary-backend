@@ -11,6 +11,8 @@ pub mod dial;
 pub mod interval_estimate;
 #[path = "../../../src/routing_common/pong.rs"]
 pub mod pong;
+#[path = "../../../src/routing_common/mhypraptor.rs"]
+pub mod mhypraptor;
 #[path = "../../../src/routing_common/nigiri_raptor.rs"]
 pub mod nigiri_raptor;
 #[path = "../../../src/routing_common/realtime_overlay.rs"]
@@ -52,6 +54,7 @@ pub mod routing_common {
     pub use crate::dial;
     pub use crate::interval_estimate;
     pub use crate::pong;
+    pub use crate::mhypraptor;
     pub use crate::nigiri_raptor;
     pub use crate::realtime_overlay;
     pub use crate::realtime_status;
