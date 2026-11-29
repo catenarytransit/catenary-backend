@@ -455,7 +455,7 @@ impl Router {
                     }
                 }
             };
-            lower_bound_topology.mhypraptor = crate::routing_common::mhypraptor::load_for_timetable(&path, &timetable.view()?, &lower_bound_topology.transports)?;
+            lower_bound_topology.mhypraptor = crate::routing_common::mhypraptor::load_for_timetable(&path, &timetable.view()?)?;
             phase = Instant::now();
             let sidecar = path.with_extension("platforms.json");
             eprintln!(

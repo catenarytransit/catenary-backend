@@ -383,7 +383,7 @@ impl NigiriRaptor {
                     continue;
                 }
                 for &route in tt.routes_at(LocationIdx(stop as u32)) {
-                    if !self.route_allowed(route) { continue; }
+                    if !self.route_allowed(route) || self.sparse_route(route).is_some_and(|r|!r.serves(stop)) { continue; }
                     if !crate::routing_common::mode_filter::allows_route(
                         tt,
                         route,
@@ -750,14 +750,16 @@ impl RouteScan<'_> {
         // an independent Nigiri loader route for transport selection.
         let transports = self.transports;
         let sparse=self.route_mask.and_then(|m|m.sparse_route(route));
-        let len=sparse.map_or(stops.len(),|s|s.positions.len());
-        let chains=sparse.map_or_else(||transports.chains(route),|s|s.chains.as_slice());
-        for chain in chains {
-            let mut onboard: Option<(DeltaTime, &[Delta])> = None;
+        let full=sparse.is_none().then(||transports.chains(route)).into_iter().flatten().map(|chain|(chain,None));
+        let compressed=sparse.into_iter().flat_map(|s|s.groups.iter()).flat_map(|g|
+            g.chains.iter().map(move |chain|(chain,Some(&g.stops[..]))));
+        for (chain,packed) in full.chain(compressed) {
+            let stops=packed.unwrap_or(stops);
+            let len=stops.len();
+            let mut onboard: Option<(DeltaTime, &[Delta], usize)> = None;
             for step in 0..len {
-                let p=if self.reverse {len-step-1}else{step};
-                let pos=sparse.map_or(p,|s|s.positions[p] as usize);
-                let stop = stops[pos];
+                let pos=if self.reverse {len-step-1}else{step};
+                let stop=stops[pos];
                 let loc = stop.location().idx();
                 stats.stop_events_scanned += 1;
                 let finish = if self.reverse {
@@ -765,9 +767,9 @@ impl RouteScan<'_> {
                 } else {
                     stop.inbound() && pos > 0
                 };
-                if finish && let Some((first, events)) = &onboard {
+                if finish && let Some((first, events, col)) = &onboard {
                     let slot = if self.reverse { pos * 2 } else { pos * 2 - 1 };
-                    let by_transport = first + events[slot].seconds() as DeltaTime;
+                    let by_transport = first + if packed.is_some() {chain.event_offset(*col,slot) as DeltaTime} else {events[slot].seconds() as DeltaTime};
                     if self.lower_bounds[loc] != u32::MAX
                         && !better(
                             self.destination_bound,
@@ -805,7 +807,7 @@ impl RouteScan<'_> {
                 let slot = if self.reverse { pos * 2 - 1 } else { pos * 2 };
                 let onboard_time = onboard
                     .as_ref()
-                    .map(|(first, events)| first + events[slot].seconds() as DeltaTime);
+                    .map(|(first, events,col)| first + if packed.is_some() {chain.event_offset(*col,slot) as DeltaTime} else {events[slot].seconds() as DeltaTime});
                 if ready == if self.reverse { NEG_INF } else { INF }
                     || onboard_time.is_some_and(|t| better(t, ready, self.reverse))
                 {
@@ -838,10 +840,14 @@ impl RouteScan<'_> {
                         self.reverse,
                     )
                 }) {
-                    let first = selected.start_day as DeltaTime * 86_400
-                        + tt.transport_first_dep_offset()[selected.transport.idx()].seconds()
-                            as DeltaTime;
-                    onboard = Some((first, tt.events_for_transport(selected.transport).unwrap()));
+                    let first = selected.start_day as DeltaTime * 86_400;
+                    if packed.is_some() {
+                        let col=chain.transports.binary_search_by_key(&selected.transport.0,|t|t.0).expect("selected compressed transport");
+                        onboard=Some((first,&[],col));
+                    } else {
+                        let first=first+tt.transport_first_dep_offset()[selected.transport.idx()].seconds() as DeltaTime;
+                        onboard=Some((first,tt.events_for_transport(selected.transport).unwrap(),0));
+                    }
                 }
             }
         }

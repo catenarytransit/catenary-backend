@@ -20,7 +20,13 @@ def bounded_weights(values):
     # KaHyPar uses signed integer weights; preserve proportional weights
     # and ensure even the sum fits its integer range.
     scale = max(1, math.ceil(sum(values) / LIMIT))
-    return [max(1, v // scale) for v in values]
+    while True:
+        scaled = [max(1, v // scale) for v in values]
+        if sum(scaled) <= LIMIT:
+            return scaled
+        if len(values) > LIMIT:
+            raise ValueError("too many positive weights for KaHyPar")
+        scale *= 2
 
 
 def split(group, weights, edges, k, seed):

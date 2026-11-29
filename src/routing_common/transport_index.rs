@@ -34,7 +34,7 @@ pub(crate) struct TransportChain {
 
 impl TransportChain {
     // Compact the selected transport columns once, not on every lookup.
-    pub(crate) fn retained_columns(&self, keep: impl Fn(TransportIdx)->bool) -> Option<Self> {
+    pub(crate) fn retained_columns(&self, positions:&[u32], keep: impl Fn(TransportIdx)->bool) -> Option<Self> {
         let columns:Vec<_>=(0..self.transports.len()).filter(|&i|keep(self.transports[i])).collect();
         if columns.is_empty() { return None; }
         let mut used=Vec::new();
@@ -43,9 +43,14 @@ impl TransportChain {
             let p=self.patterns[i];
             if remap[p]==usize::MAX { remap[p]=used.len(); used.push(p); }
         }
-        let mut offsets=Vec::with_capacity(self.offsets.len()/self.n_patterns*used.len());
-        for slot in self.offsets.chunks_exact(self.n_patterns) {
-            offsets.extend(used.iter().map(|&p|slot[p]));
+        // Dense event-major columns, no unused original stop slots.
+        let mut offsets=Vec::with_capacity((positions.len()*2-2)*used.len());
+        let mut copy_slot=|slot:usize| {
+            offsets.extend(used.iter().map(|&p|self.offsets[slot*self.n_patterns+p]));
+        };
+        for (i,&pos) in positions.iter().enumerate() {
+            if i>0 {copy_slot(pos as usize*2-1);}
+            if i+1<positions.len() {copy_slot(pos as usize*2);}
         }
         Some(Self {
             transports:IndexArray::owned(columns.iter().map(|&i|self.transports[i]).collect()),
@@ -59,7 +64,7 @@ impl TransportChain {
         })
     }
 
-    fn event_offset(&self, column: usize, slot: usize) -> i64 {
+    pub(crate) fn event_offset(&self, column: usize, slot: usize) -> i64 {
         i64::from(self.first_departures[column])
             + i64::from(self.offsets[slot * self.n_patterns + self.patterns[column]])
     }
