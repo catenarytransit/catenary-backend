@@ -767,7 +767,7 @@ def main():
         sidecar = WORK / "mhypraptor" / "switzerland.mhypraptor.json"
         started = time.perf_counter()
         run([BIN / "mhypraptor-index", WORK / "main" / "switzerland.bin", sidecar],
-            "mhypraptor-preprocess.log", timeout=16_200)
+            "mhypraptor-preprocess.log", timeout=int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800")) + 600)
         fill = json.loads(sidecar.read_text())
         # Record the actual KaHyPar assignments and objective in the artifact.
         shutil.copyfile(sidecar.with_suffix(".partitions.json"), OUT / "kahypar-partitions.json")
@@ -788,6 +788,10 @@ def main():
             "partition_seconds": time.perf_counter() - started,
             "partition_bytes": sidecar.stat().st_size,
             "sizes": sizes("mhypraptor")}
+        dump(OUT / "builds-and-sizes.json", builds)
+        assert all(level["complete_cells"] == level["cells"] for level in fill_stats["levels"]), (
+            "Incomplete fill-in; refusing to benchmark full-cell fallback. See fill-in-stats.json."
+        )
         for mode in VARIANTS:
             assert digest(WORK / mode / "switzerland.bin") == digest(WORK / "main" / "switzerland.bin")
         dump(OUT / "builds-and-sizes.json", builds)
