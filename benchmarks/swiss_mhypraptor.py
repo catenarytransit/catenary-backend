@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare unmodified main against experimental multilevel route partition pruning.
+"""Compare unmodified main against experimental flat HypRAPTOR.
 Both use one Swiss GTFS snapshot, one OSR graph, and one runner.
 """
 import argparse
@@ -17,6 +17,7 @@ import statistics
 import subprocess
 import sys
 import time
+import threading
 from zoneinfo import ZoneInfo
 import zipfile
 from urllib.parse import urlsplit
@@ -58,9 +59,44 @@ from prepare_socal_test import geojson_from_poly
 from run_timed_query import TIMING_FIELDS
 
 def run(cmd, log, env=None, timeout=None):
+    # Keep full logs as artifacts, but also show long native stages live.
+    # Wait with a timeout independently of the output reader, including
+    # when the child is silent. Merge stderr to preserve message order.
+    args = [str(x) for x in cmd]
+    live = log.endswith("-gentian.log") or log == "mhypraptor-preprocess.log"
+    print(f"Starting {log}: {' '.join(args)}", flush=True)
+    started = time.monotonic()
     with (OUT / log).open("w") as f:
-        p = subprocess.run([str(x) for x in cmd], stdout=f, stderr=subprocess.STDOUT,
-                           env=env, timeout=timeout, check=False)
+        if not live:
+            p = subprocess.run(args, stdout=f, stderr=subprocess.STDOUT,
+                               env=env, timeout=timeout, check=False)
+        else:
+            with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  env=env, text=True, errors="replace", bufsize=1) as p:
+                def pump():
+                    for line in p.stdout:
+                        f.write(line)
+                        f.flush()
+                        print(f"[{log}] {line.rstrip()}", flush=True)
+
+                reader = threading.Thread(target=pump, daemon=True)
+                reader.start()
+                try:
+                    while True:
+                        remaining = None if timeout is None else timeout - (time.monotonic() - started)
+                        if remaining is not None and remaining <= 0:
+                            raise subprocess.TimeoutExpired(args, timeout)
+                        try:
+                            p.wait(timeout=30 if remaining is None else min(30, remaining))
+                            break
+                        except subprocess.TimeoutExpired:
+                            print(f"[{log}] still running after {time.monotonic()-started:.0f}s", flush=True)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    reader.join()
+    print(f"Finished {log} in {time.monotonic()-started:.1f}s (exit {p.returncode})", flush=True)
     if p.returncode:
         print((OUT / log).read_text(errors="replace")[-12000:], file=sys.stderr)
         raise RuntimeError(f"{cmd[0]} failed: {p.returncode}; see {log}")
@@ -339,7 +375,7 @@ def report(rows, builds, parity_errors):
         writer.writerows(rows)
     dump(OUT / "samples.json", rows)
     dump(OUT / "builds-and-sizes.json", builds)
-    lines = ["## Swiss multilevel HypRAPTOR-inspired benchmark", "",
+    lines = ["## Swiss flat HypRAPTOR benchmark", "",
              "All latencies in ms. One excluded warm-up per route/variant; each sample starts a fresh CLI process.",
              "RAPTOR is the engine phase, not OSR or process startup. P95 is nearest-rank (small samples).",
              "GTFS source: https://opentransportdata.swiss (via Catenary Atlas).", "",
@@ -374,7 +410,7 @@ def report(rows, builds, parity_errors):
         lines.append(f"| {route} | {statistics.median(r['routes_scanned'] for r in base):.0f} | {statistics.median(r['routes_scanned'] for r in exp):.0f} | {statistics.median(r['allowed_routes'] for r in exp):.0f}/{exp[0]['total_routes']} | {statistics.median(r['partition_setup_ms'] for r in exp):.3f} |")
     experimental = [r for r in rows if r["variant"] == "mhypraptor"]
     pruned = sum(r["allowed_routes"] < r["total_routes"] for r in experimental)
-    lines += ["", f"Samples with actual route pruning: {pruned}/{len(experimental)}.",
+    lines += ["", f"Samples with a reduced allowed-route set: {pruned}/{len(experimental)}.",
               "A full-network fallback is not evidence of a HypRAPTOR speedup.",
               f"Pareto objective parity mismatches: {len(parity_errors)}.",
               "See builds-and-sizes.json for binary sizes and partition preprocessing.",
@@ -775,7 +811,14 @@ def main():
                     dump(OUT / "samples.json", rows)
         report(rows, builds, parity_errors)
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
-        assert any(r["allowed_routes"] < r["total_routes"] for r in rows if r["variant"] == "mhypraptor"), "No actual HypRAPTOR pruning; benchmark is a full-network fallback, inspect fill-in-stats.json"
+        names = sorted({r["route"] for r in rows})
+        def med(name, variant, metric):
+            return statistics.median(r[metric] for r in rows if r["route"] == name and r["variant"] == variant)
+        speedup = statistics.geometric_mean(med(n, "main", "raptor_ms") / med(n, "mhypraptor", "raptor_ms") for n in names)
+        event_ratio = sum(med(n, "mhypraptor", "stop_events_scanned") for n in names) / max(1, sum(med(n, "main", "stop_events_scanned") for n in names))
+        print(f"Acceptance: RAPTOR geometric speedup {speedup:.3f}x; stop-event scan ratio {event_ratio:.3f}", flush=True)
+        assert event_ratio < 0.95, "HypRAPTOR did not reduce actual stop-event scans by 5%"
+        assert speedup > 1.0, "HypRAPTOR remains slower than main"
     finally:
         server.terminate()
         server.wait(timeout=10)
