@@ -729,6 +729,8 @@ def main():
         run([BIN / "mhypraptor-index", WORK / "main" / "switzerland.bin", sidecar],
             "mhypraptor-preprocess.log", timeout=7200)
         fill = json.loads(sidecar.read_text())
+        # Record the actual KaHyPar assignments and objective in the artifact.
+        shutil.copyfile(sidecar.with_suffix(".partitions.json"), OUT / "kahypar-partitions.json")
         fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
                       "root_routes": len(fill["root"]["routes"]),
                       "levels": [{"cells": level["cell_count"], "complete_cells": sum(f["complete"] for f in level["fill"]),
