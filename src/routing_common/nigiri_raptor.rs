@@ -751,8 +751,8 @@ impl RouteScan<'_> {
         let transports = self.transports;
         let sparse=self.route_mask.and_then(|m|m.sparse_route(route));
         let len=sparse.map_or(stops.len(),|s|s.positions.len());
-        for chain in transports.chains(route) {
-            if sparse.is_some_and(|s|!chain.transports.iter().any(|&t|s.transport_allowed(t))) {continue;}
+        let chains=sparse.map_or_else(||transports.chains(route),|s|s.chains.as_slice());
+        for chain in chains {
             let mut onboard: Option<(DeltaTime, &[Delta])> = None;
             for step in 0..len {
                 let p=if self.reverse {len-step-1}else{step};
@@ -821,7 +821,7 @@ impl RouteScan<'_> {
                     self.lower_bounds[loc],
                     stats,
                     |transport, day| {
-                        sparse.is_none_or(|s|s.transport_allowed(transport)) && self.realtime.is_none_or(|rt| {
+                        self.realtime.is_none_or(|rt| {
                             u16::try_from(day)
                                 .ok()
                                 .is_some_and(|d| !rt.is_static_suppressed(transport, DayIdx(d)))

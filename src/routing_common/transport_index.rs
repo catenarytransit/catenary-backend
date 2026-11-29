@@ -33,6 +33,32 @@ pub(crate) struct TransportChain {
 }
 
 impl TransportChain {
+    // Compact the selected transport columns once, not on every lookup.
+    pub(crate) fn retained_columns(&self, keep: impl Fn(TransportIdx)->bool) -> Option<Self> {
+        let columns:Vec<_>=(0..self.transports.len()).filter(|&i|keep(self.transports[i])).collect();
+        if columns.is_empty() { return None; }
+        let mut used=Vec::new();
+        let mut remap=vec![usize::MAX;self.n_patterns];
+        for &i in &columns {
+            let p=self.patterns[i];
+            if remap[p]==usize::MAX { remap[p]=used.len(); used.push(p); }
+        }
+        let mut offsets=Vec::with_capacity(self.offsets.len()/self.n_patterns*used.len());
+        for slot in self.offsets.chunks_exact(self.n_patterns) {
+            offsets.extend(used.iter().map(|&p|slot[p]));
+        }
+        Some(Self {
+            transports:IndexArray::owned(columns.iter().map(|&i|self.transports[i]).collect()),
+            first_departures:IndexArray::owned(columns.iter().map(|&i|self.first_departures[i]).collect()),
+            patterns:IndexArray::owned(columns.iter().map(|&i|remap[self.patterns[i]]).collect()),
+            calendars:IndexArray::owned(columns.iter().map(|&i|self.calendars[i]).collect()),
+            offsets:IndexArray::owned(offsets),
+            n_patterns:used.len(),
+            // Superset of active days; individual calendars remain authoritative.
+            event_days:IndexArray::owned(self.event_days.to_vec()),
+        })
+    }
+
     fn event_offset(&self, column: usize, slot: usize) -> i64 {
         i64::from(self.first_departures[column])
             + i64::from(self.offsets[slot * self.n_patterns + self.patterns[column]])

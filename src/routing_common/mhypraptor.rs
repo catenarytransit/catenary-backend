@@ -6,7 +6,7 @@
 use super::nigiri_raptor::transfer_duration;
 use super::raptor_query::{Query, RaptorStats, WalkingEndpoint, transport_event_second};
 use super::timetable::{DayIdx, LocationIdx, RouteIdx, TransportIdx, ZeroCopyTimetable};
-use super::transport_index::{SelectedTransport, TransportIndex};
+use super::transport_index::{SelectedTransport, TransportChain, TransportIndex};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const DAY: i64 = 86_400;
 const MAX_PROFILE_DURATION: i64 = 5 * DAY;
 // The benchmark CLI RouterSettings already limits queries to five boardings.
@@ -157,7 +157,7 @@ fn edge_weights(tt: &ZeroCopyTimetable<'_>) -> Vec<i64> {
 // at the actual boarding stop and end at the actual alighting stop. Walks
 // between the segments remain in the real query, including GTFS minima and
 // prohibitions. This avoids changing transfer context at a cutstop.
-fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> Vec<usize> {
+fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> Vec<u64> {
     let n=tt.coordinates().len();
     let mut board=vec![0u64;n];
     let mut alight=vec![0u64;n];
@@ -169,50 +169,48 @@ fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> Vec<usize> {
             if pos>0 && stop.inbound() {alight[loc] |= 1u64<<cell;}
         }
     }
-    let cross=|a:u64,b:u64| a!=0 && b!=0 && (a|b).count_ones()>1;
-    let mut cut=vec![false;n];
+    // Include only cell memberships involved in an actual cross-cell transfer.
+    let cross_members = |a:u64,b:u64| -> u64 {
+        if b == 0 { 0 } else if b.count_ones() > 1 { a } else { a & !b }
+    };
+    let mut cut=vec![0u64;n];
     for loc in 0..n {
-        if cross(alight[loc],board[loc]) && transfer_duration(tt,loc,loc,0).is_some() {
-            cut[loc]=true;
+        if transfer_duration(tt,loc,loc,0).is_some() {
+            cut[loc] |= cross_members(alight[loc],board[loc]) | cross_members(board[loc],alight[loc]);
         }
         if alight[loc]==0 {continue;}
         for fp in tt.footpaths_from(LocationIdx(loc as u32)) {
             let to=fp.target().idx();
-            if cross(alight[loc],board[to]) && transfer_duration(tt,loc,to,fp.seconds()).is_some() {
-                cut[loc]=true; cut[to]=true;
+            if transfer_duration(tt,loc,to,fp.seconds()).is_some() {
+                cut[loc] |= cross_members(alight[loc],board[to]);
+                cut[to] |= cross_members(board[to],alight[loc]);
             }
         }
     }
-    cut.iter().enumerate().filter_map(|(s,&yes)|yes.then_some(s)).collect()
+    cut
 }
 
-#[derive(Clone)]
-struct PathNode {
-    route: usize,
-    transport: u32,
-    board: u32,
-    alight: u32,
-    previous: Option<Arc<PathNode>>,
+#[derive(Clone,Copy,Default)]
+struct Ride { route:u32, transport:u32, board:u32, alight:u32 }
+#[derive(Clone,Copy,Default)]
+struct PathWitness { rides:[Ride;BOARDINGS], len:usize }
+impl PathWitness {
+    fn append(mut self, ride:Ride)->Self {
+        debug_assert!(self.len<BOARDINGS);
+        self.rides[self.len]=ride; self.len+=1; self
+    }
 }
-#[derive(Clone)]
-struct Label {
-    time: i64,
-    path: Option<Arc<PathNode>>,
-}
+#[derive(Clone,Copy)]
+struct Label { time:i64, path:PathWitness }
 impl Default for Label {
-    fn default() -> Self { Self { time: NEVER, path: None } }
+    fn default()->Self { Self { time:NEVER, path:PathWitness::default() } }
 }
-
-fn retain_path(path: &Arc<PathNode>, retained: &mut [bool], count: &mut usize, witnesses:&mut Witnesses) {
-    let mut next = Some(path.as_ref());
-    while let Some(p) = next {
-        if !retained[p.route] {
-            retained[p.route] = true;
-            *count += 1;
-        }
-        let (positions,trips)=witnesses.entry(p.route).or_default();
+fn retain_path(path:&PathWitness, retained:&mut [bool], count:&mut usize, witnesses:&mut Witnesses) {
+    for p in &path.rides[..path.len] {
+        let route=p.route as usize;
+        if !retained[route] { retained[route]=true; *count+=1; }
+        let (positions,trips)=witnesses.entry(route).or_default();
         positions.insert(p.board);positions.insert(p.alight);trips.insert(p.transport);
-        next = p.previous.as_deref();
     }
 }
 
@@ -224,10 +222,13 @@ struct CellNetwork {
     stops: Vec<usize>,
     boundary: Vec<bool>,
     sources: Vec<usize>,
+    stop_routes: Vec<Vec<usize>>,
+    transfers: Vec<Vec<(usize,u32)>>,
+    active_days: HashMap<usize,Vec<usize>>,
 }
 
 impl CellNetwork {
-    fn new(tt: &ZeroCopyTimetable<'_>, routes: Vec<usize>, cuts: &[usize]) -> Self {
+    fn new(tt: &ZeroCopyTimetable<'_>, routes: Vec<usize>, cuts: &[u64], cell: usize) -> Self {
         let mut allowed = vec![false; tt.route_transport_ranges().len()];
         let mut local = vec![usize::MAX; tt.coordinates().len()];
         let mut stops = Vec::new();
@@ -241,10 +242,30 @@ impl CellNetwork {
                 }
             }
         }
-        let sources: Vec<_> = cuts.iter().copied().filter(|&s| local[s] != usize::MAX).collect();
+        let sources: Vec<_> = stops.iter().copied().filter(|&s| cuts[s] & (1u64<<cell) != 0).collect();
         let mut boundary = vec![false; stops.len()];
         for &s in &sources { boundary[local[s]] = true; }
-        Self { routes, allowed, local, stops, boundary, sources }
+        let stop_routes = stops.iter().map(|&s| tt.routes_at(LocationIdx(s as u32)).iter()
+            .map(|r| r.idx()).filter(|&r| allowed[r]).collect()).collect();
+        let transfers = stops.iter().map(|&s| {
+            std::iter::once((s,0)).chain(tt.footpaths_from(LocationIdx(s as u32)).iter()
+                .map(|fp| (fp.target().idx(),fp.seconds())))
+                .filter_map(|(to,walk)| {
+                    let dest=local[to];
+                    if dest == usize::MAX { return None; }
+                    transfer_duration(tt,s,to,walk).map(|duration|(dest,duration))
+                }).collect()
+        }).collect();
+        let mut active_days = HashMap::new();
+        for &r in &routes {
+            let range=tt.route_transport_ranges()[r];
+            for t in range.from..range.to {
+                let calendar=tt.transport_traffic_days()[t as usize].idx();
+                active_days.entry(calendar).or_insert_with(|| (0..tt.header().day_count as usize)
+                    .filter(|&d| tt.bitfields()[calendar].test(d)).collect());
+            }
+        }
+        Self { routes, allowed, local, stops, boundary, sources, stop_routes, transfers, active_days }
     }
 }
 
@@ -299,13 +320,12 @@ fn anchors(tt: &ZeroCopyTimetable<'_>, net: &CellNetwork, source: usize, days: &
                 if Instant::now() >= deadline { return None; }
                 let t = TransportIdx(t);
                 let event = transport_event_second(tt, route, t, pos, false, base)?;
-                for day in 0..tt.header().day_count {
-                    if tt.is_transport_active(t, DayIdx(day as u16)) {
-                        let actual=event+i64::from(day)*DAY;
-                        let utc_day=(actual-base).div_euclid(DAY);
-                        if usize::try_from(utc_day).ok().and_then(|d|days.get(d)).copied().unwrap_or(false) {
-                            times.push(actual);
-                        }
+                let calendar=tt.transport_traffic_days()[t.idx()].idx();
+                for &day in &net.active_days[&calendar] {
+                    let actual=event+day as i64*DAY;
+                    let utc_day=(actual-base).div_euclid(DAY);
+                    if usize::try_from(utc_day).ok().and_then(|d|days.get(d)).copied().unwrap_or(false) {
+                        times.push(actual);
                     }
                 }
             }
@@ -338,8 +358,7 @@ fn possible_targets(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize)->Ve
         let mut routes=Vec::new();
         for &loc in &frontier {
             marked[loc]=true;
-            routes.extend(tt.routes_at(LocationIdx(net.stops[loc] as u32)).iter()
-                .map(|r|r.idx()).filter(|&r|net.allowed[r]));
+            routes.extend_from_slice(&net.stop_routes[loc]);
         }
         routes.sort_unstable();routes.dedup();
         let mut fresh=Vec::new();
@@ -356,15 +375,9 @@ fn possible_targets(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize)->Ve
         }
         frontier.clear();
         for loc in fresh {
-            let from=net.stops[loc];
-            let mut relax=|to:usize,walk:u32| {
-                let dest=net.local[to];
-                if dest!=usize::MAX && !ready[dest] && transfer_duration(tt,from,to,walk).is_some() {
-                    ready[dest]=true;frontier.push(dest);
-                }
-            };
-            relax(from,0);
-            for fp in tt.footpaths_from(LocationIdx(from as u32)) {relax(fp.target().idx(),fp.seconds());}
+            for &(dest,_) in &net.transfers[loc] {
+                if !ready[dest] { ready[dest]=true;frontier.push(dest); }
+            }
         }
     }
     net.sources.iter().filter(|&&s|s!=source && arrived[net.local[s]])
@@ -390,14 +403,15 @@ fn profile_source(
     let mut improved=vec![Label::default();n];
     let mut touched=Vec::new();
     let mut remaining=Vec::with_capacity(targets.len());
+    let mut changed=Vec::new();
     for anchor in times {
         if Instant::now() >= deadline { return false; }
         *anchor_count += 1;
         let anchor_horizon=horizon.min(anchor.saturating_add(MAX_PROFILE_DURATION));
         let src = net.local[source];
-        ready[0][src] = Label { time: anchor, path: None };
+        ready[0][src] = Label { time: anchor, path: PathWitness::default() };
         arrival[0][src] = anchor;
-        let mut changed = vec![src];
+        changed.clear(); changed.push(src);
         remaining.clear();remaining.extend_from_slice(&targets);
         for k in 1..=BOARDINGS {
             if changed.is_empty() { break; }
@@ -417,8 +431,7 @@ fn profile_source(
             if changed.is_empty() {break;}
             for &s in &changed {
                 marked[s] = true;
-                scan_routes.extend(tt.routes_at(LocationIdx(net.stops[s] as u32)).iter()
-                    .map(|r| r.idx()).filter(|&r| net.allowed[r]));
+                scan_routes.extend_from_slice(&net.stop_routes[s]);
             }
             scan_routes.sort_unstable();
             scan_routes.dedup();
@@ -430,7 +443,7 @@ fn profile_source(
                 let route = RouteIdx(r as u32);
                 let stops = tt.stops_on(route);
                 for chain in transports.chains(route) {
-                    let mut onboard: Option<(SelectedTransport,u32,Option<Arc<PathNode>>)> = None;
+                    let mut onboard: Option<(SelectedTransport,u32,PathWitness)> = None;
                     for (pos,stop) in stops.iter().enumerate() {
                         let loc = net.local[stop.location().idx()];
                         if pos > 0 && stop.inbound() {
@@ -440,7 +453,7 @@ fn profile_source(
                                 if time <= bound && (0..=k).all(|j| time < arrival[j][loc])
                                     && time < improved[loc].time {
                                     if improved[loc].time==NEVER {touched.push(loc);}
-                                    improved[loc]=Label { time, path:Some(Arc::new(PathNode{route:r,transport:selected.transport.0,board:*board,alight:pos as u32,previous:previous.clone()})) };
+                                    improved[loc]=Label { time, path:(*previous).append(Ride{route:r as u32,transport:selected.transport.0,board:*board,alight:pos as u32}) };
                                 }
                             }
                         }
@@ -453,7 +466,7 @@ fn profile_source(
                             if dep <= previous.time { continue; }
                         }
                         let Some(selected) = chain.select(tt,pos*2,previous.time,false,bound,0,&mut stats) else { continue; };
-                        onboard=Some((selected,pos as u32,previous.path.clone()));
+                        onboard=Some((selected,pos as u32,previous.path));
                     }
                 }
             }
@@ -466,24 +479,16 @@ fn profile_source(
             for loc in touched.drain(..) {
                 let label=std::mem::take(&mut improved[loc]);
                 arrival[k][loc] = label.time;
-                let path = label.path.as_ref().expect("ride witness");
+                let path = &label.path;
                 if net.boundary[loc] && net.stops[loc] != source {
                     retain_path(path,retained,retained_count,witnesses);
                 }
-                let global = net.stops[loc];
-                let mut relax = |to: usize, walk: u32| {
-                    let local = net.local[to];
-                    if local == usize::MAX { return; }
-                    let Some(duration) = transfer_duration(tt,global,to,walk) else { return; };
-                    let time = label.time.saturating_add(i64::from(duration));
-                    if (0..=k).all(|j| time < ready[j][local].time) {
-                        ready[k][local] = Label { time, path: Some(Arc::clone(path)) };
+                for &(local,duration) in &net.transfers[loc] {
+                    let time=label.time.saturating_add(i64::from(duration));
+                    if (0..=k).all(|j|time<ready[j][local].time) {
+                        ready[k][local]=Label{time,path:*path};
                         changed.push(local);
                     }
-                };
-                relax(global,0);
-                for fp in tt.footpaths_from(LocationIdx(global as u32)) {
-                    relax(fp.target().idx(), fp.seconds());
                 }
             }
             changed.sort_unstable();
@@ -509,9 +514,9 @@ fn retained_routes(routes: &[usize], retained: &[bool], complete: bool) -> Vec<u
 
 fn compute_fill(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, routes: Vec<usize>,
-    cuts: &[usize], horizon: i64, deadline: Instant,
+    cuts: &[u64], cell: usize, horizon: i64, deadline: Instant,
 ) -> Fill {
-    let net = CellNetwork::new(tt,routes,cuts);
+    let net = CellNetwork::new(tt,routes,cuts,cell);
     let mut retained = vec![false; net.allowed.len()];
     let mut count = 0;
     let mut sources_completed = 0;
@@ -527,6 +532,7 @@ fn compute_fill(
         // Rayon pool, including the previously single-threaded global fill.
         // Batch to bound memory and stop early on a saturated union.
         let batch_size=rayon::current_num_threads().max(1)*2;
+        let mut last_log=Instant::now();
         for batch in net.sources.chunks(batch_size) {
             if Instant::now()>=deadline {complete=false;break;}
             let results:Vec<_>=batch.par_iter().map(|&source| {
@@ -547,7 +553,8 @@ fn compute_fill(
                     if !retained[r]{retained[r]=true;count+=1;}
                 }
             }
-            if sources_completed % 32 == 0 || !complete || sources_completed == net.sources.len() {
+            if last_log.elapsed() >= Duration::from_secs(10) || !complete || sources_completed == net.sources.len() {
+                last_log=Instant::now();
                 eprintln!("HypRAPTOR fill progress: {sources_completed}/{} sources, {anchor_count} anchors, {count}/{} witnessed routes",net.sources.len(),net.routes.len());
             }
             if !complete{break;}
@@ -571,8 +578,8 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         let mut groups=vec![Vec::new();count];
         for (r,&c) in cells.iter().enumerate() {groups[usize::from(c)].push(r);}
         let cuts=cutstops(&tt,&cells);
-        eprintln!("mhypraptor KaHyPar partition cells={} cutstops={} route_counts={:?}",
-            count,cuts.len(),groups.iter().map(Vec::len).collect::<Vec<_>>());
+        eprintln!("mhypraptor KaHyPar partition cells={} unique_cutstops={} route_counts={:?}",
+            count,cuts.iter().filter(|&&m|m!=0).count(),groups.iter().map(Vec::len).collect::<Vec<_>>());
         partitions.push((cells,groups,cuts));
     }
     let max_offset = (0..tt.transport_route().len()).filter_map(|t| {
@@ -588,17 +595,17 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
             Err(e) => Err(e.into()),
         }
     };
-    let total_budget = setting("MHYPRAPTOR_FILL_BUDGET_SECONDS",10_800)?;
+    let total_budget = setting("MHYPRAPTOR_FILL_BUDGET_SECONDS",1_800)?;
     let deadline=Instant::now()+Duration::from_secs(total_budget);
     let workers=setting("MHYPRAPTOR_FILL_WORKERS",std::thread::available_parallelism().map_or(4,|n|n.get().min(8)) as u64)?;
     let pool=rayon::ThreadPoolBuilder::new().num_threads(usize::try_from(workers)?).build()?;
     let (cells,groups,cuts)=partitions.pop().context("missing flat partition")?;
     let mut order:Vec<_>=(0..groups.len()).collect();
-    order.sort_by_key(|&c|groups[c].len());
+    order.sort_by_key(|&c|std::cmp::Reverse(groups[c].len()));
     let mut fills:Vec<Option<Fill>>=(0..groups.len()).map(|_|None).collect();
     for c in order {
         let start=Instant::now();
-        let f=pool.install(||compute_fill(&tt,&transports,groups[c].clone(),&cuts,horizon,deadline));
+        let f=pool.install(||compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline));
         eprintln!("HypRAPTOR cell={c} complete={} boundaries={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
             f.complete,f.cutstops,f.sources_completed,f.anchors,f.witnessed_routes,f.routes.len(),groups[c].len(),start.elapsed().as_secs_f64());
         fills[c]=Some(f);
@@ -638,6 +645,7 @@ fn useful_mask(mask:Vec<bool>)->Option<Vec<bool>> {
 pub(crate) struct SparseRoute {
     pub(crate) positions:Vec<u32>,
     pub(crate) transports:Vec<u32>,
+    pub(crate) chains:Vec<TransportChain>,
 }
 impl SparseRoute {
     pub(crate) fn position_allowed(&self,pos:usize)->bool {self.positions.binary_search(&(pos as u32)).is_ok()}
@@ -712,7 +720,7 @@ impl Index {
     }
 }
 
-pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>)->Result<Option<Arc<Index>>> {
+pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex)->Result<Option<Arc<Index>>> {
     let Some(path)=std::env::var_os("EDELWEISS_MHYPRAPTOR_INDEX") else {return Ok(None);};
     let start=Instant::now();
     let mut idx:Index=serde_json::from_slice(&std::fs::read(&path).context("read MhypRAPTOR sidecar")?)?;
@@ -722,7 +730,9 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>)->Res
     for e in idx.levels.iter().flat_map(|l|&l.fill).flat_map(|f|&f.events) {
         let route=RouteIdx(e.route);let range=tt.route_transport_ranges()[route.idx()];
         ensure!(e.positions.iter().all(|&p|(p as usize)<tt.stops_on(route).len()) && e.transports.iter().all(|&t|t>=range.from && t<range.to),"event witness outside route");
-        sparse[route.idx()]=Some(SparseRoute{positions:e.positions.clone(),transports:e.transports.clone()});
+        let chains=transports.chains(route).iter()
+            .filter_map(|chain|chain.retained_columns(|t|e.transports.binary_search(&t.0).is_ok())).collect();
+        sparse[route.idx()]=Some(SparseRoute{positions:e.positions.clone(),transports:e.transports.clone(),chains});
     }
     idx.sparse=Arc::new(sparse);
     eprintln!("Edelweiss startup: MhypRAPTOR fill-in loaded in {:.3}s; root_complete={}",start.elapsed().as_secs_f64(),idx.root.complete);
@@ -734,9 +744,10 @@ mod tests {
     use super::*;
     #[test]
     fn path_retention_preserves_every_ride_and_counts_once() {
-        let a=Arc::new(PathNode{route:1,transport:7,board:0,alight:2,previous:None});
-        let b=Arc::new(PathNode{route:3,transport:9,board:1,alight:3,previous:Some(a)});
-        let c=Arc::new(PathNode{route:1,transport:8,board:2,alight:4,previous:Some(b)});
+        let c=PathWitness::default()
+            .append(Ride{route:1,transport:7,board:0,alight:2})
+            .append(Ride{route:3,transport:9,board:1,alight:3})
+            .append(Ride{route:1,transport:8,board:2,alight:4});
         let mut mask=vec![false;5];
         let mut count=0;
         let mut events=Witnesses::new();
