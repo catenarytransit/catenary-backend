@@ -1,6 +1,6 @@
 //! Flat cell-local HypRAPTOR fill-in (Delling et al., ATMOS 2017, section 4).
-//! Preserve original route/trip IDs and use conservative unions of witnessed
-//! stop positions and transports for sparse scans in inactive cells.
+//! Preserve original route/trip IDs; group individual witnessed trips by
+//! retained stop sequence and map dense event-major columns for inactive cells.
 //! One-to-many latest-first profiles are bounded in wall time; incomplete
 //! cells retain ALL their routes. KaHyPar runs only during preprocessing.
 use super::nigiri_raptor::transfer_duration;
@@ -147,11 +147,13 @@ fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>, output:&Path)->Result<Vec<Vec<u
     ensure!(levels.len()==1,"flat HypRAPTOR requires exactly one partition level");
     for cells in &mut levels {
         ensure!(cells.len()==n && cells.iter().all(|&c|c<64),"invalid KaHyPar vertex assignments");
+        let vertex_cells=cells.iter().copied().collect::<BTreeSet<_>>().len();
         cells.truncate(tt.route_transport_ranges().len());
         let ids:BTreeSet<_>=cells.iter().copied().collect();
         let remap:BTreeMap<_,_>=ids.into_iter().enumerate().map(|(i,c)|(c,i as u8)).collect();
         for c in cells.iter_mut(){*c=remap[c];}
         let count=usize::from(*cells.iter().max().context("empty partition")?)+1;
+        ensure!(count>=2 && count==vertex_cells,"KaHyPar produced a footpath-only cell: transit cells={count}, vertex cells={vertex_cells}");
         let mut present=vec![false;count];
         for &c in cells.iter() { present[usize::from(c)]=true; }
         ensure!(present.iter().all(|&p|p),"empty KaHyPar cell");
@@ -179,6 +181,9 @@ fn edge_weights(tt: &ZeroCopyTimetable<'_>, instances:&[u64]) -> Vec<i64> {
 // at the actual boarding stop and end at the actual alighting stop. Walks
 // between the segments remain in the real query, including GTFS minima and
 // prohibitions. This avoids changing transfer context at a cutstop.
+fn cross_members(a:u64,b:u64)->u64 {
+    if b==0 {0} else if b.count_ones()>1 {a} else {a & !b}
+}
 fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> Vec<u64> {
     let n=tt.coordinates().len();
     let mut board=vec![0u64;n];
@@ -192,9 +197,6 @@ fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> Vec<u64> {
         }
     }
     // Include only cell memberships involved in an actual cross-cell transfer.
-    let cross_members = |a:u64,b:u64| -> u64 {
-        if b == 0 { 0 } else if b.count_ones() > 1 { a } else { a & !b }
-    };
     let mut cut=vec![0u64;n];
     for loc in 0..n {
         if transfer_duration(tt,loc,loc,0).is_some() {
@@ -375,7 +377,7 @@ fn anchors(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize,days:&[usize]
 // immutable route witness. The earlier anchor can reuse a later anchor's
 // labels because waiting at the source is permitted. A boundary improvement
 // at no more boardings adds its witness to the fill-in. No destination
-// heuristic, max journey duration, sampled day, or response-quality filter.
+// heuristic, sampled day, or response-quality filter within the supported query duration.
 // Optimistic schedule-independent reachability, with the same boarding
 // and transfer permissions as the profile scanner. An unreachable boundary
 // must not keep the one-to-many destination bound at infinity forever.
@@ -424,9 +426,10 @@ fn profile_source(
     retained_count: &mut usize, anchor_count: &mut u64, witnesses:&mut Witnesses,
 ) -> bool {
     if Instant::now() >= deadline {return false;}
+    let Some(times) = anchors(tt, net, source, days, deadline) else { return false; };
+    if times.is_empty(){return true;}
     let targets=possible_targets(tt,net,source);
     if targets.is_empty(){return true;}
-    let Some(times) = anchors(tt, net, source, days, deadline) else { return false; };
     let n = net.stops.len();
     let mut ready = vec![vec![Label::default(); n]; BOARDINGS+1];
     let mut arrival = vec![vec![NEVER; n]; BOARDINGS+1];
@@ -657,7 +660,29 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let tmp=output.with_extension("building");
     let metadata=serde_json::to_vec(&idx)?;
     write_cr(output,&metadata,&idx,&tt,&transports)?;
-    map_cr(output,&metadata,&idx,&tt).context("validate compressed fill-in")?;
+    let verified=map_cr(output,&metadata,&idx,&tt).context("validate compressed fill-in")?;
+    for route in verified.iter().flatten() {
+        for g in &route.groups {
+            for chain in &g.chains {
+                for (col,&t) in chain.transports.iter().enumerate() {
+                    let events=tt.events_for_transport(t).context("missing source timing profile")?;
+                    let first=i64::from(tt.transport_first_dep_offset()[t.idx()].seconds());
+                    let mut slot=0;
+                    for (i,&p) in g.positions.iter().enumerate() {
+                        if i>0 {
+                            ensure!(chain.event_offset(col,slot)==first+i64::from(events[p as usize*2-1].seconds()),"compressed arrival changed");
+                            slot+=1;
+                        }
+                        if i+1<g.positions.len() {
+                            ensure!(chain.event_offset(col,slot)==first+i64::from(events[p as usize*2].seconds()),"compressed departure changed");
+                            slot+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(verified);
     std::fs::write(&tmp,&metadata)?;
     std::fs::rename(&tmp,output)?;
     Ok(())
@@ -701,6 +726,9 @@ pub(crate) struct SparseRoute {
     locations:Vec<u32>,
 }
 impl SparseRoute {
+    pub(crate) fn transport_allowed(&self,t:TransportIdx)->bool {
+        self.groups.iter().any(|g|g.chains.iter().any(|c|c.transports.binary_search_by_key(&t.0,|v|v.0).is_ok()))
+    }
     pub(crate) fn ride_allowed(&self,t:TransportIdx,start:usize,finish:usize)->bool {
         self.groups.iter().any(|g|g.positions.binary_search(&(start as u32)).is_ok()
             && g.positions.binary_search(&(finish as u32)).is_ok()
@@ -915,6 +943,14 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>)->Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directed_cut_memberships_only_include_cross_cell_transfers() {
+        assert_eq!(cross_members(0b001,0b001),0);
+        assert_eq!(cross_members(0b011,0b001),0b010);
+        assert_eq!(cross_members(0b001,0b110),0b001);
+        assert_eq!(cross_members(0b100,0),0);
+        assert_eq!(cross_members(0b011,0b011),0b011);
+    }
     #[test]
     fn path_retention_preserves_every_ride_and_counts_once() {
         let c=PathWitness::default()
