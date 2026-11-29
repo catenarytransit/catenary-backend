@@ -197,8 +197,7 @@ fn visit_static_transports(
         }
         let stops = tt.stops_on(route);
         for (finish, stop) in stops.iter().enumerate() {
-            if sparse.is_some_and(|s| !s.position_allowed(finish))
-                || stop.location().idx() != location
+            if stop.location().idx() != location
                 || !(if reverse {
                     finish + 1 < stops.len() && stop.outbound()
                 } else {
@@ -211,7 +210,6 @@ fn visit_static_transports(
             let range = tt.route_transport_ranges()[route.idx()];
             for transport_number in range.from..range.to {
                 let transport = TransportIdx(transport_number);
-                if sparse.is_some_and(|s|!s.transport_allowed(transport)){continue;}
                 let Some(events) = tt.events_for_transport(transport) else {
                     continue;
                 };
@@ -270,7 +268,7 @@ fn visit_static_transports(
                         } else {
                             finish - distance
                         };
-                        if sparse.is_some_and(|s|!s.position_allowed(start)){continue;}
+                        if sparse.is_some_and(|s|!s.ride_allowed(transport,start,finish)){continue;}
                         let entry = stops[start];
                         if !(if reverse {
                             entry.inbound()

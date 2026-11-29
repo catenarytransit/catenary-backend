@@ -271,8 +271,8 @@ def sizes(mode):
     result = {p.name: p.stat().st_size for p in sorted(folder.glob("switzerland.*")) if p.is_file()}
     assert result["switzerland.bin"] > 0 and result["switzerland.routing-index.bin"] > 0
     result["total_binary_bytes"] = sum(v for k, v in result.items() if k.endswith(".bin"))
-    result["fill_in_index_bytes"] = result.get("switzerland.mhypraptor.json", 0)
-    result["total_routing_data_bytes"] = result["total_binary_bytes"] + result["fill_in_index_bytes"]
+    result["fill_in_index_bytes"] = result.get("switzerland.mhypraptor.json", 0) + result.get("switzerland.mhypraptor.bin", 0)
+    result["total_routing_data_bytes"] = result["total_binary_bytes"] + result.get("switzerland.mhypraptor.json", 0)
     return result
 
 URBAN = {
@@ -778,7 +778,9 @@ def main():
                                   "witnessed_routes": sum(f["witnessed_routes"] for f in level["fill"]),
                                   "sources_completed": sum(f["sources_completed"] for f in level["fill"]),
                                   "cutstops": sum(f["cutstops"] for f in level["fill"]),
-                                  "anchors": sum(f["anchors"] for f in level["fill"])} for level in fill["levels"]]}
+                                  "anchors": sum(f["anchors"] for f in level["fill"]),
+                                  "compressed_groups": sum(len(e["groups"]) for f in level["fill"] for e in f["events"]),
+                                  "retained_trip_events": sum(len(g["positions"])*len(g["transports"]) for f in level["fill"] for e in f["events"] for g in e["groups"])} for level in fill["levels"]]}
         dump(OUT / "fill-in-stats.json", fill_stats)
         print("Fill-in preprocessing: " + json.dumps(fill_stats), flush=True)
         n_routes = len(fill["levels"][-1]["cells"])
@@ -786,7 +788,7 @@ def main():
             print("WARNING: fill-in retained the full network at every level; no route pruning is possible in this run.", flush=True)
         builds["mhypraptor"] = {**builds["main"],
             "partition_seconds": time.perf_counter() - started,
-            "partition_bytes": sidecar.stat().st_size,
+            "partition_bytes": sidecar.stat().st_size + sidecar.with_suffix(".bin").stat().st_size,
             "sizes": sizes("mhypraptor")}
         dump(OUT / "builds-and-sizes.json", builds)
         assert all(level["complete_cells"] == level["cells"] for level in fill_stats["levels"]), (
