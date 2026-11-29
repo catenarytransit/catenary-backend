@@ -97,7 +97,7 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "4,2,2").split(",")))
+    factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "8").split(",")))
     levels = partition(json.loads(args.input.read_text()), factors)
     args.output.write_text(json.dumps(levels))
 

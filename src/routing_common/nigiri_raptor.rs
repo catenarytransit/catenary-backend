@@ -88,7 +88,7 @@ pub(crate) struct NigiriRaptor {
     station_mark_: Marks,
     prev_station_mark_: Marks,
     route_mark_: Marks,
-    route_mask: Option<Vec<bool>>,
+    route_mask: Option<super::mhypraptor::QueryMask>,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
     pub(crate) allowed_modes: u16,
@@ -166,7 +166,7 @@ impl NigiriRaptor {
         let route_mask = topology.mhypraptor.as_ref().and_then(|index| index.mask(tt, q));
         if topology.mhypraptor.is_some() {
             stats.mhypraptor_total_routes = tt.route_transport_ranges().len() as u64;
-            stats.mhypraptor_allowed_routes = Some(route_mask.as_ref().map_or(stats.mhypraptor_total_routes, |mask| mask.iter().filter(|&&x| x).count() as u64));
+            stats.mhypraptor_allowed_routes = Some(route_mask.as_ref().map_or(stats.mhypraptor_total_routes, |mask| mask.routes.iter().filter(|&&x| x).count() as u64));
             stats.mhypraptor_setup_ms = mask_started.elapsed().as_secs_f64() * 1000.0;
         }
         Ok(Self {
@@ -226,7 +226,11 @@ impl NigiriRaptor {
     }
 
     pub(crate) fn route_allowed(&self, route: RouteIdx) -> bool {
-        self.route_mask.as_ref().is_none_or(|mask| mask[route.idx()])
+        self.route_mask.as_ref().is_none_or(|mask| mask.routes[route.idx()])
+    }
+
+    pub(crate) fn sparse_route(&self,route:RouteIdx)->Option<&super::mhypraptor::SparseRoute> {
+        self.route_mask.as_ref().and_then(|m|m.sparse_route(route))
     }
 
     pub(crate) fn invalid(&self) -> DeltaTime {
@@ -520,6 +524,7 @@ impl NigiriRaptor {
             transports: &self.transports,
             transfer_sensitive: &self.transfer_sensitive,
             realtime: self.realtime.as_deref(),
+            route_mask:self.route_mask.as_ref(),
         };
         if !parallel {
             let tmp = &mut self.tmp_;
@@ -729,6 +734,7 @@ struct RouteScan<'a> {
     transports: &'a TransportIndex,
     transfer_sensitive: &'a [bool],
     realtime: Option<&'a RegionRealtimeSnapshot>,
+    route_mask:Option<&'a super::mhypraptor::QueryMask>,
 }
 impl RouteScan<'_> {
     fn update_route(
@@ -743,14 +749,14 @@ impl RouteScan<'_> {
         // Gentian coalesces FIFO chains under a public route. Each chain is
         // an independent Nigiri loader route for transport selection.
         let transports = self.transports;
+        let sparse=self.route_mask.and_then(|m|m.sparse_route(route));
+        let len=sparse.map_or(stops.len(),|s|s.positions.len());
         for chain in transports.chains(route) {
+            if sparse.is_some_and(|s|!chain.transports.iter().any(|&t|s.transport_allowed(t))) {continue;}
             let mut onboard: Option<(DeltaTime, &[Delta])> = None;
-            for step in 0..stops.len() {
-                let pos = if self.reverse {
-                    stops.len() - step - 1
-                } else {
-                    step
-                };
+            for step in 0..len {
+                let p=if self.reverse {len-step-1}else{step};
+                let pos=sparse.map_or(p,|s|s.positions[p] as usize);
                 let stop = stops[pos];
                 let loc = stop.location().idx();
                 stats.stop_events_scanned += 1;
@@ -815,7 +821,7 @@ impl RouteScan<'_> {
                     self.lower_bounds[loc],
                     stats,
                     |transport, day| {
-                        self.realtime.is_none_or(|rt| {
+                        sparse.is_none_or(|s|s.transport_allowed(transport)) && self.realtime.is_none_or(|rt| {
                             u16::try_from(day)
                                 .ok()
                                 .is_some_and(|d| !rt.is_static_suppressed(transport, DayIdx(d)))
