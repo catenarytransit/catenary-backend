@@ -16,10 +16,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const DAY: i64 = 86_400;
 const MAX_PROFILE_DURATION: i64 = 5 * DAY;
-const BOARDINGS: usize = 15;
+// The benchmark CLI RouterSettings already limits queries to five boardings.
+// Wider queries must fall back to unrestricted routing (see Index::mask).
+const BOARDINGS: usize = 5;
 const NEVER: i64 = i64::MAX;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -28,6 +30,8 @@ struct Fill {
     complete: bool,
     cutstops: usize,
     sources_completed: usize,
+    // Real witnesses collected before a timeout, not the fallback route count.
+    witnessed_routes: usize,
     anchors: u64,
 }
 
@@ -319,11 +323,63 @@ fn anchors(tt: &ZeroCopyTimetable<'_>, net: &CellNetwork, source: usize, days: &
 // labels because waiting at the source is permitted. A boundary improvement
 // at no more boardings adds its witness to the fill-in. No destination
 // heuristic, max journey duration, sampled day, or response-quality filter.
+// Optimistic schedule-independent reachability, with the same boarding
+// and transfer permissions as the profile scanner. An unreachable boundary
+// must not keep the one-to-many destination bound at infinity forever.
+// Each round explores all possible rides from the newly reachable stops.
+fn possible_targets(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize)->Vec<usize> {
+    let n=net.stops.len();
+    let mut ready=vec![false;n];
+    let mut arrived=vec![false;n];
+    let mut frontier=vec![net.local[source]];
+    ready[net.local[source]]=true;
+    for _ in 0..BOARDINGS {
+        if frontier.is_empty(){break;}
+        let mut marked=vec![false;n];
+        let mut routes=Vec::new();
+        for &loc in &frontier {
+            marked[loc]=true;
+            routes.extend(tt.routes_at(LocationIdx(net.stops[loc] as u32)).iter()
+                .map(|r|r.idx()).filter(|&r|net.allowed[r]));
+        }
+        routes.sort_unstable();routes.dedup();
+        let mut fresh=Vec::new();
+        for r in routes {
+            let stops=tt.stops_on(RouteIdx(r as u32));
+            let mut aboard=false;
+            for (pos,stop) in stops.iter().enumerate() {
+                let loc=net.local[stop.location().idx()];
+                if aboard && stop.inbound() && !arrived[loc] {
+                    arrived[loc]=true;fresh.push(loc);
+                }
+                if pos+1<stops.len() && stop.outbound() && marked[loc] {aboard=true;}
+            }
+        }
+        frontier.clear();
+        for loc in fresh {
+            let from=net.stops[loc];
+            let mut relax=|to:usize,walk:u32| {
+                let dest=net.local[to];
+                if dest!=usize::MAX && !ready[dest] && transfer_duration(tt,from,to,walk).is_some() {
+                    ready[dest]=true;frontier.push(dest);
+                }
+            };
+            relax(from,0);
+            for fp in tt.footpaths_from(LocationIdx(from as u32)) {relax(fp.target().idx(),fp.seconds());}
+        }
+    }
+    net.sources.iter().filter(|&&s|s!=source && arrived[net.local[s]])
+        .map(|&s|net.local[s]).collect()
+}
+
 fn profile_source(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, net: &CellNetwork,
     source: usize, days: &[bool], horizon: i64, deadline: Instant, retained: &mut [bool],
     retained_count: &mut usize, anchor_count: &mut u64,
 ) -> bool {
+    if Instant::now() >= deadline {return false;}
+    let targets=possible_targets(tt,net,source);
+    if targets.is_empty(){return true;}
     let Some(times) = anchors(tt, net, source, days, deadline) else { return false; };
     let n = net.stops.len();
     let mut ready = vec![vec![Label::default(); n]; BOARDINGS+1];
@@ -331,7 +387,10 @@ fn profile_source(
     let mut marked = vec![false; n];
     let mut scan_routes = Vec::new();
     let mut stats = RaptorStats::default();
-    let targets:Vec<usize>=net.sources.iter().filter(|&&s|s!=source).map(|&s|net.local[s]).collect();
+    // Reuse dense arrival scratch space; do not allocate a hash table per round.
+    let mut improved=vec![Label::default();n];
+    let mut touched=Vec::new();
+    let mut remaining=Vec::with_capacity(targets.len());
     for anchor in times {
         if Instant::now() >= deadline { return false; }
         *anchor_count += 1;
@@ -340,6 +399,7 @@ fn profile_source(
         ready[0][src] = Label { time: anchor, path: None };
         arrival[0][src] = anchor;
         let mut changed = vec![src];
+        remaining.clear();remaining.extend_from_slice(&targets);
         for k in 1..=BOARDINGS {
             if changed.is_empty() { break; }
             if Instant::now() >= deadline { return false; }
@@ -347,7 +407,12 @@ fn profile_source(
             // a witness using fewer boardings. A later arrival cannot
             // improve any of those Pareto objectives. Unreachable targets
             // retain the ordinary horizon.
-            let bound=targets.iter().map(|&loc| (0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER))
+            let earliest=changed.iter().map(|&loc|ready[k-1][loc].time).min().unwrap_or(NEVER);
+            // Remove already-dominated destinations for this anchor only.
+            // All future rides and transfers have nonnegative durations.
+            remaining.retain(|&loc|(0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER)>earliest);
+            if remaining.is_empty(){break;}
+            let bound=remaining.iter().map(|&loc| (0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER))
                 .max().unwrap_or(NEVER).min(anchor_horizon);
             changed.retain(|&loc|ready[k-1][loc].time<=bound);
             if changed.is_empty() {break;}
@@ -360,7 +425,7 @@ fn profile_source(
             scan_routes.dedup();
             // Keep best physical arrival at each stop in this round, before
             // applying any same-platform or inter-platform transfer minima.
-            let mut improved: HashMap<usize, Label> = HashMap::new();
+            debug_assert!(touched.is_empty());
             for (i,&r) in scan_routes.iter().enumerate() {
                 if i % 128 == 0 && Instant::now() >= deadline { return false; }
                 let route = RouteIdx(r as u32);
@@ -374,8 +439,9 @@ fn profile_source(
                                 let midnight = (i64::from(tt.header().first_utc_day) + selected.start_day as i64)*86_400;
                                 let Some(time) = transport_event_second(tt,route,selected.transport,pos,true,midnight) else { return false; };
                                 if time <= bound && (0..=k).all(|j| time < arrival[j][loc])
-                                    && improved.get(&loc).is_none_or(|old| time < old.time) {
-                                    improved.insert(loc, Label { time, path: Some(Arc::clone(path)) });
+                                    && time < improved[loc].time {
+                                    if improved[loc].time==NEVER {touched.push(loc);}
+                                    improved[loc]=Label { time, path: Some(Arc::clone(path)) };
                                 }
                             }
                         }
@@ -398,7 +464,10 @@ fn profile_source(
             scan_routes.clear();
             // All arrivals were computed from the immutable previous round.
             // Relax directed footpaths with the exact online transfer rules.
-            for (loc,label) in improved {
+            // Stable tie handling, sparse reset of just the improved stops.
+            touched.sort_unstable();
+            for loc in touched.drain(..) {
+                let label=std::mem::take(&mut improved[loc]);
                 arrival[k][loc] = label.time;
                 let path = label.path.as_ref().expect("ride witness");
                 if net.boundary[loc] && net.stops[loc] != source {
@@ -456,20 +525,34 @@ fn compute_fill(
     if net.sources.len() > 1 {
         let days=representative_days(tt,&net);
         eprintln!("mhypraptor calendar representative_days={}/{} routes={}",days.iter().filter(|&&x|x).count(),days.len(),net.routes.len());
-        for &source in &net.sources {
-            if !profile_source(tt,transports,&net,source,&days,horizon,deadline,&mut retained,&mut count,&mut anchor_count) {
-                complete = false;
-                break;
+        // Independent source profiles can be distributed across the same
+        // Rayon pool, including the previously single-threaded global fill.
+        // Batch to bound memory and stop early on a saturated union.
+        let batch_size=rayon::current_num_threads().max(1)*2;
+        for batch in net.sources.chunks(batch_size) {
+            if Instant::now()>=deadline {complete=false;break;}
+            let results:Vec<_>=batch.par_iter().map(|&source| {
+                let mut mask=vec![false;net.allowed.len()];
+                let mut found=0;
+                let mut anchors=0;
+                let done=profile_source(tt,transports,&net,source,&days,horizon,deadline,&mut mask,&mut found,&mut anchors);
+                (done,retained_routes(&net.routes,&mask,true),anchors)
+            }).collect();
+            for (done,routes,anchors) in results {
+                anchor_count+=anchors;
+                sources_completed+=usize::from(done);
+                complete &= done;
+                for r in routes {
+                    let r=r as usize;
+                    if !retained[r]{retained[r]=true;count+=1;}
+                }
             }
-            sources_completed += 1;
-            if count == net.routes.len() {
-                // Saturation is itself a complete conservative route cover.
-                break;
-            }
+            if count==net.routes.len(){complete=true;break;}
+            if !complete{break;}
         }
     }
     let routes = retained_routes(&net.routes, &retained, complete);
-    Fill { routes, complete, cutstops: net.sources.len(), sources_completed, anchors: anchor_count }
+    Fill { routes, complete, cutstops: net.sources.len(), sources_completed, witnessed_routes:count, anchors: anchor_count }
 }
 
 pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
@@ -502,36 +585,51 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
             Err(e) => Err(e.into()),
         }
     };
-    let total_budget = setting("MHYPRAPTOR_FILL_BUDGET_SECONDS",1800)?;
-    let cell_budget = setting("MHYPRAPTOR_CELL_BUDGET_SECONDS",240)?;
-    let root_budget = setting("MHYPRAPTOR_ROOT_BUDGET_SECONDS",420)?;
+    let total_budget = setting("MHYPRAPTOR_FILL_BUDGET_SECONDS",10_800)?;
+    let cell_budget = setting("MHYPRAPTOR_CELL_BUDGET_SECONDS",1800)?;
+    let root_budget = setting("MHYPRAPTOR_ROOT_BUDGET_SECONDS",1200)?;
     let deadline = Instant::now()+Duration::from_secs(total_budget);
     let local_deadline=deadline-Duration::from_secs(root_budget.min(total_budget/3));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
-    // Leaf-local boundary profiles also provide an independent, safe fallback
-    // if global top-level preprocessing is too expensive. Compute them first.
-    let mut levels = Vec::new();
-    for l in (0..partitions.len()).rev() {
-        let (cells,groups,cuts) = &partitions[l];
-        let targets = if l+1<partitions.len() { &partitions[l+1].2 } else { cuts };
-        let fill: Vec<Fill> = pool.install(|| groups.par_iter().enumerate().map(|(cell,routes)| {
+    let workers=setting("MHYPRAPTOR_FILL_WORKERS",std::thread::available_parallelism().map_or(4,|n|n.get().min(8)) as u64)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(usize::try_from(workers)?).build()?;
+    // Finish leaf covers first. Parent bridge sets are unusable until the
+    // global cover is complete; don't exhaust the budget computing them.
+    let leaf_index=partitions.len()-1;
+    let compute_level=|l:usize,until:Instant| {
+        let (cells,groups,cuts)=&partitions[l];
+        let targets=if l+1<partitions.len(){&partitions[l+1].2}else{cuts};
+        let fill:Vec<Fill>=pool.install(||groups.par_iter().enumerate().map(|(cell,routes)|{
             let start=Instant::now();
             let f=compute_fill(&tt,&transports,routes.clone(),targets,horizon,
-                local_deadline.min(start+Duration::from_secs(cell_budget)));
-            eprintln!("mhypraptor fill level={} cell={} complete={} cutstops={} sources={} anchors={} routes={}/{} seconds={:.2}",
-                l,cell,f.complete,f.cutstops,f.sources_completed,f.anchors,f.routes.len(),routes.len(),start.elapsed().as_secs_f64());
+                until.min(start+Duration::from_secs(cell_budget)));
+            eprintln!("mhypraptor fill level={} cell={} complete={} cutstops={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
+                l,cell,f.complete,f.cutstops,f.sources_completed,f.anchors,f.witnessed_routes,f.routes.len(),routes.len(),start.elapsed().as_secs_f64());
             f
         }).collect());
-        levels.push(Level { cells:cells.clone(),cell_count:groups.len(),fill });
-    }
-    levels.reverse();
-    // The paper's top-level fill-in: all ordered cutstop pairs, including
-    // routes through any intervening parent partition.
+        Level{cells:cells.clone(),cell_count:groups.len(),fill}
+    };
+    let leaf=compute_level(leaf_index,local_deadline);
     let start=Instant::now();
-    let root=compute_fill(&tt,&transports,(0..route_count).collect(),&partitions[0].2,horizon,
-        deadline.min(start+Duration::from_secs(root_budget)));
-    eprintln!("mhypraptor root complete={} cutstops={} sources={} anchors={} routes={}/{} seconds={:.2}",
-        root.complete,root.cutstops,root.sources_completed,root.anchors,root.routes.len(),route_count,start.elapsed().as_secs_f64());
+    let root=pool.install(||compute_fill(&tt,&transports,(0..route_count).collect(),&partitions[0].2,horizon,
+        deadline.min(start+Duration::from_secs(root_budget))));
+    eprintln!("mhypraptor root complete={} cutstops={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
+        root.complete,root.cutstops,root.sources_completed,root.anchors,root.witnessed_routes,root.routes.len(),route_count,start.elapsed().as_secs_f64());
+    let mut levels=Vec::new();
+    for l in 0..leaf_index {
+        if root.complete {
+            levels.push(compute_level(l,deadline));
+        } else {
+            let (cells,groups,_)=&partitions[l];
+            // Uncomputed parent sets are explicitly conservative, not zero
+            // route covers. Leaf-local cover remains independently usable.
+            let fill=groups.iter().map(|routes|Fill{
+                routes:routes.iter().map(|&r|r as u32).collect(),
+                complete:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0,
+            }).collect();
+            levels.push(Level{cells:cells.clone(),cell_count:groups.len(),fill});
+        }
+    }
+    levels.push(leaf);
     let idx=Index {version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root};
     // Reject invalid producer output here, before publishing a sidecar or starting queries.
     idx.validate(route_count).context("validating generated MhypRAPTOR fill-in")?;
@@ -684,7 +782,7 @@ mod tests {
         let seen = vec![false,true,false,false,true];
         assert_eq!(retained_routes(&cell,&seen,false),vec![1,3,4]);
         assert_eq!(retained_routes(&cell,&seen,true),vec![1,4]);
-        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,anchors:0};
+        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
         let idx=Index{version:VERSION,timetable_digest:String::new(),
             root:f((0..5).collect(),false),
             levels:vec![Level{cells:vec![0,1,0,1,1],cell_count:2,
@@ -695,14 +793,14 @@ mod tests {
     }
     #[test]
     fn incomplete_root_cannot_drop_routes() {
-        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,anchors:0};
+        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
         let idx=Index{version:VERSION,timetable_digest:String::new(),root:f(vec![0],false),
             levels:vec![Level{cells:vec![0,0],cell_count:1,fill:vec![f(vec![0,1],false)]}]};
         assert!(idx.validate(2).is_err());
     }
     #[test]
     fn incomplete_cell_cannot_drop_routes() {
-        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,anchors:0};
+        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
         let mut idx=Index{version:VERSION,timetable_digest:String::new(),root:f(vec![0,1,2],false),
             levels:vec![Level{cells:vec![0,1,1],cell_count:2,fill:vec![f(vec![0],true),f(vec![1],false)]}]};
         assert!(idx.validate(3).is_err());
