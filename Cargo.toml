@@ -15,6 +15,7 @@ non_ascii_idents = "deny"
 lto = "thin"
 
 [dependencies]
+aster = { package = "catenary-aster", path = "src/aster" }
 libc = "0.2"
 osr-ffi = { git = "https://github.com/catenarytransit/osr-ffi", rev = "25374c7a136531ecca56ff938a0c3fb7237d7113" }
 cxx = "1"
@@ -250,6 +251,10 @@ path = "src/aspen/spawn_leader.rs"
 [[bin]]
 name = "avens"
 path = "src/avens/main.rs"
+
+[[bin]]
+name = "aster"
+path = "src/aster/main.rs"
 
 [lib]
 name = "catenary"
