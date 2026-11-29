@@ -400,6 +400,19 @@ fn profile_source(
     true
 }
 
+// Partition refinement orders routes geographically, not by numeric ID.
+// The serialized route set must be canonical irrespective of cell order,
+// including when a preprocessing deadline forces full-cell retention.
+fn retained_routes(routes: &[usize], retained: &[bool], complete: bool) -> Vec<u32> {
+    let mut selected: Vec<u32> = routes.iter()
+        .filter(|&&r| !complete || retained[r])
+        .map(|&r| r as u32)
+        .collect();
+    selected.sort_unstable();
+    selected.dedup();
+    selected
+}
+
 fn compute_fill(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, routes: Vec<usize>,
     cuts: &[usize], horizon: i64, deadline: Instant,
@@ -425,7 +438,7 @@ fn compute_fill(
             }
         }
     }
-    let routes = net.routes.iter().filter(|&&r| !complete || retained[r]).map(|&r| r as u32).collect();
+    let routes = retained_routes(&net.routes, &retained, complete);
     Fill { routes, complete, cutstops: net.sources.len(), sources_completed, anchors: anchor_count }
 }
 
@@ -497,6 +510,8 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     eprintln!("mhypraptor root complete={} cutstops={} sources={} anchors={} routes={}/{} seconds={:.2}",
         root.complete,root.cutstops,root.sources_completed,root.anchors,root.routes.len(),v.len(),start.elapsed().as_secs_f64());
     let idx=Index {version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root};
+    // Reject invalid producer output here, before publishing a sidecar or starting queries.
+    idx.validate(v.len()).context("validating generated MhypRAPTOR fill-in")?;
     let tmp=output.with_extension("building");
     std::fs::write(&tmp,serde_json::to_vec(&idx)?)?;
     std::fs::rename(&tmp,output)?;
@@ -523,15 +538,22 @@ fn activate(mask: &mut [bool], fill: &Fill) {
 impl Index {
     fn validate(&self, n: usize) -> Result<()> {
         ensure!(self.version==VERSION && !self.levels.is_empty(),"invalid fill-in version/levels");
-        ensure!(self.root.routes.iter().all(|&r| (r as usize)<n),"invalid root fill-in route");
+        ensure!(self.root.routes.iter().all(|&r| (r as usize)<n)
+            && self.root.routes.windows(2).all(|w| w[0]<w[1]),"invalid root fill-in route set");
+        ensure!(self.root.complete || self.root.routes.len()==n,
+            "incomplete root must retain all {n} routes");
         for (i,l) in self.levels.iter().enumerate() {
             ensure!(l.cell_count>0 && l.cell_count<=64 && l.cells.len()==n && l.fill.len()==l.cell_count
                 && l.cells.iter().all(|&c| usize::from(c)<l.cell_count),"invalid partition dimensions");
+            let mut counts = vec![0usize; l.cell_count];
+            for &c in &l.cells { counts[usize::from(c)] += 1; }
             for (c,f) in l.fill.iter().enumerate() {
-                ensure!(f.routes.iter().all(|&r| (r as usize)<n && usize::from(l.cells[r as usize])==c),"invalid cell fill-in route");
+                ensure!(f.routes.iter().all(|&r| (r as usize)<n && usize::from(l.cells[r as usize])==c)
+                    && f.routes.windows(2).all(|w|w[0]<w[1]),
+                    "invalid cell fill-in route set: level={i} cell={c}");
                 if !f.complete {
-                    let expected=l.cells.iter().filter(|&&x| usize::from(x)==c).count();
-                    ensure!(f.routes.len()==expected && f.routes.windows(2).all(|w|w[0]<w[1]),"incomplete cell must retain all routes");
+                    ensure!(f.routes.len()==counts[c],
+                        "incomplete cell must retain all routes: level={i} cell={c} got={} expected={}",f.routes.len(),counts[c]);
                 }
             }
             if i>0 {
@@ -616,9 +638,31 @@ mod tests {
         assert_eq!(count,2);
     }
     #[test]
+    fn geographically_ordered_timeout_fill_is_canonical() {
+        let cell = vec![4,1,3];
+        let seen = vec![false,true,false,false,true];
+        assert_eq!(retained_routes(&cell,&seen,false),vec![1,3,4]);
+        assert_eq!(retained_routes(&cell,&seen,true),vec![1,4]);
+        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,anchors:0};
+        let idx=Index{version:VERSION,timetable_digest:String::new(),
+            root:f((0..5).collect(),false),
+            levels:vec![Level{cells:vec![0,1,0,1,1],cell_count:2,
+                fill:vec![f(vec![0,2],false),f(retained_routes(&cell,&seen,false),false)]}]};
+        let bytes=serde_json::to_vec(&idx).unwrap();
+        let roundtrip: Index=serde_json::from_slice(&bytes).unwrap();
+        assert!(roundtrip.validate(5).is_ok());
+    }
+    #[test]
+    fn incomplete_root_cannot_drop_routes() {
+        let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,anchors:0};
+        let idx=Index{version:VERSION,timetable_digest:String::new(),root:f(vec![0],false),
+            levels:vec![Level{cells:vec![0,0],cell_count:1,fill:vec![f(vec![0,1],false)]}]};
+        assert!(idx.validate(2).is_err());
+    }
+    #[test]
     fn incomplete_cell_cannot_drop_routes() {
         let f=|routes,complete| Fill{routes,complete,cutstops:2,sources_completed:0,anchors:0};
-        let mut idx=Index{version:VERSION,timetable_digest:String::new(),root:f(vec![],false),
+        let mut idx=Index{version:VERSION,timetable_digest:String::new(),root:f(vec![0,1,2],false),
             levels:vec![Level{cells:vec![0,1,1],cell_count:2,fill:vec![f(vec![0],true),f(vec![1],false)]}]};
         assert!(idx.validate(3).is_err());
         idx.levels[0].fill[1].routes.push(2);
