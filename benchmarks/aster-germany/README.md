@@ -1,12 +1,17 @@
-# Aster / osr-ffi Germany experiment
+# Countrywide Aster / osr-ffi Germany experiment
 
 This experiment measures the independent Rust Aster module against the repository's
 pinned `osr-ffi` dependency. It does not invoke transit routing or calculate transit
 access, egress, or footpaths.
 
-This workflow is opt-in because it downloads the full Germany PBF and compiles native
-OSR and InertialFlowCutter. Before the workflow exists on the default branch, trigger
-the experiment by pushing a tag that points to this implementation branch:
+The workflow builds **one native OSR dataset for the whole Germany PBF**, then one
+countrywide IFC-ordered Aster file for walking and one for cycling. City selection
+controls benchmark queries only. There are no city PBF extracts or city boundaries
+in the routing graph.
+
+Relevant pushes to `experiment/aster-partitioned-routing` run this experiment. The
+workflow also accepts an explicit `aster-germany-*` tag, including before the workflow
+exists on the default branch:
 
 ```bash
 git switch experiment/aster-partitioned-routing
@@ -15,14 +20,16 @@ git push origin aster-germany-first-run
 ```
 
 The `aster-germany-*` tag trigger uses all six cities, 25 repetitions, leaf size 4096,
-and strict matched parity. Ordinary branch pushes do not run the Germany experiment.
-Use a new tag name for a later opt-in run.
+and strict matched parity. Other branches do not automatically run the Germany
+experiment. Use a new tag name for a later opt-in run.
 
 Once the workflow exists on the default branch, run **Aster Germany routing
 experiment** from GitHub Actions and select the desired branch. Select `all` (the
 default) or a comma-separated subset of
-`berlin,hamburg,munich,cologne,frankfurt,dresden`. Start with one city when investigating
-a build or parity failure. GitHub requires a workflow to exist on the default branch
+`berlin,hamburg,munich,cologne,frankfurt,dresden`. Selecting one city reduces benchmark
+queries; it still builds the full country. The `runner` input can select an existing
+larger Linux runner when additional preprocessing RAM or disk is needed. GitHub
+requires a workflow to exist on the default branch
 for manual dispatch; see [GitHub's workflow dispatch documentation](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
 The tag trigger and equivalent local commands below work without merging this branch.
 
@@ -46,14 +53,34 @@ queries group all eligible destinations for each origin. Five landmarks are a sm
 and inspectable starting corpus; they do not establish performance for all German
 street-network queries.
 
-One `osmium extract --strategy complete_ways` call makes buffered city extracts from
-the same Germany file. OSR and both Aster layouts use the **same city PBF and OSR
-extraction**, so differences cannot come from fetching separate OSM snapshots.
-Wide bounding boxes reduce boundary interference for local queries. These remain
-city-extract tests; they do not measure countrywide working-set or cold-cache behavior.
-Deleting the generated full-country download after extraction keeps runner disk use
-manageable. City profiles are processed serially and graph files are deleted after
-their hashes and measurements are saved.
+`osr-extract` consumes the full Germany download once and writes
+`work/germany/osr/`. Each profile exports every supported routing state and arc from
+that country dataset. Genuine InertialFlowCutter recursively partitions the complete
+profile topology, including its disconnected components. The importer remaps the
+entire directed graph into partition-ordered CSR; cross-partition edges remain
+present, so searches can leave any partition and continue across the country.
+The `bbox` values in the query corpus are descriptive metadata and are never passed
+to an extractor or used to restrict a search.
+
+OSR and both Aster layouts use the **same country dataset and profile export**.
+All selected cities share those graphs. The benchmark opens the native dataset and
+both Aster files once per profile and reuses them for every selected city. Its local
+landmark queries measure local searches within a countrywide working set. They do
+not establish latency for long cross-country journeys.
+
+The full PBF is removed only after successful native extraction, a nonempty output
+check, and a saved source digest. Use `--keep-source` to retain it locally. Profiles
+are built serially. Temporary exports, orderings, and identity controls are removed
+after their metadata and results are saved. **The native country dataset and the
+final `foot.aster` / `bike.aster` files are retained**, even if a benchmark comparison
+fails. They can be used for coordinates anywhere covered by the input and supported
+by the chosen walking/cycling profile.
+
+Countrywide preprocessing still needs substantial RAM and disk. The IFC adapter
+evaluates its eight inertial cutters sequentially to bound cutter working memory;
+the importer avoids duplicate record and node arrays. The default hosted runner's
+capacity is not a guarantee for future Germany snapshots. The run records per-stage
+peak RSS, elapsed time, and live progress so capacity failures can be identified.
 
 The immutable native profile graphs come from:
 
@@ -63,8 +90,9 @@ The immutable native profile graphs come from:
 
 Profiles are ordinary walking (`foot<false>`, default 1.2 m/s) and fast cycling
 (`bike<kFast,0>`, default 4.2 m/s). Walking generalized cost can differ from duration.
-The native maximum generalized cost is 3600 for walking and 1800 for cycling, not a
-promise that every result takes exactly that many seconds. Aster uses the equivalent
+The local benchmark queries use a generalized-cost cutoff of 3600 for walking and
+1800 for cycling. These bounds apply to the benchmark, not the country graph or
+public routing API, and do not promise a particular journey duration. Aster uses the equivalent
 inclusive bound one unit below OSR's strict bound. No elevation penalty, dynamic
 blocking, custom profile speed, or time-dependent access is enabled in this experiment.
 
@@ -122,11 +150,35 @@ The uploaded artifact includes:
 - Raw per-query samples, outputs, native matches, search counters, touched partitions,
   and active/retained label bytes in each `<city>-<profile>.json`.
 - `queries.csv` and `summary.md`, also rendered in the GitHub job summary.
-- `environment.json`, source/download metadata, extract and graph SHA-256 digests,
+- `environment.json`, source/download metadata, country graph SHA-256 digests,
   pinned revisions, and native export/partition manifests.
 - Command wall times and `/usr/bin/time -v` logs for extraction, export, partitioning,
   both imports, and the benchmark process.
+- `run-manifest.json`, with `graph_scope: germany`, selected query cities, retained
+  graph paths, and a checkpoint before each build or benchmark command.
 - Build and execution logs even if a stage fails.
+
+Two additional artifacts retain the reusable countrywide outputs:
+
+| Artifact | Contents | Use |
+|---|---|---|
+| `aster-germany-routing-<run>-<attempt>` | `foot.aster`, `bike.aster` | One mmap file per profile, each covering the full Germany input |
+| `aster-germany-osr-<run>-<attempt>` | Native OSR directory | The shared native dataset used by the comparator |
+
+These large binary artifacts use no ZIP compression and are retained for seven days.
+Measurements and logs are retained for fourteen days. Download the routing artifact
+and load either profile with `aster::load_graph`, or use the CLI:
+
+```bash
+aster info --graph foot.aster
+aster route --graph foot.aster --from 52.516275,13.377704 \
+  --to 53.550341,9.992233 --algorithm astar
+```
+
+This example asks for a Berlin-to-Hamburg walk on the same graph. Reachability depends
+on the OSM network and access rules. The CLI and library have no default cost cap;
+set `--max-cost` when a bounded search is desired. IFC provides layout locality and
+partition-local labels; it does not add contraction-hierarchy shortcuts.
 
 Graph opening is timed once per engine in each process, with filesystem cache state
 uncontrolled. Import has recently touched these files. The output explicitly labels
@@ -137,7 +189,9 @@ separately. Map-file size alone does not measure resident memory.
 
 ## Running the same experiment locally
 
-Use Linux with GCC 14, Rust, CMake, Ninja, oneTBB development files, zlib/bzip2/Expat,
+Start with a fresh `work` directory; the runner rejects existing graph/result outputs
+to avoid reporting stale files after a failed rebuild. Use Linux with GCC 14, Rust,
+CMake, Ninja, oneTBB development files, zlib/bzip2/Expat,
 `osmium`, `wget`, and GNU `time`. Build the isolated crates, without building the
 backend's transit/database dependency stack:
 
@@ -145,6 +199,7 @@ backend's transit/database dependency stack:
 export CARGO_TARGET_DIR="$PWD/.aster-target"
 export CC=gcc-14 CXX=g++-14 OSR_BUILD_JOBS=2
 cargo test --locked --manifest-path src/aster/Cargo.toml
+python3 benchmarks/aster-germany/test_run.py -v
 cargo build --release --locked --manifest-path tools/aster-bench/Cargo.toml
 cargo build --release --locked --manifest-path src/aster/Cargo.toml --bin aster
 ```
@@ -163,8 +218,6 @@ wget --continue --tries=3 --timeout=60 \
 sha256sum work/germany-latest.osm.pbf > work/results/germany.sha256
 osmium fileinfo --json work/germany-latest.osm.pbf > work/results/germany-header.json
 python3 benchmarks/aster-germany/prepare.py --cities berlin --work-dir work
-osmium extract --config work/extracts.json --strategy complete_ways \
-  --overwrite work/germany-latest.osm.pbf
 python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
   --aster "$CARGO_TARGET_DIR/release/aster" \
   --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" \

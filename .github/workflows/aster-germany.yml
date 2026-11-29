@@ -1,14 +1,23 @@
 name: Aster Germany routing experiment
 
-# Explicitly opt in: this downloads the Germany PBF and builds native OSR/IFC.
+# Build one countrywide dataset on the experiment branch or an explicit tag.
 on:
   push:
+    branches:
+      - "experiment/aster-partitioned-routing"
     tags:
       - "aster-germany-*"
+    paths:
+      - ".github/workflows/aster-germany.yml"
+      - "src/aster/**"
+      - "tools/aster-bench/**"
+      - "tools/build-aster-native.py"
+      - "tools/test-aster-native.py"
+      - "benchmarks/aster-germany/**"
   workflow_dispatch:
     inputs:
       cities:
-        description: "all or comma-separated: berlin,hamburg,munich,cologne,frankfurt,dresden"
+        description: "Query cities only (graph always covers Germany): all or berlin,hamburg,munich,cologne,frankfurt,dresden"
         type: string
         default: all
       repetitions:
@@ -19,6 +28,10 @@ on:
         description: Maximum IFC leaf / label-block size
         type: number
         default: 4096
+      runner:
+        description: "Linux runner label; use a larger provisioned runner for additional RAM/disk"
+        type: string
+        default: ubuntu-24.04
       fail_on_matched_mismatch:
         description: Fail after saving results when matched OSR costs/durations differ
         type: boolean
@@ -33,7 +46,7 @@ concurrency:
 
 jobs:
   germany:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 360
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.aster-target
@@ -77,7 +90,9 @@ jobs:
           PY
 
       - name: Test independent Aster module
-        run: cargo test --locked --manifest-path src/aster/Cargo.toml
+        run: |
+          cargo test --locked --manifest-path src/aster/Cargo.toml
+          python3 benchmarks/aster-germany/test_run.py -v
 
       - name: Build pinned native comparator and independent Rust binaries
         run: |
@@ -109,6 +124,7 @@ jobs:
 
       - name: Check native extraction, IFC, mmap routing, and matched parity on a fixture
         run: |
+          python3 src/aster/native/check-ifc.py work/native/bin/aster-ifc-order
           python3 tools/test-aster-native.py --native-dir work/native/bin \
             --aster-bin "$CARGO_TARGET_DIR/release/aster" \
             --bench-bin "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
@@ -117,7 +133,7 @@ jobs:
       - name: Download Germany with wget
         run: |
           set -euo pipefail
-          wget --continue --tries=3 --timeout=60 --server-response \
+          wget --continue --tries=3 --timeout=60 --server-response --progress=dot:giga \
             --output-document=work/germany-latest.osm.pbf \
             https://download.geofabrik.de/europe/germany/germany-latest.osm.pbf \
             2>&1 | tee work/results/download.log
@@ -136,21 +152,12 @@ jobs:
           }, indent=2) + "\n")
           PY
 
-      - name: Extract buffered cities from the same Germany snapshot
+      - name: Build countrywide OSR and IFC graphs, then compare landmark queries
         run: |
           set -euo pipefail
+          # City selection changes only the queries. The full Germany PBF is
+          # extracted once, with no geographic clipping before partitioning.
           python3 benchmarks/aster-germany/prepare.py --cities "$ASTER_CITIES" --work-dir work
-          /usr/bin/time -v -o work/results/city-extraction.resource.txt \
-            osmium extract --config work/extracts.json --strategy complete_ways \
-            --overwrite work/germany-latest.osm.pbf 2>&1 | tee work/results/city-extraction.log
-          cp work/selected-cities.json work/results/selected-cities.json
-          # All routing engines use these identical city extracts. The original
-          # Germany download is no longer needed after recording its digest.
-          rm work/germany-latest.osm.pbf
-
-      - name: Compare walking and cycling, matched and coordinate routing
-        run: |
-          set -euo pipefail
           ASTER_STRICT_ARGS=()
           if [ "$ASTER_STRICT" = true ]; then
             ASTER_STRICT_ARGS+=(--fail-on-matched-mismatch)
@@ -176,3 +183,23 @@ jobs:
           path: work/results/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Upload countrywide Aster routing files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-germany-routing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: work/germany/*.aster
+          compression-level: 0
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload countrywide native OSR dataset
+        if: always() && hashFiles('work/results/native-osr-complete.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-germany-osr-${{ github.run_id }}-${{ github.run_attempt }}
+          path: work/germany/osr/
+          compression-level: 0
+          if-no-files-found: warn
+          retention-days: 7

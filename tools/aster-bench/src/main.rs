@@ -1,5 +1,11 @@
 //! Controlled, cost-only OSR/Aster experiments. No transit dependencies.
-use std::{collections::BTreeMap, fs, hint::black_box, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    hint::black_box,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use aster::{
@@ -29,10 +35,12 @@ struct Args {
     identity_graph: PathBuf,
     #[arg(long)]
     cities: PathBuf,
+    /// One query city ID, or all to reuse the same open graphs across the corpus.
     #[arg(long)]
     city: String,
     #[arg(long, value_parser = ["foot", "bike"])]
     profile: String,
+    /// JSON file for one city; directory of <city>-<profile>.json files for --city all.
     #[arg(long)]
     output: PathBuf,
     #[arg(long, default_value_t = 25)]
@@ -612,6 +620,31 @@ fn match_metadata(matches: &NativeMatches, city: &City) -> Value {
     }).collect())
 }
 
+fn selected_cities<'a>(config: &'a Cities, selection: &str) -> Result<Vec<&'a City>> {
+    let selected: Vec<_> = config
+        .cities
+        .iter()
+        .filter(|city| selection == "all" || city.id == selection)
+        .collect();
+    ensure!(
+        !selected.is_empty(),
+        "unknown/empty city selection: {selection}"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    for city in &selected {
+        ensure!(
+            !city.id.is_empty()
+                && city
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "city IDs must be safe output file names"
+        );
+        ensure!(ids.insert(&city.id), "duplicate city ID: {}", city.id);
+    }
+    Ok(selected)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.repetitions >= 3, "at least 3 repetitions are required");
@@ -621,11 +654,22 @@ fn main() -> Result<()> {
     );
     let config: Cities = serde_json::from_slice(&fs::read(&args.cities)?)?;
     ensure!(config.format_version == 1, "unsupported city corpus format");
-    let city = config
-        .cities
-        .into_iter()
-        .find(|city| city.id == args.city)
-        .context("unknown city")?;
+    let cities = selected_cities(&config, &args.city)?;
+    if args.city == "all" {
+        fs::create_dir_all(&args.output)?;
+        let suffix = format!("-{}.json", args.profile);
+        let status_name = format!("{}-benchmark-status.json", args.profile);
+        for entry in fs::read_dir(&args.output)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            ensure!(
+                !name.ends_with(&suffix) && name != status_name,
+                "prior benchmark output {} exists; use a fresh output directory",
+                entry.path().display()
+            );
+        }
+    }
     let profile = if args.profile == "foot" {
         Profile::Foot
     } else {
@@ -658,6 +702,12 @@ fn main() -> Result<()> {
         ifc.node_count() == identity.node_count() && ifc.arc_count() == identity.arc_count(),
         "layout graphs differ in size"
     );
+    for key in ["graph_scope", "source_pbf_sha256"] {
+        ensure!(
+            ifc.metadata().extra.get(key) == identity.metadata().extra.get(key),
+            "layout graph provenance differs: {key}"
+        );
+    }
     ensure!(
         ifc.metadata().ordering == "inertial-flow-cutter"
             && identity.metadata().ordering == "identity",
@@ -672,108 +722,169 @@ fn main() -> Result<()> {
         ifc.metadata().speed_mps == native_speed && identity.metadata().speed_mps == native_speed,
         "graph speed differs from the native default profile used by this experiment"
     );
-    let native_matches = prepare_native(&router, &city, profile, args.max_match_distance_m)?;
-    let ifc_matches = prepare_translated(&ifc, &native_matches)?;
-    let identity_matches = prepare_translated(&identity, &native_matches)?;
-    let max_cost = args
-        .max_cost
-        .unwrap_or(if args.profile == "foot" { 3600 } else { 1800 });
-    ensure!(max_cost > 0, "max_cost must be positive");
-    let native_options = ffi::RoutingOptions {
-        profile: profile as u8,
-        algorithm: osr_ffi::Algorithm::Dijkstra as u8,
-        include_segments: false,
-        max_cost,
-        max_match_distance_meters: args.max_match_distance_m,
-        ..Default::default()
-    };
-    let mut bench = Bench {
-        router: &router,
-        native_matches: &native_matches,
-        identity: &identity,
-        ifc: &ifc,
-        identity_matches: &identity_matches,
-        ifc_matches: &ifc_matches,
-        city: &city,
-        native_options,
-        match_options: MatchOptions {
-            max_distance_m: args.max_match_distance_m,
-            max_candidates: 1,
-        },
-        identity_workspace: SearchWorkspace::default(),
-        ifc_workspace: SearchWorkspace::default(),
-        astar_workspace: SearchWorkspace::default(),
-    };
-    let queries = queries(
-        &city,
-        config.minimum_pair_distance_m,
-        config.maximum_pair_distance_m,
-    );
-    ensure!(!queries.is_empty(), "no eligible landmark pairs");
-    let mut observations = Vec::new();
-    for suite in [Suite::Matched, Suite::Coordinates] {
-        for query in &queries {
-            eprintln!(
-                "{} {} {:?} {} {} -> {:?}",
-                city.id, args.profile, suite, query.shape, query.origin, query.destinations
-            );
-            observations.push(bench.measure(suite, query, args.warmups, args.repetitions)?);
-        }
-    }
-    let matched_mismatches = observations
-        .iter()
-        .filter(|o| o.suite == Suite::Matched)
-        .flat_map(|o| &o.measurements)
-        .filter(|m| !m.agrees_with_osr)
-        .count();
-    let coordinate_mismatches = observations
-        .iter()
-        .filter(|o| o.suite == Suite::Coordinates)
-        .flat_map(|o| &o.measurements)
-        .filter(|m| !m.agrees_with_osr)
-        .count();
-    let metadata = json!({
-        "format_version": 1, "city": city, "profile": args.profile,
-        "osr_revision": OSR_REVISION, "osr_ffi_revision": FFI_REVISION,
-        "speed_mps": ifc.metadata().speed_mps,
-        "repetitions": args.repetitions, "warmups": args.warmups, "query_threads": 1,
-        "max_generalized_cost_exclusive": max_cost, "aster_max_generalized_cost_inclusive": max_cost - 1,
-        "max_match_distance_m": args.max_match_distance_m,
-        "pair_beeline_filter_m": [config.minimum_pair_distance_m, config.maximum_pair_distance_m],
-        "cache_condition": "Repeated warm queries; open timings are the first open in this process, without filesystem cache eviction.",
-        "path_reconstruction": false, "optimization_order": ["generalized_cost", "duration"],
-        "first_open_ms": {"osr_ffi": osr_open_ms, "aster_ifc": ifc_open_ms, "aster_identity": identity_open_ms},
-        "graphs": {
-            "osr_nodes": router.node_count(), "osr_ways": router.way_count(),
-            "aster_nodes": ifc.node_count(), "aster_arcs": ifc.arc_count(),
-            "aster_ifc_partitions": ifc.partition_count(), "aster_identity_partitions": identity.partition_count(),
-            "aster_heuristic_cost_per_meter": ifc.heuristic_cost_per_meter(),
-            "aster_ifc_file_bytes": fs::metadata(&args.ifc_graph)?.len(),
-            "aster_identity_file_bytes": fs::metadata(&args.identity_graph)?.len()
-        },
-        "native_matched_endpoints": match_metadata(&native_matches, &city),
-        "matched_mismatched_measurements": matched_mismatches,
-        "coordinate_mismatched_measurements": coordinate_mismatches,
-        "matched_comparison": "One feasible OSR way per coordinate and endpoint role; exact native partial costs and exported endpoint states in both layouts. Native MatchStore lookup and endpoint translation excluded from timing.",
-        "coordinate_comparison": "Each engine performs its own matching. Snap semantics differ; report parity before interpreting timings. OSR uses native multi-candidate matching; Aster selects its nearest usable segment.",
-        "point_to_point_baseline": "OSR one-to-many Dijkstra with one target, cost-only. This avoids charging native path/geometry reconstruction to only one engine."
-    });
-    if let Some(parent) = args.output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(
-        &args.output,
-        serde_json::to_vec_pretty(&json!({"metadata": metadata, "observations": observations}))?,
-    )?;
-    eprintln!(
-        "wrote {}; matched mismatches={matched_mismatches}, coordinate mismatches={coordinate_mismatches}",
-        args.output.display()
-    );
-    if args.fail_on_matched_mismatch && matched_mismatches != 0 {
-        bail!(
-            "matched OSR parity failed; observations were saved, and speedups for disagreeing rows are null"
+    // Open/validate the countrywide datasets once, then reuse them for all query cities.
+    let run_city = |city: &City, output: &Path| -> Result<()> {
+        let native_matches = prepare_native(&router, city, profile, args.max_match_distance_m)?;
+        let ifc_matches = prepare_translated(&ifc, &native_matches)?;
+        let identity_matches = prepare_translated(&identity, &native_matches)?;
+        let max_cost = args
+            .max_cost
+            .unwrap_or(if args.profile == "foot" { 3600 } else { 1800 });
+        ensure!(max_cost > 0, "max_cost must be positive");
+        let native_options = ffi::RoutingOptions {
+            profile: profile as u8,
+            algorithm: osr_ffi::Algorithm::Dijkstra as u8,
+            include_segments: false,
+            max_cost,
+            max_match_distance_meters: args.max_match_distance_m,
+            ..Default::default()
+        };
+        let mut bench = Bench {
+            router: &router,
+            native_matches: &native_matches,
+            identity: &identity,
+            ifc: &ifc,
+            identity_matches: &identity_matches,
+            ifc_matches: &ifc_matches,
+            city,
+            native_options,
+            match_options: MatchOptions {
+                max_distance_m: args.max_match_distance_m,
+                max_candidates: 1,
+            },
+            identity_workspace: SearchWorkspace::default(),
+            ifc_workspace: SearchWorkspace::default(),
+            astar_workspace: SearchWorkspace::default(),
+        };
+        let queries = queries(
+            city,
+            config.minimum_pair_distance_m,
+            config.maximum_pair_distance_m,
         );
+        ensure!(!queries.is_empty(), "no eligible landmark pairs");
+        let mut observations = Vec::new();
+        for suite in [Suite::Matched, Suite::Coordinates] {
+            for query in &queries {
+                eprintln!(
+                    "{} {} {:?} {} {} -> {:?}",
+                    city.id, args.profile, suite, query.shape, query.origin, query.destinations
+                );
+                observations.push(bench.measure(suite, query, args.warmups, args.repetitions)?);
+            }
+        }
+        let matched_mismatches = observations
+            .iter()
+            .filter(|o| o.suite == Suite::Matched)
+            .flat_map(|o| &o.measurements)
+            .filter(|m| !m.agrees_with_osr)
+            .count();
+        let coordinate_mismatches = observations
+            .iter()
+            .filter(|o| o.suite == Suite::Coordinates)
+            .flat_map(|o| &o.measurements)
+            .filter(|m| !m.agrees_with_osr)
+            .count();
+        let metadata = json!({
+            "format_version": 1, "city": city, "profile": args.profile,
+            "graph_scope": ifc.metadata().extra.get("graph_scope"),
+            "source_pbf_sha256": ifc.metadata().extra.get("source_pbf_sha256"),
+            "graph_open_scope": "once_per_profile_process",
+            "query_cities_sharing_graphs": cities.len(),
+            "graph_paths": {"osr": args.osr_dir, "ifc": args.ifc_graph, "identity": args.identity_graph},
+            "osr_revision": OSR_REVISION, "osr_ffi_revision": FFI_REVISION,
+            "speed_mps": ifc.metadata().speed_mps,
+            "repetitions": args.repetitions, "warmups": args.warmups, "query_threads": 1,
+            "max_generalized_cost_exclusive": max_cost, "aster_max_generalized_cost_inclusive": max_cost - 1,
+            "max_match_distance_m": args.max_match_distance_m,
+            "pair_beeline_filter_m": [config.minimum_pair_distance_m, config.maximum_pair_distance_m],
+            "cache_condition": "Repeated warm queries; open timings are the first open in this process, without filesystem cache eviction.",
+            "path_reconstruction": false, "optimization_order": ["generalized_cost", "duration"],
+            "first_open_ms": {"osr_ffi": osr_open_ms, "aster_ifc": ifc_open_ms, "aster_identity": identity_open_ms},
+            "graphs": {
+                "osr_nodes": router.node_count(), "osr_ways": router.way_count(),
+                "aster_nodes": ifc.node_count(), "aster_arcs": ifc.arc_count(),
+                "aster_ifc_partitions": ifc.partition_count(), "aster_identity_partitions": identity.partition_count(),
+                "aster_heuristic_cost_per_meter": ifc.heuristic_cost_per_meter(),
+                "aster_ifc_file_bytes": fs::metadata(&args.ifc_graph)?.len(),
+                "aster_identity_file_bytes": fs::metadata(&args.identity_graph)?.len()
+            },
+            "native_matched_endpoints": match_metadata(&native_matches, city),
+            "matched_mismatched_measurements": matched_mismatches,
+            "coordinate_mismatched_measurements": coordinate_mismatches,
+            "matched_comparison": "One feasible OSR way per coordinate and endpoint role; exact native partial costs and exported endpoint states in both layouts. Native MatchStore lookup and endpoint translation excluded from timing.",
+            "coordinate_comparison": "Each engine performs its own matching. Snap semantics differ; report parity before interpreting timings. OSR uses native multi-candidate matching; Aster selects its nearest usable segment.",
+            "point_to_point_baseline": "OSR one-to-many Dijkstra with one target, cost-only. This avoids charging native path/geometry reconstruction to only one engine."
+        });
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            output,
+            serde_json::to_vec_pretty(
+                &json!({"metadata": metadata, "observations": observations}),
+            )?,
+        )?;
+        eprintln!(
+            "wrote {}; matched mismatches={matched_mismatches}, coordinate mismatches={coordinate_mismatches}",
+            output.display()
+        );
+        if args.fail_on_matched_mismatch && matched_mismatches != 0 {
+            bail!(
+                "matched OSR parity failed; observations were saved, and speedups for disagreeing rows are null"
+            );
+        }
+        Ok(())
+    };
+    if args.city != "all" {
+        return run_city(cities[0], &args.output);
     }
+    let mut completed = Vec::new();
+    let mut failures = Vec::new();
+    let checkpoint = |completed: &[String], failures: &[Value], status: &str| -> Result<()> {
+        let path = args
+            .output
+            .join(format!("{}-benchmark-status.json", args.profile));
+        let temporary = path.with_extension("json.tmp");
+        fs::write(
+            &temporary,
+            serde_json::to_vec_pretty(&json!({
+                "graph_scope": ifc.metadata().extra.get("graph_scope"),
+                "status": status, "completed_cities": completed, "failures": failures,
+            }))?,
+        )?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    };
+    checkpoint(&completed, &failures, "running")?;
+    for city in &cities {
+        let output = args
+            .output
+            .join(format!("{}-{}.json", city.id, args.profile));
+        match run_city(city, &output) {
+            Ok(()) => completed.push(city.id.clone()),
+            Err(error) => {
+                eprintln!("{} {} failed: {error:#}", city.id, args.profile);
+                failures.push(json!({"stage": format!("{}-{}", city.id, args.profile),
+                                     "error": format!("{error:#}")}));
+            }
+        }
+        // Keep results from other cities even if one query corpus fails.
+        checkpoint(&completed, &failures, "running")?;
+    }
+    checkpoint(
+        &completed,
+        &failures,
+        if failures.is_empty() {
+            "succeeded"
+        } else {
+            "failed"
+        },
+    )?;
+    ensure!(
+        failures.is_empty(),
+        "{} city benchmark(s) failed; results were saved",
+        failures.len()
+    );
     Ok(())
 }
 
@@ -788,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn corpus_has_local_queries_and_wide_extracts() {
+    fn corpus_has_local_queries_and_descriptive_city_bounds() {
         let corpus: Cities = serde_json::from_str(include_str!(
             "../../../benchmarks/aster-germany/cities.json"
         ))
@@ -808,5 +919,23 @@ mod tests {
                 assert!(point.lat > city.bbox[1] && point.lat < city.bbox[3]);
             }
         }
+    }
+
+    #[test]
+    fn all_cities_selection_preserves_corpus_and_rejects_ambiguous_outputs() {
+        let mut corpus: Cities = serde_json::from_str(include_str!(
+            "../../../benchmarks/aster-germany/cities.json"
+        ))
+        .unwrap();
+        let selected = selected_cities(&corpus, "all").unwrap();
+        assert_eq!(selected.len(), corpus.cities.len());
+        assert_eq!(selected[0].id, corpus.cities[0].id);
+        assert_eq!(selected_cities(&corpus, "berlin").unwrap().len(), 1);
+        assert!(selected_cities(&corpus, "missing").is_err());
+        corpus.cities.push(corpus.cities[0].clone());
+        assert!(selected_cities(&corpus, "all").is_err());
+        corpus.cities.pop();
+        corpus.cities[0].id = "../outside".into();
+        assert!(selected_cities(&corpus, "all").is_err());
     }
 }

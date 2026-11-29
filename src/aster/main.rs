@@ -67,7 +67,8 @@ enum Command {
         to: Vec<Coordinate>,
         #[arg(long, value_enum, default_value_t = AlgorithmArg::Dijkstra)]
         algorithm: AlgorithmArg,
-        #[arg(long, default_value_t = 3600)]
+        /// Inclusive generalized-cost limit; omitted means no explicit bound.
+        #[arg(long, default_value_t = u64::MAX)]
         max_cost: u64,
         #[arg(long)]
         max_duration: Option<u64>,

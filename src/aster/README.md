@@ -134,7 +134,13 @@ incomplete or overlapping partition ranges.
 The importer and native partitioner are offline tools and retain substantial
 working state. Runtime mmap usage does not imply that preprocessing Germany
 fits in the memory needed by one city. The workflow downloads Germany once,
-extracts buffered city PBFs from that snapshot, and processes cities serially.
+extracts one countrywide OSR graph, and applies IFC to each complete profile
+graph. City landmarks select benchmark queries; they do not cut the routing
+graph into city files. All partitions and their connecting arcs remain in one
+Aster file per profile. Preprocessing requires enough RAM and disk for the
+national export, partitioner, indexes, and graph files. Import reads each native
+array directly into aligned records and permutes nodes in place to avoid
+retaining duplicate multi-gigabyte buffers.
 
 ## Public Rust API
 
@@ -204,6 +210,10 @@ The equivalent command accepts repeated `--to` options for one-to-many:
   --from 52.5163,13.3777 --to 52.5219,13.4132 --to 52.5076,13.3904 \
   --max-cost 3600
 ```
+
+The CLI and library default to no explicit cost limit. Use `--max-cost` when a
+bounded local search is wanted; the one-hour value in this example is not a
+countrywide routing limit.
 
 ### Route already matched endpoints or graph nodes
 
