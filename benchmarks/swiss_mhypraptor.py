@@ -299,8 +299,11 @@ def query(mode, name, request, iteration):
     with prefix.with_suffix(".response.json").open("w") as stdout, prefix.with_suffix(".log").open("w") as stderr:
         p = subprocess.run([str(x) for x in cmd], env=env, stdout=stdout, stderr=stderr, timeout=300)
     wall = (time.perf_counter_ns() - start) / 1e6
-    assert p.returncode == 0, f"{prefix} failed"
     log = prefix.with_suffix(".log").read_text()
+    if p.returncode != 0:
+        # Do not hide the native error inside a downloadable artifact.
+        print(f"Query {prefix.name} exited {p.returncode}:\n{log[-12000:]}", file=sys.stderr, flush=True)
+        raise RuntimeError(f"{prefix} failed with exit {p.returncode}")
     assert "precompiled routing index mapped" in log, f"routing index not mapped: {prefix}"
     response = json.loads(prefix.with_suffix(".response.json").read_text())
     timing = json.loads(timing_path.read_text())
@@ -365,7 +368,11 @@ def report(rows, builds, parity_errors):
         base = [r for r in rows if r["route"] == route and r["variant"] == "main"]
         exp = [r for r in rows if r["route"] == route and r["variant"] == "mhypraptor"]
         lines.append(f"| {route} | {statistics.median(r['routes_scanned'] for r in base):.0f} | {statistics.median(r['routes_scanned'] for r in exp):.0f} | {statistics.median(r['allowed_routes'] for r in exp):.0f}/{exp[0]['total_routes']} | {statistics.median(r['partition_setup_ms'] for r in exp):.3f} |")
-    lines += ["", f"Pareto objective parity mismatches: {len(parity_errors)}.",
+    experimental = [r for r in rows if r["variant"] == "mhypraptor"]
+    pruned = sum(r["allowed_routes"] < r["total_routes"] for r in experimental)
+    lines += ["", f"Samples with actual route pruning: {pruned}/{len(experimental)}.",
+              "A full-network fallback is not evidence of a HypRAPTOR speedup.",
+              f"Pareto objective parity mismatches: {len(parity_errors)}.",
               "See builds-and-sizes.json for binary sizes and partition preprocessing.",
               "", "| Group | Routes | Geometric mean RAPTOR speedup | Geometric mean query speedup |",
               "|---|---:|---:|---:|"]
@@ -729,6 +736,10 @@ def main():
                                   "cutstops": sum(f["cutstops"] for f in level["fill"]),
                                   "anchors": sum(f["anchors"] for f in level["fill"])} for level in fill["levels"]]}
         dump(OUT / "fill-in-stats.json", fill_stats)
+        print("Fill-in preprocessing: " + json.dumps(fill_stats), flush=True)
+        n_routes = len(fill["levels"][-1]["cells"])
+        if all(level["retained_routes"] == n_routes for level in fill_stats["levels"]) and fill_stats["root_routes"] == n_routes:
+            print("WARNING: fill-in retained the full network at every level; no route pruning is possible in this run.", flush=True)
         builds["mhypraptor"] = {**builds["main"],
             "partition_seconds": time.perf_counter() - started,
             "partition_bytes": sidecar.stat().st_size,
