@@ -397,6 +397,40 @@ mod tests {
     }
 
     #[test]
+    fn compact_columns_preserve_original_times_and_calendar_both_directions() {
+        // Four original stops; remove stop 1 and the middle vehicle.
+        let profiles=vec![
+            vec![86_100,86_200,86_210,86_420,86_430,86_600],
+            vec![86_110,86_220,86_230,86_440,86_450,86_620],
+            vec![86_120,86_240,86_250,86_460,86_470,86_640],
+        ];
+        let days=vec![vec![0,2],vec![1],vec![0,1,2]];
+        let bytes=fixture(&profiles,&days,3).encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let index=TransportIndex::build(&tt);
+        let original=&index.chains(RouteIdx(0))[0];
+        let compact=original.retained_columns(&[0,2,3],|t|t.0!=1).unwrap();
+        assert_eq!(compact.transports.iter().map(|t|t.0).collect::<Vec<_>>(),vec![0,2]);
+        for (col,t) in compact.transports.iter().enumerate() {
+            for (slot,orig) in [0,3,4,5].into_iter().enumerate() {
+                assert_eq!(compact.event_offset(col,slot),i64::from(profiles[t.idx()][orig]));
+            }
+        }
+        let base=20_000*DAY;
+        for reverse in [false,true] {
+            for (slot,orig) in [0,3,4,5].into_iter().enumerate() {
+                for delta in [0,86_115,86_435,DAY+300,2*DAY+86_200,3*DAY+300] {
+                    let ready=base+delta;
+                    let bound=ready+if reverse {-3*DAY}else{3*DAY};
+                    let a=compact.select(&tt,slot,ready,reverse,bound,0,&mut RaptorStats::default());
+                    let b=original.select_filtered(&tt,orig,ready,reverse,bound,0,&mut RaptorStats::default(),|t,_|t.0!=1);
+                    assert_eq!(a,b);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn indexed_selection_matches_exhaustive_calendar_search_forward_and_reverse() {
         let profiles = vec![
             vec![60, 180, 200, 500],

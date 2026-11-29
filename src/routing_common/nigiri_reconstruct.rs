@@ -210,6 +210,7 @@ fn visit_static_transports(
             let range = tt.route_transport_ranges()[route.idx()];
             for transport_number in range.from..range.to {
                 let transport = TransportIdx(transport_number);
+                if sparse.is_some_and(|s|!s.transport_allowed(transport)){continue;}
                 let Some(events) = tt.events_for_transport(transport) else {
                     continue;
                 };
