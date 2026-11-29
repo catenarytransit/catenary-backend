@@ -332,44 +332,45 @@ fn representative_days(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork)->Vec<usize> {
     representatives
 }
 
-// Section 4.2: a journey entering an inactive cell must have arrived
-// on an external route first. Enumerate those arrivals plus the actual
-// directed transfer duration, including same-platform minima. Endpoint
-// cells remain full, so a walk-only origin cannot enter an inactive cell.
-fn anchors(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize,days:&[usize],deadline:Instant)->Option<Vec<i64>> {
-    let mut times=Vec::new();
+// Enumerate actual internal boarding events on representative UTC days.
+// External arrivals between consecutive internal departures have identical
+// first-ride options. Sweeping the internal departures is a conservative
+// superset of external-arrival profiles and avoids expanding the many incoming
+// footpaths/trips. A trip on an equivalent day is represented by its original
+// transport ID, not by a new calendar or sampled service.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct BoardingEvent {
+    time:i64, route:RouteIdx, transport:TransportIdx, pos:usize, start_day:usize,
+}
+fn anchors(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize,days:&[usize],deadline:Instant)->Option<Vec<BoardingEvent>> {
+    let mut events=Vec::new();
     let base=i64::from(tt.header().first_utc_day)*DAY;
-    let s=LocationIdx(source as u32);
-    let mut incoming=std::iter::once((source,0)).chain(tt.footpaths_to(s).iter().map(|fp|(fp.target().idx(),fp.seconds())))
-        .filter_map(|(from,walk)|transfer_duration(tt,from,source,walk).map(|duration|(from,duration)))
-        .collect::<Vec<_>>();
-    incoming.sort_unstable(); incoming.dedup();
-    let mut calendars=HashMap::<usize,Vec<usize>>::new();
-    for (from,duration) in incoming {
-        for &route in tt.routes_at(LocationIdx(from as u32)) {
-            if net.allowed[route.idx()] {continue;}
-            let stops=tt.stops_on(route);
-            let range=tt.route_transport_ranges()[route.idx()];
-            for (pos,stop) in stops.iter().enumerate() {
-                if pos==0 || stop.location().idx()!=from || !stop.inbound() {continue;}
-                for t in range.from..range.to {
-                    if Instant::now()>=deadline {return None;}
-                    let t=TransportIdx(t);
-                    let ready=transport_event_second(tt,route,t,pos,true,base)?+i64::from(duration);
-                    let calendar=tt.transport_traffic_days()[t.idx()].idx();
-                    let active=calendars.entry(calendar).or_insert_with(||(0..tt.header().day_count as usize)
-                        .filter(|&d|tt.bitfields()[calendar].test(d)).collect());
-                    for &day in active.iter() {
-                        let delta=ready-base+day as i64*DAY;
-                        if let Some(&rep)=usize::try_from(delta.div_euclid(DAY)).ok().and_then(|d|days.get(d)) {
-                            times.push(base+rep as i64*DAY+delta.rem_euclid(DAY));
+    for &r in &net.stop_routes[net.local[source]] {
+        let route=RouteIdx(r as u32);
+        let stops=tt.stops_on(route);
+        let range=tt.route_transport_ranges()[r];
+        for (pos,stop) in stops.iter().enumerate() {
+            if pos+1==stops.len() || stop.location().idx()!=source || !stop.outbound() {continue;}
+            for t in range.from..range.to {
+                if Instant::now()>=deadline {return None;}
+                let transport=TransportIdx(t);
+                let event=transport_event_second(tt,route,transport,pos,false,base)?;
+                let calendar=tt.transport_traffic_days()[transport.idx()].idx();
+                for &start_day in &net.active_days[&calendar] {
+                    let time=event+start_day as i64*DAY;
+                    let utc_day=(time-base).div_euclid(DAY);
+                    if let Ok(day)=usize::try_from(utc_day) {
+                        if days.get(day)==Some(&day) {
+                            events.push(BoardingEvent{time,route,transport,pos,start_day});
                         }
                     }
                 }
             }
         }
     }
-    times.sort_unstable_by(|a,b|b.cmp(a)); times.dedup(); Some(times)
+    events.sort_unstable_by_key(|e|(std::cmp::Reverse(e.time),e.route.0,e.transport.0,e.pos,e.start_day));
+    events.dedup();
+    Some(events)
 }
 
 // One-to-many rRAPTOR, using the existing compressed FIFO chains and
@@ -431,8 +432,8 @@ fn profile_source(
     let targets=possible_targets(tt,net,source);
     if targets.is_empty(){return true;}
     let n = net.stops.len();
-    let mut ready = vec![vec![Label::default(); n]; BOARDINGS+1];
-    let mut arrival = vec![vec![NEVER; n]; BOARDINGS+1];
+    let mut ready = vec![vec![Label::default(); n]; FILL_BOARDINGS+1];
+    let mut arrival = vec![vec![NEVER; n]; FILL_BOARDINGS+1];
     let mut marked = vec![false; n];
     let mut scan_routes = Vec::new();
     let mut stats = RaptorStats::default();
@@ -441,8 +442,11 @@ fn profile_source(
     let mut touched=Vec::new();
     let mut remaining=Vec::with_capacity(targets.len());
     let mut changed=Vec::new();
-    for anchor in times {
+    // All simultaneous departures must enter the first round together.
+    // Later departure labels have already been propagated by rRAPTOR.
+    for departures in times.chunk_by(|a,b|a.time==b.time) {
         if Instant::now() >= deadline { return false; }
+        let anchor=departures[0].time;
         *anchor_count += 1;
         let anchor_horizon=horizon.min(anchor.saturating_add(MAX_PROFILE_DURATION));
         let src = net.local[source];
@@ -457,58 +461,76 @@ fn profile_source(
             // a witness using fewer boardings. A later arrival cannot
             // improve any of those Pareto objectives. Unreachable targets
             // retain the ordinary horizon.
-            let earliest=changed.iter().map(|&loc|ready[k-1][loc].time).min().unwrap_or(NEVER);
-            // Remove already-dominated destinations for this anchor only.
-            // All future rides and transfers have nonnegative durations.
-            remaining.retain(|&loc|(0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER)>earliest);
-            if remaining.is_empty(){break;}
-            let bound=remaining.iter().map(|&loc| (0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER))
-                .max().unwrap_or(NEVER).min(anchor_horizon);
-            changed.retain(|&loc|ready[k-1][loc].time<=bound);
-            if changed.is_empty() {break;}
-            for &s in &changed {
-                marked[s] = true;
-                scan_routes.extend_from_slice(&net.stop_routes[s]);
-            }
-            scan_routes.sort_unstable();
-            scan_routes.dedup();
-            // Keep best physical arrival at each stop in this round, before
-            // applying any same-platform or inter-platform transfer minima.
+            let bound=if k==1 {
+                // No all-target scan and no FIFO search for first-round
+                // boarding: only departures at this exact anchor are new.
+                anchor_horizon
+            } else {
+                let earliest=changed.iter().map(|&loc|ready[k-1][loc].time).min().unwrap_or(NEVER);
+                remaining.retain(|&loc|(0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER)>earliest);
+                if remaining.is_empty(){break;}
+                remaining.iter().map(|&loc|(0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER))
+                    .max().unwrap_or(NEVER).min(anchor_horizon)
+            };
             debug_assert!(touched.is_empty());
-            for (i,&r) in scan_routes.iter().enumerate() {
-                if i % 128 == 0 && Instant::now() >= deadline { return false; }
-                let route = RouteIdx(r as u32);
-                let stops = tt.stops_on(route);
-                for chain in transports.chains(route) {
-                    let mut onboard: Option<(SelectedTransport,u32,PathWitness)> = None;
-                    for (pos,stop) in stops.iter().enumerate() {
-                        let loc = net.local[stop.location().idx()];
-                        if pos > 0 && stop.inbound() {
-                            if let Some((selected,board,previous)) = &onboard {
-                                let midnight = (i64::from(tt.header().first_utc_day) + selected.start_day as i64)*86_400;
-                                let Some(time) = transport_event_second(tt,route,selected.transport,pos,true,midnight) else { return false; };
-                                if time <= bound && (0..=k).all(|j| time < arrival[j][loc])
-                                    && time < improved[loc].time {
-                                    if improved[loc].time==NEVER {touched.push(loc);}
-                                    improved[loc]=Label { time, path:(*previous).append(Ride{route:r as u32,transport:selected.transport.0,board:*board,alight:pos as u32}) };
-                                }
-                            }
-                        }
-                        if !marked[loc] || !stop.outbound() || pos+1 == stops.len() { continue; }
-                        let previous = &ready[k-1][loc];
-                        if previous.time == NEVER { continue; }
-                        if let Some((on,_,_)) = &onboard {
-                            let midnight = (i64::from(tt.header().first_utc_day) + on.start_day as i64)*86_400;
-                            let Some(dep) = transport_event_second(tt,route,on.transport,pos,false,midnight) else { return false; };
-                            if dep <= previous.time { continue; }
-                        }
-                        let Some(selected) = chain.select(tt,pos*2,previous.time,false,bound,0,&mut stats) else { continue; };
-                        onboard=Some((selected,pos as u32,previous.path));
+            if k==1 {
+                for e in departures {
+                    let stops=tt.stops_on(e.route);
+                    let midnight=(i64::from(tt.header().first_utc_day)+e.start_day as i64)*DAY;
+                    for (pos,stop) in stops.iter().enumerate().skip(e.pos+1) {
+                        if !stop.inbound(){continue;}
+                        let loc=net.local[stop.location().idx()];
+                        let Some(time)=transport_event_second(tt,e.route,e.transport,pos,true,midnight) else{return false;};
+                        if time>bound || time>=arrival[0][loc] || time>=arrival[1][loc] || time>=improved[loc].time {continue;}
+                        if improved[loc].time==NEVER {touched.push(loc);}
+                        improved[loc]=Label{time,path:PathWitness::default().append(Ride{
+                            route:e.route.0,transport:e.transport.0,board:e.pos as u32,alight:pos as u32
+                        })};
                     }
                 }
+                changed.clear();
+            } else {
+                changed.retain(|&loc|ready[k-1][loc].time<=bound);
+                if changed.is_empty(){break;}
+                for &loc in &changed {
+                    marked[loc]=true;
+                    scan_routes.extend_from_slice(&net.stop_routes[loc]);
+                }
+                scan_routes.sort_unstable();scan_routes.dedup();
+                for (i,&r) in scan_routes.iter().enumerate() {
+                    if i%128==0 && Instant::now()>=deadline{return false;}
+                    let route=RouteIdx(r as u32);
+                    let stops=tt.stops_on(route);
+                    for chain in transports.chains(route) {
+                        let mut onboard:Option<(SelectedTransport,u32,PathWitness)>=None;
+                        for (pos,stop) in stops.iter().enumerate() {
+                            let loc=net.local[stop.location().idx()];
+                            if pos>0 && stop.inbound() {
+                                if let Some((selected,board,previous))=&onboard {
+                                    let midnight=(i64::from(tt.header().first_utc_day)+selected.start_day as i64)*DAY;
+                                    let Some(time)=transport_event_second(tt,route,selected.transport,pos,true,midnight) else{return false;};
+                                    if time<=bound && (0..=k).all(|j|time<arrival[j][loc]) && time<improved[loc].time {
+                                        if improved[loc].time==NEVER{touched.push(loc);}
+                                        improved[loc]=Label{time,path:(*previous).append(Ride{route:r as u32,transport:selected.transport.0,board:*board,alight:pos as u32})};
+                                    }
+                                }
+                            }
+                            if !marked[loc] || !stop.outbound() || pos+1==stops.len(){continue;}
+                            let previous=&ready[k-1][loc];
+                            if previous.time==NEVER{continue;}
+                            if let Some((on,_,_))=&onboard {
+                                let midnight=(i64::from(tt.header().first_utc_day)+on.start_day as i64)*DAY;
+                                let Some(dep)=transport_event_second(tt,route,on.transport,pos,false,midnight) else{return false;};
+                                if dep<=previous.time{continue;}
+                            }
+                            let Some(selected)=chain.select(tt,pos*2,previous.time,false,bound,0,&mut stats) else{continue;};
+                            onboard=Some((selected,pos as u32,previous.path));
+                        }
+                    }
+                }
+                for loc in changed.drain(..){marked[loc]=false;}
+                scan_routes.clear();
             }
-            for s in changed.drain(..) { marked[s] = false; }
-            scan_routes.clear();
             // All arrivals were computed from the immutable previous round.
             // Relax directed footpaths with the exact online transfer rules.
             // Stable tie handling, sparse reset of just the improved stops.
@@ -564,7 +586,7 @@ fn compute_fill(
     // excursion can improve a same-stop zero-boarding path.
     if net.sources.len() > 1 {
         let days=representative_days(tt,&net);
-        eprintln!("mhypraptor calendar representative_days={}/{} routes={}",days.iter().enumerate().filter(|(i,x)|*i==**x).count(),days.len(),net.routes.len());
+        eprintln!("mhypraptor internal-departure sweep: representative_days={}/{} routes={}",days.iter().enumerate().filter(|(i,x)|*i==**x).count(),days.len(),net.routes.len());
         // Independent source profiles can be distributed across the same
         // Rayon pool, including the previously single-threaded global fill.
         // Batch to bound memory and stop early on a saturated union.
@@ -943,6 +965,15 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>)->Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simultaneous_internal_boarding_events_are_processed_as_one_anchor() {
+        let event=|time,route|BoardingEvent{time,route:RouteIdx(route),transport:TransportIdx(route),pos:0,start_day:0};
+        let mut events=vec![event(10,1),event(20,2),event(20,1),event(20,1)];
+        events.sort_unstable_by_key(|e|(std::cmp::Reverse(e.time),e.route.0,e.transport.0,e.pos,e.start_day));
+        events.dedup();
+        let groups:Vec<_>=events.chunk_by(|a,b|a.time==b.time).map(|g|g.len()).collect();
+        assert_eq!(groups,vec![2,1]);
+    }
     #[test]
     fn directed_cut_memberships_only_include_cross_cell_transfers() {
         assert_eq!(cross_members(0b001,0b001),0);
