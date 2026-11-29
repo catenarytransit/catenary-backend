@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real native separator on a shuffled grid and malformed input."""
+"""Exercise real IFC, disconnected coverage, reproducibility and invalid input."""
 from __future__ import annotations
 
 import argparse
@@ -55,6 +55,8 @@ def main() -> None:
         metadata = json.loads((output / "metadata.json").read_text())
         assert metadata["ifc_cut_count"] > 0, "real separator was not called"
         assert metadata["ifc_revision"] == "f3730a164dfd2731914a51a5be791a22e8265f72"
+        assert metadata["geo_pos_ordering_cutter_count"] == 8, "lost an inertial direction"
+        assert metadata["max_active_flow_cutters"] == 1, "flow states must be visited serially"
         assert hashlib.sha256((source / "arcs.bin").read_bytes()).digest() == before
         partitions = [0] * count
         for part, (a, b) in enumerate(zip(bounds, bounds[1:])):
@@ -70,6 +72,45 @@ def main() -> None:
         subprocess.run(again, check=True)
         assert (repeat / "order.u32").read_bytes() == (output / "order.u32").read_bytes()
         assert (repeat / "partitions.u32").read_bytes() == (output / "partitions.u32").read_bytes()
+        threaded = root / "threaded"
+        again[4], again[-1] = str(threaded), "2"
+        subprocess.run(again, check=True)
+        assert (threaded / "order.u32").read_bytes() == (output / "order.u32").read_bytes()
+        assert (threaded / "partitions.u32").read_bytes() == (output / "partitions.u32").read_bytes()
+
+        # A national graph contains islands and disconnected profile states.
+        # Keep two nontrivial components and isolated nodes in one permutation;
+        # IFC must process both grids, and must never invent intercomponent arcs.
+        disconnected = root / "disconnected"
+        disconnected.mkdir()
+        isolated = 7
+        total = 2 * count + isolated
+        with (disconnected / "nodes.bin").open("wb") as file:
+            for index in range(total):
+                component, local = divmod(index, count)
+                row, column = divmod(shuffled[local], width)
+                file.write(struct.pack("<ddIIII", 50 + component + row * .001,
+                                       8 + column * .001, index, 0, 0, 0))
+        with (disconnected / "arcs.bin").open("wb") as file:
+            for offset in (0, count):
+                for a, b in arcs:
+                    file.write(struct.pack("<IIIIIIII", a + offset, b + offset,
+                                           10, 10, 10000, 0, 0, 0))
+        original_arcs = (disconnected / "arcs.bin").read_bytes()
+        disconnected_order = root / "disconnected-order"
+        subprocess.run([str(exe), "--input", str(disconnected), "--output",
+                        str(disconnected_order), "--leaf-size", "32"], check=True)
+        all_nodes = [x[0] for x in struct.iter_unpack("<I", (disconnected_order / "order.u32").read_bytes())]
+        all_bounds = [x[0] for x in struct.iter_unpack("<I", (disconnected_order / "partitions.u32").read_bytes())]
+        assert sorted(all_nodes) == list(range(total)), "lost an island or isolated state"
+        assert all_bounds[0] == 0 and all_bounds[-1] == total
+        for a, b in zip(all_bounds, all_bounds[1:]):
+            assert 0 < b - a <= 32
+            components = {node // count if node < 2 * count else node for node in all_nodes[a:b]}
+            assert len(components) == 1, "disconnected roots share a leaf"
+        disconnected_meta = json.loads((disconnected_order / "metadata.json").read_text())
+        assert disconnected_meta["ifc_cut_count"] >= 2, "IFC must cut both large components"
+        assert (disconnected / "arcs.bin").read_bytes() == original_arcs
         bad = root / "bad"
         bad.mkdir()
         (bad / "nodes.bin").write_bytes((source / "nodes.bin").read_bytes())
@@ -79,7 +120,8 @@ def main() -> None:
         (bad / "nodes.bin").write_bytes(b"truncated")
         rejected = subprocess.run([str(exe), "--input", str(bad), "--output", str(root / "bad-order")], capture_output=True, text=True)
         assert rejected.returncode != 0
-        print(f"IFC checks passed: {count} nodes, {metadata['ifc_cut_count']} cuts, {len(bounds)-1} leaves; crossing edges {shuffled_cut} -> {cut}")
+        print(f"IFC checks passed: {count} grid nodes, {metadata['ifc_cut_count']} cuts, {len(bounds)-1} leaves; "
+              f"crossing edges {shuffled_cut} -> {cut}; {total} disconnected states retained")
 
 
 if __name__ == "__main__":

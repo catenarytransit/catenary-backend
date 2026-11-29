@@ -96,7 +96,21 @@ The ordered output contains:
 
 Disconnected components are separated before invoking IFC. For each connected
 region larger than the leaf size, the adapter calls
-`flow_cutter::ComputeSeparator<flow_cutter_accelerated::CutterFactory, ...>`.
+`flow_cutter::ComputeSeparator<aster::sequential_ifc_factory, ...>`. The factory
+uses the pinned upstream accelerated IFC implementation and all eight upstream
+inertial projection orders. It visits those cutters serially, retaining one
+flow/search state at a time. Setting a single thread in upstream `MultiCutter`
+alone does not achieve this: it still allocates all cutter states. The wrapper
+preserves the upstream node-minimum-expansion objective, balance test, per-cutter
+seed and deterministic `(score, cut size, cutter ID)` tie-break. It changes the
+cutters' scheduling, so historical permutations are not a compatibility promise.
+`--threads` bounds upstream work such as projection construction; flow cutter
+states remain serial. The metadata records both settings.
+
+The adapter passes views of the existing topology into IFC rather than allocating
+duplicate tail/head/weight arrays, and releases parent component labels and
+topology before recursive descent. These changes reduce preprocessing memory;
+the current connected component and its projection orders still reside in RAM.
 It recursively emits the components first and the separator last. A separator
 larger than the leaf size is itself subdivided with the same procedure. Small
 terminal regions may contain several disconnected vertices. No graph-sized

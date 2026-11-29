@@ -226,6 +226,15 @@ def main() -> int:
         summary["pbf_sha256"] = sha256(pbf)
         osr = work / "osr"
         run("extract", [executables["osr-extract"], "-i", pbf, "-o", osr], results)
+        # Multiple query corpora must reuse the exact same opened graphs. Bboxes
+        # are metadata: making the second one exclude its landmarks must not
+        # affect routing or cause a new extraction.
+        multi_corpus = json.loads((FIXTURE / "cities.json").read_text())
+        second_city = json.loads(json.dumps(multi_corpus["cities"][0]))
+        second_city.update(id="fixture-second", name="Second query corpus", bbox=[0, 0, 1, 1])
+        multi_corpus["cities"].append(second_city)
+        multi_cities = work / "multi-cities.json"
+        multi_cities.write_text(json.dumps(multi_corpus))
         for profile in ("foot", "bike"):
             export, order = work / f"{profile}-export", work / f"{profile}-order"
             run(f"{profile}-export", [executables["aster-osr-export"], "--osr-dir", osr,
@@ -251,6 +260,24 @@ def main() -> int:
             report = json.loads(benchmark.read_text())
             profile_result["matched_mismatched_measurements"] = report["metadata"]["matched_mismatched_measurements"]
             profile_result["coordinate_mismatched_measurements"] = report["metadata"]["coordinate_mismatched_measurements"]
+            all_results = results / f"{profile}-all-cities"
+            run(f"{profile}-all-cities", [bench, "--osr-dir", osr, "--ifc-graph", partitioned,
+                "--identity-graph", identity, "--cities", multi_cities, "--city", "all",
+                "--profile", profile, "--output", all_results, "--repetitions", "3", "--warmups", "0",
+                "--max-match-distance-m", "20", "--fail-on-matched-mismatch"], results)
+            first = json.loads((all_results / f"fixture-{profile}.json").read_text())
+            second = json.loads((all_results / f"fixture-second-{profile}.json").read_text())
+            if first["metadata"]["graph_paths"] != second["metadata"]["graph_paths"]:
+                raise RuntimeError("all-cities benchmark did not reuse the same graphs")
+            if first["metadata"]["first_open_ms"] != second["metadata"]["first_open_ms"]:
+                raise RuntimeError("all-cities benchmark reopened graphs per city")
+            if first["metadata"]["query_cities_sharing_graphs"] != 2:
+                raise RuntimeError("all-cities benchmark lost a query corpus")
+            for first_query, second_query in zip(first["observations"], second["observations"], strict=True):
+                if ([m["outcomes"] for m in first_query["measurements"]] !=
+                        [m["outcomes"] for m in second_query["measurements"]]):
+                    raise RuntimeError("descriptive city bounds changed routing outcomes")
+            profile_result["shared_graph_query_corpora"] = 2
         summary["status"] = "passed"
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         summary["status"] = "failed"

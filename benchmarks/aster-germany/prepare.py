@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Produce one osmium config for a batched complete-ways city extraction."""
+"""Select landmark queries to run on one countrywide Germany routing graph."""
 import argparse
 import json
 from pathlib import Path
@@ -18,17 +18,13 @@ def main():
     if not selected or unknown:
         parser.error(f"unknown/empty city selection {sorted(unknown)}; choose {sorted(available)}")
     config["cities"] = [city for city in config["cities"] if city["id"] in selected]
+    config["graph_scope"] = "germany"
+    # City bounding boxes describe the query corpus; they never clip graph input.
+    config["bbox_role"] = "query_metadata_only"
     work = args.work_dir.resolve()
-    data = work / "data"
-    data.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
     (work / "selected-cities.json").write_text(json.dumps(config, indent=2) + "\n")
-    extracts = {
-        "directory": str(data),
-        "extracts": [{"output": f"{city['id']}.osm.pbf", "description": city["name"],
-                      "bbox": city["bbox"]} for city in config["cities"]],
-    }
-    (work / "extracts.json").write_text(json.dumps(extracts, indent=2) + "\n")
-    print(f"Prepared {len(config['cities'])} buffered city extracts in {data}")
+    print(f"Selected {len(config['cities'])} city query corpora for the Germany graph")
 
 
 if __name__ == "__main__":

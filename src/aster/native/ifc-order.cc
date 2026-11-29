@@ -19,6 +19,7 @@
 #include "back_arc.h"
 #include "flow_cutter_accelerated.h"
 #include "separator.h"
+#include "sequential-ifc.h"
 #include <tbb/global_control.h>
 
 namespace {
@@ -139,6 +140,7 @@ class partitioner {
     config_.geo_pos_ordering_cutter_count = 8;
     config_.thread_count = static_cast<int>(opt.threads);
     config_.report_cuts = flow_cutter::Config::ReportCuts::no;
+    order_.reserve(coords.preimage_count());
   }
 
   void partition(graph g, unsigned depth = 0) {
@@ -154,24 +156,28 @@ class partitioner {
     }
     auto part = components(g);
     if (part.count == 1) {
+      // All labels are zero for this connected graph. Do not keep a second
+      // graph-sized label array alive during the most expensive IFC call.
+      part = groups{};
       if (g.original.size() + g.arcs.size() > static_cast<std::size_t>((INT_MAX - 1) / 2)) {
         // IFC's vertex-splitting construction uses signed-int indexes too.
         throw std::runtime_error("graph exceeds InertialFlowCutter's expanded int-index capacity");
       }
       auto const n = static_cast<int>(g.original.size());
       auto const m = static_cast<int>(g.arcs.size());
-      auto tail = ArrayIDIDFunc(m, n);
-      auto head = ArrayIDIDFunc(m, n);
-      auto weights = ArrayIDFunc<int>(m);
-      auto original = ArrayIDIDFunc(n, coords_.preimage_count());
-      for (int i = 0; i != n; ++i) { original[i] = static_cast<int>(g.original[i]); }
-      for (int a = 0; a != m; ++a) {
-        tail[a] = static_cast<int>(g.arcs[a].first);
-        head[a] = static_cast<int>(g.arcs[a].second);
-        weights[a] = 1;
+      // IFC accepts function views: avoid duplicating the whole topology as
+      // separate tail/head/weight arrays and another original-ID array.
+      auto const tail = id_id_func(m, n, [&](int a) { return static_cast<int>(g.arcs[a].first); });
+      auto const head = id_id_func(m, n, [&](int a) { return static_cast<int>(g.arcs[a].second); });
+      auto const weights = ConstIntIDFunc<1>(m);
+      auto const original = id_id_func(n, coords_.preimage_count(),
+          [&](int i) { return static_cast<int>(g.original[i]); });
+      if (cut_count_ % 100 == 0) {
+        std::cerr << "starting IFC cut " << cut_count_ + 1 << ": " << n
+                  << " states, " << m << " projection arcs\n";
       }
       auto const cutter = flow_cutter::ComputeSeparator<
-          flow_cutter_accelerated::CutterFactory, ArrayIDFunc<GeoPos>>(coords_, config_);
+          aster::sequential_ifc_factory, ArrayIDFunc<GeoPos>>(coords_, config_);
       auto const cut = cutter(tail, head, original, weights);
       ++cut_count_;
       if (cut.empty() || cut.size() == g.original.size()) {
@@ -195,6 +201,7 @@ class partitioner {
     // Release the parent graph before descending; memory scales with the
     // active level rather than retaining every ancestor's complete arc set.
     g = graph{};
+    part = groups{};
     for (auto& child : children) { partition(std::move(child), depth + 1); }
   }
 
@@ -213,6 +220,7 @@ class partitioner {
         << ",\n  \"partition_count\": " << boundaries_.size() - 1
         << ",\n  \"leaf_size\": " << opt_.leaf_size
         << ",\n  \"seed\": 5489,\n  \"geo_pos_ordering_cutter_count\": 8,"
+           "\n  \"cutter_execution\": \"sequential\",\n  \"max_active_flow_cutters\": 1,"
            "\n  \"separator_selection\": \"node_min_expansion\",\n  \"min_side_fraction\": 0.2,"
            "\n  \"threads\": " << opt_.threads
         << ",\n  \"ifc_cut_count\": " << cut_count_

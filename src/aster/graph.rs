@@ -405,6 +405,7 @@ impl Graph {
             data.incoming[*at as usize] = id as u32;
             *at += 1;
         }
+        drop(cursor);
         data.node_partition = vec![0; n];
         for (id, range) in data.partitions.windows(2).enumerate() {
             data.node_partition[range[0] as usize..range[1] as usize].fill(id as u32);
@@ -418,7 +419,7 @@ impl Graph {
             "too many endpoint connectors"
         );
         data.endpoints
-            .sort_by_key(|e| (e.segment, e.node, e.roles, e.side));
+            .sort_unstable_by_key(|e| (e.segment, e.node, e.roles, e.side));
         data.first_endpoint = vec![0; data.segments.len() + 1];
         for endpoint in &data.endpoints {
             ensure!(
