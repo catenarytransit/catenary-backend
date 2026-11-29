@@ -235,6 +235,8 @@ def sizes(mode):
     result = {p.name: p.stat().st_size for p in sorted(folder.glob("switzerland.*")) if p.is_file()}
     assert result["switzerland.bin"] > 0 and result["switzerland.routing-index.bin"] > 0
     result["total_binary_bytes"] = sum(v for k, v in result.items() if k.endswith(".bin"))
+    result["fill_in_index_bytes"] = result.get("switzerland.mhypraptor.json", 0)
+    result["total_routing_data_bytes"] = result["total_binary_bytes"] + result["fill_in_index_bytes"]
     return result
 
 URBAN = {
@@ -341,18 +343,20 @@ def report(rows, builds, parity_errors):
              "All latencies in ms. One excluded warm-up per route/variant; each sample starts a fresh CLI process.",
              "RAPTOR is the engine phase, not OSR or process startup. P95 is nearest-rank (small samples).",
              "GTFS source: https://opentransportdata.swiss (via Catenary Atlas).", "",
-             "| Variant | Main timetable bytes | Routing index bytes | All timetable .bin bytes | DB bytes | Maple s | Gentian s |",
-             "|---|---:|---:|---:|---:|---:|---:|"]
+             "| Variant | Main timetable bytes | Routing index bytes | Fill-in index bytes | Total routing data bytes | DB bytes | Maple s | Gentian s |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for mode in VARIANTS:
         b = builds[mode]
         s = b["sizes"]
-        lines.append(f"| {mode} | {s['switzerland.bin']:,} | {s['switzerland.routing-index.bin']:,} | {s['total_binary_bytes']:,} | {b['database_bytes']:,} | {b['ingest_seconds']:.1f} | {b['compile_seconds']:.1f} |")
+        lines.append(f"| {mode} | {s['switzerland.bin']:,} | {s['switzerland.routing-index.bin']:,} | {s['fill_in_index_bytes']:,} | {s['total_routing_data_bytes']:,} | {b['database_bytes']:,} | {b['ingest_seconds']:.1f} | {b['compile_seconds']:.1f} |")
     lines += ["", "| Binary metric | Main bytes | Experimental bytes | Reduction | Main / experimental |",
               "|---|---:|---:|---:|---:|"]
-    for key in ("switzerland.bin", "switzerland.routing-index.bin", "total_binary_bytes"):
+    for key in ("switzerland.bin", "switzerland.routing-index.bin", "fill_in_index_bytes", "total_routing_data_bytes"):
         a = builds["main"]["sizes"][key]
         b = builds["mhypraptor"]["sizes"][key]
-        lines.append(f"| {key} | {a:,} | {b:,} | {(1-b/a)*100:.2f}% | {a/b:.3f}x |")
+        reduction = f"{(1-b/a)*100:.2f}%" if a else "new index"
+        ratio = f"{a/b:.3f}x" if a and b else "—"
+        lines.append(f"| {key} | {a:,} | {b:,} | {reduction} | {ratio} |")
     lines += ["", "| Route | Variant | N | RAPTOR median | RAPTOR p95 | Query median | CLI median | Speedup vs main |",
               "|---|---|---:|---:|---:|---:|---:|---:|"]
     for route in dict.fromkeys(r["route"] for r in rows):
@@ -727,7 +731,7 @@ def main():
         sidecar = WORK / "mhypraptor" / "switzerland.mhypraptor.json"
         started = time.perf_counter()
         run([BIN / "mhypraptor-index", WORK / "main" / "switzerland.bin", sidecar],
-            "mhypraptor-preprocess.log", timeout=7200)
+            "mhypraptor-preprocess.log", timeout=16_200)
         fill = json.loads(sidecar.read_text())
         # Record the actual KaHyPar assignments and objective in the artifact.
         shutil.copyfile(sidecar.with_suffix(".partitions.json"), OUT / "kahypar-partitions.json")
@@ -735,6 +739,8 @@ def main():
                       "root_routes": len(fill["root"]["routes"]),
                       "levels": [{"cells": level["cell_count"], "complete_cells": sum(f["complete"] for f in level["fill"]),
                                   "retained_routes": sum(len(f["routes"]) for f in level["fill"]),
+                                  "witnessed_routes": sum(f["witnessed_routes"] for f in level["fill"]),
+                                  "sources_completed": sum(f["sources_completed"] for f in level["fill"]),
                                   "cutstops": sum(f["cutstops"] for f in level["fill"]),
                                   "anchors": sum(f["anchors"] for f in level["fill"])} for level in fill["levels"]]}
         dump(OUT / "fill-in-stats.json", fill_stats)
@@ -769,6 +775,7 @@ def main():
                     dump(OUT / "samples.json", rows)
         report(rows, builds, parity_errors)
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
+        assert any(r["allowed_routes"] < r["total_routes"] for r in rows if r["variant"] == "mhypraptor"), "No actual HypRAPTOR pruning; benchmark is a full-network fallback, inspect fill-in-stats.json"
     finally:
         server.terminate()
         server.wait(timeout=10)

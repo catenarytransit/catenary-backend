@@ -45,6 +45,11 @@ jobs:
       EDELWEISS_ENABLE_REALTIME_SOURCE_SYNC: '0'
       EDELWEISS_ALLOW_ROUTING_INDEX_REBUILD: '0'
       BENCH_OSM_SOURCE: ${{ inputs.osm_source || 'auto' }}
+      # The previous 30-minute global cap timed out every cell. Keep the
+      # entire benchmark within the six-hour Actions job limit.
+      MHYPRAPTOR_FILL_BUDGET_SECONDS: '10800'
+      MHYPRAPTOR_CELL_BUDGET_SECONDS: '1800'
+      MHYPRAPTOR_ROOT_BUDGET_SECONDS: '1200'
       BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
     services:
