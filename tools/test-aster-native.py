@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Run the small native OSR -> IFC -> Aster fixture before country experiments.
+
+Requires built osr-extract, aster-osr-export, aster-ifc-order, aster, and
+catenary-aster-bench executables. The reviewable synthetic XML is converted to
+PBF using only Python's standard library. This deliberately small converter
+accepts nodes and ways only; it is not a general OSM import implementation.
+"""
+
+from __future__ import annotations
+
+import argparse
+from decimal import Decimal
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "src" / "aster" / "testdata"
+
+
+def varint(value: int) -> bytes:
+    if not 0 <= value < 1 << 64:
+        raise ValueError("protobuf integer outside u64")
+    result = bytearray()
+    while value >= 128:
+        result.append((value & 127) | 128)
+        value >>= 7
+    result.append(value)
+    return bytes(result)
+
+
+def zigzag(value: int) -> int:
+    return (value << 1) ^ (value >> 63)
+
+
+def integer(field: int, value: int) -> bytes:
+    return varint(field << 3) + varint(value)
+
+
+def message(field: int, payload: bytes) -> bytes:
+    return varint((field << 3) | 2) + varint(len(payload)) + payload
+
+
+def blob(kind: str, payload: bytes) -> bytes:
+    compressed = integer(2, len(payload)) + message(3, zlib.compress(payload))
+    header = message(1, kind.encode()) + integer(3, len(compressed))
+    return struct.pack(">I", len(header)) + header + compressed
+
+
+def xml_to_pbf(source: Path, destination: Path) -> None:
+    """Encode the node/way subset used by street.osm, with 1e-7 degree units.
+
+    Field numbers follow the OSM PBF schema also used in the pinned OSR
+    dependency's osm/tags.h and osm/decoder.h. Non-dense nodes keep this small
+    fixture writer simple, and zlib is supported by OSR's raw_reader.
+    """
+    root = ET.parse(source).getroot()
+    elements = list(root)
+    if root.tag != "osm" or any(e.tag not in {"node", "way"} for e in elements):
+        raise ValueError("fixture converter supports only OSM node/way elements")
+    strings = {"": 0}
+    for element in elements:
+        for tag in element.findall("tag"):
+            for key in ("k", "v"):
+                strings.setdefault(tag.attrib[key], len(strings))
+
+    def tags(element: ET.Element) -> bytes:
+        keys = b"".join(varint(strings[t.attrib["k"]]) for t in element.findall("tag"))
+        values = b"".join(varint(strings[t.attrib["v"]]) for t in element.findall("tag"))
+        return message(2, keys) + message(3, values)
+
+    nodes = []
+    ways = []
+    node_ids = {int(n.attrib["id"]) for n in elements if n.tag == "node"}
+    for element in elements:
+        object_id = int(element.attrib["id"])
+        if object_id <= 0:
+            raise ValueError("fixture requires positive object IDs")
+        if element.tag == "node":
+            lat = int(Decimal(element.attrib["lat"]) * 10_000_000)
+            lon = int(Decimal(element.attrib["lon"]) * 10_000_000)
+            payload = integer(1, zigzag(object_id)) + tags(element)
+            payload += integer(8, zigzag(lat)) + integer(9, zigzag(lon))
+            nodes.append(message(1, payload))
+        else:
+            previous = 0
+            references = bytearray()
+            for nd in element.findall("nd"):
+                reference = int(nd.attrib["ref"])
+                if reference not in node_ids:
+                    raise ValueError(f"missing fixture node {reference}")
+                references.extend(varint(zigzag(reference - previous)))
+                previous = reference
+            payload = integer(1, object_id) + tags(element) + message(8, bytes(references))
+            ways.append(message(3, payload))
+    string_table = b"".join(message(1, value.encode()) for value in strings)
+    primitive = message(1, string_table)
+    primitive += message(2, b"".join(nodes)) + message(2, b"".join(ways))
+    primitive += integer(17, 100)
+    header = message(4, b"OsmSchema-V0.6") + message(16, b"aster-native-smoke")
+    destination.write_bytes(blob("OSMHeader", header) + blob("OSMData", primitive))
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run(stage: str, arguments: list[str | Path], results: Path) -> str:
+    command = [str(value) for value in arguments]
+    print(f"[{stage}] " + " ".join(command), flush=True)
+    process = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=False)
+    log = results / f"{stage}.log"
+    log.write_text(json.dumps(command) + "\n\nSTDOUT\n" + process.stdout + "\nSTDERR\n" + process.stderr)
+    if process.returncode:
+        raise RuntimeError(f"{stage} exited {process.returncode}; see {log}")
+    return process.stdout
+
+
+def records(path: Path, layout: str) -> list[tuple]:
+    data = path.read_bytes()
+    if len(data) % struct.calcsize(layout):
+        raise RuntimeError(f"truncated native record: {path}")
+    return list(struct.iter_unpack(layout, data))
+
+
+def inspect_export(export: Path, profile: str) -> dict:
+    nodes = records(export / "nodes.bin", "<ddIIII")
+    arcs = records(export / "arcs.bin", "<IIIIIIII")
+    segments = records(export / "segments.bin", "<IIIIIIddII")
+    points = records(export / "points.bin", "<dd")
+    main_segments = set()
+    for i, segment in enumerate(segments):
+        first, last = points[segment[0]], points[segment[0] + segment[1] - 1]
+        if (abs(first[0] - 52.0) < 1e-7 and abs(last[0] - 52.0) < 1e-7
+                and 13.0 - 1e-7 <= first[1] < last[1] <= 13.004 + 1e-7):
+            main_segments.add(i)
+    if not nodes or not arcs or not main_segments:
+        raise RuntimeError(f"{profile}: fixture street missing from export")
+    main_arcs = [arc for arc in arcs if arc[5] in main_segments]
+    reverse = sum(bool(arc[6] & 1) for arc in main_arcs)
+    if profile == "bike" and (reverse or not main_arcs):
+        raise RuntimeError("cycling exporter did not preserve the east-only street")
+    if profile == "foot":
+        if not reverse or reverse == len(main_arcs):
+            raise RuntimeError("walking exporter did not retain both street directions")
+        if not any(arc[2] > arc[3] for arc in arcs):
+            raise RuntimeError("walking generalized cost penalties were lost")
+        if not any(node[3] not in {0, 33} for node in nodes):
+            raise RuntimeError("walking upper-floor/elevator states were not exported")
+    return {"nodes": len(nodes), "arcs": len(arcs), "segments": len(segments),
+            "main_street_reverse_arcs": reverse, "state_codes": sorted({n[3] for n in nodes})}
+
+
+def outcome(route: dict | None) -> tuple | None:
+    return None if route is None else (route["cost"], route["duration_seconds"])
+
+
+def check_routes(aster: Path, graph: Path, profile: str, results: Path) -> dict:
+    def query(name: str, start: str, destinations: list[str], algorithm: str = "dijkstra") -> list:
+        command = [aster, "route", "--graph", graph, "--from", start,
+                   "--algorithm", algorithm, "--max-cost", "3600", "--match-radius", "20"]
+        for destination in destinations:
+            command.extend(["--to", destination])
+        return json.loads(run(f"{profile}-{name}", command, results))["routes"]
+
+    west, east = "52.0,13.0006", "52.0,13.0034"
+    forward = query("forward", west, [east])[0]
+    backward = query("reverse", east, [west])[0]
+    if forward is None or backward is None:
+        raise RuntimeError(f"{profile}: connected street route was lost")
+    if profile == "bike" and backward["cost"] <= forward["cost"] * 1.5:
+        raise RuntimeError("cycling reverse route failed to take the one-way detour")
+    if profile == "foot" and abs(forward["cost"] - backward["cost"]) > 1:
+        raise RuntimeError("walking incorrectly obeyed the cycling one-way restriction")
+    astar = query("astar", west, [east], "astar")[0]
+    if outcome(astar) != outcome(forward):
+        raise RuntimeError(f"{profile}: A* disagrees with Dijkstra")
+    many = query("one-to-many", west, [east, "52.002,13.001", "52.007,13.001"])
+    if outcome(many[0]) != outcome(forward) or many[1] is None or many[2] is not None:
+        raise RuntimeError(f"{profile}: one-to-many reachability differs from the fixture")
+    barrier = query("barrier", west, ["52.0055,13.002"])[0]
+    if barrier is not None:
+        raise RuntimeError(f"{profile}: a route crossed the access=no barrier")
+    return {"forward": outcome(forward), "reverse": outcome(backward),
+            "one_to_many": [outcome(value) for value in many], "barrier": None}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-dir", type=Path, required=True, help="directory containing the three native executables")
+    parser.add_argument("--aster-bin", type=Path, required=True)
+    parser.add_argument("--bench-bin", type=Path, required=True)
+    parser.add_argument("--work-dir", type=Path, required=True, help="empty directory for derived fixture files")
+    parser.add_argument("--results-dir", type=Path, required=True, help="empty directory for logs and summary.json")
+    args = parser.parse_args()
+    native, aster, bench = args.native_dir.resolve(), args.aster_bin.resolve(), args.bench_bin.resolve()
+    work, results = args.work_dir.resolve(), args.results_dir.resolve()
+    executables = {name: native / name for name in ("osr-extract", "aster-osr-export", "aster-ifc-order")}
+    executables.update({"aster": aster, "catenary-aster-bench": bench})
+    for name, path in executables.items():
+        if not path.is_file() or not os.access(path, os.X_OK):
+            parser.error(f"executable {name} unavailable: {path}")
+    for directory in (work, results):
+        if directory.exists() and any(directory.iterdir()):
+            parser.error(f"output directory must be empty: {directory}")
+    work.mkdir(parents=True, exist_ok=True)
+    results.mkdir(parents=True, exist_ok=True)
+    summary = {"status": "running", "fixture_sha256": sha256(FIXTURE / "street.osm"),
+               "corpus_sha256": sha256(FIXTURE / "cities.json"),
+               "executables": {name: {"path": str(path), "sha256": sha256(path)} for name, path in executables.items()},
+               "profiles": {}}
+    try:
+        pbf = work / "street.osm.pbf"
+        xml_to_pbf(FIXTURE / "street.osm", pbf)
+        summary["pbf_sha256"] = sha256(pbf)
+        osr = work / "osr"
+        run("extract", [executables["osr-extract"], "-i", pbf, "-o", osr], results)
+        for profile in ("foot", "bike"):
+            export, order = work / f"{profile}-export", work / f"{profile}-order"
+            run(f"{profile}-export", [executables["aster-osr-export"], "--osr-dir", osr,
+                "--output", export, "--profile", profile], results)
+            profile_result = inspect_export(export, profile)
+            summary["profiles"][profile] = profile_result
+            run(f"{profile}-order", [executables["aster-ifc-order"], "--input", export,
+                "--output", order, "--leaf-size", "4", "--threads", "1"], results)
+            profile_result["ordering"] = json.loads((order / "metadata.json").read_text())
+            identity, partitioned = work / f"{profile}-identity.aster", work / f"{profile}-ifc.aster"
+            run(f"{profile}-import-identity", [aster, "import", "--input", export,
+                "--output", identity, "--identity-order", "--partition-size", "4"], results)
+            run(f"{profile}-import-ifc", [aster, "import", "--input", export,
+                "--output", partitioned, "--order", order / "order.u32",
+                "--partitions", order / "partitions.u32"], results)
+            profile_result["info"] = json.loads(run(f"{profile}-info", [aster, "info", "--graph", partitioned], results))
+            profile_result["routes"] = check_routes(aster, partitioned, profile, results)
+            benchmark = results / f"{profile}-benchmark.json"
+            run(f"{profile}-benchmark", [bench, "--osr-dir", osr, "--ifc-graph", partitioned,
+                "--identity-graph", identity, "--cities", FIXTURE / "cities.json", "--city", "fixture",
+                "--profile", profile, "--output", benchmark, "--repetitions", "3", "--warmups", "0",
+                "--max-match-distance-m", "20", "--fail-on-matched-mismatch"], results)
+            report = json.loads(benchmark.read_text())
+            profile_result["matched_mismatched_measurements"] = report["metadata"]["matched_mismatched_measurements"]
+            profile_result["coordinate_mismatched_measurements"] = report["metadata"]["coordinate_mismatched_measurements"]
+        summary["status"] = "passed"
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        summary["status"] = "failed"
+        summary["error"] = str(error)
+        print(f"test-aster-native: {error}", file=sys.stderr)
+    finally:
+        (results / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"Aster native fixture: {summary['status']}; results: {results / 'summary.json'}")
+    return 0 if summary["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

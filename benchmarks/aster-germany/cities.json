@@ -1,0 +1,68 @@
+{
+  "format_version": 1,
+  "source_url": "https://download.geofabrik.de/europe/germany/germany-latest.osm.pbf",
+  "minimum_pair_distance_m": 500.0,
+  "maximum_pair_distance_m": 5000.0,
+  "cities": [
+    {
+      "id": "berlin", "name": "Berlin", "bbox": [13.05, 52.34, 13.65, 52.68],
+      "landmarks": [
+        {"name": "Brandenburg Gate", "lat": 52.516275, "lon": 13.377704},
+        {"name": "Alexanderplatz", "lat": 52.521918, "lon": 13.413215},
+        {"name": "Reichstag", "lat": 52.518620, "lon": 13.376187},
+        {"name": "Checkpoint Charlie", "lat": 52.507443, "lon": 13.390391},
+        {"name": "East Side Gallery", "lat": 52.505043, "lon": 13.439760}
+      ]
+    },
+    {
+      "id": "hamburg", "name": "Hamburg", "bbox": [9.70, 53.40, 10.25, 53.72],
+      "landmarks": [
+        {"name": "Rathaus", "lat": 53.550341, "lon": 9.992233},
+        {"name": "Elbphilharmonie", "lat": 53.541333, "lon": 9.984166},
+        {"name": "Hauptbahnhof", "lat": 53.552766, "lon": 10.006909},
+        {"name": "Landungsbruecken", "lat": 53.546024, "lon": 9.966503},
+        {"name": "Planten un Blomen", "lat": 53.560512, "lon": 9.982655}
+      ]
+    },
+    {
+      "id": "munich", "name": "Munich", "bbox": [11.30, 47.98, 11.85, 48.30],
+      "landmarks": [
+        {"name": "Marienplatz", "lat": 48.137154, "lon": 11.576124},
+        {"name": "Deutsches Museum", "lat": 48.129881, "lon": 11.583566},
+        {"name": "Hauptbahnhof", "lat": 48.140230, "lon": 11.558335},
+        {"name": "Siegestor", "lat": 48.152709, "lon": 11.581531},
+        {"name": "Bavaria", "lat": 48.124766, "lon": 11.545742}
+      ]
+    },
+    {
+      "id": "cologne", "name": "Cologne", "bbox": [6.70, 50.78, 7.20, 51.10],
+      "landmarks": [
+        {"name": "Cathedral", "lat": 50.941278, "lon": 6.958281},
+        {"name": "Chocolate Museum", "lat": 50.931743, "lon": 6.964870},
+        {"name": "Rheinauhafen", "lat": 50.923550, "lon": 6.967356},
+        {"name": "Hahnentor", "lat": 50.936146, "lon": 6.939884},
+        {"name": "Koelnmesse", "lat": 50.942168, "lon": 6.975390}
+      ]
+    },
+    {
+      "id": "frankfurt", "name": "Frankfurt", "bbox": [8.40, 49.95, 8.95, 50.28],
+      "landmarks": [
+        {"name": "Roemer", "lat": 50.110468, "lon": 8.682193},
+        {"name": "Hauptbahnhof", "lat": 50.107145, "lon": 8.663789},
+        {"name": "Alte Oper", "lat": 50.115745, "lon": 8.671663},
+        {"name": "Palmengarten", "lat": 50.123570, "lon": 8.655420},
+        {"name": "Zoo", "lat": 50.115350, "lon": 8.703810}
+      ]
+    },
+    {
+      "id": "dresden", "name": "Dresden", "bbox": [13.45, 50.88, 14.00, 51.22],
+      "landmarks": [
+        {"name": "Frauenkirche", "lat": 51.051994, "lon": 13.741499},
+        {"name": "Zwinger", "lat": 51.053203, "lon": 13.733289},
+        {"name": "Hauptbahnhof", "lat": 51.040273, "lon": 13.732540},
+        {"name": "Albertplatz", "lat": 51.063028, "lon": 13.746850},
+        {"name": "Grosser Garten", "lat": 51.039460, "lon": 13.763170}
+      ]
+    }
+  ]
+}

@@ -36,6 +36,8 @@
 extern crate diesel_derive_newtype;
 
 pub mod departure_realtime;
+// Independent street routing; the existing Avens/transit code is unchanged.
+pub use aster;
 pub mod departure_realtime_loader;
 pub mod departures_shared;
 pub mod formation_v1;

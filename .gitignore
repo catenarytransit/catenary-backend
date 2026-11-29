@@ -125,3 +125,7 @@ catenaryconfig.toml
 /routing_regions/*.json
 /routing_regions/*.gpkg
 /routing_regions/*.zip
+
+# Independent Aster experiment build/data artifacts
+/.aster-target/
+/work/

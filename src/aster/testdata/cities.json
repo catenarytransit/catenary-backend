@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "minimum_pair_distance_m": 20,
+  "maximum_pair_distance_m": 2000,
+  "cities": [
+    {
+      "id": "fixture",
+      "name": "Synthetic street fixture",
+      "bbox": [12.995, 51.995, 13.01, 52.015],
+      "landmarks": [
+        {"name": "West approach", "lat": 52.0, "lon": 12.999},
+        {"name": "Main west", "lat": 52.0, "lon": 13.0006},
+        {"name": "Main east", "lat": 52.0, "lon": 13.0034},
+        {"name": "East approach", "lat": 52.0, "lon": 13.005},
+        {"name": "North street", "lat": 52.002, "lon": 13.001},
+        {"name": "South cycleway", "lat": 51.998, "lon": 13.001},
+        {"name": "Disconnected street", "lat": 52.007, "lon": 13.001}
+      ]
+    }
+  ]
+}

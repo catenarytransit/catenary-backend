@@ -1,0 +1,178 @@
+name: Aster Germany routing experiment
+
+# Explicitly opt in: this downloads the Germany PBF and builds native OSR/IFC.
+on:
+  push:
+    tags:
+      - "aster-germany-*"
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "all or comma-separated: berlin,hamburg,munich,cologne,frankfurt,dresden"
+        type: string
+        default: all
+      repetitions:
+        description: Warm timed repetitions per query and engine (at least 3)
+        type: number
+        default: 25
+      leaf_size:
+        description: Maximum IFC leaf / label-block size
+        type: number
+        default: 4096
+      fail_on_matched_mismatch:
+        description: Fail after saving results when matched OSR costs/durations differ
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aster-germany-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  germany:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.aster-target
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      RUST_BACKTRACE: "1"
+      ASTER_CITIES: ${{ github.event_name == 'workflow_dispatch' && inputs.cities || 'all' }}
+      ASTER_REPETITIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.repetitions || 25 }}
+      ASTER_LEAF_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.leaf_size || 4096 }}
+      # Preserve an explicit manual false; tags default to strict parity.
+      ASTER_STRICT: ${{ github.event_name != 'workflow_dispatch' || inputs.fail_on_matched_mismatch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build and OSM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 cmake ninja-build libtbb-dev \
+            libreadline-dev zlib1g-dev libbz2-dev libexpat1-dev pkg-config osmium-tool wget time
+
+      - name: Record machine, compiler, and revision
+        run: |
+          mkdir -p work/results
+          python3 - <<'PY'
+          import json, platform, subprocess
+          from datetime import datetime, timezone
+          from pathlib import Path
+          commands = {
+              "cpu": ["lscpu", "-J"], "kernel": ["uname", "-a"],
+              "rustc": ["rustc", "-Vv"], "cargo": ["cargo", "-V"],
+              "cxx": ["g++-14", "--version"], "cmake": ["cmake", "--version"],
+              "osmium": ["osmium", "--version"], "commit": ["git", "rev-parse", "HEAD"],
+              "memory": ["free", "-b"], "disk": ["df", "-B1", "."],
+          }
+          result = {name: subprocess.check_output(command, text=True) for name, command in commands.items()}
+          result["started_utc"] = datetime.now(timezone.utc).isoformat()
+          result["architecture"] = platform.machine()
+          Path("work/results/environment.json").write_text(json.dumps(result, indent=2) + "\n")
+          PY
+
+      - name: Test independent Aster module
+        run: cargo test --locked --manifest-path src/aster/Cargo.toml
+
+      - name: Build pinned native comparator and independent Rust binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/aster-bench/Cargo.toml \
+            2>&1 | tee work/results/bench-build.log
+          cargo build --release --locked --manifest-path src/aster/Cargo.toml --bin aster \
+            2>&1 | tee work/results/aster-build.log
+          cargo test --release --locked --manifest-path tools/aster-bench/Cargo.toml
+
+      - name: Build OSR exporter and actual InertialFlowCutter
+        run: |
+          set -euo pipefail
+          ASTER_FFI_OUT=$(python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ["CARGO_TARGET_DIR"])
+          # Cargo has used both package-hash/out and package/hash/out layouts.
+          candidates = list(root.glob("release/build/osr-ffi-*/out")) + list(root.glob("release/build/osr-ffi/*/out"))
+          candidates = [p for p in candidates if (p / "build/CMakeCache.txt").is_file()]
+          if len(candidates) != 1:
+              raise SystemExit(f"expected exactly one osr-ffi build, found {candidates}")
+          print(candidates[0])
+          PY
+          )
+          python3 tools/build-aster-native.py --ffi-build-dir "$ASTER_FFI_OUT" \
+            --output-dir work/native --jobs 2 2>&1 | tee work/results/native-build.log
+          cp work/native/manifest.json work/results/native-build-manifest.json
+
+      - name: Check native extraction, IFC, mmap routing, and matched parity on a fixture
+        run: |
+          python3 tools/test-aster-native.py --native-dir work/native/bin \
+            --aster-bin "$CARGO_TARGET_DIR/release/aster" \
+            --bench-bin "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
+            --work-dir work/smoke --results-dir work/results/smoke
+
+      - name: Download Germany with wget
+        run: |
+          set -euo pipefail
+          wget --continue --tries=3 --timeout=60 --server-response \
+            --output-document=work/germany-latest.osm.pbf \
+            https://download.geofabrik.de/europe/germany/germany-latest.osm.pbf \
+            2>&1 | tee work/results/download.log
+          sha256sum work/germany-latest.osm.pbf > work/results/germany.sha256
+          osmium fileinfo --json work/germany-latest.osm.pbf > work/results/germany-header.json
+          python3 - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from pathlib import Path
+          path = Path("work/germany-latest.osm.pbf")
+          Path("work/results/download.json").write_text(json.dumps({
+              "url": "https://download.geofabrik.de/europe/germany/germany-latest.osm.pbf",
+              "downloaded_utc": datetime.now(timezone.utc).isoformat(),
+              "bytes": path.stat().st_size,
+              "sha256": Path("work/results/germany.sha256").read_text().split()[0],
+          }, indent=2) + "\n")
+          PY
+
+      - name: Extract buffered cities from the same Germany snapshot
+        run: |
+          set -euo pipefail
+          python3 benchmarks/aster-germany/prepare.py --cities "$ASTER_CITIES" --work-dir work
+          /usr/bin/time -v -o work/results/city-extraction.resource.txt \
+            osmium extract --config work/extracts.json --strategy complete_ways \
+            --overwrite work/germany-latest.osm.pbf 2>&1 | tee work/results/city-extraction.log
+          cp work/selected-cities.json work/results/selected-cities.json
+          # All routing engines use these identical city extracts. The original
+          # Germany download is no longer needed after recording its digest.
+          rm work/germany-latest.osm.pbf
+
+      - name: Compare walking and cycling, matched and coordinate routing
+        run: |
+          set -euo pipefail
+          ASTER_STRICT_ARGS=()
+          if [ "$ASTER_STRICT" = true ]; then
+            ASTER_STRICT_ARGS+=(--fail-on-matched-mismatch)
+          fi
+          python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
+            --aster "$CARGO_TARGET_DIR/release/aster" \
+            --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
+            --repetitions "$ASTER_REPETITIONS" --warmups 3 \
+            --leaf-size "$ASTER_LEAF_SIZE" --ifc-threads 1 "${ASTER_STRICT_ARGS[@]}" \
+            2>&1 | tee work/results/experiment.log
+
+      - name: Render results and parity failures
+        if: always()
+        run: |
+          python3 benchmarks/aster-germany/summarize.py work/results
+          cat work/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload measurements, provenance, and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-germany-${{ github.run_id }}-${{ github.run_attempt }}
+          path: work/results/
+          if-no-files-found: warn
+          retention-days: 14
