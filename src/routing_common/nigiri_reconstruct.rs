@@ -73,7 +73,7 @@ fn visit_realtime_transports(
                 continue;
             }
             for (finish, stop) in stops.iter().enumerate() {
-                if sparse.is_some_and(|s|!s.position_allowed(finish)) || stop.location().idx() != location
+                if stop.location().idx() != location
                     || !(if reverse {
                         finish + 1 < stops.len() && stop.outbound()
                     } else {
@@ -197,7 +197,8 @@ fn visit_static_transports(
         }
         let stops = tt.stops_on(route);
         for (finish, stop) in stops.iter().enumerate() {
-            if stop.location().idx() != location
+            if sparse.is_some_and(|s| !s.position_allowed(finish))
+                || stop.location().idx() != location
                 || !(if reverse {
                     finish + 1 < stops.len() && stop.outbound()
                 } else {
