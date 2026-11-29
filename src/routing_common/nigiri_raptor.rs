@@ -163,10 +163,10 @@ impl NigiriRaptor {
         };
         let invalid = if reverse { NEG_INF } else { INF };
         let mask_started = Instant::now();
-        let route_mask = topology.mhypraptor.as_ref().map(|index| index.mask(tt, q));
-        if let Some(mask) = &route_mask {
-            stats.mhypraptor_allowed_routes = Some(mask.iter().filter(|&&x| x).count() as u64);
-            stats.mhypraptor_total_routes = mask.len() as u64;
+        let route_mask = topology.mhypraptor.as_ref().and_then(|index| index.mask(tt, q));
+        if topology.mhypraptor.is_some() {
+            stats.mhypraptor_total_routes = tt.route_transport_ranges().len() as u64;
+            stats.mhypraptor_allowed_routes = Some(route_mask.as_ref().map_or(stats.mhypraptor_total_routes, |mask| mask.iter().filter(|&&x| x).count() as u64));
             stats.mhypraptor_setup_ms = mask_started.elapsed().as_secs_f64() * 1000.0;
         }
         Ok(Self {
