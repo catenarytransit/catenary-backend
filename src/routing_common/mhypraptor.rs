@@ -1,8 +1,8 @@
 //! Flat cell-local HypRAPTOR fill-in (Delling et al., ATMOS 2017, section 4).
 //! Preserve original route/trip IDs; group individual witnessed trips by
 //! retained stop sequence and map dense event-major columns for inactive cells.
-//! One-to-many latest-first profiles are bounded in wall time; incomplete
-//! cells retain ALL their routes. KaHyPar runs only during preprocessing.
+//! One-to-many latest-first profiles are bounded in wall time; unfinished
+//! sources retain structural coverage. Mt-KaHyPar runs only during preprocessing.
 use super::nigiri_raptor::transfer_duration;
 use super::raptor_query::{Query, RaptorStats, WalkingEndpoint, transport_event_second};
 use super::timetable::{LocationIdx, RouteIdx, TransportIdx, ZeroCopyTimetable};
@@ -109,18 +109,62 @@ struct Hypergraph {
     node_weights: Vec<u64>,
     edges: Vec<(Vec<usize>, i64)>,
     route_count: usize,
-    #[serde(skip)]
+    // Preserve both ID mappings in the exported graph so the partition can
+    // be audited independently of the subsequent route-only sidecar.
     local_to_global:Vec<usize>,
     stop_routes: Vec<Vec<usize>>,
-    // Complete transfer incidence for diagnostics; selected pairs alone are
-    // used by KaHyPar and the candidate-selection objective.
+    // Vertex route_count+i represents precisely footpath_vertices[i].
+    // Opposite directions are separate zero-weight vertices.
+    footpath_vertices:Vec<(usize,usize)>,
+    full_directed_footpath_count:usize,
+    // One logical hyperedge per stop. Parallel edges are combined by adding
+    // their weights; empty/singleton edges cannot contribute to a cut.
+    stop_hyperedges:Vec<Option<usize>>,
+    // Undirected endpoint pairs are only a diagnostic view of transfers.
     transfer_pairs: Vec<(usize,usize)>,
     partition_transfer_pairs:Vec<(usize,usize)>,
 }
 
-// One vertex per route and unordered usable transfer pair; one hyperedge per stop.
-// A footpath vertex is incident to both endpoint edges, not a merged
-// hyperedge containing all routes on both sides.
+// Delling et al., ATMOS 2017, section 4.1.2: a vertex for every route and
+// footpath, with each stop's hyperedge incident to all of its route/footpath
+// vertices. A footpath never becomes a hyperedge merging its endpoint routes.
+fn assemble_hypergraph(
+    mut node_weights:Vec<u64>, stop_routes:Vec<Vec<usize>>,
+    footpath_vertices:Vec<(usize,usize)>, stop_weights:Vec<i64>,
+)->Hypergraph {
+    let route_count=node_weights.len();
+    let mut pins=stop_routes.clone();
+    assert_eq!(pins.len(),stop_weights.len());
+    for &(from,to) in &footpath_vertices {
+        let vertex=node_weights.len();
+        node_weights.push(0); // Footpaths carry no transit scan workload.
+        pins[from].push(vertex);
+        if to!=from {pins[to].push(vertex);}
+    }
+    let mut parallel=BTreeMap::<Vec<usize>,(i64,Vec<usize>)>::new();
+    for (stop,mut incident) in pins.into_iter().enumerate() {
+        incident.sort_unstable();incident.dedup();
+        if incident.len()<2 {continue;}
+        let edge=parallel.entry(incident).or_default();
+        edge.0+=stop_weights[stop];
+        edge.1.push(stop);
+    }
+    let mut edges=Vec::with_capacity(parallel.len());
+    let mut stop_hyperedges=vec![None;stop_routes.len()];
+    for (pins,(weight,stops)) in parallel {
+        for stop in stops {stop_hyperedges[stop]=Some(edges.len());}
+        edges.push((pins,weight));
+    }
+    let pairs:Vec<_>=footpath_vertices.iter().filter(|(a,b)|a!=b)
+        .map(|&(a,b)|(a.min(b),a.max(b))).collect::<BTreeSet<_>>().into_iter().collect();
+    Hypergraph {
+        node_weights,edges,route_count,local_to_global:(0..route_count).collect(),
+        stop_routes,full_directed_footpath_count:footpath_vertices.len(),
+        footpath_vertices,stop_hyperedges,
+        transfer_pairs:pairs.clone(),partition_transfer_pairs:pairs,
+    }
+}
+
 // An optional global backbone decouples local route communities from
 // interregional routes. Selection only affects layout, never route eligibility.
 // Cap the full-backbone service-event mass at 15% of the input.
@@ -175,7 +219,7 @@ fn parse_partition_footpath_limit(value:&str)->Result<Option<f64>>{
     Ok(Some(meters))
 }
 fn partition_footpath_limit()->Result<Option<f64>>{
-    parse_partition_footpath_limit(&std::env::var("MHYPRAPTOR_PARTITION_FOOTPATH_METERS").unwrap_or_else(|_|"200".into()))
+    parse_partition_footpath_limit(&std::env::var("MHYPRAPTOR_PARTITION_FOOTPATH_METERS").unwrap_or_else(|_|"all".into()))
 }
 fn include_partition_footpath(limit:Option<f64>,distance:Option<f64>)->bool{
     match limit{
@@ -193,75 +237,65 @@ fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64,footpath_limit:Option<f
     let local_to_global:Vec<_>=(0..full_weights.len()).filter(|&r|!core[r]).collect();
     let mut local_id=vec![usize::MAX;full_weights.len()];
     for (l,&r) in local_to_global.iter().enumerate(){local_id[r]=l;}
-    let mut node_weights:Vec<u64>=local_to_global.iter().map(|&r|full_weights[r]).collect();
+    let node_weights:Vec<u64>=local_to_global.iter().map(|&r|full_weights[r]).collect();
     let n=tt.coordinates().len();
     let stop_routes:Vec<Vec<usize>>=(0..n).map(|s|{
         let mut routes:Vec<_>=tt.routes_at(LocationIdx(s as u32)).iter().map(|r|local_id[r.idx()]).filter(|&r|r!=usize::MAX).collect();
         routes.sort_unstable();routes.dedup();routes
     }).collect();
-    let mut pins=stop_routes.clone();
-    let mut pairs=BTreeSet::new();
+    let mut footpaths=Vec::new();
     for loc in 0..n {
-        if stop_routes[loc].is_empty() {continue;}
         for fp in tt.footpaths_from(LocationIdx(loc as u32)) {
             let to=fp.target().idx();
-            if to==loc || stop_routes[to].is_empty()
-                || transfer_duration(tt,loc,to,fp.seconds()).is_none() {continue;}
-            pairs.insert((loc.min(to),loc.max(to)));
+            if transfer_duration(tt,loc,to,fp.seconds()).is_some() {footpaths.push((loc,to));}
         }
     }
-    let transfer_pairs:Vec<_>=pairs.into_iter().collect();
-    let partition_transfer_pairs:Vec<_>=transfer_pairs.iter().copied().filter(|&(a,b)|
+    let transfer_pairs:Vec<_>=footpaths.iter().filter(|(a,b)|a!=b)
+        .map(|&(a,b)|(a.min(b),a.max(b))).collect::<BTreeSet<_>>().into_iter().collect();
+    let selected:Vec<_>=footpaths.iter().copied().filter(|&(a,b)|
         include_partition_footpath(footpath_limit,geographic_meters(tt.coordinates()[a],tt.coordinates()[b]))).collect();
-    for &(a,b) in &partition_transfer_pairs{
-        // Identical route incidence sets already impose exactly the same
-        // route-cell cut. An additional degree-two auxiliary adds no signal.
-        if stop_routes[a]==stop_routes[b]{continue;}
-        let v=node_weights.len();
-        node_weights.push(1); // positive-weight KaHyPar approximation of zero
-        pins[a].push(v);
-        pins[b].push(v);
-    }
-    eprintln!("HypRAPTOR graph local_routes={} full_undirected_transfer_pairs={} partition_transfer_pairs={} partition_footpath_limit_m={footpath_limit:?} auxiliary_vertices={}",local_to_global.len(),transfer_pairs.len(),partition_transfer_pairs.len(),node_weights.len()-local_to_global.len());
-    let mut edges=BTreeMap::<Vec<usize>,i64>::new();
-    for (s,mut edge) in pins.into_iter().enumerate() {
-        edge.sort_unstable();edge.dedup();
-        if edge.len()>1 {*edges.entry(edge).or_default()+=weights[s];}
-    }
-    Hypergraph{node_weights,edges:edges.into_iter().collect(),route_count:local_to_global.len(),local_to_global,stop_routes,transfer_pairs,partition_transfer_pairs}
+    let mut graph=assemble_hypergraph(node_weights,stop_routes,selected,weights);
+    graph.local_to_global=local_to_global;
+    graph.transfer_pairs=transfer_pairs;
+    graph.full_directed_footpath_count=footpaths.len();
+    eprintln!("HypRAPTOR Mt-KaHyPar graph local_routes={} full_directed_footpaths={} partition_footpath_vertices={} partition_footpath_limit_m={footpath_limit:?} logical_stop_hyperedges={} nontrivial_merged_hyperedges={} transit_weight={} footpath_weight=0",graph.route_count,graph.full_directed_footpath_count,graph.footpath_vertices.len(),n,graph.edges.len(),graph.node_weights.iter().sum::<u64>());
+    graph
 }
 
 fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>, output:&Path)->Result<Vec<(Vec<u8>,Option<u8>)>> {
-    let min_core_km=std::env::var("MHYPRAPTOR_BACKBONE_KM").unwrap_or_else(|_|"50".into()).parse::<f64>()?;
+    let min_core_km=std::env::var("MHYPRAPTOR_BACKBONE_KM").unwrap_or_else(|_|"0".into()).parse::<f64>()?;
     ensure!(min_core_km.is_finite()&&min_core_km>=0.0,"invalid backbone distance");
     let graph=hypergraph(tt,min_core_km,partition_footpath_limit()?);
     let input=output.with_extension("hypergraph.json");
+    let vertices=output.with_extension("vertex-partitions.json");
     let result=output.with_extension("partitions.json");
     let helper=std::env::var_os("MHYPRAPTOR_KAHYPAR_HELPER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("benchmarks/kahypar_partition.py"));
     let python=std::env::var_os("MHYPRAPTOR_PYTHON").unwrap_or_else(|| "python3".into());
     serde_json::to_writer(std::io::BufWriter::new(std::fs::File::create(&input)?),&graph)?;
-    let status=std::process::Command::new(python).arg(helper).arg(&input).arg(&result)
-        .status().context("launching KaHyPar partitioner")?;
-    ensure!(status.success(),"KaHyPar partitioner failed: {status}");
-    let mut levels:Vec<Vec<u8>>=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&result)?))?;
-    ensure!(!levels.is_empty() && levels.len()<=3,"invalid KaHyPar hierarchy");
+    let status=std::process::Command::new(python).arg(helper).arg(&input).arg(&vertices)
+        .status().context("launching Mt-KaHyPar partitioner")?;
+    ensure!(status.success(),"Mt-KaHyPar partitioner failed: {status}");
+    // Keep the raw vertex assignment separate from the route-only result,
+    // including if route validation fails before it can publish that result.
+    let mut levels:Vec<Vec<u8>>=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&vertices)?))?;
+    ensure!(!levels.is_empty() && levels.len()<=3,"invalid Mt-KaHyPar hierarchy");
     let n=graph.node_weights.len();
     ensure!(levels.len()==1,"flat HypRAPTOR requires exactly one partition level");
     let mut expanded=Vec::new();
     for cells in &mut levels {
-        ensure!(cells.len()==n && cells.iter().all(|&c|c<64),"invalid KaHyPar vertex assignments");
+        ensure!(cells.len()==n && cells.iter().all(|&c|c<64),"invalid Mt-KaHyPar vertex assignments");
         let vertex_cells=cells.iter().copied().collect::<BTreeSet<_>>().len();
         cells.truncate(graph.route_count);
         let ids:BTreeSet<_>=cells.iter().copied().collect();
         let remap:BTreeMap<_,_>=ids.into_iter().enumerate().map(|(i,c)|(c,i as u8)).collect();
         for c in cells.iter_mut(){*c=remap[c];}
         let count=usize::from(*cells.iter().max().context("empty partition")?)+1;
-        ensure!(count>=2 && count==vertex_cells,"KaHyPar produced a footpath-only cell: transit cells={count}, vertex cells={vertex_cells}");
+        ensure!(count>=2 && count==vertex_cells,"Mt-KaHyPar produced a footpath-only cell: transit cells={count}, vertex cells={vertex_cells}");
         let mut present=vec![false;count];
         for &c in cells.iter() { present[usize::from(c)]=true; }
-        ensure!(present.iter().all(|&p|p),"empty KaHyPar cell");
+        ensure!(present.iter().all(|&p|p),"empty Mt-KaHyPar cell");
         let has_core=graph.route_count<tt.route_transport_ranges().len();
         ensure!(!has_core||count<64,"backbone requires one extra cell bit");
         let core_cell=has_core.then_some(count as u8);
@@ -1310,8 +1344,8 @@ fn map_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>)->Resul
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub(crate) enum FootpathPolicy{
-    Off,
     #[default]
+    Off,
     Count,
     Prune,
 }
@@ -1470,7 +1504,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     // initializes round zero at those locations, and applies transit footpaths
     // only after a ride. Expanding them through the transfer graph here makes
     // unrelated cells active and defeats HypRAPTOR (particularly at rail hubs).
-    idx.footpath_policy=FootpathPolicy::parse(&std::env::var("MHYPRAPTOR_FOOTPATH_POLICY").unwrap_or_else(|_|"count".into()))?;
+    idx.footpath_policy=FootpathPolicy::parse(&std::env::var("MHYPRAPTOR_FOOTPATH_POLICY").unwrap_or_else(|_|"off".into()))?;
     let mut full_masks=vec![(0,0);tt.coordinates().len()];
     let mut retained_masks=vec![(0,0);tt.coordinates().len()];
     for (r,&cell) in level.cells.iter().enumerate() {
@@ -1493,6 +1527,146 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn footpath_is_a_zero_weight_vertex_in_both_stop_hyperedges() {
+        let graph=assemble_hypergraph(vec![100,100],vec![vec![0],vec![1]],
+            vec![(0,1)],vec![5,7]);
+        assert_eq!(graph.node_weights,vec![100,100,0]);
+        assert_eq!(graph.edges,vec![(vec![0,2],5),(vec![1,2],7)]);
+        assert_eq!(graph.stop_hyperedges,vec![Some(0),Some(1)]);
+        // With the route vertices in distinct cells the footpath chooses a
+        // cell; precisely one endpoint hyperedge needs to be cut. Merging
+        // the two stops into a route-to-route hyperedge would change this cost.
+        let cut=|cells:[u8;3]| graph.edges.iter().filter(|(pins,_)|
+            pins.iter().any(|&v|cells[v]!=cells[pins[0]])).map(|(_,w)|*w).sum::<i64>();
+        assert_eq!(cut([0,1,0]),7);
+        assert_eq!(cut([0,1,1]),5);
+    }
+
+    #[test]
+    fn every_directed_footpath_keeps_its_identity_and_incidence() {
+        let graph=assemble_hypergraph(vec![11,13],
+            vec![vec![0],vec![0],vec![1],vec![]],
+            vec![(0,1),(1,0),(1,2),(2,3),(3,3)],vec![2,3,5,7]);
+        assert_eq!(graph.node_weights,vec![11,13,0,0,0,0,0]);
+        assert_eq!(graph.full_directed_footpath_count,5);
+        let incident=|stop:usize| &graph.edges[graph.stop_hyperedges[stop].unwrap()].0;
+        // Reciprocal transfers and identical route incidences remain explicit.
+        assert_eq!(incident(0),&vec![0,2,3]);
+        assert_eq!(incident(1),&vec![0,2,3,4]);
+        assert_eq!(incident(2),&vec![1,4,5]);
+        // A stop without a route still contributes its footpath incidence;
+        // a self footpath is incident once, not twice, to its stop hyperedge.
+        assert_eq!(incident(3),&vec![5,6]);
+    }
+
+    #[test]
+    fn parallel_stop_hyperedges_preserve_cut_weight_and_stop_mapping() {
+        let graph=assemble_hypergraph(vec![10,20],
+            vec![vec![0,1],vec![1,0],vec![0],vec![]],vec![],vec![3,7,100,200]);
+        assert_eq!(graph.edges,vec![(vec![0,1],10)]);
+        assert_eq!(graph.stop_hyperedges,vec![Some(0),Some(0),None,None]);
+        assert_eq!(graph.stop_hyperedges.iter().filter(|x|x.is_some()).count(),2);
+    }
+
+    fn graph_test_timetable()->super::super::timetable::TimetableOwned {
+        use super::super::timetable::*;
+        let mut tt=TimetableOwned::empty(20_000,1);
+        tt.add_source("test","hypergraph","attempt").unwrap();
+        let mut active=TrafficDays::default();
+        active.set(0,true).unwrap();
+        tt.bitfields.push(active);
+        // Include a transfer longer than 200m, reciprocal transfers, a
+        // stop with no incident route, a self transfer, and a prohibition.
+        let walks=[(0,1),(1,0),(1,2),(2,3),(2,4),(3,0),(3,3)];
+        for stop in 0..5 {
+            tt.coordinates.push(Coordinate{lat:47.0,lon:8.0+stop as f32*0.01});
+            tt.location_id.push(StringRef::default());
+            tt.location_name.push(StringRef::default());
+            tt.location_source.push(SourceIdx(0));
+            tt.location_parent.push(LocationIdx::INVALID);
+            tt.location_type.push(0);
+            tt.location_transfer_seconds.push(0);
+            if stop<4 {tt.location_routes.push(RouteIdx((stop/2) as u32));}
+            tt.location_routes_offsets.push(tt.location_routes.len() as u32);
+            for &(a,b) in &walks {
+                if a==stop {tt.footpaths_out.push(PackedFootpath::new(LocationIdx(b as u32),100).unwrap());}
+                if b==stop {tt.footpaths_in.push(PackedFootpath::new(LocationIdx(a as u32),100).unwrap());}
+            }
+            tt.footpaths_out_offsets.push(tt.footpaths_out.len() as u32);
+            tt.footpaths_in_offsets.push(tt.footpaths_in.len() as u32);
+        }
+        for route in 0..2 {
+            for stop in route*2..route*2+2 {
+                tt.route_stops.push(PackedStop::new(LocationIdx(stop),true,true,true,true).unwrap());
+            }
+            tt.route_stop_offsets.push(tt.route_stops.len() as u32);
+            tt.route_transport_ranges.push(Range{from:route,to:route+1});
+            tt.route_clasz.push(Clasz::Bus as u8);
+            tt.route_traffic_days.push(BitfieldIdx(1));
+            tt.route_section_clasz_offsets.push(0);
+            tt.section_flag_offsets.push(0);
+            tt.transport_route.push(RouteIdx(route));
+            tt.transport_timing_profile.push(TimingProfileIdx(route));
+            tt.transport_first_dep_offset.push(Delta::from_seconds(1000).unwrap());
+            tt.transport_initial_day_offset.push(0);
+            tt.transport_traffic_days.push(BitfieldIdx(1));
+            tt.transport_to_trip_section_offsets.push(0);
+            tt.timing_profile_events.extend([Delta::from_seconds(0).unwrap(),Delta::from_seconds(100).unwrap()]);
+            tt.timing_profile_offsets.push(tt.timing_profile_events.len() as u32);
+        }
+        tt.station_transfer_rules.push(StationTransferRule{
+            from:LocationIdx(3),to:LocationIdx(0),min_seconds:0,flags:1,
+        });
+        tt
+    }
+
+    #[test]
+    fn timetable_hypergraph_includes_all_usable_footpaths_by_default() {
+        let bytes=graph_test_timetable().encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let graph=hypergraph(&tt,0.0,None);
+        assert_eq!(graph.route_count,2);
+        assert_eq!(graph.local_to_global,vec![0,1]);
+        assert_eq!(graph.footpath_vertices,vec![(0,1),(1,0),(1,2),(2,3),(2,4),(3,3)]);
+        assert_eq!(graph.node_weights,vec![2,2,0,0,0,0,0,0]);
+        assert_eq!(graph.stop_hyperedges.len(),5);
+        let limited=hypergraph(&tt,0.0,Some(200.0));
+        assert_eq!(limited.full_directed_footpath_count,6);
+        assert_eq!(limited.footpath_vertices,vec![(3,3)]);
+        assert_eq!(limited.transfer_pairs,graph.transfer_pairs);
+        // Filtering the partition input cannot alter the complete routing
+        // transfer graph used later by boundary discovery.
+        let boundaries=cutstops(&tt,&[0,1]);
+        assert_eq!(boundaries.exit[1],1);
+        assert_eq!(boundaries.entry[2],2);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Mt-KaHyPar Python dependency"]
+    fn mt_kahypar_partitions_the_rust_exported_hypergraph() {
+        let folder=std::env::temp_dir().join(format!("catenary-mtkahypar-{}",std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let input=folder.join("fixture.hypergraph.json");
+        let output=folder.join("fixture.vertex-partitions.json");
+        let bytes=graph_test_timetable().encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let graph=hypergraph(&tt,0.0,None);
+        std::fs::write(&input,serde_json::to_vec(&graph).unwrap()).unwrap();
+        let python=std::env::var_os("MHYPRAPTOR_PYTHON").unwrap_or_else(||"python3".into());
+        let helper=std::env::var_os("MHYPRAPTOR_KAHYPAR_HELPER")
+            .expect("set MHYPRAPTOR_KAHYPAR_HELPER to the absolute helper path");
+        let result=std::process::Command::new(python).arg(helper).arg(&input).arg(&output)
+            .env("MHYPRAPTOR_PARTITION_FACTORS","2").output().unwrap();
+        assert!(result.status.success(),"{}\n{}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+        let levels:Vec<Vec<u8>>=serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(levels.len(),1);
+        assert_eq!(levels[0].len(),graph.node_weights.len());
+        assert_ne!(levels[0][0],levels[0][1]);
+        assert!(levels[0].iter().all(|&cell|cell<2));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn partition_footpath_limits_do_not_treat_zero_as_same_station(){
         use super::super::timetable::Coordinate;

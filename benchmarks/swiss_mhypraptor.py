@@ -210,7 +210,7 @@ def region_config(mode):
 data_dir = "{target.parent}"
 [[regions]]
 id = "switzerland"
-name = "Swiss multilevel HypRAPTOR benchmark"
+name = "Swiss flat HypRAPTOR benchmark"
 geojson = ["{WORK / 'switzerland.geojson'}"]
 """)
     return target
@@ -243,6 +243,75 @@ def benchmark_geometry():
     if profile == "paper-style":
         return {"profile": profile, "days":7, "candidate_meters":200, "max_seconds":200, "pre_days":1}
     raise ValueError(f"unknown benchmark geometry: {profile}")
+
+
+def experiment_settings():
+    # Share parsing and package-version discovery with the actual partitioner.
+    # This is called after dependency installation, before expensive downloads.
+    from kahypar_partition import partition_settings
+
+    def nonnegative_number(name, default):
+        value = float(os.environ.get(name, default))
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be a finite nonnegative number")
+        return value
+
+    def positive_integer(name, default):
+        value = int(os.environ.get(name, default))
+        if value <= 0:
+            raise ValueError(f"{name} must be positive")
+        return value
+
+    footpaths = os.environ.get("MHYPRAPTOR_PARTITION_FOOTPATH_METERS", "all")
+    footpath_limit = ("all" if footpaths.lower() == "all" else
+                      nonnegative_number("MHYPRAPTOR_PARTITION_FOOTPATH_METERS", "all"))
+    policy = os.environ.get("MHYPRAPTOR_FOOTPATH_POLICY", "off")
+    if policy not in ("off", "count", "prune"):
+        raise ValueError("MHYPRAPTOR_FOOTPATH_POLICY must be off, count or prune")
+    return {
+        "partition": partition_settings(),
+        "partition_footpath_meters": footpath_limit,
+        "backbone_km": nonnegative_number("MHYPRAPTOR_BACKBONE_KM", "0"),
+        "footpath_policy": policy,
+        "fill_budget_seconds": positive_integer("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800"),
+        # Null records the automatic Rust worker selection, rather than
+        # guessing available_parallelism from Python's different CPU API.
+        "fill_workers": (positive_integer("MHYPRAPTOR_FILL_WORKERS", "1")
+                         if "MHYPRAPTOR_FILL_WORKERS" in os.environ else None),
+        "require_temporal_fill": os.environ.get("MHYPRAPTOR_REQUIRE_TEMPORAL_FILL", "0") == "1",
+    }
+
+
+def preprocessing_artifacts(sidecar):
+    for suffix, name in (
+        (".hypergraph.json", "mt-kahypar-hypergraph.json"),
+        (".vertex-partitions.json", "mt-kahypar-vertex-partitions.json"),
+        (".partitions.json", "mt-kahypar-route-partitions.json"),
+        (".partition-diagnostics.json", "mt-kahypar-partition-diagnostics.json"),
+        (".boundary-diagnostics.json", "partition-boundary-diagnostics.json"),
+        (".diagnostics.json", "partition-layout-diagnostics.json"),
+    ):
+        yield sidecar.with_suffix(suffix), OUT / name
+
+
+def preprocess_timetable(timetable, sidecar):
+    artifacts = list(preprocessing_artifacts(sidecar))
+    # A reused benchmark directory must never publish the previous attempt's
+    # successful diagnostics after the current attempt fails earlier.
+    for source, target in artifacts:
+        source.unlink(missing_ok=True)
+        target.unlink(missing_ok=True)
+    try:
+        run([BIN / "mhypraptor-index", timetable, sidecar],
+            "mhypraptor-preprocess.log",
+            timeout=int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800")) + 600)
+    finally:
+        # The hypergraph and candidate diagnostics precede expensive fill-in.
+        # Preserve everything this attempt produced, even on native failure,
+        # Python exceptions or a preprocessing timeout.
+        for source, target in artifacts:
+            if source.is_file():
+                shutil.copyfile(source, target)
 
 
 def compile_mode(mode, first_day):
@@ -646,6 +715,7 @@ def prepare_inputs():
         while day.weekday() >= 5:
             day += timedelta(days=1)
     geometry=benchmark_geometry()
+    experiment = experiment_settings()
     first_day = (day - date(1970, 1, 1)).days - geometry["pre_days"]
     manifest = OUT / "inputs.json"
     manifest.unlink(missing_ok=True)
@@ -654,11 +724,14 @@ def prepare_inputs():
     snapshot = download_snapshot(ATLAS, archive)
     dump(manifest, {"feed": FEED, **snapshot, **osm_inputs,
                     "service_date": day.isoformat(), "first_utc_day": first_day,
-                    "days": geometry["days"], "geometry":geometry, "rounds": rounds})
+                    "days": geometry["days"], "geometry":geometry,
+                    "experiment": experiment, "rounds": rounds})
 
 
 def prepared_inputs():
     manifest = json.loads((OUT / "inputs.json").read_text())
+    if manifest.get("experiment") != experiment_settings():
+        raise ValueError("prepared experiment settings differ from benchmark")
     for name, field in (("switzerland.zip", "gtfs_sha256"),
                         ("switzerland.osm.pbf", "pbf_sha256"),
                         ("switzerland.checked.osm.pbf", "checked_pbf_sha256"),
@@ -797,13 +870,8 @@ def main():
             os.link(path, target)
         sidecar = WORK / "mhypraptor" / "switzerland.mhypraptor.json"
         started = time.perf_counter()
-        run([BIN / "mhypraptor-index", WORK / "main" / "switzerland.bin", sidecar],
-            "mhypraptor-preprocess.log", timeout=int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800")) + 600)
+        preprocess_timetable(WORK / "main" / "switzerland.bin", sidecar)
         fill = json.loads(sidecar.read_text())
-        shutil.copyfile(sidecar.with_suffix(".diagnostics.json"),OUT/"partition-layout-diagnostics.json")
-        shutil.copyfile(sidecar.with_suffix(".boundary-diagnostics.json"),OUT/"partition-boundary-diagnostics.json")
-        # Record the actual KaHyPar assignments and objective in the artifact.
-        shutil.copyfile(sidecar.with_suffix(".partitions.json"), OUT / "kahypar-partitions.json")
         fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
                       "root_routes": len(fill["root"]["routes"]),
                       "levels": [{"cells": level["cell_count"], "core_cells": int(level.get("core_cell") is not None),

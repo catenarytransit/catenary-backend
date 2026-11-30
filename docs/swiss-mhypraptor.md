@@ -1,44 +1,114 @@
 # Swiss flat HypRAPTOR experiment
 
-The benchmark retains the original branch, binary and environment names for compatibility. The experiment now uses one flat eight-cell KaHyPar route partition with explicit footpath vertices, not a multilevel/root profile. See Delling et al., ATMOS 2017, DOI 10.4230/OASIcs.ATMOS.2017.8, sections 4.1–4.3.
+## Current implementation
 
-Each cell computes boundary-to-boundary profiles independently. Only completed cells may discard routes or events. The original timetable and routing index remain identical to main. Inactive completed cells scan the union of witnessed stop positions and original transport IDs; this is a conservative sparse representation, not the paper's fully regrouped pure fill-in routes. Reconstruction enforces the same restriction. Active cells and unfinished cells are unrestricted; realtime, incompatible modes and larger query budgets bypass the filter.
+The experiment uses **Mt-KaHyPar 1.7.1** to compute one flat eight-cell route partition. The default graph includes every usable directed footpath from the compiled timetable, represented by a zero-weight auxiliary vertex. The benchmark retains the existing branch, binary, Python helper and `MHYPRAPTOR_*` environment names for compatibility. It no longer uses the sequential `kahypar` package or its INI configuration.
 
-The profile still uses departure anchors over representative calendar days rather than the paper's incoming-arrival anchor optimization. Exact parity with all GTFS transfer rules and the full production query space remains to be established; keep this experimental. The Swiss benchmark rejects Pareto mismatches, insufficient stop-event scan reduction and a geometric mean RAPTOR slowdown. Gentian and preprocessing logs are streamed to Actions and preserved as artifacts.
+The original timetable and routing index are shared with the pinned main executable. Preprocessing adds timetable-dependent fill-in metadata and a compressed binary. Full source and target cells use the original routes; inactive cells use their retained fill-in. This remains an experimental implementation: changing the partitioner does not establish Pareto parity or a speedup.
 
+The design follows the route/footpath hypergraph in Delling et al., [*Faster Transit Routing by Hyper Partitioning*, ATMOS 2017](https://drops.dagstuhl.de/storage/01oasics/oasics-vol059_atmos2017/OASIcs.ATMOS.2017.8/OASIcs.ATMOS.2017.8.pdf), Sections 4.1–4.3. The current production input, partitioner, balance settings and bounded fill-in differ from the paper's experiment. The optional `paper-style` geometry is a control using current GTFS and OSR data, not a reproduction of the historical Swiss dataset.
 
-## Flat HypRAPTOR-cr format (v7)
+## Full weighted hypergraph
 
-The metadata JSON is paired with a .mhypraptor.bin file. Binary cells contain sorted original route IDs and dense groups of trips sharing an identical retained stop sequence within each original route. Each group contains packed stops, original positions and projected FIFO event-major columns; transport IDs remain global for reconstruction. Both files are tied to the timetable and the binary to the metadata digest. Full active cells still use the baseline mmap; they are not copied. The experimental fill uses external arrivals plus directed transfer minima as anchors (ATMOS 2017 §4.2), maps equivalent internal calendar days, and allows up to three internal boardings for the five-boarding query limit because an inactive segment must have a ride on either side. Unsupported or realtime queries retain unrestricted routing. Exactness and speed must be checked by CI, not inferred from the format.
+| Component | Representation |
+|---|---|
+| Transit route | One vertex, weighted by stops multiplied by active service-day trip instances, with a unit floor for inactive routes. |
+| Usable directed footpath | One additional vertex of weight **zero**, incident to the stop hyperedges at its endpoints. |
+| Stop | A hyperedge containing all incident route and footpath vertices, weighted by `round(100 * ln(max(events, 2)))`; the floor handles stops with fewer than two events. |
+| Parallel stop hyperedges | Merged by summing their weights. Empty and singleton edges cannot be cut and are omitted. |
 
-Validation: the producer maps the written binary and compares every retained arrival and departure against its source timetable before publishing the metadata. Unit tests exercise direction-sensitive cut memberships and forward/reverse projected FIFO selection across midnight and inactive service dates. KaHyPar partitions with footpath-only cells are rejected rather than silently reducing the number of transit cells.
+Section 5, "Hypergraph Partitioning" (page 8:8), explicitly assigns constant weight 0 to transfer vertices. This is a partition balance weight, not the walking duration: actual transfer times and restrictions remain in the routing network.
 
+Reciprocal footpaths remain separate vertices. The full graph also keeps footpaths between stops with identical route incidence, self transfers and usable footpaths at stops without transit routes. Transfers prohibited by the runtime transfer rules are excluded. Zero auxiliary weight prevents the number of footpaths from being mistaken for transit scan workload.
 
-### Preprocessing correction after the 103-million-anchor run
+The exported graph includes ordered `footpath_vertices` endpoint pairs and a `stop_hyperedges` mapping, allowing each raw auxiliary assignment to be related back to its stops. The raw partition retains all vertex assignments; a separate route-only assignment is used by the router. Directed boundary discovery still checks the complete legal transfer graph, including any footpaths omitted by an explicitly selected distance ablation.
 
-External arrival anchors are no longer expanded through all incoming footpaths. The builder sweeps actual internal boarding events on equivalent service days. For any entry time, every feasible internal journey has an actual first departure at or after that time; retaining witnesses for the internal departure profile is conservative. Simultaneous departures are processed as one anchor, and the first RAPTOR round directly relaxes their downstream arrivals instead of searching all routes and FIFO chains again. Subsequent rounds retain the existing directed transfer rules and FIFO search. This is an offline work reduction, not a calendar sample or a relaxed benchmark gate.
+Mt-KaHyPar receives this weighted hypergraph directly through its native Python interface and minimizes the weighted **cut** objective. It does not partition a route-only surrogate. Three seeds, 42, 73 and 101, use the same preset and balance limit; diagnostics record the candidate metrics and selected candidate. Python is only required during preprocessing.
 
+### Balance and preset settings
 
-### Version 8: directed structural coverage and bounded refinement
+`MHYPRAPTOR_PARTITION_EPSILON` limits maximum cell weight relative to average cell weight. Its default `0.03` means a 3% allowance. It is neither a largest/smallest ratio nor a translation of h-metis's recursive `UBfactor`. See the [Mt-KaHyPar balance documentation](https://github.com/kahypar/mt-kahypar) and the [h-metis manual](https://papers.karypis.org/glaros/files/sw/hmetis/manual.pdf).
 
-The Swiss benchmark exposed a second bottleneck: 2.46 million internal anchors consumed the full 30-minute budget with only two complete temporal profiles. Version 8 distinguishes cell entry and exit cut memberships, computes optimistic minimum internal boardings in both directions, skips routes/positions without a possible exit in the remaining rounds, and stops transfer relaxation after the last ride. A physical arrival back at the entry is kept distinct from the ready-to-board label. Each cell receives a fair share of remaining refinement time. Before refinement, a schedule-independent structural envelope is generated: every ride on any feasible internal segment with at most three boardings must have an entry prefix and exit suffix whose minimal ride counts sum with that ride to at most three. All transports on retained positions remain available. If temporal refinement times out, only this complete conservative envelope is published, never a partial witness union. Such cells are explicitly reported as structural, not profile complete. The benchmark requires complete certified coverage, zero Pareto mismatches and the original speed/event reduction gates; set MHYPRAPTOR_REQUIRE_TEMPORAL_FILL=1 to require every temporal profile as well. A hybrid run is not a reproduction of the paper's fully refined temporal fill.
+This is a controlled starting point, not a tuned optimum: tighter balance may split metropolitan route groups and increase the cut or fill-in. Measure that trade-off before changing the allowance; the paper's reported Swiss eight-cell balance ratio of 3.6 does not correspond to this strict configuration.
 
+The preset is `deterministic`, with two worker threads by default. Other presets are deliberately unavailable here because the pinned upstream flow implementation has a positive vertex-weight assumption; accepting a tiny zero-weight graph in a release wheel is insufficient validation of that path. Changing auxiliary zero weights to positive values would change the balancing problem.
 
-### Version 9: endpoint activation and source-granular fill
+## Benchmark defaults and controls
 
-In run 46353190637 the hybrid index covered all eight cells, but the engine visited essentially the same stop-event count as main. The old endpoint mask incorrectly expanded already resolved OSR access/egress through the transfer graph. Round zero only initializes explicit endpoints; footpath transfers happen after a ride. The new masks use boardable routes at explicit access locations and alightable routes at explicit egress locations. The mask is unchanged across PING/PONG reversal. Inactive compressed route groups are indexed by stop and transport, and only groups with a marked boarding event are scanned, starting at the first marked position in search direction. Timed-out cells now retain exact witnesses for completed sources and use the structural envelope only for uncompleted sources. The benchmark additionally records full/active cells, restricted routes, scanned groups and a same-executable unpartitioned control. The pinned main comparison, all parity checks, and both performance assertions remain intact.
+| Setting | Default | Purpose |
+|---|---|---|
+| `BENCH_GEOMETRY` | `production` | 35-day timetable; OSR candidates within 1,200 m and transfers up to 900 s. |
+| `MHYPRAPTOR_PARTITION_FACTORS` | `8` | One flat eight-cell partition. |
+| `MHYPRAPTOR_PARTITION_THREADS` | `2` | Mt-KaHyPar worker threads. |
+| `MHYPRAPTOR_PARTITION_PRESET` | `deterministic` | Preset without flow refinement. |
+| `MHYPRAPTOR_PARTITION_EPSILON` | `0.03` | Maximum cell-weight allowance above the average. |
+| `MHYPRAPTOR_PARTITION_FOOTPATH_METERS` | `all` | Include the full usable transfer graph in partitioning. |
+| `MHYPRAPTOR_BACKBONE_KM` | `0` | Disable the separate always-full interregional backbone. |
+| `MHYPRAPTOR_FOOTPATH_POLICY` | `off` | Avoid diagnostic per-footpath mask checks during the timing baseline. |
+| `MHYPRAPTOR_FILL_BUDGET_SECONDS` | `1800` | Shared wall-clock budget for temporal fill refinement. |
+| `MHYPRAPTOR_REQUIRE_TEMPORAL_FILL` | `0` | Permit explicitly reported structural coverage for unfinished profiles. |
 
+The workflow exposes the partition thread count and epsilon, and fixes the verified `deterministic` preset. Effective partitioner version/settings, footprint controls and fill settings are recorded in `benchmark-results/inputs.json`. Reusing prepared inputs rejects a changed experiment configuration, alongside the existing input hashes, date and geometry checks. An unset fill-worker count is recorded as automatic selection rather than guessed from Python's CPU count.
 
-### Partition quality and direct compressed-route marking (run 46359889475)
+The following remain explicit experiments:
 
-The paper (ATMOS 2017, Sections 4.1–4.3 and Table 1) reports a 3.6 event-weight balance ratio, 545 cut stops and 42.6% fill-in routes on its eight-cell, one-week Swiss instance. Our run has 6,997 unique directed-transfer boundary stops, 8,116 memberships and 73.6% retained routes; the datasets and boundary definitions differ. We now collapse reciprocal auxiliary footpath vertices in the undirected partition graph and omit redundant auxiliary vertices for identical route incidence, without removing any directed runtime transfer. Three eight-way KaHyPar candidates are scored by expected endpoint-exposed route-event mass and conservative boundary membership count. This is a partition-quality heuristic, not a reproduction of h-metis. The full-cell fast path is again separate from the compressed kernel. Compressed groups are marked at their actual incident stop with reusable first-position scratch, avoiding rescanning and sorting each original route. The original parity and performance gates remain unchanged. Cut-stop-only activation is not implemented: the existing cell-local, bounded internal profiles do not prove coverage for an arbitrary endpoint at a cut stop.
+- `geometry=paper-style` selects seven days, 200 m OSR candidates and a 200 s transfer limit. The production default remains 35 days.
+- A finite partition-footpath radius changes only graph construction. `0` produces a route-only partition. Every legal directed transfer remains available for boundary discovery, fill-in, lower bounds and runtime routing. This is not the default paper graph.
+- A positive backbone threshold assigns selected geographically wide routes to an additional always-full cell, capped by service-event mass and route count. The backbone is disabled by default so it cannot confound the partitioner comparison.
+- `footpath_policy=count` records examined arcs with no retained next-ride event. The counter is taken before transfer legality checks and does not represent relaxations saved. `prune` additionally skips eligible PONG-only walks to non-endpoint stops with no retained ride in either direction; PING bounds and realtime routing are preserved.
 
+Keep the GTFS snapshot, timetable, walking graph, query corpus and all other settings fixed when comparing one of these changes.
 
-### Version 10: diagnose the true workload and avoid CR expansion
+## Fill-in and query behavior
 
-Run 46375216092 again had 0.955 stop-event ratio, 0.933x speedup, and only one complete temporal cell. Section 5 of Delling et al. used a one-week timetable and generated walking transfers within 200 m; the Swiss benchmark uses 35 days, OSR candidate radius 1200 m and transfer duration up to 900 s. The paper also used 10,000 uniformly random stop pairs rather than intermodal landmarks. These are not equivalent experiments. A separately selectable paper-style geometry (7 days, 200 m, 200 s OSR) is provided as a controlled ablation, not claimed to reproduce the historical data. The production default is unchanged. As a distinct experimental extension, geographically wide routes (default 50 km bounding-box span) are assigned to an always-full backbone, capped at 15% of service-event mass, rather than forcing regional KaHyPar cells to include them. Eight local cells are still used, and the backbone is an additional full cell with no fill computation. All original directed transfers remain available; core-local transfers are included in boundary discovery. Set MHYPRAPTOR_BACKBONE_KM=0 to disable. Compressed route groups whose total chain-stop scan slots are not smaller than the original are conservatively scanned in full. Diagnostics report service-weighted event counts, chain-stop slot counts, transfer-duration histogram, route marking/scan/walking time, lookup probes, source/target activation and expanded routes. Neither performance gate is relaxed. Coverage and strict temporal gates exclude the explicitly always-full backbone, but not unfinished regional cells.
+Each cell computes boundary-to-boundary profiles independently. Profiles sweep exact internal boarding departures on representative calendar-day windows, processing simultaneous departures together. This is a conservative alternative to the paper's optional incoming-arrival initialization. Transit-arrival labels and transfer-ready labels remain separate, so a round does not recursively chain footpaths.
 
+A query supports up to five boardings; an inactive cell segment has a ride before and after it, leaving at most three internal boardings. Larger boarding or duration budgets, incompatible mode filters and realtime queries bypass the static partition filter. Endpoint activation uses boardable routes at the explicit OSR access stops and alightable routes at the explicit egress stops; it does not expand those endpoints through another walking step.
 
-### Partition-only footpath distance ablation
+Temporal refinement receives a per-cell share of the remaining budget. `complete=true` means every source profile finished. When a deadline interrupts a cell, completed sources contribute their temporal witnesses and unfinished sources contribute a schedule-independent structural envelope. That envelope keeps all transports on positions with a feasible bounded-boarding entry/exit structure. The cell is reported as `structural_coverage=true`, **not** temporally complete. To evaluate a completed temporal fill, set `MHYPRAPTOR_REQUIRE_TEMPORAL_FILL=1`.
 
-MHYPRAPTOR_PARTITION_FOOTPATH_METERS accepts 0 (route-only), 200 (default), 400, 800 or all. The limit uses straight-line geographic distance, not the OSR walking length. It changes only auxiliary vertices and candidate selection in KaHyPar. All legal directed transfers, including those excluded from partitioning, remain in cut discovery, cell profiles, lower bounds and runtime routing. The candidate selection score uses the selected pairs; the separate full-transfer quality is always printed. Boundary diagnostics report same-location versus footpath-only boundary memberships, full cross-cell directed arcs by geographic distance, cell-pair arcs, geographic bounding boxes and shared stop counts. Runtime uses precomputed directional full/compressed cell masks to count walking edges whose destination has no retained next-ride event. MHYPRAPTOR_FOOTPATH_POLICY=off disables that measurement, count (default) leaves every label unchanged, prune experimentally skips only PONG walks to non-endpoint stops with no eligible ride in either direction, never changes PING bounds or realtime routing. All variants retain the original parity and performance gates. A route-only partition can have more real cut stops; compare the full boundary report rather than the filtered cut objective. For a clean comparison keep geometry, backbone, calendar and GTFS snapshot constant.
+Witnesses group original transport IDs by retained stop sequence within each original route. They preserve original service calendars, so a position needed on one service day can remain on other active days. This can enlarge the fill and must be measured using service-weighted event counts. It is not a change to the source timetable.
+
+The version-10 sidecar consists of metadata JSON and `.mhypraptor.bin`. Dense groups contain packed stops, original positions and projected FIFO event columns. Original transport IDs support reconstruction; full active cells continue to use the baseline mmap. The producer maps the written binary and checks retained arrival/departure times against the source before publishing metadata. The reader checks timetable and metadata digests.
+
+For inactive routes, a scan-slot guard compares compressed and full `stop-count × FIFO-chain-count`. A route whose compressed groups do not reduce this proxy is scanned in full. This is a conservative heuristic, not a guarantee of better wall time. Diagnostics distinguish retained event mass, compressed groups and routes expanded by this guard.
+
+## Artifacts, including failed preprocessing
+
+The benchmark copies all available preprocessing products in a `finally` block. A partitioner exception, native error or timeout still preserves outputs written before the failure. It clears prior attempt outputs first so a failed rerun cannot publish stale successful diagnostics.
+
+| Artifact in `benchmark-results/` | Contents |
+|---|---|
+| `inputs.json` | Input hashes, date, geometry and effective experiment settings. |
+| `mt-kahypar-hypergraph.json` | Exact weighted graph passed to the partitioner, including footpath/stop mappings. |
+| `mt-kahypar-vertex-partitions.json` | Raw route and auxiliary vertex cell assignments. |
+| `mt-kahypar-route-partitions.json` | Assignments remapped to original route IDs for routing. |
+| `mt-kahypar-partition-diagnostics.json` | Per-candidate settings, weights, cut metrics and selection. |
+| `partition-boundary-diagnostics.json` | Full directed transfer boundaries, distances, cell-pair arcs and geographic overlap. |
+| `partition-layout-diagnostics.json` | Service-weighted events, chain-stop slots and compressed layout. |
+| `fill-in-stats.json` | Completed versus structural cells, completed sources, anchors and retained fill. |
+| `mhypraptor-preprocess.log` | Streamed native and Python preprocessing output. |
+
+Some artifacts cannot exist if the run fails before their producing stage. Hypergraph cut-edge counts, directed boundary locations and boundary memberships are distinct metrics; do not compare them as interchangeable counts. The published selected candidate, rather than the last candidate printed before a failure, identifies the proposed partition.
+
+## Validation and acceptance
+
+Run the small Python checks before a Swiss build:
+
+```sh
+python3 -m pip install 'mtkahypar==1.7.1'
+python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
+python3 -m unittest discover -s benchmarks -p test_swiss_mhypraptor.py -v
+```
+
+The partitioner tests exercise the native weighted hypergraph path and the CLI. Benchmark tests verify that failure/timeout artifacts survive, stale artifacts do not, and prepared inputs record and enforce experiment settings. These tests do not establish full-network transit parity.
+
+The workflow keeps the pinned main executable and a same-executable unpartitioned control. All variants share the original timetable and routing index. Existing acceptance gates remain: zero Pareto objective mismatches, at least 5% fewer measured stop-event scans than main, and geometric-mean RAPTOR speedup greater than one. Structural coverage is explicitly reported; the optional strict temporal gate remains available. Passing these queries is limited evidence, so broader forward/reverse, calendar and transfer-rule testing remains necessary before production use.
+
+## Historical context
+
+Earlier revisions used sequential KaHyPar, positive auxiliary weights, reciprocal-footpath collapsing, an always-full backbone by default and a 200 m partition-only filter. Those graph and default-setting choices are superseded by the Mt-KaHyPar configuration above.
+
+Run `46375216092` predates that migration. It completed one temporal cell and used structural coverage for seven. Many queries activated six to eight of the eight cells; the same-executable control measured a 0.955 stop-event scan ratio and 0.943× speedup. These results motivated better partition and fill diagnostics; they do not predict the new implementation's performance.
+
+The subsequent failure in `choose_partition` passed a list of levels to a function expecting one assignment vector. It happened while formatting the selected candidate's diagnostic, before fill-in or query execution. Regression coverage now exercises selection and CLI output. The extreme-imbalance candidate printed immediately before that traceback was not the winning candidate in the complete log.
