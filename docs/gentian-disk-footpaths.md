@@ -22,12 +22,12 @@ The scratch files consume disk space and mmap pages may contribute to RSS/cgroup
 - Preserve existing directed transfers, exact-second durations, and OSR-verified adjacency.
 - Preserve minimum-duration deduplication per destination, as well as duration-first ordering.
 - Preserve transit-footpath closure within the existing maximum-duration bound.
-- Build incoming adjacency by transposing exactly the same closed outgoing edges.
+- Build incoming adjacency by externally sorting exactly the same closed outgoing edges, without quantizing durations.
 - Keep the existing published timetable schema and Edelweiss reader unchanged.
 
 ## Verification
 
-New unit tests exercise disk scratch round trips, empty graph, invalid rows, directed closure, maximum-duration cutoff, and outgoing/incoming CSR ordering.
+New tests exercise disk scratch round trips, empty graph, invalid rows, directed closure, maximum-duration cutoff, incoming external sort, and outgoing/incoming CSR ordering. An integration test publishes a timetable using both external columns and verifies exact contents through the strict mapped reader.
 
 This PR was authored through the GitHub connector. A Rust toolchain and network-enabled checkout are not available in the execution environment, so **Cargo compilation and a full region build have not been executed**. Run:
 
