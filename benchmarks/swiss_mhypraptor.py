@@ -364,6 +364,8 @@ def query(mode, name, request, iteration, partition_enabled=True):
                   route_mark_ms=stats.get("mhypraptor_route_mark_ms",0),
                   walking_ms=stats.get("walking_ms",0),
                   footpath_edges_examined=stats.get("footpath_edges_examined",0),
+                  footpaths_no_boarding=stats.get("mhypraptor_footpaths_no_boarding",0),
+                  footpaths_pruned=stats.get("mhypraptor_footpaths_pruned",0),
                   transport_lookup_calls=stats.get("transport_lookup_calls",0),
                   transport_lookup_probes=stats.get("transport_lookup_probes",0),
                   compressed_stop_events=stats.get("mhypraptor_compressed_stop_events",0),
@@ -395,7 +397,7 @@ def percentile(xs, p):
 
 def report(rows, builds, parity_errors):
     with (OUT / "samples.csv").open("w") as f:
-        fields = ["route", "group", "variant", "round", "journey_count", "raptor_ms", "query_total_ms", "cli_wall_ms", "routes_scanned", "stop_events_scanned", "allowed_routes", "total_routes", "partition_setup_ms", "active_cells", "total_cells", "restricted_routes", "groups_considered", "groups_scanned"]
+        fields = ["route", "group", "variant", "round", "journey_count", "raptor_ms", "query_total_ms", "cli_wall_ms", "routes_scanned", "stop_events_scanned", "allowed_routes", "total_routes", "partition_setup_ms", "active_cells", "total_cells", "restricted_routes", "groups_considered", "groups_scanned", "footpaths_no_boarding", "footpaths_pruned"]
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
@@ -799,6 +801,7 @@ def main():
             "mhypraptor-preprocess.log", timeout=int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800")) + 600)
         fill = json.loads(sidecar.read_text())
         shutil.copyfile(sidecar.with_suffix(".diagnostics.json"),OUT/"partition-layout-diagnostics.json")
+        shutil.copyfile(sidecar.with_suffix(".boundary-diagnostics.json"),OUT/"partition-boundary-diagnostics.json")
         # Record the actual KaHyPar assignments and objective in the artifact.
         shutil.copyfile(sidecar.with_suffix(".partitions.json"), OUT / "kahypar-partitions.json")
         fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
@@ -892,7 +895,11 @@ def main():
         for name in names:
             a=next(r for r in rows if r["route"]==name and r["variant"]=="mhypraptor")
             costs.append(f"| {name} | {med(name,'main','route_scan_ms'):.2f}/{med(name,'mhypraptor','route_scan_ms'):.2f} | {med(name,'main','walking_ms'):.2f}/{med(name,'mhypraptor','walking_ms'):.2f} | {med(name,'mhypraptor','route_mark_ms'):.2f} | {med(name,'main','footpath_edges_examined'):.0f}/{med(name,'mhypraptor','footpath_edges_examined'):.0f} | {med(name,'main','transport_lookup_probes'):.0f}/{med(name,'mhypraptor','transport_lookup_probes'):.0f} | {a['compressed_stop_events']} | {a['source_cells']}/{a['target_cells']} | {a['expanded_routes']} |")
-        diagnostics = "\n".join(activation+[""]+costs) + f"\n\nSame-binary partition speedup: {control_speedup:.3f}x; event ratio: {control_events:.3f}\n"
+        walks=["| Route | Footpaths examined | No eligible next ride | Pruned during PONG |",
+               "|---|---:|---:|---:|"]
+        for name in names:
+            walks.append(f"| {name} | {med(name,'mhypraptor','footpath_edges_examined'):.0f} | {med(name,'mhypraptor','footpaths_no_boarding'):.0f} | {med(name,'mhypraptor','footpaths_pruned'):.0f} |")
+        diagnostics = "\n".join(activation+[""]+costs+[""]+walks) + f"\n\nSame-binary partition speedup: {control_speedup:.3f}x; event ratio: {control_events:.3f}\n"
         print(diagnostics, flush=True)
         with (OUT / "summary.md").open("a") as summary:
             summary.write("\n" + diagnostics)
