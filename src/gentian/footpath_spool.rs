@@ -135,6 +135,11 @@ impl DiskFootpaths {
         self.count
     }
 
+    /// CSR offsets remain small (one u32 per location), unlike edge payloads.
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
     /// Iterator borrows the read-only file mapping; no edge collection is allocated.
     pub fn row(&self, source: usize) -> impl Iterator<Item = (u32, u32)> + '_ {
         let from = self.offsets[source] as usize * 8;
