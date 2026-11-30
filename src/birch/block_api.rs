@@ -150,7 +150,7 @@ pub async fn block_api(
         }
     }
 
-    for (_, rows) in itin_row_map.iter_mut() {
+    for rows in itin_row_map.values_mut() {
         rows.sort_by(|a, b| a.gtfs_stop_sequence.cmp(&b.gtfs_stop_sequence));
     }
 

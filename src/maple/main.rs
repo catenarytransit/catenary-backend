@@ -580,12 +580,12 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                             .http_response_code
                             .as_ref()
                             .unwrap()
-                            .starts_with("4")
+                            .starts_with('4')
                             || feed_result
                                 .http_response_code
                                 .as_ref()
                                 .unwrap()
-                                .starts_with("5")
+                                .starts_with('5')
                     })
                     .collect::<Vec<_>>();
 

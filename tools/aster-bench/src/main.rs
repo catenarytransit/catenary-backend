@@ -1018,10 +1018,10 @@ fn main() -> Result<()> {
     )?;
     let osr_open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
     let open_started = Instant::now();
-    let ifc = Graph::open(&args.ifc_graph)?;
+    let ifc = Graph::open_profile(&args.ifc_graph, &args.profile)?;
     let ifc_open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
     let open_started = Instant::now();
-    let identity = Graph::open(&args.identity_graph)?;
+    let identity = Graph::open_profile(&args.identity_graph, &args.profile)?;
     let identity_open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
     ensure!(
         ifc.metadata().profile == args.profile && identity.metadata().profile == args.profile,
@@ -1156,7 +1156,11 @@ fn main() -> Result<()> {
                     "aster_ifc_partitions": ifc.partition_count(), "aster_identity_partitions": identity.partition_count(),
                     "aster_heuristic_cost_per_meter": ifc.heuristic_cost_per_meter(),
                     "aster_ifc_file_bytes": fs::metadata(&args.ifc_graph)?.len(),
-                    "aster_identity_file_bytes": fs::metadata(&args.identity_graph)?.len()
+                    "aster_identity_file_bytes": fs::metadata(&args.identity_graph)?.len(),
+                    "file_scope": "shared_dataset_all_profiles",
+                    "aster_ifc_storage": ifc.storage_info(),
+                    "aster_identity_storage": identity.storage_info(),
+                    "canonical_bike_states": ifc.metadata().extra.get("canonical_bike_states")
                 },
                 "native_matched_endpoints": match_metadata(&native_matches, city),
                 "matched_mismatched_measurements": matched_mismatches,

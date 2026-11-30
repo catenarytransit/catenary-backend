@@ -1,0 +1,60 @@
+{
+  "description": "Synthetic source-tag policy cases; use a strict 20 m matching radius so distant alternative snaps cannot cross prohibited links.",
+  "flags": {
+    "push_allowed": 256,
+    "ride_allowed": 512,
+    "dismount_required": 1024,
+    "foot_accessible": 2048
+  },
+  "way_expectations": [
+    {"osm_way": 102, "push_allowed": false, "ride_allowed": true, "foot_accessible": false},
+    {"osm_way": 700, "push_allowed": true, "ride_allowed": true, "foot_accessible": true},
+    {"osm_way": 701, "push_allowed": true, "ride_allowed": false, "dismount_required": true},
+    {"osm_way": 711, "push_allowed": false, "ride_allowed": false, "dismount_required": true},
+    {"osm_way": 713, "push_allowed": true, "ride_allowed": false, "foot_accessible": true},
+    {"osm_way": 714, "push_allowed": false, "ride_allowed": false, "foot_accessible": true},
+    {"osm_way": 721, "push_allowed": true, "ride_allowed": false, "dismount_required": true},
+    {"osm_way": 730, "push_allowed": true, "ride_allowed": false, "dismount_required": true}
+  ],
+  "node_expectations": [
+    {"osm_node": 1202, "push_allowed": false, "ride_allowed": false, "foot_accessible": true}
+  ],
+  "mixed_routes": [
+    {
+      "id": "ride-push-ride",
+      "origin": [52.04, 13.0],
+      "destination": [52.04, 13.006],
+      "reachable": true,
+      "required_modes": ["bike", "push"],
+      "required_osm_ways": [700, 701, 702]
+    },
+    {
+      "id": "reverse-oneway-push-only",
+      "origin": [52.04, 13.006],
+      "destination": [52.04, 13.0],
+      "reachable": true,
+      "required_modes": ["push"],
+      "forbidden_modes": ["bike"]
+    },
+    {
+      "id": "pushing-prohibited-on-way",
+      "origin": [52.05, 13.001],
+      "destination": [52.05, 13.005],
+      "reachable": false
+    },
+    {
+      "id": "pushing-prohibited-at-gate",
+      "origin": [52.06, 13.001],
+      "destination": [52.06, 13.005],
+      "reachable": false
+    },
+    {
+      "id": "discarded-dismount-node",
+      "origin": [52.07, 13.001],
+      "destination": [52.07, 13.003],
+      "reachable": true,
+      "required_modes": ["push"],
+      "forbidden_modes": ["bike"]
+    }
+  ]
+}

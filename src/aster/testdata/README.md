@@ -14,6 +14,16 @@ closer than OSR's special short-distance shortcut.
 The west/east approaches are deliberate dead ends: their geometry has only
 one routing junction, which checks terminal segment export and matching.
 
+`cycling-policy-cases.json` describes additional isolated components in
+`street.osm`: a ride → push → ride journey, the reverse direction of its
+one-way cycleways, an explicit pushing prohibition, a gate which pedestrians
+can cross but bicycles cannot, and a degree-two dismount node removed by native
+OSR. It also checks explicit `bicycle:pushing=yes` and the distinction between
+genuine foot access and OSR's penalized bike-only walking fallback. The mixed
+queries use a strict 20 m matching radius so a distant alternative coordinate
+snap cannot cross a prohibited section. Mode assertions concern nonzero
+travel; zero-distance endpoint connectors need no movement instruction.
+
 After building the Rust and native executables, run:
 
 ```sh

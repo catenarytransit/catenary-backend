@@ -6,8 +6,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use aster::import::{Ordering, import_osr_export};
 use aster::{
-    Algorithm, Coordinate, Graph, MatchOptions, SearchOptions, SearchWorkspace,
-    route_coordinates_one_to_many,
+    Algorithm, BicycleOptions, BicycleRouter, BicycleWorkspace, Coordinate, Graph, GraphBundle,
+    MatchOptions, SearchOptions, SearchWorkspace, pack_graphs, route_coordinates_one_to_many,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -30,6 +30,15 @@ enum AlgorithmArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Combine profile graphs into one dataset with shared geometry and lookup.
+    Pack {
+        #[arg(long)]
+        foot: PathBuf,
+        #[arg(long)]
+        bike: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Convert a pinned OSR profile export and IFC permutation to one mmap file.
     Import {
         #[arg(long)]
@@ -55,11 +64,17 @@ enum Command {
     Info {
         #[arg(long)]
         graph: PathBuf,
+        /// Select one profile from a shared dataset; omitted describes all.
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Point-to-point (one --to) or one-to-many (repeated --to) street routing.
     Route {
         #[arg(long)]
         graph: PathBuf,
+        /// foot, bike (native comparator), or bike-with-dismount (riding/pushing).
+        #[arg(long)]
+        profile: Option<String>,
         /// Latitude,longitude in degrees.
         #[arg(long, value_parser = parse_coordinate)]
         from: Coordinate,
@@ -83,6 +98,9 @@ enum Command {
         match_candidates: Option<usize>,
         #[arg(long)]
         predecessors: bool,
+        /// Seconds charged for each dismount/remount in bike-with-dismount mode.
+        #[arg(long, default_value_t = 5)]
+        switch_seconds: u64,
     },
 }
 
@@ -96,6 +114,17 @@ fn parse_coordinate(s: &str) -> std::result::Result<Coordinate, String> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Pack { foot, bike, output } => {
+            let start = Instant::now();
+            let foot = Graph::open_profile(foot, "foot")?;
+            let bike = Graph::open_profile(bike, "bike")?;
+            let storage = pack_graphs(&output, &[&foot, &bike])?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"output": output,
+                "seconds": start.elapsed().as_secs_f64(), "storage": storage}))?
+            );
+        }
         Command::Import {
             input,
             output,
@@ -119,18 +148,30 @@ fn main() -> Result<()> {
                 json!({"output": output, "nodes": graph.node_count(), "arcs": graph.arc_count(), "partitions": graph.partition_count(), "seconds": start.elapsed().as_secs_f64(), "metadata": graph.metadata()})
             );
         }
-        Command::Info { graph: path } => {
+        Command::Info {
+            graph: path,
+            profile,
+        } => {
             let start = Instant::now();
-            let graph = Graph::open(path)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &json!({"nodes": graph.node_count(), "arcs": graph.arc_count(), "segments": graph.segment_count(), "partitions": graph.partition_count(), "mapped_bytes": graph.mapped_bytes(), "heuristic_cost_per_meter": graph.heuristic_cost_per_meter(), "open_and_validation_seconds": start.elapsed().as_secs_f64(), "metadata": graph.metadata()})
-                )?
-            );
+            let info = if let Some(profile) = profile {
+                graph_info(&Graph::open_profile(&path, &profile)?, start)
+            } else if let Ok(bundle) = GraphBundle::open(&path) {
+                let graphs = bundle
+                    .profiles()
+                    .iter()
+                    .map(|profile| bundle.graph(profile).map(|graph| graph_info(&graph, start)))
+                    .collect::<Result<Vec<_>>>()?;
+                json!({"profiles": bundle.profiles(), "mapped_bytes": bundle.storage_info().file_bytes,
+                    "storage": bundle.storage_info(), "graphs": graphs,
+                    "open_and_validation_seconds": start.elapsed().as_secs_f64()})
+            } else {
+                graph_info(&Graph::open(&path)?, start)
+            };
+            println!("{}", serde_json::to_string_pretty(&info)?);
         }
         Command::Route {
             graph: path,
+            profile,
             from,
             to,
             algorithm,
@@ -140,10 +181,9 @@ fn main() -> Result<()> {
             match_radius_doublings,
             match_candidates,
             predecessors,
+            switch_seconds,
         } => {
             ensure!(!to.is_empty(), "at least one --to is required");
-            let graph = Graph::open(path)?;
-            let mut workspace = SearchWorkspace::new();
             let options = SearchOptions {
                 algorithm: match algorithm {
                     AlgorithmArg::Dijkstra => Algorithm::Dijkstra,
@@ -154,17 +194,85 @@ fn main() -> Result<()> {
                 keep_predecessors: predecessors,
                 ..Default::default()
             };
+            let matching = MatchOptions {
+                max_distance_m: match_radius,
+                max_candidates: match_candidates.unwrap_or(usize::MAX),
+                radius_doublings: match_radius_doublings,
+            };
+            if profile.as_deref() == Some("bike-with-dismount") {
+                let bundle = GraphBundle::open(&path)?;
+                let foot = bundle.graph("foot")?;
+                let bike = bundle.graph("bike")?;
+                let router = BicycleRouter::new(&foot, &bike)?;
+                let mut workspace = BicycleWorkspace::new();
+                let start = Instant::now();
+                let routes = router.route_coordinates_one_to_many(
+                    &mut workspace,
+                    from,
+                    &to,
+                    matching,
+                    BicycleOptions {
+                        search: options,
+                        switch_seconds,
+                    },
+                )?;
+                let stats = workspace.stats();
+                let routes = routes
+                    .into_iter()
+                    .map(|route| -> Result<_> {
+                        let Some(route) = route else {
+                            return Ok(serde_json::Value::Null);
+                        };
+                        let mut value = serde_json::to_value(&route)?;
+                        value["duration_seconds"] = json!(route.duration);
+                        value["distance_meters"] = json!(route.distance_mm as f64 / 1000.0);
+                        if let Some(steps) = value["steps"].as_array_mut() {
+                            for step in steps {
+                                if step["type"] != "travel" {
+                                    continue;
+                                }
+                                let graph = if step["mode"] == "bike" { &bike } else { &foot };
+                                let arc = graph
+                                    .arc(step["arc"].as_u64().context("missing bicycle arc")?
+                                        as usize);
+                                step["cost"] = json!(arc.cost);
+                                step["duration_seconds"] = json!(arc.duration);
+                                step["distance_meters"] =
+                                    json!(f64::from(arc.distance_mm) / 1000.0);
+                                if arc.segment_id != aster::graph::NO_SEGMENT {
+                                    step["way"] = json!(graph.segment(arc.segment_id as usize).way);
+                                }
+                            }
+                        }
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "profile": "bike-with-dismount", "routes": routes,
+                        "switch_seconds": switch_seconds,
+                        "query_seconds": start.elapsed().as_secs_f64(),
+                        "settled_labels": stats.settled_labels, "relaxed_arcs": stats.relaxed_arcs,
+                        "active_partitions": stats.active_partitions,
+                        "active_label_bytes": stats.active_label_bytes,
+                    }))?
+                );
+                return Ok(());
+            }
+            let graph = if let Some(profile) = profile {
+                Graph::open_profile(path, &profile)?
+            } else {
+                Graph::open(path)?
+            };
+            let mut workspace = SearchWorkspace::new();
             let start = Instant::now();
             let routes = route_coordinates_one_to_many(
                 &graph,
                 &mut workspace,
                 from,
                 &to,
-                MatchOptions {
-                    max_distance_m: match_radius,
-                    max_candidates: match_candidates.unwrap_or(usize::MAX),
-                    radius_doublings: match_radius_doublings,
-                },
+                matching,
                 options,
             )?;
             let stats = workspace.stats();
@@ -178,4 +286,13 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn graph_info(graph: &Graph, start: Instant) -> serde_json::Value {
+    json!({"profile": graph.metadata().profile, "nodes": graph.node_count(),
+        "arcs": graph.arc_count(), "segments": graph.segment_count(),
+        "partitions": graph.partition_count(), "mapped_bytes": graph.mapped_bytes(),
+        "storage": graph.storage_info(),
+        "heuristic_cost_per_meter": graph.heuristic_cost_per_meter(),
+        "open_and_validation_seconds": start.elapsed().as_secs_f64(), "metadata": graph.metadata()})
 }

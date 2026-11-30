@@ -723,7 +723,7 @@ pub async fn gtfs_process_feed(
 
             std::fs::write(&stops_txt_path, output)?;
 
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 None,
@@ -733,7 +733,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-china~railway" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-china-latest-rail-only.osm.pbf",
                 None,
@@ -743,7 +743,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-dr5-nj~transit~rail" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 None,
@@ -753,7 +753,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-dq-mtamaryland~marc" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 None,
@@ -773,7 +773,7 @@ pub async fn gtfs_process_feed(
             writeln!(file, "37200,Tampoi,1.515891,103.741847")?;
         }
         "f-u3-günterangergüterverkehrsgmbh~coomnibusvermietungkg~fritzbeh" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 Some(vec![
@@ -786,7 +786,7 @@ pub async fn gtfs_process_feed(
             )
             .await?;
 
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-germany-latest.osm.pbf",
                 Some(vec![
@@ -800,7 +800,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-rejseplanen~dk~gtfs" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 Some(vec![String::from("rail")]),
@@ -859,7 +859,7 @@ pub async fn gtfs_process_feed(
                 ],
             )?;
 
-            let _ = execute_pfaedle_brosi(
+            execute_pfaedle_brosi(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 Some(vec![
@@ -872,7 +872,7 @@ pub async fn gtfs_process_feed(
             )
             .await?;
 
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-germany-latest.osm.pbf",
                 Some(vec![
@@ -888,7 +888,7 @@ pub async fn gtfs_process_feed(
         }
         "f-vvs~de" => {}
         "f-q-transperth~transalbany~transbunbury~transbusselton~transgera" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-western-australia-latest.osm.pbf",
                 None,
@@ -898,7 +898,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-u-nl" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 Some(vec![String::from("rail")]),
@@ -908,7 +908,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-u3h-koleje~dolnoslaskie" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 Some(vec![String::from("rail")]),
@@ -918,7 +918,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-münchner~verkehrsgesellschaft~mvg" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-germany-latest.osm.pbf",
                 None,
@@ -928,7 +928,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-sf~bay~area~rg" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 Some(vec![String::from("rail"), String::from("metro")]),
@@ -938,7 +938,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-seoulmetro" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./south-korea-latest.osm.pbf",
                 None,
@@ -954,7 +954,7 @@ pub async fn gtfs_process_feed(
         | "f-u8v7-bila~tserkva~city~council"
         | "f-u8du-kamianets~podilskyi~city~council"
         | "f-u8xs-oleksandriia~city~council" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-ukraine-latest.osm.pbf",
                 None,
@@ -967,7 +967,7 @@ pub async fn gtfs_process_feed(
         | "f-dp3-metra"
         | "f-dr5-mtanyclirr"
         | "f-dr7-mtanyc~metro~north" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 None,
@@ -977,7 +977,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-dr5r-path~nj~us" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 None,
@@ -987,7 +987,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-amtrak~gold~runner" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 Some(vec![String::from("rail")]),
@@ -997,7 +997,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-chicago~ohare~ats" => {
-            let _ = execute_pfaedle_brosi(
+            execute_pfaedle_brosi(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 None,
@@ -1007,7 +1007,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-dpz-gotransit" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 Some(vec![String::from("rail")]),
@@ -1017,7 +1017,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-f25d-socitdetransportdemontral" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
                 Some(vec![String::from("metro")]),
@@ -1027,7 +1027,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-dp3-cta" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./cta-rail-filtered-illinois-latest.osm.pbf",
                 Some(vec!["metro".to_string()]),
@@ -1037,7 +1037,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-u05-tcl~systral" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1047,7 +1047,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         id if is_dft_uk_static_feed(id) => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-great-britain-latest.osm.pbf",
                 None,
@@ -1069,7 +1069,7 @@ pub async fn gtfs_process_feed(
         | "f-gbwc-mobibreizh"
         | "f-hauts~de~france~loise~1"
         | "f-sp9x-normandie" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1079,7 +1079,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-hauts~de~france~pas~de~calais" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1089,7 +1089,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-mobigo~nièvre" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1099,7 +1099,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-mobigo~yonne" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1109,7 +1109,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-hauts~de~france~somme" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1119,7 +1119,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-ametis" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1129,7 +1129,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-artis~arras" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1139,7 +1139,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-hauts~de~france~laisne" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1149,7 +1149,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-keolis~dijon~fr" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1159,7 +1159,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-mobigo~côte~dor" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
                 None,
@@ -1170,7 +1170,7 @@ pub async fn gtfs_process_feed(
         }
         //japan
         "f-jr~east" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railway-filtered-japan-latest.osm.pbf",
                 None,
@@ -1180,7 +1180,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-mir~tsukuba" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railway-filtered-japan-latest.osm.pbf",
                 None,
@@ -1190,7 +1190,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-tobu" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railway-filtered-japan-latest.osm.pbf",
                 None,
@@ -1200,7 +1200,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-tokyo~metro" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railway-filtered-japan-latest.osm.pbf",
                 None,
@@ -1210,7 +1210,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-toei~metro" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railway-filtered-japan-latest.osm.pbf",
                 None,
@@ -1220,7 +1220,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-ouigo" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1230,7 +1230,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-trenitalia~netex" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 Some(vec![String::from("rail")]),
@@ -1240,7 +1240,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-thello" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1250,7 +1250,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-mavcsoport" | "f-u2e-idsjmk" | "f-pol~regio~pl" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1260,7 +1260,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-u3j-lodzka~kolej~aglomeracyjna" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1270,7 +1270,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-hzpp" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1280,7 +1280,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-pkp~intercity~pl" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1300,7 +1300,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-oebb~at" | "f-u1j-kvbkölnerverkehrs~betriebeag~wupsiwupsigmbh~dbdeutschebahn" => {
-            let _ = execute_pfaedle_rs(
+            execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1310,7 +1310,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-czptt" => {
-            let _ = execute_pfaedle_brosi(
+            execute_pfaedle_brosi(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1320,8 +1320,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-u2s1vm0ergtc~bratislava" | "f-bratislave~regionálnej" => {
-            let _ =
-                execute_pfaedle_rs(path.as_str(), "./bratislava.osm.pbf", None, true, true).await?;
+            execute_pfaedle_rs(path.as_str(), "./bratislava.osm.pbf", None, true, true).await?;
         }
         "f-u0-switzerland" => {
             // 2 passes requried
@@ -1362,7 +1361,7 @@ pub async fn gtfs_process_feed(
                 "./switzerland-gtfs-pfaedle.osm.pbf",
                 Some(
                     "subway,metro,bus,ferry,cablecar,funicular,coach,trolley,monorail,tram"
-                        .split(",")
+                        .split(',')
                         .map(String::from)
                         .collect::<Vec<String>>(),
                 ),
@@ -1489,7 +1488,7 @@ pub async fn gtfs_process_feed(
 
             let mut gtfs = gtfs;
 
-            let route_ids_to_delete = vec!["HBLR", "NLR", "PRIB", "RvLN"];
+            let route_ids_to_delete = ["HBLR", "NLR", "PRIB", "RvLN"];
 
             gtfs.routes
                 .retain(|route_id, _| !route_ids_to_delete.contains(&route_id.as_str()));
@@ -1504,7 +1503,7 @@ pub async fn gtfs_process_feed(
         "f-vvs~de" => {
             let mut gtfs = gtfs;
 
-            let route_ids_to_delete = vec![
+            let route_ids_to_delete = [
                 "de:vvs:10001_:",
                 "de:vvs:10002_:",
                 "de:vvs:10003_:",
@@ -1960,7 +1959,7 @@ pub async fn gtfs_process_feed(
             let mut gtfs_routes_new: HashMap<String, gtfs_structures::Route> = HashMap::new();
 
             for (route_id, route) in gtfs.routes.iter() {
-                if route_id.contains("-") {
+                if route_id.contains('-') {
                     cut_route_ids.insert(route_id.to_string());
 
                     let new_route_id = route_id.split('-').collect::<Vec<&str>>()[0].to_string();
@@ -2094,7 +2093,7 @@ pub async fn gtfs_process_feed(
             // Get rid of pre-City Rail Link routes
             // Get rid of Te Huia
             let route_ids_to_delete =
-                vec!["HUIA-404", "EAST-201", "WEST-201", "STH-201", "ONE-201"];
+                ["HUIA-404", "EAST-201", "WEST-201", "STH-201", "ONE-201"];
 
             gtfs.routes
                 .retain(|route_id, _| !route_ids_to_delete.contains(&route_id.as_str()));
@@ -2255,7 +2254,7 @@ pub async fn gtfs_process_feed(
             .into_iter()
             //remove anything from the route id that is the hyphen - or after
             .map(|(route_id, mut route)| {
-                if let Some(hyphen_index) = route_id.find("-") {
+                if let Some(hyphen_index) = route_id.find('-') {
                     route.id = route_id[0..hyphen_index].to_string();
                 }
                 (route.id.clone(), route)
@@ -2269,7 +2268,7 @@ pub async fn gtfs_process_feed(
             .into_iter()
             //remove anything from the route id that is the hyphen - or after
             .map(|(trip_id, mut trip)| {
-                if let Some(hyphen_index) = trip.route_id.find("-") {
+                if let Some(hyphen_index) = trip.route_id.find('-') {
                     trip.route_id = trip.route_id[0..hyphen_index].to_string();
                 }
                 (trip_id, trip)
@@ -2281,8 +2280,8 @@ pub async fn gtfs_process_feed(
         for (trip_id, trip) in gtfs.trips.iter_mut() {
             for stop_t in trip.stop_times.iter_mut() {
                 if let Some(headsign) = &mut stop_t.stop_headsign {
-                    if headsign.contains("-") {
-                        let split = headsign.split("-").collect::<Vec<&str>>();
+                    if headsign.contains('-') {
+                        let split = headsign.split('-').collect::<Vec<&str>>();
 
                         *headsign = split[1].to_string();
                     }

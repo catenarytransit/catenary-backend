@@ -32,7 +32,7 @@ def main():
     job_directories = []
     if args.recursive:
         for directory in results.iterdir():
-            match = re.fullmatch(r"aster-germany-results-(\d+)-(\d+)-(extract|foot|bike)", directory.name)
+            match = re.fullmatch(r"aster-germany-results-(\d+)-(\d+)-(extract|build|foot|bike)", directory.name)
             if directory.is_dir() and match:
                 run, attempt, role = match.groups()
                 key = (run, role)
@@ -48,6 +48,11 @@ def main():
     digests = {manifest["source"]["sha256"] for manifest in manifests if manifest.get("source")}
     if len(digests) > 1:
         raise ValueError("cannot combine measurements from different Germany snapshots")
+    shared_graphs = [graph for manifest in manifests for graph in manifest.get("graphs", [])
+                     if graph.get("profile") == "shared" and graph.get("layout") == "ifc" and graph.get("retained")]
+    if len({graph["sha256"] for graph in shared_graphs}) > 1:
+        raise ValueError("cannot combine measurements from different shared routing snapshots")
+    shared = next(iter(shared_graphs), None)
     failures = [failure for manifest in manifests for failure in manifest.get("failures", [])]
     for directory, (_, role), _attempt in job_directories:
         if directory not in superseded and not (results / directory / "run-manifest.json").is_file():
@@ -114,16 +119,20 @@ def main():
         writer.writerows(rows)
     report = ["# Aster / osr-ffi Germany experiment", ""]
     if any(manifest.get("graph_scope") == "germany" for manifest in manifests):
-        report += ["**Graph coverage: the full Germany PBF.** OSR is extracted once; walking and cycling each use "
-            "one countrywide IFC graph. City names select landmark queries only. Their bounding boxes do not clip "
-            "the dataset or restrict routes. All query cities reuse the same graph files for each profile.", "",
-            "Extraction is shared by independent walking and cycling jobs. "
-            "Only completed graphs listed below are available as routing artifacts.", "",
+        report += ["**Graph coverage: the full Germany PBF.** Walking and cycling are profile views of one "
+            "shared countrywide routing file. Genuine IFC partitions the union physical network once, and its "
+            "ordering is projected to each profile's states. Directed cross-partition edges remain available. "
+            "City names select landmark queries only; their bounding boxes never clip the dataset or restrict routes."
+            if shared else "**Graph coverage: the full Germany PBF.** City names select landmark queries only; "
+            "their bounding boxes never clip the dataset or restrict routes.", "",
+            "Only completed, validated and fingerprinted files listed below are available as routing artifacts. "
+            "The identity-layout experimental control is reported separately from production storage.", "",
             "| Completed output | Bytes | SHA-256 |", "|---|---:|---|"]
         retained = {graph["profile"]: graph for manifest in manifests for graph in manifest.get("graphs", [])
                     if graph.get("retained") and graph.get("layout") == "ifc"}
         for profile, graph in sorted(retained.items()):
-            report.append(f"| `{profile}.aster` | {graph['bytes']} | `{graph['sha256']}` |")
+            filename = "germany.aster" if profile == "shared" else f"{profile}.aster"
+            report.append(f"| `{filename}` | {graph['bytes']} | `{graph['sha256']}` |")
         native = next((manifest["native_osr"] for manifest in manifests if manifest.get("native_osr")), None)
         if native:
             report.append(f"| Native country OSR bundle | {native['bytes']} | Per-file digests in extraction manifest |")
@@ -131,12 +140,44 @@ def main():
             report.append("| No completed routing outputs recorded | — | — |")
         report += ["", "| Job profile | Recorded status |", "|---|---|"]
         for manifest in manifests:
-            label = ", ".join(manifest.get("profiles", [])) or "country extraction"
+            stage = manifest.get("job_stage")
+            label = "shared construction" if stage == "build" else ", ".join(manifest.get("profiles", [])) or "country extraction"
             status = manifest.get("status", "unknown")
             if status == "running":
                 status = "unfinished (last checkpoint)"
             report.append(f"| {label} | {status} |")
         report.append("")
+        if shared:
+            storage = shared["storage"]
+            profile_storage = {item["profile"]: item for item in storage["profiles"]}
+            report += ["## Shared file storage", "",
+                "These are raw file bytes, not ZIP sizes or resident memory. Geometry and spatial indexes "
+                "are stored once. Profile tables retain their own access, costs, states and endpoint attachments. "
+                "The full shared file is counted once even though both benchmark processes map it.", "",
+                "| Scope | Bytes | MiB |", "|---|---:|---:|"]
+            totals = [("Shared geometry and indexes", storage["shared_bytes"])]
+            totals += [(f"{profile} profile tables", item["bytes"]) for profile, item in sorted(profile_storage.items())]
+            totals += [("Headers and alignment", storage["overhead_bytes"]),
+                       ("Total germany.aster", storage["file_bytes"])]
+            for label, size in totals:
+                report.append(f"| {label} | {size} | {size / (1024 ** 2):.2f} |")
+            if native:
+                report += ["", f"Shared Aster / complete native OSR bundle: **{shared['bytes'] / native['bytes']:.3f}×**. "
+                    "The native total includes the retained raw cycling-policy sidecar."]
+            controls = {graph["sha256"]: graph for manifest in manifests for graph in manifest.get("graphs", [])
+                        if graph.get("profile") == "shared" and graph.get("layout") == "identity"}
+            for control in controls.values():
+                report += ["", f"Temporary shared identity control: {control['bytes']} bytes; excluded from production storage."]
+            sections = set(storage["shared_sections"])
+            for item in profile_storage.values():
+                sections.update(item["sections"])
+            report += ["", "| Section | Shared bytes | Foot bytes | Bike bytes |", "|---|---:|---:|---:|"]
+            for section in sorted(sections):
+                values = [storage["shared_sections"].get(section, 0)]
+                values += [profile_storage.get(profile, {}).get("sections", {}).get(section, 0)
+                           for profile in ("foot", "bike")]
+                report.append(f"| {section} | " + " | ".join(str(value) if value else "—" for value in values) + " |")
+            report.append("")
     report += [
         "All latency values are measured observations from this run. "
         "The primary **matched** suite uses the same native endpoint attachments and generalized cost cutoff. "
@@ -163,7 +204,9 @@ def main():
         "## Partition layout comparison", "",
         "This compares the same Rust Dijkstra implementation and endpoint attachments. "
         "The identity layout retains the exporter's unpermuted state order; the IFC layout uses actual InertialFlowCutter ordering. "
-        "Both use partition-local label storage. The ratio isolates ordering/partition effects more closely than the C++/Rust comparison.", "",
+        "Both use partition-local label storage. In the shared build, IFC bounds physical nodes per leaf while the identity "
+        "control bounds profile states per block; a physical node can have multiple states. The ratio includes ordering "
+        "and block-boundary effects and isolates them more closely than the C++/Rust comparison.", "",
         "| Workload | Profile | Suite | Query | Comparable queries | Identity / IFC Dijkstra |", "|---|---|---|---|---:|---:|"]
     layout_groups = defaultdict(list)
     for path, document in documents:
@@ -194,20 +237,29 @@ def main():
     report += ["", "## Dataset and loading", "",
         "Opening is timed once per engine and profile process, shared across the query cities below; "
         "repeated opening values are the same measurement. Filesystem caches are uncontrolled, "
-        "and import has just read the data; these are **not cold-page latency measurements**.", "",
-        "| Corpus | Workload | Profile | Aster nodes | Arcs | IFC partitions | IFC file MiB | OSR first open ms | IFC first open ms | Matched disagreements | Coordinate disagreements |",
+        "and validation has just read the files; these are **not cold-page latency measurements**. "
+        "For a shared file, the table reports exclusive profile-table bytes; shared geometry is counted only in the storage table above.", "",
+        "| Corpus | Workload | Profile | Aster nodes | Arcs | IFC partitions | "
+        + ("Profile tables MiB" if shared else "IFC file MiB")
+        + " | OSR first open ms | IFC first open ms | Matched disagreements | Coordinate disagreements |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for meta in datasets:
         graph, opened = meta["graphs"], meta["first_open_ms"]
+        profile_bytes = (next(item["bytes"] for item in shared["storage"]["profiles"] if item["profile"] == meta["profile"])
+                         if shared else graph["aster_ifc_file_bytes"])
         report.append(f"| {meta['city']['name']} | {meta.get('workload', 'local')} | {meta['profile']} | {graph['aster_nodes']} | {graph['aster_arcs']} | "
-            f"{graph['aster_ifc_partitions']} | {graph['aster_ifc_file_bytes'] / (1024 ** 2):.1f} | "
+            f"{graph['aster_ifc_partitions']} | {profile_bytes / (1024 ** 2):.1f} | "
             f"{opened['osr_ffi']:.1f} | {opened['aster_ifc']:.1f} | "
             f"{meta['matched_mismatched_measurements']} | {meta['coordinate_mismatched_measurements']} |")
     if failures:
         report += ["", "## Failed stages", ""]
         report += [f"- `{failure['stage']}`: {failure['error']}" for failure in failures]
     if not datasets:
-        report += ["", "**No completed benchmark result files were produced. Inspect the uploaded build/run logs.**"]
+        if manifests and all(manifest.get("job_stage") in ("extract", "build")
+                             and manifest.get("status") == "succeeded" for manifest in manifests):
+            report += ["", "This job prepares datasets; query measurements are produced by the dependent profile jobs."]
+        else:
+            report += ["", "**No completed benchmark result files were produced. Inspect the uploaded build/run logs.**"]
     report += ["", "Native extraction, export, IFC, import, and whole-process benchmark peak RSS and wall time "
         "are recorded separately in `run-manifest.json` and `logs/*.resource.txt`. "
         "The benchmark process maps both Aster graphs and OSR, so its process peak is not attributed to any single engine. "

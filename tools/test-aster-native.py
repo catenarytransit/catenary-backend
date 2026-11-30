@@ -138,6 +138,8 @@ def inspect_export(export: Path, profile: str) -> dict:
     metadata = json.loads((export / "metadata.json").read_text())
     if metadata.get("native_way_components") is not True:
         raise RuntimeError("native way component metadata missing from export")
+    if metadata.get("cycling_policy") is not True or metadata.get("cycling_policy_version") != 1:
+        raise RuntimeError("source cycling policy was not retained in the export")
     nodes = records(export / "nodes.bin", "<ddIIII")
     arcs = records(export / "arcs.bin", "<IIIIIIII")
     segments = records(export / "segments.bin", "<IIIIIIddII")
@@ -173,6 +175,13 @@ def inspect_export(export: Path, profile: str) -> dict:
     reverse = sum(bool(arc[6] & 1) for arc in main_arcs)
     if profile == "bike" and (reverse or not main_arcs):
         raise RuntimeError("cycling exporter did not preserve the east-only street")
+    if profile == "bike":
+        if metadata.get("canonical_bike_states") is not True:
+            raise RuntimeError("static bicycle direction twins were not canonicalized")
+        if any(node[3] != 0 for node in nodes) or len({node[2] for node in nodes}) != len(nodes):
+            raise RuntimeError("cycling export retained duplicate directional states")
+    if len({(endpoint[0], endpoint[1], endpoint[3]) for endpoint in endpoints}) != len(endpoints):
+        raise RuntimeError("endpoint roles were not coalesced")
     if profile == "foot":
         if not reverse or reverse == len(main_arcs):
             raise RuntimeError("walking exporter did not retain both street directions")
@@ -250,7 +259,7 @@ def check_matching_regressions(aster: Path, bench: Path, osr: Path, identity: Pa
                 landmarks = report["metadata"]["city"]["landmarks"]
                 start, finish = landmarks[origin], landmarks[destination]
                 routes = json.loads(run(f"{profile}-expanded-radius-{origin}-{destination}",
-                    [aster, "route", "--graph", partitioned,
+                    [aster, "route", "--graph", partitioned, "--profile", profile,
                      "--from", f"{start['lat']},{start['lon']}",
                      "--to", f"{finish['lat']},{finish['lon']}",
                      "--max-cost", "3599" if profile == "foot" else "1799",
@@ -270,7 +279,7 @@ def check_matching_regressions(aster: Path, bench: Path, osr: Path, identity: Pa
 
 def check_routes(aster: Path, graph: Path, profile: str, results: Path) -> dict:
     def query(name: str, start: str, destinations: list[str], algorithm: str = "dijkstra") -> list:
-        command = [aster, "route", "--graph", graph, "--from", start,
+        command = [aster, "route", "--graph", graph, "--profile", profile, "--from", start,
                    "--algorithm", algorithm, "--max-cost", "3600", "--match-radius", "20"]
         for destination in destinations:
             command.extend(["--to", destination])
@@ -296,6 +305,58 @@ def check_routes(aster: Path, graph: Path, profile: str, results: Path) -> dict:
         raise RuntimeError(f"{profile}: a route crossed the access=no barrier")
     return {"forward": outcome(forward), "reverse": outcome(backward),
             "one_to_many": [outcome(value) for value in many], "barrier": None}
+
+
+def check_policy(exporter: Path, osr: Path, results: Path) -> dict:
+    expected = json.loads((FIXTURE / "cycling-policy-cases.json").read_text())
+    policy = json.loads(run("cycling-policy-inspect", [exporter, "--osr-dir", osr,
+                            "--inspect-cycling-policy"], results))
+    for kind in ("way", "node"):
+        actual = {item["osm_id"]: item for item in policy[kind + "s"]}
+        for item in expected[kind + "_expectations"]:
+            key = item["osm_" + kind]
+            if key not in actual:
+                raise RuntimeError(f"native policy lost fixture {kind} {key}")
+            for name, flag in expected["flags"].items():
+                if name in item and bool(actual[key]["flags"] & flag) != item[name]:
+                    raise RuntimeError(f"wrong {name} policy for {kind} {key}: {actual[key]}")
+    return policy
+
+
+def check_bicycle_routes(aster: Path, graph: Path, policy: dict, results: Path) -> dict:
+    cases = json.loads((FIXTURE / "cycling-policy-cases.json").read_text())["mixed_routes"]
+    ways = {item["native"]: item["osm_id"] for item in policy["ways"]}
+    outcomes = {}
+    for case in cases:
+        route = json.loads(run("mixed-" + case["id"], [aster, "route", "--graph", graph,
+            "--profile", "bike-with-dismount", "--from", ",".join(map(str, case["origin"])),
+            "--to", ",".join(map(str, case["destination"])), "--match-radius", "20",
+            "--match-radius-doublings", "0", "--predecessors"], results))["routes"][0]
+        if bool(route is not None) != case["reachable"]:
+            raise RuntimeError(f"mixed bicycle reachability differs for {case['id']}: {route}")
+        if route is None:
+            outcomes[case["id"]] = None
+            continue
+        steps = route["steps"]
+        modes = {step["mode"] for step in steps if step["type"] == "travel"}
+        # A route can be entirely within a snapped segment. Its endpoint modes
+        # still state whether the bicycle is being ridden or pushed.
+        modes.update((route["origin_mode"], route["destination_mode"]))
+        if not set(case.get("required_modes", [])) <= modes or set(case.get("forbidden_modes", [])) & modes:
+            raise RuntimeError(f"mixed bicycle modes differ for {case['id']}: {route}")
+        native_ways = {ways[step["way"]] for step in steps if step.get("way") in ways}
+        for endpoint in ("origin_connector", "destination_connector"):
+            connector = route.get(endpoint) or {}
+            if connector.get("way") in ways:
+                native_ways.add(ways[connector["way"]])
+        if not set(case.get("required_osm_ways", [])) <= native_ways:
+            raise RuntimeError(f"mixed route omitted expected ways for {case['id']}: {route}")
+        if case["id"] == "ride-push-ride":
+            transitions = [step["type"] for step in steps if step["type"] != "travel"]
+            if "dismount" not in transitions or "remount" not in transitions:
+                raise RuntimeError("mixed route omitted dismount/remount instructions")
+        outcomes[case["id"]] = route
+    return outcomes
 
 
 def main() -> int:
@@ -331,6 +392,10 @@ def main() -> int:
         summary["pbf_sha256"] = sha256(pbf)
         osr = work / "osr"
         run("extract", [executables["osr-extract"], "-i", pbf, "-o", osr], results)
+        run("cycling-policy", [executables["aster-osr-export"], "--osr-dir", osr,
+            "--source-osm", pbf, "--write-cycling-policy", osr / "aster-cycling-policy.bin"], results)
+        policy = check_policy(executables["aster-osr-export"], osr, results)
+        summary["cycling_policy"] = {"nodes": len(policy["nodes"]), "ways": len(policy["ways"])}
         # Multiple query corpora must reuse the exact same opened graphs. Bboxes
         # are metadata: making the second one exclude its landmarks must not
         # affect routing or cause a new extraction.
@@ -341,13 +406,23 @@ def main() -> int:
         multi_cities = work / "multi-cities.json"
         multi_cities.write_text(json.dumps(multi_corpus))
         for profile in ("foot", "bike"):
-            export, order = work / f"{profile}-export", work / f"{profile}-order"
+            export = work / f"{profile}-export"
             run(f"{profile}-export", [executables["aster-osr-export"], "--osr-dir", osr,
                 "--output", export, "--profile", profile], results)
             profile_result = inspect_export(export, profile)
             summary["profiles"][profile] = profile_result
-            run(f"{profile}-order", [executables["aster-ifc-order"], "--input", export,
-                "--output", order, "--leaf-size", "4", "--threads", "1"], results)
+            metadata_path = export / "metadata.json"
+            metadata = json.loads(metadata_path.read_text())
+            metadata.update(source_pbf_sha256=sha256(pbf), graph_scope="fixture-country")
+            metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+        orders = work / "shared-order"
+        run("shared-order", [executables["aster-ifc-order"],
+            "--profile-input", f"foot={work / 'foot-export'}",
+            "--profile-input", f"bike={work / 'bike-export'}", "--output", orders,
+            "--leaf-size", "4", "--threads", "1"], results)
+        for profile in ("foot", "bike"):
+            export, order = work / f"{profile}-export", orders / profile
+            profile_result = summary["profiles"][profile]
             profile_result["ordering"] = json.loads((order / "metadata.json").read_text())
             identity, partitioned = work / f"{profile}-identity.aster", work / f"{profile}-ifc.aster"
             run(f"{profile}-import-identity", [aster, "import", "--input", export,
@@ -355,7 +430,20 @@ def main() -> int:
             run(f"{profile}-import-ifc", [aster, "import", "--input", export,
                 "--output", partitioned, "--order", order / "order.u32",
                 "--partitions", order / "partitions.u32"], results)
-            profile_result["info"] = json.loads(run(f"{profile}-info", [aster, "info", "--graph", partitioned], results))
+        identity, partitioned = work / "identity.aster", work / "germany.aster"
+        for layout, destination in (("identity", identity), ("ifc", partitioned)):
+            run(f"pack-{layout}", [aster, "pack", "--foot", work / f"foot-{layout}.aster",
+                "--bike", work / f"bike-{layout}.aster", "--output", destination], results)
+        shared_info = json.loads(run("shared-info", [aster, "info", "--graph", partitioned], results))
+        summary["shared_storage"] = shared_info["storage"]
+        if sorted(shared_info["profiles"]) != ["bike", "foot"]:
+            raise RuntimeError("published file does not contain both country profiles")
+        if partitioned.stat().st_size >= sum((work / f"{p}-ifc.aster").stat().st_size for p in ("foot", "bike")):
+            raise RuntimeError("shared fixture did not reduce duplicated profile storage")
+        for profile in ("foot", "bike"):
+            profile_result = summary["profiles"][profile]
+            profile_result["info"] = json.loads(run(f"{profile}-info", [aster, "info", "--graph", partitioned,
+                "--profile", profile], results))
             profile_result["routes"] = check_routes(aster, partitioned, profile, results)
             benchmark = results / f"{profile}-benchmark.json"
             run(f"{profile}-benchmark", [bench, "--osr-dir", osr, "--ifc-graph", partitioned,
@@ -402,6 +490,7 @@ def main() -> int:
                 }
             profile_result["matching_regressions"] = check_matching_regressions(
                 aster, bench, osr, identity, partitioned, profile, results)
+        summary["mixed_bicycle_routes"] = check_bicycle_routes(aster, partitioned, policy, results)
         summary["status"] = "passed"
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         summary["status"] = "failed"

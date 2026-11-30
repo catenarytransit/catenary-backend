@@ -157,14 +157,18 @@ fn match_coordinate_roles(
     Ok(matched)
 }
 
-fn compare_snaps(a: &Snap, b: &Snap) -> std::cmp::Ordering {
+pub(crate) fn compare_snaps(a: &Snap, b: &Snap) -> std::cmp::Ordering {
     a.distance_to_way_m
         .total_cmp(&b.distance_to_way_m)
         .then(a.way.cmp(&b.way))
         .then(a.segment_id.cmp(&b.segment_id))
 }
 
-fn candidates_in_radius(graph: &Graph, coordinate: Coordinate, radius: f64) -> Vec<Snap> {
+pub(crate) fn candidates_in_radius(
+    graph: &Graph,
+    coordinate: Coordinate,
+    radius: f64,
+) -> Vec<Snap> {
     let lon_metres_per_degree =
         2.0 * 6_371_000.0 * (coordinate.lat.to_radians().cos() * 0.5_f64.to_radians().sin()).asin();
     let mut candidates = Vec::new();
@@ -193,20 +197,21 @@ fn candidates_in_radius(graph: &Graph, coordinate: Coordinate, radius: f64) -> V
             stack.push(node.right as usize);
             continue;
         }
-        let id = node.segment as usize;
-        let segment = graph.segment(id);
-        if segment.flags & 4 == 0 {
-            continue;
-        }
-        let snap = project(
-            coordinate,
-            graph.segment_points(id),
-            node.segment,
-            segment.way,
-            lon_metres_per_degree,
-        );
-        if snap.distance_to_way_m < radius {
-            candidates.push(snap);
+        for &id in graph.spatial_leaf_segments(&node) {
+            let segment = graph.segment(id as usize);
+            if segment.flags & 4 == 0 {
+                continue;
+            }
+            let snap = project(
+                coordinate,
+                graph.segment_points(id as usize),
+                id,
+                segment.way,
+                lon_metres_per_degree,
+            );
+            if snap.distance_to_way_m < radius {
+                candidates.push(snap);
+            }
         }
     }
     candidates.sort_by(compare_snaps);
@@ -218,7 +223,7 @@ fn candidates_in_radius(graph: &Graph, coordinate: Coordinate, radius: f64) -> V
     candidates
 }
 
-fn connectors(graph: &Graph, snap: &Snap) -> (Vec<Seed>, Vec<Seed>) {
+pub(crate) fn connectors(graph: &Graph, snap: &Snap) -> (Vec<Seed>, Vec<Seed>) {
     let mut origins = Vec::new();
     let mut destinations = Vec::new();
     let segment = graph.segment(snap.segment_id as usize);

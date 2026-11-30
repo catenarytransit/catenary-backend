@@ -106,18 +106,18 @@ pub struct SearchStats {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Label {
-    epoch: u64,
-    cost: u64,
-    duration: u64,
-    distance_mm: u64,
-    source_seed_index: usize,
+pub(crate) struct Label {
+    pub(crate) epoch: u64,
+    pub(crate) cost: u64,
+    pub(crate) duration: u64,
+    pub(crate) distance_mm: u64,
+    pub(crate) source_seed_index: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Predecessor {
-    node: u32,
-    arc: u32,
+pub(crate) struct Predecessor {
+    pub(crate) node: u32,
+    pub(crate) arc: u32,
 }
 
 impl Default for Predecessor {
@@ -156,6 +156,10 @@ type QueueEntry = Reverse<(u64, u64, u64, u32)>;
 /// routes own their arc IDs, so trimming does not invalidate results.
 pub struct SearchWorkspace {
     graph_identity: Option<u64>,
+    /// The native bike comparator keeps two incoming-direction labels even
+    /// though both expand the same physical arcs. Only bounded coordinate
+    /// compatibility stages need those lanes for native frontier detection.
+    lanes: u32,
     epoch: u64,
     partitions: Vec<Option<PartitionLabels>>,
     cached: Vec<usize>,
@@ -180,6 +184,7 @@ impl SearchWorkspace {
     pub fn with_cache_limit(bytes: usize) -> Self {
         Self {
             graph_identity: None,
+            lanes: 1,
             epoch: 0,
             partitions: Vec::new(),
             cached: Vec::new(),
@@ -214,6 +219,7 @@ impl SearchWorkspace {
     /// Release graph-specific labels and the queue's reserved storage.
     pub fn clear(&mut self) {
         self.graph_identity = None;
+        self.lanes = 1;
         self.epoch = 0;
         self.partitions.clear();
         self.cached.clear();
@@ -223,9 +229,17 @@ impl SearchWorkspace {
         self.cost_limit_reached = false;
     }
 
-    fn begin(&mut self, graph: &Graph) {
-        if self.graph_identity != Some(graph.identity()) || self.epoch == u64::MAX {
+    pub(crate) fn begin(&mut self, graph: &Graph) {
+        self.begin_with_lanes(graph, 1);
+    }
+
+    fn begin_with_lanes(&mut self, graph: &Graph, lanes: u32) {
+        if self.graph_identity != Some(graph.identity())
+            || self.epoch == u64::MAX
+            || self.lanes != lanes
+        {
             self.clear();
+            self.lanes = lanes;
             self.graph_identity = Some(graph.identity());
             self.partitions = std::iter::repeat_with(|| None)
                 .take(graph.partition_count())
@@ -238,7 +252,7 @@ impl SearchWorkspace {
         self.cost_limit_reached = false;
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.stats.active_partitions = self.active.len();
         self.stats.active_label_bytes = self
             .active
@@ -274,13 +288,13 @@ impl SearchWorkspace {
         }
     }
 
-    fn label(&self, graph: &Graph, node: u32) -> Option<Label> {
-        let part = self.partitions[graph.partition_id(node)].as_ref()?;
+    pub(crate) fn label(&self, graph: &Graph, node: u32) -> Option<Label> {
+        let part = self.partitions[graph.partition_id(node / self.lanes)].as_ref()?;
         let label = part.labels[node as usize - part.start];
         (label.epoch == self.epoch).then_some(label)
     }
 
-    fn update(
+    pub(crate) fn update(
         &mut self,
         graph: &Graph,
         node: u32,
@@ -288,12 +302,12 @@ impl SearchWorkspace {
         predecessor: Predecessor,
         keep_predecessors: bool,
     ) -> bool {
-        let id = graph.partition_id(node);
+        let id = graph.partition_id(node / self.lanes);
         if self.partitions[id].is_none() {
             let range = graph.partition_range(id);
             self.partitions[id] = Some(PartitionLabels {
-                start: range.start,
-                labels: vec![Label::default(); range.len()],
+                start: range.start * self.lanes as usize,
+                labels: vec![Label::default(); range.len() * self.lanes as usize],
                 predecessors: None,
                 last_used: 0,
             });
@@ -324,6 +338,26 @@ impl SearchWorkspace {
         true
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn predecessor(&self, graph: &Graph, node: u32) -> Result<Predecessor> {
+        let part = self.partitions[graph.partition_id(node / self.lanes)]
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing path predecessor partition"))?;
+        let index = node as usize - part.start;
+        ensure!(
+            part.labels[index].epoch == self.epoch,
+            "stale path predecessor"
+        );
+        let predecessors = part
+            .predecessors
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("path predecessors were not requested"))?;
+        Ok(predecessors[index])
+    }
+
     fn push(&mut self, node: u32, value: Label, heuristic: u64) {
         self.queue.push(Reverse((
             value.cost.saturating_add(heuristic),
@@ -338,10 +372,10 @@ impl SearchWorkspace {
         let mut arcs = Vec::new();
         loop {
             ensure!(
-                arcs.len() <= graph.node_count(),
+                arcs.len() <= graph.node_count() * self.lanes as usize,
                 "cycle in shortest path predecessors"
             );
-            let part = self.partitions[graph.partition_id(node)]
+            let part = self.partitions[graph.partition_id(node / self.lanes)]
                 .as_ref()
                 .expect("target belongs to active partition");
             let i = node as usize - part.start;
@@ -377,7 +411,7 @@ struct CompleteRoute {
     target_connector_index: usize,
 }
 
-fn chord_meters(a_lat: f64, a_lon: f64, b_lat: f64, b_lon: f64) -> f64 {
+pub(crate) fn chord_meters(a_lat: f64, a_lon: f64, b_lat: f64, b_lon: f64) -> f64 {
     let a_lat = a_lat.to_radians();
     let b_lat = b_lat.to_radians();
     let dlat = (b_lat - a_lat) / 2.0;
@@ -490,11 +524,28 @@ pub(crate) fn search_coordinate_stage(
             "endpoint node out of range"
         );
     }
-    workspace.begin(graph);
+    let native_bike_lanes = options.max_cost != u64::MAX
+        && graph.metadata().profile == "bike"
+        && graph
+            .metadata()
+            .extra
+            .get("canonical_bike_states")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let lanes = if native_bike_lanes { 2 } else { 1 };
+    ensure!(
+        graph.node_count() <= u32::MAX as usize / lanes as usize,
+        "coordinate direction labels exceed the node index representation"
+    );
+    workspace.begin_with_lanes(graph, lanes);
     let result = run_search(graph, workspace, seeds, targets, options, true);
     workspace.finish();
     result.map(|routes| (routes, workspace.cost_limit_reached))
 }
+
+#[cfg(test)]
+#[path = "direction_tests.rs"]
+mod direction_tests;
 
 /// Route to a single target, optionally using A*. A* scales chord distance by
 /// a bound validated against every directed edge; zero-cost moving edges can
@@ -554,6 +605,7 @@ fn run_search(
     options: SearchOptions,
     coordinate_stage: bool,
 ) -> Result<Vec<Option<Route>>> {
+    let lanes = workspace.lanes;
     let traversal_limit = if coordinate_stage {
         options.max_cost.max(899)
     } else {
@@ -589,10 +641,12 @@ fn run_search(
             t.connectors
                 .iter()
                 .enumerate()
-                .map(move |(connector, c)| GoalConnection {
-                    node: c.node,
-                    target,
-                    connector,
+                .flat_map(move |(connector, c)| {
+                    (0..lanes).map(move |lane| GoalConnection {
+                        node: c.node * lanes + lane,
+                        target,
+                        connector,
+                    })
                 })
         })
         .collect();
@@ -609,18 +663,17 @@ fn run_search(
             distance_mm: seed.distance_mm,
             source_seed_index,
         };
-        if workspace.update(
-            graph,
-            seed.node,
-            value,
-            Predecessor::default(),
-            options.keep_predecessors,
-        ) {
-            workspace.push(
-                seed.node,
+        for lane in 0..lanes {
+            let node = seed.node * lanes + lane;
+            if workspace.update(
+                graph,
+                node,
                 value,
-                heuristic(graph, seed.node, heuristic_target),
-            );
+                Predecessor::default(),
+                options.keep_predecessors,
+            ) {
+                workspace.push(node, value, heuristic(graph, seed.node, heuristic_target));
+            }
         }
     }
 
@@ -638,6 +691,7 @@ fn run_search(
             continue;
         }
         workspace.stats.settled_labels += 1;
+        let physical_node = node / lanes;
 
         let first = goals.partition_point(|g| g.node < node);
         for goal in goals[first..].iter().take_while(|g| g.node == node) {
@@ -677,8 +731,8 @@ fn run_search(
         }
 
         let range = match options.direction {
-            Direction::Forward => graph.outgoing(node),
-            Direction::Backward => graph.incoming(node),
+            Direction::Forward => graph.outgoing(physical_node),
+            Direction::Backward => graph.incoming(physical_node),
         };
         for index in range {
             let arc_id = match options.direction {
@@ -687,10 +741,14 @@ fn run_search(
             };
             let arc = graph.arc(arc_id as usize);
             workspace.stats.relaxed_arcs += 1;
-            let neighbor = match options.direction {
+            let physical_neighbor = match options.direction {
                 Direction::Forward => arc.target,
                 Direction::Backward => arc.source,
             };
+            // Native bike::adjacent labels the arrival using the way's travel
+            // direction. For backward expansion, flip<SearchDir> changes the
+            // reversed traversal back to this original forward arc direction.
+            let neighbor = physical_neighbor * lanes + if lanes == 2 { arc.flags & 1 } else { 0 };
             let Some(next_cost) = current.cost.checked_add(u64::from(arc.cost)) else {
                 continue;
             };
@@ -722,7 +780,11 @@ fn run_search(
                 Predecessor { node, arc: arc_id },
                 options.keep_predecessors,
             ) {
-                workspace.push(neighbor, next, heuristic(graph, neighbor, heuristic_target));
+                workspace.push(
+                    neighbor,
+                    next,
+                    heuristic(graph, physical_neighbor, heuristic_target),
+                );
             }
         }
     }

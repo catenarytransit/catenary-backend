@@ -72,7 +72,7 @@ async fn data_public_lu_latest_resource(
     for resource in api_data.resources {
         let mut str_to_parse = resource.last_modified.clone();
 
-        if !str_to_parse.contains("Z") {
+        if !str_to_parse.contains('Z') {
             //z is required to match rfc3339 as a zulu time aka utc time.
             str_to_parse.push('Z');
         }
@@ -1174,12 +1174,16 @@ mod tests {
         let response = try_to_download("f-genentech", &client, url, &parsed_url).await;
 
         match response {
-            Ok(resp) => {
-                println!("Response status: {}", resp.status());
-                assert!(resp.status().is_success());
-                let bytes = resp.bytes().await;
-                assert!(bytes.is_ok());
-                let len = bytes.unwrap().len();
+            Ok(download) => {
+                let bytes = match download {
+                    DownloadResult::Response(resp) => {
+                        println!("Response status: {}", resp.status());
+                        assert!(resp.status().is_success());
+                        resp.bytes().await.expect("reading HTTP response body")
+                    }
+                    DownloadResult::WgetBytes(bytes) => bytes,
+                };
+                let len = bytes.len();
                 println!("Downloaded {} bytes", len);
                 assert!(len > 1000);
             }

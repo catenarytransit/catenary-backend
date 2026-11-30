@@ -5,6 +5,7 @@ use std::io::{BufWriter, Write};
 use std::mem::{align_of, size_of};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,10 +13,17 @@ use bytemuck::{Pod, Zeroable};
 use memmap2::{Mmap, MmapOptions};
 use serde::{Deserialize, Serialize};
 
+#[path = "shared.rs"]
+mod shared;
+pub use shared::{GraphBundle, ProfileStorageInfo, StorageInfo, pack_graphs};
+
 pub type NodeId = u32;
 pub type ArcId = u32;
 pub const NO_SEGMENT: u32 = u32::MAX;
+/// Standalone graph and native interchange version, retained for v1 imports.
 pub const FORMAT_VERSION: u32 = 1;
+/// Shared, multi-profile routing dataset version.
+pub const SHARED_FORMAT_VERSION: u32 = 2;
 const MAGIC: [u8; 8] = *b"ASTER001";
 const ENDIAN: u32 = 0x0102_0304;
 const SECTION_COUNT: usize = 14;
@@ -210,6 +218,7 @@ pub(crate) struct OwnedData {
 enum Backing {
     Owned(Box<OwnedData>),
     Mapped { map: Mmap, header: Box<Header> },
+    Shared(shared::SharedView),
 }
 
 /// Share an immutable graph between threads; keep a SearchWorkspace per worker.
@@ -220,6 +229,7 @@ pub struct Graph {
     metadata: Metadata,
     heuristic: f64,
     identity: u64,
+    native_state_ids: OnceLock<Vec<u32>>,
 }
 
 macro_rules! array_accessor {
@@ -233,6 +243,7 @@ macro_rules! array_accessor {
                     // Alignment/length checked on open; the map remains owned.
                     bytemuck::cast_slice(&map[start..start + section.bytes as usize])
                 }
+                Backing::Shared(view) => view.array($section),
             }
         }
     };
@@ -250,9 +261,7 @@ impl Graph {
     array_accessor!(incoming_ids, incoming, u32, 5);
     array_accessor!(partitions, partitions, u32, 6);
     array_accessor!(node_partitions, node_partition, u32, 7);
-    array_accessor!(segments, segments, Segment, 8);
     array_accessor!(points, points, Point, 9);
-    array_accessor!(endpoints, endpoints, Endpoint, 10);
     array_accessor!(first_endpoint, first_endpoint, u32, 11);
     array_accessor!(spatial_nodes, spatial, SpatialNode, 12);
     array_accessor!(way_segments, way_segments, u32, 13);
@@ -270,6 +279,14 @@ impl Graph {
         // SAFETY: read-only map; immutable-file lifetime requirement documented
         // on Graph. Aster's own writer only atomically replaces complete files.
         let map = unsafe { MmapOptions::new().map(&file)? };
+        if map.get(..8) == Some(shared::MAGIC.as_slice()) {
+            let bundle = GraphBundle::from_map(map)?;
+            ensure!(
+                bundle.profiles().len() == 1,
+                "routing file contains multiple profiles; use Graph::open_profile"
+            );
+            return bundle.graph(&bundle.profiles()[0]);
+        }
         ensure!(map.len() >= size_of::<Header>(), "truncated Aster header");
         let header = bytemuck::pod_read_unaligned::<Header>(&map[..size_of::<Header>()]);
         ensure!(
@@ -337,9 +354,31 @@ impl Graph {
             },
             metadata,
             identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            native_state_ids: OnceLock::new(),
         };
         graph.validate()?;
         Ok(graph)
+    }
+
+    /// Open one routing profile. V2 profile views share the dataset's mapped
+    /// geometry; use GraphBundle when more than one view is needed together.
+    pub fn open_profile(path: impl AsRef<Path>, profile: &str) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: same immutable-file contract as Graph::open.
+        let map = unsafe { MmapOptions::new().map(&file)? };
+        if map.get(..8) == Some(shared::MAGIC.as_slice()) {
+            GraphBundle::from_map(map)?.graph(profile)
+        } else {
+            drop(map);
+            let graph = Self::open(path)?;
+            ensure!(
+                graph.metadata().profile == profile,
+                "requested profile {profile}, file contains {}",
+                graph.metadata().profile
+            );
+            Ok(graph)
+        }
     }
 
     /// Builder for tests, externally supplied state graphs, and import tools.
@@ -421,7 +460,25 @@ impl Graph {
             "too many endpoint connectors"
         );
         data.endpoints
-            .sort_unstable_by_key(|e| (e.segment, e.node, e.roles, e.side));
+            .sort_unstable_by_key(|e| (e.segment, e.node, e.side, e.roles));
+        // An origin and destination attachment to the same state/side differ
+        // only in their role bits. Store the connector once with both roles.
+        let mut kept = 0;
+        for read in 0..data.endpoints.len() {
+            let endpoint = data.endpoints[read];
+            if kept > 0 {
+                let previous = &mut data.endpoints[kept - 1];
+                if (previous.segment, previous.node, previous.side)
+                    == (endpoint.segment, endpoint.node, endpoint.side)
+                {
+                    previous.roles |= endpoint.roles;
+                    continue;
+                }
+            }
+            data.endpoints[kept] = endpoint;
+            kept += 1;
+        }
+        data.endpoints.truncate(kept);
         data.first_endpoint = vec![0; data.segments.len() + 1];
         for endpoint in &data.endpoints {
             ensure!(
@@ -441,6 +498,7 @@ impl Graph {
             metadata,
             heuristic,
             identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            native_state_ids: OnceLock::new(),
         };
         graph.validate()?;
         Ok(graph)
@@ -453,7 +511,13 @@ impl Graph {
         self.arcs().len()
     }
     pub fn segment_count(&self) -> usize {
-        self.segments().len()
+        match &self.backing {
+            Backing::Owned(data) => data.segments.len(),
+            Backing::Mapped { header, .. } => {
+                header.sections[8].bytes as usize / size_of::<Segment>()
+            }
+            Backing::Shared(view) => view.segment_count(),
+        }
     }
     pub fn node(&self, node: usize) -> Node {
         self.nodes()[node]
@@ -462,7 +526,11 @@ impl Graph {
         self.arcs()[arc]
     }
     pub fn segment(&self, segment: usize) -> Segment {
-        self.segments()[segment]
+        match &self.backing {
+            Backing::Owned(data) => data.segments[segment],
+            Backing::Mapped { .. } => self.legacy_segments()[segment],
+            Backing::Shared(view) => view.segment(segment),
+        }
     }
     pub fn outgoing(&self, node: NodeId) -> Range<usize> {
         let n = node as usize;
@@ -496,6 +564,7 @@ impl Graph {
     pub fn mapped_bytes(&self) -> usize {
         match &self.backing {
             Backing::Mapped { map, .. } => map.len(),
+            Backing::Shared(view) => view.mapped_bytes(),
             _ => 0,
         }
     }
@@ -504,9 +573,66 @@ impl Graph {
         &self.points()[segment.first_point as usize
             ..segment.first_point as usize + segment.point_count as usize]
     }
-    pub fn segment_endpoints(&self, id: usize) -> &[Endpoint] {
-        &self.endpoints()
-            [self.first_endpoint()[id] as usize..self.first_endpoint()[id + 1] as usize]
+    pub fn segment_endpoints(
+        &self,
+        id: usize,
+    ) -> impl ExactSizeIterator<Item = Endpoint> + DoubleEndedIterator + '_ {
+        let range = self.first_endpoint()[id] as usize..self.first_endpoint()[id + 1] as usize;
+        range.map(move |index| match &self.backing {
+            Backing::Shared(view) => view.endpoint(index, id as u32),
+            _ => self.legacy_endpoints()[index],
+        })
+    }
+
+    fn endpoint_count(&self) -> usize {
+        match &self.backing {
+            Backing::Shared(view) => view.endpoint_count(),
+            _ => self.legacy_endpoints().len(),
+        }
+    }
+
+    fn legacy_segments(&self) -> &[Segment] {
+        match &self.backing {
+            Backing::Owned(data) => &data.segments,
+            Backing::Mapped { map, header } => shared::array(map, header.sections[8]),
+            Backing::Shared(_) => unreachable!("shared segments are decoded by value"),
+        }
+    }
+
+    fn legacy_endpoints(&self) -> &[Endpoint] {
+        match &self.backing {
+            Backing::Owned(data) => &data.endpoints,
+            Backing::Mapped { map, header } => shared::array(map, header.sections[10]),
+            Backing::Shared(_) => unreachable!("shared endpoints are decoded by value"),
+        }
+    }
+
+    /// IDs of this profile's states at a native OSR node. V2 keeps this index
+    /// mapped. A legacy/owned graph builds its compact index lazily.
+    pub fn states_for_osr_node(&self, osr_node: u32) -> &[u32] {
+        let ids = self.native_ids();
+        let start = ids.partition_point(|&id| self.node(id as usize).osr_node < osr_node);
+        let end =
+            start + ids[start..].partition_point(|&id| self.node(id as usize).osr_node == osr_node);
+        &ids[start..end]
+    }
+
+    fn native_ids(&self) -> &[u32] {
+        if let Backing::Shared(view) = &self.backing {
+            return view.native_ids();
+        }
+        self.native_state_ids.get_or_init(|| {
+            let mut ids: Vec<_> = (0..self.node_count() as u32).collect();
+            ids.sort_unstable_by_key(|&id| {
+                let node = self.node(id as usize);
+                (node.osr_node, node.state, id)
+            });
+            ids
+        })
+    }
+
+    pub fn storage_info(&self) -> StorageInfo {
+        shared::storage_info(self)
     }
 
     /// Native component IDs are optional provenance for coordinate-candidate
@@ -522,6 +648,13 @@ impl Graph {
     }
     pub(crate) fn spatial(&self) -> &[SpatialNode] {
         self.spatial_nodes()
+    }
+
+    pub(crate) fn spatial_leaf_segments<'a>(&'a self, node: &'a SpatialNode) -> &'a [u32] {
+        match &self.backing {
+            Backing::Shared(view) => view.spatial_leaf_segments(node),
+            _ => std::slice::from_ref(&node.segment),
+        }
     }
 
     /// Mapping used by adapters for OSR's precomputed unspecified-level
@@ -543,8 +676,11 @@ impl Graph {
     }
 
     pub fn partial_cost_for_way(&self, way: u32, distance_m: f64) -> Option<(u64, u64)> {
-        let &id = self.segments_for_way(way).first()?;
-        self.segment(id as usize).partial_cost(distance_m)
+        self.segments_for_way(way)
+            .iter()
+            .map(|&id| self.segment(id as usize))
+            .find(|segment| segment.flags & 3 != 0)?
+            .partial_cost(distance_m)
     }
 
     fn segments_for_way(&self, way: u32) -> &[u32] {
@@ -557,6 +693,10 @@ impl Graph {
     /// Writes a complete sibling temporary file, fsyncs, and atomically renames
     /// it. Existing mapped readers retain the previous inode.
     pub fn write(&self, path: impl AsRef<Path>) -> Result<()> {
+        if matches!(self.backing, Backing::Shared(_)) {
+            pack_graphs(path, &[self])?;
+            return Ok(());
+        }
         ensure!(
             cfg!(target_endian = "little"),
             "Aster v1 requires little endian"
@@ -583,9 +723,9 @@ impl Graph {
             bytemuck::cast_slice(self.incoming_ids()),
             bytemuck::cast_slice(self.partitions()),
             bytemuck::cast_slice(self.node_partitions()),
-            bytemuck::cast_slice(self.segments()),
+            bytemuck::cast_slice(self.legacy_segments()),
             bytemuck::cast_slice(self.points()),
-            bytemuck::cast_slice(self.endpoints()),
+            bytemuck::cast_slice(self.legacy_endpoints()),
             bytemuck::cast_slice(self.first_endpoint()),
             bytemuck::cast_slice(self.spatial_nodes()),
             bytemuck::cast_slice(self.way_segments()),
@@ -711,13 +851,13 @@ impl Graph {
             self.points().iter().all(|p| valid_coordinate(p.lat, p.lon)),
             "invalid geometry coordinate"
         );
-        for segment in self.segments() {
-            validate_segment(segment, self.points().len())?;
+        for id in 0..s {
+            validate_segment(&self.segment(id), self.points().len())?;
         }
         check_offsets(
             self.first_endpoint(),
             s,
-            self.endpoints().len(),
+            self.endpoint_count(),
             "endpoint index",
         )?;
         for id in 0..s {
@@ -755,6 +895,9 @@ impl Graph {
             previous_way = Some(way);
         }
         validate_spatial(self)?;
+        if let Backing::Shared(view) = &self.backing {
+            view.validate_native_ids(self)?;
+        }
         Ok(())
     }
 }
@@ -823,7 +966,7 @@ fn validate_segment(s: &Segment, points: usize) -> Result<()> {
             && s.duration_speed_mps > 0.0,
         "invalid endpoint speed"
     );
-    ensure!(s.flags & !7 == 0, "unknown segment flags");
+    ensure!(s.flags & !0x0f07 == 0, "unknown segment flags");
     Ok(())
 }
 
@@ -905,10 +1048,17 @@ fn validate_spatial(graph: &Graph) -> Result<()> {
         ensure!(nodes.is_empty(), "unexpected spatial nodes");
         return Ok(());
     }
-    ensure!(
-        nodes.len() == graph.segment_count() * 2 - 1,
-        "invalid spatial tree size"
-    );
+    if matches!(graph.backing, Backing::Shared(_)) {
+        ensure!(
+            !nodes.is_empty() && nodes.len() < graph.segment_count() * 2,
+            "invalid bucket spatial tree size"
+        );
+    } else {
+        ensure!(
+            nodes.len() == graph.segment_count() * 2 - 1,
+            "invalid spatial tree size"
+        );
+    }
     let contains = |a: SpatialNode, b: SpatialNode| {
         a.min_lat <= b.min_lat
             && a.min_lon <= b.min_lon
@@ -927,17 +1077,19 @@ fn validate_spatial(graph: &Graph) -> Result<()> {
             "invalid spatial box"
         );
         if node.segment != NO_SEGMENT {
-            let s = node.segment as usize;
-            ensure!(s < leaves.len() && !leaves[s], "invalid spatial leaf");
-            leaves[s] = true;
-            for p in graph.segment_points(s) {
-                ensure!(
-                    p.lat >= node.min_lat
-                        && p.lat <= node.max_lat
-                        && p.lon >= node.min_lon
-                        && p.lon <= node.max_lon,
-                    "geometry outside spatial box"
-                );
+            for &segment in graph.spatial_leaf_segments(&node) {
+                let s = segment as usize;
+                ensure!(s < leaves.len() && !leaves[s], "invalid spatial leaf");
+                leaves[s] = true;
+                for p in graph.segment_points(s) {
+                    ensure!(
+                        p.lat >= node.min_lat
+                            && p.lat <= node.max_lat
+                            && p.lon >= node.min_lon
+                            && p.lon <= node.max_lon,
+                        "geometry outside spatial box"
+                    );
+                }
             }
         } else {
             for child in [node.left as usize, node.right as usize] {

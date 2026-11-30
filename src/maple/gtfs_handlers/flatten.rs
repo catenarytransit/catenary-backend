@@ -50,7 +50,7 @@ fn fix_fares(
             valid_rider_categories = false;
         } else {
             let first_line = rider_categories_file_lines[0]
-                .split(",")
+                .split(',')
                 .map(|x| x.to_string())
                 .collect::<HashSet<String>>();
 
@@ -64,7 +64,7 @@ fn fix_fares(
         }
     }
 
-    if valid_rider_categories == false {
+    if !valid_rider_categories {
         let _ = fs::remove_file(&rider_categories_path);
     }
 
