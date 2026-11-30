@@ -1,6 +1,7 @@
 use actix::prelude::*;
 use ahash::AHashMap;
 use catenary::EtcdConnectionIps;
+use catenary::map_layer_category::MapLayerCategory;
 use catenary::aspen::lib::connection_manager::AspenClientManager;
 use catenary::aspen::lib::{ChateauMetadataEtcd, GetVehicleLocationsResponse};
 use catenary::aspen_dataset::AspenisedVehicleDescriptor;
@@ -22,6 +23,7 @@ use tarpc::context;
 pub enum CategoryOfRealtimeVehicleData {
     Metro,
     Bus,
+    Coach,
     Rail,
     Other,
 }
@@ -83,12 +85,13 @@ pub fn convert_to_output(input: &AspenisedVehiclePosition) -> AspenisedVehiclePo
     }
 }
 
-pub fn category_to_allowed_route_ids(category: &CategoryOfRealtimeVehicleData) -> Vec<i16> {
-    match category {
-        CategoryOfRealtimeVehicleData::Metro => vec![0, 1, 5, 7, 12],
-        CategoryOfRealtimeVehicleData::Bus => vec![3, 11],
-        CategoryOfRealtimeVehicleData::Rail => vec![2],
-        CategoryOfRealtimeVehicleData::Other => vec![4, 6],
+pub fn category_of_route_type(route_type: i16) -> CategoryOfRealtimeVehicleData {
+    match MapLayerCategory::from_route_type(route_type) {
+        MapLayerCategory::Metro => CategoryOfRealtimeVehicleData::Metro,
+        MapLayerCategory::Bus => CategoryOfRealtimeVehicleData::Bus,
+        MapLayerCategory::Coach => CategoryOfRealtimeVehicleData::Coach,
+        MapLayerCategory::Rail => CategoryOfRealtimeVehicleData::Rail,
+        MapLayerCategory::Other => CategoryOfRealtimeVehicleData::Other,
     }
 }
 
@@ -100,6 +103,7 @@ pub struct ChateauAskParamsV2 {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CategoryAskParamsV2 {
     pub bus: Option<SubCategoryAskParamsV2>,
+    pub coach: Option<SubCategoryAskParamsV2>,
     pub metro: Option<SubCategoryAskParamsV2>,
     pub rail: Option<SubCategoryAskParamsV2>,
     pub other: Option<SubCategoryAskParamsV2>,
@@ -152,6 +156,7 @@ pub struct EachChateauResponseV2 {
 pub struct PositionDataCategoryV2 {
     pub metro: Option<EachCategoryPayloadV2>,
     pub bus: Option<EachCategoryPayloadV2>,
+    pub coach: Option<EachCategoryPayloadV2>,
     pub rail: Option<EachCategoryPayloadV2>,
     pub other: Option<EachCategoryPayloadV2>,
 }
@@ -178,6 +183,7 @@ pub struct PrecomputedChateauMap {
     pub last_updated_time_ms: u64,
     pub metro: PrecomputedCategoryTiles,
     pub bus: PrecomputedCategoryTiles,
+    pub coach: PrecomputedCategoryTiles,
     pub rail: PrecomputedCategoryTiles,
     pub other: PrecomputedCategoryTiles,
 }
@@ -187,34 +193,21 @@ pub fn precompute_chateau_map(response: &GetVehicleLocationsResponse) -> Precomp
     let mut bus_tiles = BTreeMap::new();
     let mut rail_tiles = BTreeMap::new();
     let mut other_tiles = BTreeMap::new();
+    let mut coach_tiles = BTreeMap::new();
 
     let mut metro_raw = Vec::new();
     let mut bus_raw = Vec::new();
     let mut rail_raw = Vec::new();
     let mut other_raw = Vec::new();
-
-    let route_types_metro = category_to_allowed_route_ids(&CategoryOfRealtimeVehicleData::Metro);
-    let route_types_bus = category_to_allowed_route_ids(&CategoryOfRealtimeVehicleData::Bus);
-    let route_types_rail = category_to_allowed_route_ids(&CategoryOfRealtimeVehicleData::Rail);
-    let route_types_other = category_to_allowed_route_ids(&CategoryOfRealtimeVehicleData::Other);
+    let mut coach_raw = Vec::new();
 
     for (vehicle_id, vehicle_position) in &response.vehicle_positions {
         let route_type = vehicle_position.route_type;
-        let category = if route_types_metro.contains(&route_type) {
-            Some(CategoryOfRealtimeVehicleData::Metro)
-        } else if route_types_bus.contains(&route_type) {
-            Some(CategoryOfRealtimeVehicleData::Bus)
-        } else if route_types_rail.contains(&route_type) {
-            Some(CategoryOfRealtimeVehicleData::Rail)
-        } else if route_types_other.contains(&route_type) {
-            Some(CategoryOfRealtimeVehicleData::Other)
-        } else {
-            None
-        };
+        let category = Some(category_of_route_type(route_type));
 
         if let Some(cat) = category {
             let zoom = match cat {
-                CategoryOfRealtimeVehicleData::Metro => 8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
                 CategoryOfRealtimeVehicleData::Rail => 7,
                 CategoryOfRealtimeVehicleData::Bus => 12,
                 CategoryOfRealtimeVehicleData::Other => 5,
@@ -245,6 +238,15 @@ pub fn precompute_chateau_map(response: &GetVehicleLocationsResponse) -> Precomp
                                 .or_insert_with(BTreeMap::new)
                                 .insert(vehicle_id.clone(), output);
                         }
+                        CategoryOfRealtimeVehicleData::Coach => {
+                            coach_raw.push(output.clone());
+                            coach_tiles
+                                .entry(x)
+                                .or_insert_with(BTreeMap::new)
+                                .entry(y)
+                                .or_insert_with(BTreeMap::new)
+                                .insert(vehicle_id.clone(), output);
+                        }
                         CategoryOfRealtimeVehicleData::Rail => {
                             rail_raw.push(output.clone());
                             rail_tiles
@@ -269,12 +271,12 @@ pub fn precompute_chateau_map(response: &GetVehicleLocationsResponse) -> Precomp
         }
     }
 
-    let get_agencies = |route_types: &[i16]| -> Option<Vec<String>> {
+    let get_agencies = |layer: MapLayerCategory| -> Option<Vec<String>> {
         response.vehicle_route_cache.as_ref().map(|cache| {
             cache
                 .values()
                 .filter_map(|route_cache| {
-                    if route_types.contains(&route_cache.route_type) {
+                    if layer.contains(route_cache.route_type) {
                         route_cache.agency_id.clone()
                     } else {
                         None
@@ -291,22 +293,27 @@ pub fn precompute_chateau_map(response: &GetVehicleLocationsResponse) -> Precomp
         metro: PrecomputedCategoryTiles {
             tiles: metro_tiles,
             raw_vehicles: metro_raw,
-            agency_ids: get_agencies(&route_types_metro),
+            agency_ids: get_agencies(MapLayerCategory::Metro),
         },
         bus: PrecomputedCategoryTiles {
             tiles: bus_tiles,
             raw_vehicles: bus_raw,
-            agency_ids: get_agencies(&route_types_bus),
+            agency_ids: get_agencies(MapLayerCategory::Bus),
+        },
+        coach: PrecomputedCategoryTiles {
+            tiles: coach_tiles,
+            raw_vehicles: coach_raw,
+            agency_ids: get_agencies(MapLayerCategory::Coach),
         },
         rail: PrecomputedCategoryTiles {
             tiles: rail_tiles,
             raw_vehicles: rail_raw,
-            agency_ids: get_agencies(&route_types_rail),
+            agency_ids: get_agencies(MapLayerCategory::Rail),
         },
         other: PrecomputedCategoryTiles {
             tiles: other_tiles,
             raw_vehicles: other_raw,
-            agency_ids: get_agencies(&route_types_other),
+            agency_ids: get_agencies(MapLayerCategory::Other),
         },
     }
 }
@@ -602,15 +609,13 @@ impl BulkFetchCoordinator {
                                 return FetchResultMsg(chateau_id, None);
                             }
 
-                            let route_types: Vec<i16> = vec![0, 1, 2, 3, 4, 5, 6, 7, 11, 12];
-
                             let response = tokio::time::timeout(
                                 timeout_duration,
                                 client.get_vehicle_locations(
                                     context::current(),
                                     chateau_id.clone(),
                                     None,
-                                    Some(route_types.clone()),
+                                    None,
                                 ),
                             )
                             .await;
@@ -657,7 +662,7 @@ impl BulkFetchCoordinator {
                                         context::current(),
                                         chateau_id.clone(),
                                         None,
-                                        Some(route_types),
+                                        None,
                                     ),
                                 )
                                 .await;
@@ -854,7 +859,6 @@ impl Handler<FetchChateauNow> for BulkFetchCoordinator {
                 }
 
                 // Cold cache! Skip last_updated check!
-                let route_types: Vec<i16> = vec![0, 1, 2, 3, 4, 5, 6, 7, 11, 12];
 
                 let response = tokio::time::timeout(
                     timeout_duration,
@@ -862,7 +866,7 @@ impl Handler<FetchChateauNow> for BulkFetchCoordinator {
                         tarpc::context::current(),
                         chateau_id.clone(),
                         None,
-                        Some(route_types.clone()),
+                        None,
                     ),
                 )
                 .await;
@@ -902,7 +906,7 @@ impl Handler<FetchChateauNow> for BulkFetchCoordinator {
                             tarpc::context::current(),
                             chateau_id.clone(),
                             None,
-                            Some(route_types),
+                            None,
                         ),
                     )
                     .await;
