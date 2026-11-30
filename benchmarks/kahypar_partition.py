@@ -98,7 +98,7 @@ def partition(graph, factors=(4, 2, 2), seed=42, epsilon=0.2):
     return levels
 
 
-def partition_quality(graph, cells):
+def partition_quality(graph, cells, *, selected_only=False):
     # Actual transit-cell membership, independent of the assigned auxiliary
     # vertices. Count cross-cell transfer endpoints conservatively, and the
     # expected full route-event mass exposed by two independent stop endpoints.
@@ -119,7 +119,8 @@ def partition_quality(graph, cells):
             mask |= 1 << cells[r]
         masks.append(mask)
     boundaries = [m if m.bit_count() > 1 else 0 for m in masks]
-    for a, b in graph["transfer_pairs"]:
+    pairs = graph.get("partition_transfer_pairs", graph["transfer_pairs"]) if selected_only else graph["transfer_pairs"]
+    for a, b in pairs:
         if (masks[a] | masks[b]).bit_count() > 1:
             boundaries[a] |= masks[a]
             boundaries[b] |= masks[b]
@@ -149,13 +150,14 @@ def choose_partition(graph, factors):
     best = None
     for seed, epsilon in candidates:
         levels = partition(graph, factors, seed=seed, epsilon=epsilon)
-        quality = partition_quality(graph, levels[-1])
-        print(f"KaHyPar candidate seed={seed} epsilon={epsilon} quality={quality}", flush=True)
+        quality = partition_quality(graph, levels[-1], selected_only=True)
+        actual = partition_quality(graph, levels[-1])
+        print(f"KaHyPar candidate seed={seed} epsilon={epsilon} selection_quality={quality} full_transfer_quality={actual}", flush=True)
         if quality is not None and (best is None or quality["score"] < best[0]):
             best = (quality["score"], levels, quality)
     if best is None:
         raise ValueError("no valid transit partition candidate")
-    print(f"KaHyPar selected quality={best[2]}", flush=True)
+    print(f"KaHyPar selected quality={best[2]} full_transfer_quality={partition_quality(graph, best[1])}", flush=True)
     return best[1]
 
 

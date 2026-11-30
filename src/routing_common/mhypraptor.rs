@@ -83,7 +83,11 @@ pub(crate) struct Index {
     #[serde(skip)]
     sparse: Arc<Vec<Option<SparseRoute>>>,
     #[serde(skip)]
-    endpoint_masks: Vec<(u64,u64)>,
+    endpoint_masks: Arc<Vec<(u64,u64)>>,
+    #[serde(skip)]
+    retained_masks:Arc<Vec<(u64,u64)>>,
+    #[serde(skip)]
+    footpath_policy:FootpathPolicy,
     #[serde(skip)]
     compressed_scan_profitable:Vec<bool>,
 }
@@ -108,7 +112,10 @@ struct Hypergraph {
     #[serde(skip)]
     local_to_global:Vec<usize>,
     stop_routes: Vec<Vec<usize>>,
+    // Complete transfer incidence for diagnostics; selected pairs alone are
+    // used by KaHyPar and the candidate-selection objective.
     transfer_pairs: Vec<(usize,usize)>,
+    partition_transfer_pairs:Vec<(usize,usize)>,
 }
 
 // One vertex per route and unordered usable transfer pair; one hyperedge per stop.
@@ -151,7 +158,33 @@ fn backbone_routes(tt:&ZeroCopyTimetable<'_>,weights:&[u64],min_km:f64)->Vec<boo
     eprintln!("HypRAPTOR backbone min_span_km={min_km} routes={selected}/{} service_event_mass={mass}/{total}",weights.len());
     core
 }
-fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64) -> Hypergraph {
+// Distances here are geographic straight-line distances, not walking
+// durations or OSR route lengths. A missing coordinate is not assumed near.
+fn geographic_meters(a:super::timetable::Coordinate,b:super::timetable::Coordinate)->Option<f64>{
+    let (lat1,lon1,lat2,lon2)=(f64::from(a.lat),f64::from(a.lon),f64::from(b.lat),f64::from(b.lon));
+    if ![lat1,lon1,lat2,lon2].iter().all(|v|v.is_finite())
+        || lat1.abs()>90.0 || lat2.abs()>90.0 || lon1.abs()>180.0 || lon2.abs()>180.0{return None;}
+    let (a,b)=(lat1.to_radians(),lat2.to_radians());
+    let h=((b-a)*0.5).sin().powi(2)+a.cos()*b.cos()*((lon2-lon1).to_radians()*0.5).sin().powi(2);
+    Some(12_742_000.0*h.clamp(0.0,1.0).sqrt().asin())
+}
+fn parse_partition_footpath_limit(value:&str)->Result<Option<f64>>{
+    if value.eq_ignore_ascii_case("all"){return Ok(None);}
+    let meters=value.parse::<f64>().context("partition footpath limit must be all or nonnegative meters")?;
+    ensure!(meters.is_finite() && meters>=0.0,"invalid partition footpath limit");
+    Ok(Some(meters))
+}
+fn partition_footpath_limit()->Result<Option<f64>>{
+    parse_partition_footpath_limit(&std::env::var("MHYPRAPTOR_PARTITION_FOOTPATH_METERS").unwrap_or_else(|_|"200".into()))
+}
+fn include_partition_footpath(limit:Option<f64>,distance:Option<f64>)->bool{
+    match limit{
+        None=>true,
+        Some(m) if m>0.0=>distance.is_some_and(|d|d<=m),
+        Some(_)=>false,
+    }
+}
+fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64,footpath_limit:Option<f64>) -> Hypergraph {
     let instances=route_instances(tt);
     let weights = edge_weights(tt,&instances);
     let full_weights:Vec<u64>=(0..tt.route_transport_ranges().len()).map(|r|
@@ -178,7 +211,9 @@ fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64) -> Hypergraph {
         }
     }
     let transfer_pairs:Vec<_>=pairs.into_iter().collect();
-    for &(a,b) in &transfer_pairs{
+    let partition_transfer_pairs:Vec<_>=transfer_pairs.iter().copied().filter(|&(a,b)|
+        include_partition_footpath(footpath_limit,geographic_meters(tt.coordinates()[a],tt.coordinates()[b]))).collect();
+    for &(a,b) in &partition_transfer_pairs{
         // Identical route incidence sets already impose exactly the same
         // route-cell cut. An additional degree-two auxiliary adds no signal.
         if stop_routes[a]==stop_routes[b]{continue;}
@@ -187,19 +222,19 @@ fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64) -> Hypergraph {
         pins[a].push(v);
         pins[b].push(v);
     }
-    eprintln!("HypRAPTOR graph local_routes={} undirected_transfer_pairs={} auxiliary_vertices={}",local_to_global.len(),transfer_pairs.len(),node_weights.len()-local_to_global.len());
+    eprintln!("HypRAPTOR graph local_routes={} full_undirected_transfer_pairs={} partition_transfer_pairs={} partition_footpath_limit_m={footpath_limit:?} auxiliary_vertices={}",local_to_global.len(),transfer_pairs.len(),partition_transfer_pairs.len(),node_weights.len()-local_to_global.len());
     let mut edges=BTreeMap::<Vec<usize>,i64>::new();
     for (s,mut edge) in pins.into_iter().enumerate() {
         edge.sort_unstable();edge.dedup();
         if edge.len()>1 {*edges.entry(edge).or_default()+=weights[s];}
     }
-    Hypergraph{node_weights,edges:edges.into_iter().collect(),route_count:local_to_global.len(),local_to_global,stop_routes,transfer_pairs}
+    Hypergraph{node_weights,edges:edges.into_iter().collect(),route_count:local_to_global.len(),local_to_global,stop_routes,transfer_pairs,partition_transfer_pairs}
 }
 
 fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>, output:&Path)->Result<Vec<(Vec<u8>,Option<u8>)>> {
     let min_core_km=std::env::var("MHYPRAPTOR_BACKBONE_KM").unwrap_or_else(|_|"50".into()).parse::<f64>()?;
     ensure!(min_core_km.is_finite()&&min_core_km>=0.0,"invalid backbone distance");
-    let graph=hypergraph(tt,min_core_km);
+    let graph=hypergraph(tt,min_core_km,partition_footpath_limit()?);
     let input=output.with_extension("hypergraph.json");
     let result=output.with_extension("partitions.json");
     let helper=std::env::var_os("MHYPRAPTOR_KAHYPAR_HELPER")
@@ -265,6 +300,7 @@ fn cross_members(a:u64,b:u64)->u64 {
 struct CutStops {
     entry:Vec<u64>,
     exit:Vec<u64>,
+    diagnostics:serde_json::Value,
 }
 fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> CutStops {
     let n=tt.coordinates().len();
@@ -279,23 +315,92 @@ fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> CutStops {
         }
     }
     // Include only cell memberships involved in an actual cross-cell transfer.
-    let mut entry=vec![0u64;n];
-    let mut exit=vec![0u64;n];
+    let mut same_entry=vec![0u64;n];
+    let mut same_exit=vec![0u64;n];
+    let mut walk_entry=vec![0u64;n];
+    let mut walk_exit=vec![0u64;n];
+    let mut all_by_distance=[0u64;6];
+    let mut cross_by_distance=[0u64;6];
+    let mut cross_arcs=0u64;
+    // Core classification is computed by the caller separately; distances
+    // count the real directed transfers, even when KaHyPar ignored them.
+    let cell_count=cells.iter().copied().max().map_or(0,|c|c as usize+1);
+    let mut cell_pairs=vec![vec![0u64;cell_count];cell_count];
     for loc in 0..n {
         if transfer_duration(tt,loc,loc,0).is_some() {
-            exit[loc] |= cross_members(alight[loc],board[loc]);
-            entry[loc] |= cross_members(board[loc],alight[loc]);
+            same_exit[loc] |= cross_members(alight[loc],board[loc]);
+            same_entry[loc] |= cross_members(board[loc],alight[loc]);
         }
         if alight[loc]==0 {continue;}
         for fp in tt.footpaths_from(LocationIdx(loc as u32)) {
             let to=fp.target().idx();
-            if transfer_duration(tt,loc,to,fp.seconds()).is_some() {
-                exit[loc] |= cross_members(alight[loc],board[to]);
-                entry[to] |= cross_members(board[to],alight[loc]);
+            if to==loc || board[to]==0 || transfer_duration(tt,loc,to,fp.seconds()).is_none(){continue;}
+            let distance=geographic_meters(tt.coordinates()[loc],tt.coordinates()[to]);
+            let bucket=distance.map_or(5,|d|if d<=200.0{0}else if d<=400.0{1}else if d<=800.0{2}else if d<=1200.0{3}else{4});
+            all_by_distance[bucket]+=1;
+            let from_mask=cross_members(alight[loc],board[to]);
+            let to_mask=cross_members(board[to],alight[loc]);
+            if from_mask==0{continue;}
+            walk_exit[loc]|=from_mask;
+            walk_entry[to]|=to_mask;
+            cross_by_distance[bucket]+=1;
+            cross_arcs+=1;
+            for a in 0..cell_count{
+                if from_mask&(1u64<<a)==0{continue;}
+                for b in 0..cell_count{
+                    if a!=b && to_mask&(1u64<<b)!=0{cell_pairs[a][b]+=1;}
+                }
             }
         }
     }
-    CutStops{entry,exit}
+    let entry:Vec<_>=same_entry.iter().zip(&walk_entry).map(|(a,b)|*a|*b).collect();
+    let exit:Vec<_>=same_exit.iter().zip(&walk_exit).map(|(a,b)|*a|*b).collect();
+    let mut same_stops=0;
+    let mut walk_stops=0;
+    let mut walk_only_stops=0;
+    let mut walk_only_memberships=0u64;
+    let mut membership_per_cell=vec![[0u64;3];cell_count];
+    let mut bbox=vec![[f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY];cell_count];
+    let mut shared_stops=0;
+    let mut max_cells_at_stop=0;
+    let mut overlap=vec![vec![0u64;cell_count];cell_count];
+    for loc in 0..n{
+        let same=same_entry[loc]|same_exit[loc];
+        let walk=walk_entry[loc]|walk_exit[loc];
+        same_stops+=usize::from(same!=0);
+        walk_stops+=usize::from(walk!=0);
+        walk_only_stops+=usize::from(same==0 && walk!=0);
+        walk_only_memberships+=u64::from((walk&!same).count_ones());
+        let incident=board[loc]|alight[loc];
+        let count=incident.count_ones();
+        shared_stops+=usize::from(count>1);
+        max_cells_at_stop=max_cells_at_stop.max(count);
+        let coord=tt.coordinates()[loc];
+        for c in 0..cell_count{
+            let bit=1u64<<c;
+            membership_per_cell[c][0]+=u64::from(same&bit!=0);
+            membership_per_cell[c][1]+=u64::from(walk&bit!=0);
+            membership_per_cell[c][2]+=u64::from((walk&!same)&bit!=0);
+            if incident&bit==0{continue;}
+            for b in 0..cell_count{if incident&(1u64<<b)!=0{overlap[c][b]+=1;}}
+            if geographic_meters(coord,coord).is_some(){
+                let r=&mut bbox[c];
+                r[0]=r[0].min(f64::from(coord.lat));r[1]=r[1].min(f64::from(coord.lon));
+                r[2]=r[2].max(f64::from(coord.lat));r[3]=r[3].max(f64::from(coord.lon));
+            }
+        }
+    }
+    let diagnostics=serde_json::json!({
+        "same_stop_boundary_locations":same_stops,"footpath_boundary_locations":walk_stops,
+        "footpath_only_boundary_locations":walk_only_stops,"footpath_only_boundary_memberships":walk_only_memberships,
+        "membership_columns":["same_stop","footpath","footpath_only"],
+        "memberships_per_cell":membership_per_cell,"distance_buckets_m":["0-200","200-400","400-800","800-1200","over1200","unknown"],
+        "usable_directed_footpaths_by_distance":all_by_distance,"cross_cell_directed_footpaths_by_distance":cross_by_distance,
+        "cross_cell_directed_footpaths":cross_arcs,"cross_cell_pair_arc_counts":cell_pairs,
+        "cell_bbox_lat_lon":bbox,"shared_route_stop_locations":shared_stops,
+        "max_cells_at_stop":max_cells_at_stop,"cell_shared_stop_counts":overlap
+    });
+    CutStops{entry,exit,diagnostics}
 }
 
 #[derive(Clone,Copy,Default)]
@@ -893,6 +998,9 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         let mut groups=vec![Vec::new();count];
         for (r,&c) in cells.iter().enumerate() {groups[usize::from(c)].push(r);}
         let cuts=cutstops(&tt,&cells);
+        let boundary_report=serde_json::json!({"partition_footpath_limit_m":partition_footpath_limit()?,"core_cell":core_cell,"boundary":&cuts.diagnostics});
+        eprintln!("HypRAPTOR boundary diagnostics: {boundary_report}");
+        std::fs::write(output.with_extension("boundary-diagnostics.json"),serde_json::to_vec_pretty(&boundary_report)?)?;
         eprintln!("mhypraptor KaHyPar partition cells={} unique_cutstops={} route_counts={:?}",
             count,cuts.entry.iter().zip(&cuts.exit).filter(|(a,b)|**a|**b!=0).count(),groups.iter().map(Vec::len).collect::<Vec<_>>());
         eprintln!("HypRAPTOR cut memberships per cell={:?}",(0..count).map(|c|cuts.entry.iter().zip(&cuts.exit).filter(|(a,b)|(**a|**b)&(1u64<<c)!=0).count()).collect::<Vec<_>>());
@@ -938,7 +1046,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     // Keep the old stats schema for comparison; no global profile is run.
     let root=Fill{routes:(0..route_count as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0};
     let levels=vec![Level{cells,cell_count:groups.len(),core_cell,fill:fills.into_iter().map(Option::unwrap).collect()}];
-    let idx=Index{version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root,sparse:Default::default(),endpoint_masks:Vec::new(),compressed_scan_profitable:Vec::new()};
+    let idx=Index{version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root,sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new()};
     // Reject invalid producer output here, before publishing a sidecar or starting queries.
     idx.validate(route_count).context("validating generated MhypRAPTOR fill-in")?;
     let tmp=output.with_extension("building");
@@ -1200,6 +1308,25 @@ fn map_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>)->Resul
     Ok(sparse)
 }
 
+#[derive(Clone,Copy,Default,PartialEq,Eq)]
+pub(crate) enum FootpathPolicy{
+    Off,
+    #[default]
+    Count,
+    Prune,
+}
+impl FootpathPolicy{
+    fn parse(value:&str)->Result<Self>{
+        match value{
+            "off"=>Ok(Self::Off),"count"=>Ok(Self::Count),"prune"=>Ok(Self::Prune),
+            _=>anyhow::bail!("MHYPRAPTOR_FOOTPATH_POLICY must be off, count or prune"),
+        }
+    }
+}
+fn eligible_at(full:(u64,u64),retained:(u64,u64),full_cells:u64,reverse:bool)->bool{
+    let (f,r)=if reverse{(full.1,retained.1)}else{(full.0,retained.0)};
+    (f&full_cells)|(r&!full_cells)!=0
+}
 pub(crate) struct QueryMask {
     pub(crate) routes:Vec<bool>,
     restricted:Vec<bool>,
@@ -1208,8 +1335,15 @@ pub(crate) struct QueryMask {
     pub(crate) source_cells:u64,
     pub(crate) target_cells:u64,
     pub(crate) expanded_routes:u64,
+    full_cells:u64,
+    full_masks:Arc<Vec<(u64,u64)>>,
+    retained_masks:Arc<Vec<(u64,u64)>>,
+    pub(crate) footpath_policy:FootpathPolicy,
 }
 impl QueryMask {
+    pub(crate) fn can_board_at(&self,loc:usize,reverse:bool)->bool{
+        eligible_at(self.full_masks[loc],self.retained_masks[loc],self.full_cells,reverse)
+    }
     pub(crate) fn group_count(&self)->usize{
         self.sparse.iter().rev().flatten().next().map_or(0,|r|r.group_base+r.groups.len())
     }
@@ -1286,6 +1420,10 @@ impl Index {
         for (r,&c) in level.cells.iter().enumerate() {
             if active&(1u64<<c)!=0 || !(level.fill[c as usize].complete || level.fill[c as usize].structural_coverage) {routes[r]=true;}
         }
+        let mut full_cells=active;
+        for (c,f) in level.fill.iter().enumerate(){
+            if !(f.complete||f.structural_coverage){full_cells|=1u64<<c;}
+        }
         let mut expanded_routes=0;
         for (c,f) in level.fill.iter().enumerate() {
             if active&(1u64<<c)!=0 || !(f.complete || f.structural_coverage) {continue;}
@@ -1299,7 +1437,7 @@ impl Index {
             }
         }
         if routes.iter().all(|&v|v) && restricted.iter().all(|&v|!v) {return None;}
-        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes})
+        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
     }
 }
 
@@ -1332,10 +1470,22 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     // initializes round zero at those locations, and applies transit footpaths
     // only after a ride. Expanding them through the transfer graph here makes
     // unrelated cells active and defeats HypRAPTOR (particularly at rail hubs).
-    idx.endpoint_masks=vec![(0,0);tt.coordinates().len()];
+    idx.footpath_policy=FootpathPolicy::parse(&std::env::var("MHYPRAPTOR_FOOTPATH_POLICY").unwrap_or_else(|_|"count".into()))?;
+    let mut full_masks=vec![(0,0);tt.coordinates().len()];
+    let mut retained_masks=vec![(0,0);tt.coordinates().len()];
     for (r,&cell) in level.cells.iter().enumerate() {
-        add_endpoint_route(&mut idx.endpoint_masks,tt.stops_on(RouteIdx(r as u32)),cell);
+        let stops=tt.stops_on(RouteIdx(r as u32));
+        add_endpoint_route(&mut full_masks,stops,cell);
+        if let Some(s)=&idx.sparse[r]{
+            if idx.compressed_scan_profitable[r]{
+                for group in &s.groups{add_endpoint_route(&mut retained_masks,&group.stops,cell);}
+            }else{
+                add_endpoint_route(&mut retained_masks,stops,cell);
+            }
+        }
     }
+    idx.endpoint_masks=Arc::new(full_masks);
+    idx.retained_masks=Arc::new(retained_masks);
     eprintln!("Edelweiss startup: MhypRAPTOR fill-in loaded (compressed mmap) in {:.3}s",start.elapsed().as_secs_f64());
     Ok(Some(Arc::new(idx)))
 }
@@ -1343,6 +1493,32 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partition_footpath_limits_do_not_treat_zero_as_same_station(){
+        use super::super::timetable::Coordinate;
+        let a=Coordinate{lat:0.0,lon:0.0};
+        let b=Coordinate{lat:0.0,lon:0.001};
+        let distance=geographic_meters(a,b).unwrap();
+        assert!((distance-111.2).abs()<0.2);
+        assert!(!include_partition_footpath(Some(0.0),Some(0.0)));
+        assert!(include_partition_footpath(Some(200.0),Some(distance)));
+        assert!(!include_partition_footpath(Some(100.0),Some(distance)));
+        assert!(!include_partition_footpath(Some(200.0),None));
+        assert!(include_partition_footpath(None,None));
+        assert!(parse_partition_footpath_limit("all").unwrap().is_none());
+        assert!(parse_partition_footpath_limit("-1").is_err());
+        assert!(parse_partition_footpath_limit("NaN").is_err());
+    }
+    #[test]
+    fn footpath_eligibility_uses_direction_and_active_representation(){
+        let full=(0b011,0b100);
+        let retained=(0b010,0b001);
+        assert!(eligible_at(full,retained,0b001,false));
+        assert!(eligible_at(full,retained,0,false));
+        assert!(!eligible_at(full,retained,0b010|0b001,true));
+        assert!(eligible_at(full,retained,0b100,true));
+        assert!(!eligible_at(full,retained,0b001,true));
+    }
     #[test]
     fn endpoint_cells_respect_direction_and_terminal_positions(){
         use super::super::timetable::PackedStop;
@@ -1426,7 +1602,7 @@ mod tests {
         assert_eq!(retained_routes(&cell,&seen,false),vec![1,3,4]);
         assert_eq!(retained_routes(&cell,&seen,true),vec![1,4]);
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Vec::new(),compressed_scan_profitable:Vec::new(),
+        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),
             root:f((0..5).collect(),false),
             levels:vec![Level{cells:vec![0,1,0,1,1],cell_count:2,core_cell:None,
                 fill:vec![f(vec![0,2],false),f(retained_routes(&cell,&seen,false),false)]}]};
@@ -1437,14 +1613,14 @@ mod tests {
     #[test]
     fn incomplete_root_cannot_drop_routes() {
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Vec::new(),compressed_scan_profitable:Vec::new(),root:f(vec![0],false),
+        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0],false),
             levels:vec![Level{cells:vec![0,0],cell_count:1,core_cell:None,fill:vec![f(vec![0,1],false)]}]};
         assert!(idx.validate(2).is_err());
     }
     #[test]
     fn incomplete_cell_cannot_drop_routes() {
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let mut idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Vec::new(),compressed_scan_profitable:Vec::new(),root:f(vec![0,1,2],false),
+        let mut idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0,1,2],false),
             levels:vec![Level{cells:vec![0,1,1],cell_count:2,core_cell:None,fill:vec![f(vec![0],true),f(vec![1],false)]}]};
         assert!(idx.validate(3).is_err());
         idx.levels[0].fill[1].routes.push(2);

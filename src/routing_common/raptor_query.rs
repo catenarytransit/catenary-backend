@@ -37,6 +37,8 @@ pub struct RaptorStats {
     /// RT ride endpoint relaxations improving a previous-round label.
     pub realtime_label_improvements: u64,
     pub footpath_edges_examined: u64,
+    pub mhypraptor_footpaths_no_boarding:u64,
+    pub mhypraptor_footpaths_pruned:u64,
     pub walking_heap_pushes: u64,
     pub labels_improved: u64,
     pub labels_dominated: u64,

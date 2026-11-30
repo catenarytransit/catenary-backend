@@ -29,3 +29,11 @@ class PartitionTests(unittest.TestCase):
         self.assertLess(local["score"],scattered["score"])
         self.assertEqual(local["boundary_memberships"],0)
         self.assertEqual(scattered["boundary_memberships"],4)
+
+    def test_ignored_partition_footpaths_still_report_full_boundary(self):
+        graph = {"node_weights":[10,10], "route_count":2,
+                 "stop_routes":[[0],[1]], "transfer_pairs":[(0,1)],
+                 "partition_transfer_pairs":[]}
+        cells=[0,1]
+        self.assertEqual(partition_quality(graph,cells,selected_only=True)["boundary_memberships"],0)
+        self.assertEqual(partition_quality(graph,cells)["boundary_memberships"],2)

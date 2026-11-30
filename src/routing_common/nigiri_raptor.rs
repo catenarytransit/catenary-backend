@@ -690,6 +690,21 @@ impl NigiriRaptor {
                 }
                 self.stats_.footpath_edges_examined += 1;
                 let to = fp.target().idx();
+                if let Some(mask)=self.route_mask.as_ref(){
+                    use super::mhypraptor::FootpathPolicy;
+                    if mask.footpath_policy!=FootpathPolicy::Off && !mask.can_board_at(to,self.reverse){
+                        self.stats_.mhypraptor_footpaths_no_boarding+=1;
+                        if mask.footpath_policy==FootpathPolicy::Prune
+                            && self.bounds_last_k_!=0
+                            && !mask.can_board_at(to,!self.reverse)
+                            && self.dist_to_start_[to]==u32::MAX
+                            && self.dist_to_end_[to]==u32::MAX
+                            && self.realtime.is_none(){
+                            self.stats_.mhypraptor_footpaths_pruned+=1;
+                            continue;
+                        }
+                    }
+                }
                 let (a, b) = if self.reverse { (to, from) } else { (from, to) };
                 let Some(duration) = self.transfer_duration(tt, a, b, fp.seconds()) else {
                     continue;
