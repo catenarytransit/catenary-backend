@@ -1,4 +1,4 @@
-//! Gentian's regional timetable and OSR footpath compiler.
+//! Gentian's regional timetable and bounded-memory street-transfer compiler.
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -15,24 +15,30 @@ use catenary::routing_common::timetable::{MAX_DAYS, TimetableOwned};
 use chrono::Utc;
 use clap::Parser;
 use postgres::{Client, NoTls};
+mod avens;
+mod build_generation;
 mod compile;
 mod external_assembly;
 mod file_sizes;
+mod footpath_benchmark;
+mod footpath_runs;
 mod footpaths;
+mod transfer_matching;
 mod transfer_rules;
 
 #[derive(Parser, Debug)]
 #[command(
     author,
     version,
-    about = "Compile regional RAPTOR timetables with native OSR footpaths"
+    about = "Compile regional RAPTOR timetables with streamed OSR or Avens footpaths"
 )]
+#[command(group(clap::ArgGroup::new("transfer_mode").args(["build", "benchmark_footpaths"])))]
 struct Args {
-    /// Output V4 seconds-precision binary. Optional when only listing selected chateaux.
+    /// Output v6 seconds-precision binary. Optional when only listing selected chateaux.
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// First UTC traffic day in Unix days. Defaults to yesterday (UTC).
+    /// First UTC traffic day in Unix days. Defaults to one week before today (UTC).
     #[arg(long)]
     first_utc_day: Option<i32>,
 
@@ -66,8 +72,44 @@ struct Args {
 
     /// Directory containing an extracted native OSR graph. Transfers are computed
     /// in-process against the exact location indexes being compiled.
-    #[arg(long, requires = "build")]
+    #[arg(long, requires = "transfer_mode")]
     osr_dir: Option<PathBuf>,
+
+    /// Street search backend. Avens uses Aster graphs and native platform-aware preparation.
+    #[arg(long, value_enum, default_value = "osr", requires = "transfer_mode")]
+    transfer_backend: footpaths::TransferBackend,
+
+    /// Combined .aster routing file with a foot profile (required for Avens).
+    #[arg(long, requires = "transfer_mode")]
+    avens_graph: Option<PathBuf>,
+
+    /// Completed manifest binding the Avens graph to its exact native OSR source.
+    #[arg(long, requires = "transfer_mode")]
+    avens_manifest: Option<PathBuf>,
+
+    /// Heap budget for external footpath sorting, merging and per-origin closure.
+    #[arg(long, default_value_t = 64, requires = "transfer_mode")]
+    footpath_memory_mib: usize,
+
+    /// Budget for the endpoint cache and bounded target batches; excludes graph mappings.
+    #[arg(long, default_value_t = 32, requires = "transfer_mode")]
+    matching_memory_mib: usize,
+
+    /// Retained Avens label-cache budget. An active query can exceed this amount.
+    #[arg(long, default_value_t = 64, requires = "transfer_mode")]
+    routing_memory_mib: usize,
+
+    /// Maximum destinations per search batch; endpoint bytes impose a second bound.
+    #[arg(long, default_value_t = 1024, requires = "transfer_mode")]
+    transfer_batch_size: usize,
+
+    /// Benchmark the real transfer stage from frozen stop JSON, without PostgreSQL.
+    #[arg(long, value_name = "STOPS_JSON", requires_all = ["osr_dir", "output", "benchmark_report"],
+        conflicts_with_all = ["build", "region", "sources", "list_chateaux", "inspect_timetable", "list_timetable_sizes", "precompute_routing_index"])]
+    benchmark_footpaths: Option<PathBuf>,
+
+    #[arg(long, requires = "benchmark_footpaths")]
+    benchmark_report: Option<PathBuf>,
 
     #[arg(long, default_value_t = 900)]
     max_seconds: u32,
@@ -80,9 +122,9 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     schedule_memory_mib: usize,
 
-    /// Scratch filesystem for external schedule runs. Defaults to the output
+    /// Scratch filesystem for external schedule and footpath runs. Defaults to the output
     /// directory so /tmp tmpfs does not consume the compiler's memory budget.
-    #[arg(long, value_name = "DIRECTORY", requires = "build")]
+    #[arg(long, value_name = "DIRECTORY", requires = "transfer_mode")]
     scratch_dir: Option<PathBuf>,
 
     /// Print resolved chateaux and active feed sources as JSON without writing a timetable.
@@ -112,9 +154,28 @@ struct Args {
     low_priority: bool,
 }
 
-/// MOTIS/Nigiri defaults to TODAY with 365 service days. Its import interval
-/// additionally starts one day earlier so previous-day overnight services
-/// remain available at the beginning of the requested timetable.
+impl Args {
+    fn transfer_options(&self) -> Result<footpaths::TransferOptions<'_>> {
+        Ok(footpaths::TransferOptions {
+            backend: self.transfer_backend,
+            osr_dir: self
+                .osr_dir
+                .as_deref()
+                .context("--osr-dir is required for platform-aware transfer preparation")?,
+            avens_graph: self.avens_graph.as_deref(),
+            avens_manifest: self.avens_manifest.as_deref(),
+            max_seconds: self.max_seconds,
+            candidate_meters: self.candidate_meters,
+            footpath_memory_mib: self.footpath_memory_mib,
+            matching_memory_mib: self.matching_memory_mib,
+            routing_memory_mib: self.routing_memory_mib,
+            batch_size: self.transfer_batch_size,
+        })
+    }
+}
+
+/// Compile 365 service days from today and retain the preceding week so
+/// overnight services remain available at the beginning of the horizon.
 const DEFAULT_SERVICE_DAYS: u32 = 365;
 const LOOKBACK_DAYS: i32 = 7;
 
@@ -209,7 +270,22 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(input) = args.benchmark_footpaths.as_deref() {
+        let output = args.output.as_deref().context("--output is required")?;
+        let report = args
+            .benchmark_report
+            .as_deref()
+            .context("--benchmark-report is required")?;
+        let scratch = args.scratch_dir.as_deref().unwrap_or_else(|| {
+            output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        });
+        return footpath_benchmark::run(input, output, report, &args.transfer_options()?, scratch);
+    }
     if let Some(path) = args.precompute_routing_index.as_deref() {
+        let _reservation = build_generation::Reservation::acquire(path, false)?;
         let output = catenary::routing_common::routing_index::build_for_timetable(path)?;
         println!("Published precomputed routing index {}", output.display());
         return Ok(());
@@ -319,18 +395,12 @@ fn main() -> Result<()> {
                 config.timetable_path(&args.regions_config, &selection.id, None)?
             }
         };
-        let osr_dir = args
-            .osr_dir
-            .as_deref()
-            .context("--osr-dir is required for native OSR transfer compilation")?;
         compile::build(
             &mut client,
             &selection.sources,
             first_utc_day,
             day_count,
-            osr_dir,
-            args.max_seconds,
-            args.candidate_meters,
+            &args.transfer_options()?,
             &output,
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
@@ -347,6 +417,7 @@ fn main() -> Result<()> {
             config.timetable_path(&args.regions_config, &selection.id, None)?
         }
     };
+    let _reservation = build_generation::Reservation::acquire(&output, false)?;
     let mut tt = TimetableOwned::empty(first_utc_day, day_count);
     if let Some(selection) = &selection {
         ensure!(
@@ -381,6 +452,62 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_arguments_cannot_fall_through_to_schema_only_publication() {
+        for extra in [
+            ["--osr-dir", "native"],
+            ["--transfer-backend", "avens"],
+            ["--transfer-backend", "osr"],
+            ["--avens-graph", "region.aster"],
+            ["--avens-manifest", "manifest.json"],
+            ["--scratch-dir", "scratch"],
+            ["--footpath-memory-mib", "32"],
+        ] {
+            let mut args = vec!["gentian", "--output", "existing.bin"];
+            args.extend(extra);
+            assert!(Args::try_parse_from(args).is_err(), "accepted {extra:?}");
+        }
+        assert!(
+            Args::try_parse_from([
+                "gentian",
+                "--build",
+                "--region",
+                "berlin",
+                "--osr-dir",
+                "native",
+                "--transfer-backend",
+                "avens",
+                "--avens-graph",
+                "region.aster",
+                "--avens-manifest",
+                "manifest.json",
+                "--output",
+                "new.bin",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Args::try_parse_from([
+                "gentian",
+                "--benchmark-footpaths",
+                "stops.json",
+                "--osr-dir",
+                "native",
+                "--output",
+                "new.bin",
+                "--benchmark-report",
+                "report.json",
+                "--transfer-backend",
+                "avens",
+                "--avens-graph",
+                "region.aster",
+                "--avens-manifest",
+                "manifest.json",
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn flixbus_chateaux_are_available_in_region_selection() {
@@ -460,15 +587,15 @@ mod tests {
     }
 
     #[test]
-    fn default_horizon_is_today_with_one_lookback_day_and_365_service_days() {
+    fn default_horizon_is_today_with_one_lookback_week_and_365_service_days() {
         // 2026-10-22 is UTC day 20748.
-        assert_eq!(resolve_horizon(None, None, 20748).unwrap(), (20747, 366));
+        assert_eq!(resolve_horizon(None, None, 20748).unwrap(), (20741, 372));
     }
 
     #[test]
     fn explicit_horizon_overrides_are_independent() {
-        assert_eq!(resolve_horizon(Some(0), None, 20748).unwrap(), (0, 366));
-        assert_eq!(resolve_horizon(None, Some(35), 20748).unwrap(), (20747, 35));
+        assert_eq!(resolve_horizon(Some(0), None, 20748).unwrap(), (0, 372));
+        assert_eq!(resolve_horizon(None, Some(35), 20748).unwrap(), (20741, 35));
         assert_eq!(
             resolve_horizon(Some(20745), Some(35), 20748).unwrap(),
             (20745, 35)

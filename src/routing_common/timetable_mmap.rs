@@ -61,6 +61,24 @@ pub fn publish(
     tt: &crate::routing_common::timetable::TimetableOwned,
     output: &Path,
 ) -> Result<u64> {
+    publish_columns(tt, None, output)
+}
+
+/// Publish a v6 timetable while copying its four footpath columns from bounded
+/// external assembly. Existing Edelweiss readers need no format change.
+pub fn publish_with_footpaths(
+    tt: &crate::routing_common::timetable::TimetableOwned,
+    footpaths: &crate::routing_common::timetable::ExternalFootpathColumns<'_>,
+    output: &Path,
+) -> Result<u64> {
+    publish_columns(tt, Some(footpaths), output)
+}
+
+fn publish_columns(
+    tt: &crate::routing_common::timetable::TimetableOwned,
+    footpaths: Option<&crate::routing_common::timetable::ExternalFootpathColumns<'_>>,
+    output: &Path,
+) -> Result<u64> {
     use std::fs::{self, OpenOptions};
     use std::io::BufWriter;
 
@@ -102,9 +120,11 @@ pub fn publish(
         let cleanup = Cleanup(temporary.clone());
 
         let mut writer = BufWriter::new(file);
-        let bytes = tt
-            .write_to(&mut writer)
-            .with_context(|| format!("serializing {}", temporary.display()))?;
+        let bytes = match footpaths {
+            Some(columns) => tt.write_to_with_footpaths(&mut writer, columns),
+            None => tt.write_to(&mut writer),
+        }
+        .with_context(|| format!("serializing {}", temporary.display()))?;
         let file = writer
             .into_inner()
             .map_err(|e| anyhow::anyhow!("flushing {}: {}", temporary.display(), e))?;
@@ -131,6 +151,105 @@ pub fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_footpaths_preserve_v6_bytes_and_atomic_failure_behavior() {
+        use crate::routing_common::timetable::{
+            Coordinate, ExternalFootpathColumns, LocationIdx, PackedFootpath, TimetableOwned,
+        };
+        let directory =
+            std::env::temp_dir().join(format!("gentian-external-publish-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let mut tt = TimetableOwned::empty(20_000, 10);
+        let source = tt.add_source("fixture", "feed", "attempt").unwrap();
+        let text = tt.add_string("stop").unwrap();
+        for _ in 0..3 {
+            tt.coordinates.push(Coordinate {
+                lat: 52.0,
+                lon: 13.0,
+            });
+            tt.location_id.push(text);
+            tt.location_name.push(text);
+            tt.location_source.push(source);
+            tt.location_parent.push(LocationIdx::INVALID);
+            tt.location_type.push(0);
+            tt.location_transfer_seconds.push(120);
+            tt.location_routes_offsets.push(0);
+        }
+        let out_offsets = [0u32, 2, 3, 3];
+        let in_offsets = [0u32, 0, 1, 3];
+        let out = [
+            PackedFootpath::new(LocationIdx(1), 10).unwrap(),
+            PackedFootpath::new(LocationIdx(2), 30).unwrap(),
+            PackedFootpath::new(LocationIdx(2), 20).unwrap(),
+        ];
+        let incoming = [
+            PackedFootpath::new(LocationIdx(0), 10).unwrap(),
+            PackedFootpath::new(LocationIdx(1), 20).unwrap(),
+            PackedFootpath::new(LocationIdx(0), 30).unwrap(),
+        ];
+        let out_offsets_path = directory.join("out-offsets");
+        let out_path = directory.join("out");
+        let in_offsets_path = directory.join("in-offsets");
+        let in_path = directory.join("in");
+        for (path, bytes) in [
+            (&out_offsets_path, bytemuck::cast_slice(&out_offsets)),
+            (&out_path, bytemuck::cast_slice(&out)),
+            (&in_offsets_path, bytemuck::cast_slice(&in_offsets)),
+            (&in_path, bytemuck::cast_slice(&incoming)),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let columns = ExternalFootpathColumns {
+            outgoing_offsets: &out_offsets_path,
+            outgoing: &out_path,
+            incoming_offsets: &in_offsets_path,
+            incoming: &in_path,
+            location_count: 3,
+            edge_count: 3,
+        };
+        let output = directory.join("routing.bin");
+        publish_with_footpaths(&tt, &columns, &output).unwrap();
+        let actual = std::fs::read(&output).unwrap();
+        let mapped = MappedTimetable::open(&output).unwrap();
+        assert_eq!(
+            mapped.view().unwrap().footpaths_from(LocationIdx(0)),
+            &out[..2]
+        );
+        assert_eq!(
+            mapped.view().unwrap().footpaths_to(LocationIdx(2)),
+            &incoming[1..]
+        );
+        drop(mapped);
+        tt.footpaths_out_offsets = out_offsets.to_vec();
+        tt.footpaths_out = out.to_vec();
+        tt.footpaths_in_offsets = in_offsets.to_vec();
+        tt.footpaths_in = incoming.to_vec();
+        assert_eq!(
+            actual,
+            tt.encode().unwrap(),
+            "resident and external v6 writers must be byte-identical"
+        );
+        tt.footpaths_out.clear();
+        tt.footpaths_in.clear();
+        tt.footpaths_out_offsets = vec![0];
+        tt.footpaths_in_offsets = vec![0];
+        // Correct lengths, invalid duration ordering: strict reader must reject
+        // before rename, preserving the previous published timetable.
+        std::fs::write(
+            &in_path,
+            bytemuck::cast_slice(&[incoming[0], incoming[2], incoming[1]]),
+        )
+        .unwrap();
+        assert!(publish_with_footpaths(&tt, &columns, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), actual);
+        std::fs::write(&out_path, [0u8; 7]).unwrap();
+        assert!(publish_with_footpaths(&tt, &columns, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), actual);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 5);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn publishing_keeps_existing_file_on_serialization_failure() {
         let directory =

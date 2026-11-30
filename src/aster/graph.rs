@@ -266,21 +266,28 @@ impl Graph {
     array_accessor!(spatial_nodes, spatial, SpatialNode, 12);
     array_accessor!(way_segments, way_segments, u32, 13);
 
-    /// Maps and validates a v1 graph, including every index and the A* bound.
+    /// Maps and validates a single-profile graph, including every index and the A* bound.
     /// Validation is O(V+E+geometry); it touches pages but does not deserialize
     /// graph arrays onto the heap. No global label arrays are allocated here.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        ensure!(
-            cfg!(target_endian = "little"),
-            "Aster v1 requires a little-endian host"
-        );
         let path = path.as_ref();
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: read-only map; immutable-file lifetime requirement documented
         // on Graph. Aster's own writer only atomically replaces complete files.
         let map = unsafe { MmapOptions::new().map(&file)? };
+        Self::from_map(map, None)
+    }
+
+    fn from_map(map: Mmap, profile: Option<&str>) -> Result<Self> {
+        ensure!(
+            cfg!(target_endian = "little"),
+            "Aster requires a little-endian host"
+        );
         if map.get(..8) == Some(shared::MAGIC.as_slice()) {
             let bundle = GraphBundle::from_map(map)?;
+            if let Some(profile) = profile {
+                return bundle.graph(profile);
+            }
             ensure!(
                 bundle.profiles().len() == 1,
                 "routing file contains multiple profiles; use Graph::open_profile"
@@ -357,6 +364,13 @@ impl Graph {
             native_state_ids: OnceLock::new(),
         };
         graph.validate()?;
+        if let Some(profile) = profile {
+            ensure!(
+                graph.metadata().profile == profile,
+                "requested profile {profile}, file contains {}",
+                graph.metadata().profile
+            );
+        }
         Ok(graph)
     }
 
@@ -365,20 +379,18 @@ impl Graph {
     pub fn open_profile(path: impl AsRef<Path>, profile: &str) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::open_profile_file(&file, profile)
+    }
+
+    /// Maps a profile from an already-open file, without resolving its path again.
+    /// Callers can verify this handle's contents before opening the graph and
+    /// retain the same snapshot if a publisher atomically replaces the path.
+    /// The file cursor is ignored and the handle may be closed after this call.
+    /// The underlying inode must still satisfy Graph's immutable-file contract.
+    pub fn open_profile_file(file: &File, profile: &str) -> Result<Self> {
         // SAFETY: same immutable-file contract as Graph::open.
-        let map = unsafe { MmapOptions::new().map(&file)? };
-        if map.get(..8) == Some(shared::MAGIC.as_slice()) {
-            GraphBundle::from_map(map)?.graph(profile)
-        } else {
-            drop(map);
-            let graph = Self::open(path)?;
-            ensure!(
-                graph.metadata().profile == profile,
-                "requested profile {profile}, file contains {}",
-                graph.metadata().profile
-            );
-            Ok(graph)
-        }
+        let map = unsafe { MmapOptions::new().map(file)? };
+        Self::from_map(map, Some(profile))
     }
 
     /// Builder for tests, externally supplied state graphs, and import tools.
@@ -645,6 +657,15 @@ impl Graph {
             .and_then(serde_json::Value::as_bool)
             == Some(true))
         .then(|| self.segment(segment).reserved)
+    }
+
+    /// Native connected-component identity for a physical way, if retained
+    /// by this graph. Prepared endpoint adapters use this without guessing a
+    /// segment index after partition reordering or shared-file packing.
+    pub fn native_way_component_for_way(&self, way: u32) -> Option<u32> {
+        self.segments_for_way(way)
+            .first()
+            .and_then(|&segment| self.native_way_component(segment as usize))
     }
     pub(crate) fn spatial(&self) -> &[SpatialNode] {
         self.spatial_nodes()
@@ -1166,6 +1187,79 @@ mod tests {
         assert_ne!(graph.identity(), loaded.identity());
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn verified_file_handle_pins_v1_and_shared_profiles_across_path_replacement() {
+        use std::io::Read;
+
+        let fixture = |count: u32, profile: &str| {
+            Graph::from_data(
+                OwnedData {
+                    nodes: (0..count)
+                        .map(|id| Node {
+                            lat: f64::from(id) * 0.001,
+                            osr_node: id,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    arcs: (1..count)
+                        .map(|target| Arc {
+                            source: target - 1,
+                            target,
+                            cost: count * 10,
+                            duration: count * 10,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    partitions: vec![0, count],
+                    ..Default::default()
+                },
+                Metadata {
+                    profile: profile.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        for shared in [false, true] {
+            let path = path();
+            let publish = |count| {
+                let foot = fixture(count, "foot");
+                if shared {
+                    let bike = fixture(count, "bike");
+                    pack_graphs(&path, &[&foot, &bike]).unwrap();
+                } else {
+                    foot.write(&path).unwrap();
+                }
+            };
+            publish(2);
+            let mut verified_file = File::open(&path).unwrap();
+            let mut verified_bytes = Vec::new();
+            verified_file.read_to_end(&mut verified_bytes).unwrap();
+            assert!(!verified_bytes.is_empty());
+
+            // Replacement happens after verification but before mapping, with
+            // the verified handle's cursor at EOF. Path-based reopening would
+            // incorrectly select the new graph at this point.
+            publish(3);
+            let pinned = Graph::open_profile_file(&verified_file, "foot").unwrap();
+            let current = Graph::open_profile(&path, "foot").unwrap();
+            assert_eq!((pinned.node_count(), pinned.arc(0).cost), (2, 20));
+            assert_eq!((current.node_count(), current.arc(0).cost), (3, 30));
+            assert_eq!(pinned.metadata().profile, "foot");
+            assert!(Graph::open_profile_file(&verified_file, "missing").is_err());
+            if shared {
+                let bike = Graph::open_profile_file(&verified_file, "bike").unwrap();
+                assert_eq!(bike.node_count(), 2);
+                assert_eq!(bike.metadata().profile, "bike");
+            }
+            drop(verified_file);
+            assert_eq!(pinned.arc(0).cost, 20);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     #[test]
     fn rejects_truncated_and_corrupted_arrays() {
         let graph = graph();

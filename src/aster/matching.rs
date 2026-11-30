@@ -5,6 +5,7 @@
 //! widen the radius merely because its matched component has no route. Callers
 //! can opt into a finite candidate cap or a strict radius explicitly.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
@@ -65,6 +66,131 @@ pub struct MatchedLocation {
     pub target: Target,
     pub candidates: Vec<Snap>,
     pub graph_identity: u64,
+}
+
+/// The direction of travel between a location and its prepared graph states.
+/// Backward searches use a destination-role root and source-role targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparedRole {
+    Source,
+    Destination,
+}
+
+/// One already verified physical-way candidate, in native matching priority
+/// order. Seeds belong to one endpoint role and the current Graph instance.
+/// An empty seed set is retained: it must not change later candidate priority.
+#[derive(Clone, Debug)]
+pub struct PreparedCandidate {
+    pub way: u32,
+    pub component: Option<u32>,
+    pub distance_to_way_m: f64,
+    pub seeds: Vec<Seed>,
+}
+
+/// Prepared endpoint candidates retain nearest-reachable semantics while
+/// allowing a caller to retain platform/level-aware preparation in a bounded
+/// cache or reconstruct it from verified native records on disk. Graph-local
+/// seeds cannot be reused after reopening a graph. This type contains no native
+/// OSR or FFI objects.
+///
+/// The caller must establish the access/level feasibility of each seed against
+/// the same source snapshot. Construction validates graph identity, ordering,
+/// coordinates, components, and state bounds; it does not infer platform levels.
+#[derive(Clone, Debug)]
+pub struct PreparedLocation {
+    coordinate: Coordinate,
+    role: PreparedRole,
+    candidates: Vec<PreparedCandidate>,
+    graph_identity: u64,
+}
+
+impl PreparedLocation {
+    pub fn new(
+        graph: &Graph,
+        coordinate: Coordinate,
+        role: PreparedRole,
+        candidates: Vec<PreparedCandidate>,
+    ) -> Result<Self> {
+        let prepared = Self {
+            coordinate,
+            role,
+            candidates,
+            graph_identity: graph.identity(),
+        };
+        prepared.validate(graph)?;
+        Ok(prepared)
+    }
+
+    pub fn coordinate(&self) -> Coordinate {
+        self.coordinate
+    }
+
+    pub fn role(&self) -> PreparedRole {
+        self.role
+    }
+
+    pub fn candidates(&self) -> &[PreparedCandidate] {
+        &self.candidates
+    }
+
+    /// Conservative owned storage charge, including this value and vector
+    /// capacities. Useful for a bounded endpoint cache; allocator overhead is
+    /// additional and this is not a process-RSS measurement.
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.candidates.iter().fold(
+            size_of::<Self>().saturating_add(
+                self.candidates
+                    .capacity()
+                    .saturating_mul(size_of::<PreparedCandidate>()),
+            ),
+            |bytes, candidate| {
+                bytes.saturating_add(candidate.seeds.capacity().saturating_mul(size_of::<Seed>()))
+            },
+        )
+    }
+
+    fn check_identity(&self, graph: &Graph) -> Result<()> {
+        ensure!(
+            self.graph_identity == graph.identity(),
+            "prepared endpoint belongs to a different graph instance"
+        );
+        Ok(())
+    }
+
+    fn validate(&self, graph: &Graph) -> Result<()> {
+        self.check_identity(graph)?;
+        ensure!(
+            valid_coordinate(self.coordinate.lat, self.coordinate.lon),
+            "invalid prepared endpoint coordinate"
+        );
+        ensure!(
+            self.candidates
+                .windows(2)
+                .all(|pair| { pair[0].distance_to_way_m <= pair[1].distance_to_way_m }),
+            "prepared candidates must retain ascending native distance order"
+        );
+        for candidate in &self.candidates {
+            ensure!(
+                candidate.distance_to_way_m.is_finite() && candidate.distance_to_way_m >= 0.0,
+                "invalid prepared candidate distance"
+            );
+            if let Some(component) = candidate.component {
+                ensure!(
+                    graph.native_way_component_for_way(candidate.way) == Some(component),
+                    "prepared candidate component differs from graph"
+                );
+            }
+            ensure!(
+                candidate
+                    .seeds
+                    .iter()
+                    .all(|seed| (seed.node as usize) < graph.node_count()),
+                "prepared endpoint node out of range"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Match an unspecified-level coordinate to profile-feasible endpoint states.
@@ -346,18 +472,99 @@ pub fn route_coordinates_one_to_many(
     match_options: MatchOptions,
     search_options: SearchOptions,
 ) -> Result<Vec<Option<Route>>> {
+    let backward = search_options.direction == Direction::Backward;
+    let root_role = if backward {
+        PreparedRole::Destination
+    } else {
+        PreparedRole::Source
+    };
+    let target_role = if backward {
+        PreparedRole::Source
+    } else {
+        PreparedRole::Destination
+    };
+    let root = prepare_coordinate_role(graph, from, match_options, root_role)?;
+    let targets = destinations
+        .iter()
+        .map(|&point| prepare_coordinate_role(graph, point, match_options, target_role))
+        .collect::<Result<Vec<_>>>()?;
+    route_prepared_one_to_many(graph, workspace, &root, &targets, search_options)
+}
+
+fn prepare_coordinate_role(
+    graph: &Graph,
+    coordinate: Coordinate,
+    options: MatchOptions,
+    role: PreparedRole,
+) -> Result<PreparedLocation> {
+    let source = role == PreparedRole::Source;
+    let matched = match_coordinate_roles(graph, coordinate, options, if source { 1 } else { 2 })?;
+    let candidates = matched
+        .candidates
+        .iter()
+        .map(|snap| {
+            let (origins, destinations) = connectors(graph, snap);
+            PreparedCandidate {
+                way: snap.way,
+                component: graph.native_way_component(snap.segment_id as usize),
+                distance_to_way_m: snap.distance_to_way_m,
+                seeds: if source { origins } else { destinations },
+            }
+        })
+        .collect();
+    PreparedLocation::new(graph, coordinate, role, candidates)
+}
+
+/// Search already prepared, role-specific candidates using the same native
+/// closest-reachable policy as coordinate routing. Candidate order, component
+/// retries, bounded-frontier behavior, and the native proximity shortcut are
+/// preserved; flattening all candidates into one fixed-seed search is different.
+///
+/// Root/target roles must be reversed for a backward search. Every endpoint
+/// must have been prepared for this exact Graph instance. Source seed indexes
+/// in a result refer to the accumulated candidate prefix for its successful
+/// stage; connector indexes refer to that stage's selected target candidate.
+/// The caller owns any mapping from those indexes to external platform data.
+pub fn route_prepared_one_to_many<T: Borrow<PreparedLocation>>(
+    graph: &Graph,
+    workspace: &mut SearchWorkspace,
+    from: &PreparedLocation,
+    destinations: &[T],
+    search_options: SearchOptions,
+) -> Result<Vec<Option<Route>>> {
     ensure!(
         search_options.algorithm != Algorithm::AStar || destinations.len() <= 1,
         "A* accepts one target; use Dijkstra for one-to-many queries"
     );
     let backward = search_options.direction == Direction::Backward;
-    let root_role = if backward { 2 } else { 1 };
-    let target_role = if backward { 1 } else { 2 };
-    let root = match_coordinate_roles(graph, from, match_options, root_role)?;
-    let targets = destinations
-        .iter()
-        .map(|&point| match_coordinate_roles(graph, point, match_options, target_role))
-        .collect::<Result<Vec<_>>>()?;
+    let root_role = if backward {
+        PreparedRole::Destination
+    } else {
+        PreparedRole::Source
+    };
+    let target_role = if backward {
+        PreparedRole::Source
+    } else {
+        PreparedRole::Destination
+    };
+    ensure!(
+        from.role == root_role,
+        "prepared root has the wrong endpoint role"
+    );
+    // Private immutable candidate storage was checked by new(). Reusing a
+    // cached endpoint only requires its identity/role guard, not another way
+    // lookup and state scan for every query that touches the same stop.
+    from.check_identity(graph)?;
+    let targets: Vec<&PreparedLocation> = destinations.iter().map(Borrow::borrow).collect();
+    for target in &targets {
+        ensure!(
+            target.role == target_role,
+            "prepared target has the wrong endpoint role"
+        );
+        target.check_identity(graph)?;
+    }
+    let root = from;
+    let from = from.coordinate;
     let mut results = vec![None; targets.len()];
     let mut aggregate = SearchStats::default();
     let mut touched = HashSet::new();
@@ -365,16 +572,16 @@ pub fn route_coordinates_one_to_many(
         max_duration: None,
         ..search_options
     };
-    let limits: Vec<_> = destinations
+    let limits: Vec<_> = targets
         .iter()
-        .map(|&point| planar_squared_distance(from, point) / 9.0)
+        .map(|point| planar_squared_distance(from, point.coordinate) / 9.0)
         .collect();
     // OSR returns a fixed 60-second proximity result (<8 metres), before
     // applying the graph-search cost bound. Only the query root needs a match;
     // native route() checks this shortcut before inspecting destination matches.
     if !root.candidates.is_empty() {
-        for (result, &point) in results.iter_mut().zip(destinations) {
-            let distance = spherical_distance(from, point);
+        for (result, point) in results.iter_mut().zip(&targets) {
+            let distance = spherical_distance(from, point.coordinate);
             if distance < 8.0 {
                 *result = Some(Route {
                     cost: 60,
@@ -394,17 +601,12 @@ pub fn route_coordinates_one_to_many(
         if results.iter().all(Option::is_some) {
             break;
         }
-        let component = graph.native_way_component(origin.segment_id as usize);
+        let component = origin.component;
         let seen = component.is_some_and(|id| !seen_components.insert(id));
         if !should_continue && seen {
             continue;
         }
-        let (origin_seeds, destination_seeds) = connectors(graph, origin);
-        prefix_seeds.extend(if backward {
-            destination_seeds
-        } else {
-            origin_seeds
-        });
+        prefix_seeds.extend_from_slice(&origin.seeds);
         let mut candidate_targets = Vec::new();
         let mut target_slots = vec![Vec::new(); targets.len()];
         for (target_index, target) in targets.iter().enumerate() {
@@ -415,8 +617,7 @@ pub fn route_coordinates_one_to_many(
                 continue;
             }
             for (candidate_index, candidate) in target.candidates.iter().enumerate() {
-                let destination_component =
-                    graph.native_way_component(candidate.segment_id as usize);
+                let destination_component = candidate.component;
                 if matches!((component, destination_component), (Some(a), Some(b)) if a != b) {
                     continue;
                 }
@@ -425,14 +626,9 @@ pub fn route_coordinates_one_to_many(
                 {
                     break;
                 }
-                let (origin_seeds, destination_seeds) = connectors(graph, candidate);
                 target_slots[target_index].push(candidate_targets.len());
                 candidate_targets.push(Target {
-                    connectors: if backward {
-                        origin_seeds
-                    } else {
-                        destination_seeds
-                    },
+                    connectors: candidate.seeds.clone(),
                 });
             }
         }
@@ -514,6 +710,200 @@ fn planar_squared_distance(a: Coordinate, b: Coordinate) -> f64 {
 mod tests {
     use super::super::graph::{Arc, Endpoint, Metadata, Node, OwnedData, Segment};
     use super::*;
+
+    #[test]
+    fn prepared_endpoints_preserve_nearest_reachable_cost_bound_and_direction() {
+        let graph = preferred_near_way();
+        let a = Coordinate { lat: 0.0, lon: 0.0 };
+        let b = Coordinate {
+            lat: 0.0,
+            lon: 0.01,
+        };
+        for (from, to, direction, source_role, target_role) in [
+            (
+                a,
+                b,
+                Direction::Forward,
+                PreparedRole::Source,
+                PreparedRole::Destination,
+            ),
+            (
+                b,
+                a,
+                Direction::Backward,
+                PreparedRole::Destination,
+                PreparedRole::Source,
+            ),
+        ] {
+            let root = prepare_coordinate_role(&graph, from, MatchOptions::default(), source_role)
+                .unwrap();
+            let target =
+                prepare_coordinate_role(&graph, to, MatchOptions::default(), target_role).unwrap();
+            for (max_cost, expected) in [
+                (399, None),
+                (499, None),
+                (500, Some(500)),
+                (u64::MAX, Some(500)),
+            ] {
+                for algorithm in [Algorithm::Dijkstra, Algorithm::AStar] {
+                    let options = SearchOptions {
+                        max_cost,
+                        direction,
+                        algorithm,
+                        ..Default::default()
+                    };
+                    let mut workspace = SearchWorkspace::new();
+                    let result = route_prepared_one_to_many(
+                        &graph,
+                        &mut workspace,
+                        &root,
+                        &[&target],
+                        options,
+                    )
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                    assert_eq!(result.as_ref().map(|route| route.cost), expected);
+                    assert_eq!(
+                        result,
+                        route_coordinates(
+                            &graph,
+                            &mut workspace,
+                            from,
+                            to,
+                            MatchOptions::default(),
+                            options
+                        )
+                        .unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_endpoints_reject_stale_identity_wrong_roles_and_invalid_order() {
+        let graph = street(false);
+        let other = street(false);
+        let point = Coordinate {
+            lat: 52.0,
+            lon: 13.002,
+        };
+        let root =
+            prepare_coordinate_role(&graph, point, MatchOptions::default(), PreparedRole::Source)
+                .unwrap();
+        let target = prepare_coordinate_role(
+            &graph,
+            point,
+            MatchOptions::default(),
+            PreparedRole::Destination,
+        )
+        .unwrap();
+        let mut workspace = SearchWorkspace::new();
+        assert!(
+            route_prepared_one_to_many(
+                &other,
+                &mut workspace,
+                &root,
+                &[&target],
+                SearchOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            route_prepared_one_to_many(
+                &graph,
+                &mut workspace,
+                &target,
+                &[&root],
+                SearchOptions::default()
+            )
+            .is_err()
+        );
+        let candidate = |distance_to_way_m| PreparedCandidate {
+            way: 4,
+            component: None,
+            distance_to_way_m,
+            seeds: vec![Seed::default()],
+        };
+        assert!(
+            PreparedLocation::new(
+                &graph,
+                point,
+                PreparedRole::Source,
+                vec![candidate(2.0), candidate(1.0)]
+            )
+            .is_err()
+        );
+        assert!(
+            PreparedLocation::new(
+                &graph,
+                point,
+                PreparedRole::Source,
+                vec![candidate(f64::NAN)]
+            )
+            .is_err()
+        );
+        let mut invalid = candidate(0.0);
+        invalid.seeds[0].node = u32::MAX;
+        assert!(PreparedLocation::new(&graph, point, PreparedRole::Source, vec![invalid]).is_err());
+        assert!(
+            root.heap_bytes()
+                >= std::mem::size_of::<PreparedLocation>()
+                    + root
+                        .candidates
+                        .iter()
+                        .map(|candidate| candidate.seeds.len() * std::mem::size_of::<Seed>())
+                        .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn prepared_proximity_shortcut_keeps_native_root_and_duration_rules() {
+        let graph = street(false);
+        let point = Coordinate {
+            lat: 52.0,
+            lon: 13.002,
+        };
+        let root =
+            prepare_coordinate_role(&graph, point, MatchOptions::default(), PreparedRole::Source)
+                .unwrap();
+        let target =
+            PreparedLocation::new(&graph, point, PreparedRole::Destination, vec![]).unwrap();
+        let mut workspace = SearchWorkspace::new();
+        let options = SearchOptions {
+            max_cost: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            route_prepared_one_to_many(&graph, &mut workspace, &root, &[&target], options).unwrap()
+                [0]
+            .as_ref()
+            .unwrap()
+            .cost,
+            60
+        );
+        assert!(
+            route_prepared_one_to_many(
+                &graph,
+                &mut workspace,
+                &root,
+                &[&target],
+                SearchOptions {
+                    max_duration: Some(59),
+                    ..options
+                }
+            )
+            .unwrap()[0]
+                .is_none()
+        );
+        let empty = PreparedLocation::new(&graph, point, PreparedRole::Source, vec![]).unwrap();
+        assert!(
+            route_prepared_one_to_many(&graph, &mut workspace, &empty, &[target], options).unwrap()
+                [0]
+            .is_none()
+        );
+    }
 
     fn street(one_way: bool) -> Graph {
         let mut data = OwnedData::default();
