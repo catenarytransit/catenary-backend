@@ -1,5 +1,5 @@
 import unittest
-from kahypar_partition import partition
+from kahypar_partition import partition, partition_quality
 
 
 class PartitionTests(unittest.TestCase):
@@ -20,3 +20,12 @@ class PartitionTests(unittest.TestCase):
 
     def test_disconnected_nodes(self):
         self.assertEqual(len(set(partition({"node_weights":[1]*8,"edges":[]},(2,2))[-1])),4)
+
+    def test_partition_quality_prefers_local_endpoint_cells(self):
+        graph = {"node_weights":[10]*4, "route_count":4,
+                 "stop_routes":[[0,1],[2,3]], "transfer_pairs":[]}
+        local=partition_quality(graph,[0,0,1,1])
+        scattered=partition_quality(graph,[0,1,0,1])
+        self.assertLess(local["score"],scattered["score"])
+        self.assertEqual(local["boundary_memberships"],0)
+        self.assertEqual(scattered["boundary_memberships"],4)
