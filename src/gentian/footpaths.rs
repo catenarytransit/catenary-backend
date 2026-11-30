@@ -1,13 +1,71 @@
-//! Compile directed stop-to-stop transfers directly against Gentian location indexes.
-//! The OSR graph and stop coordinates are opened once per regional timetable.
+//! Stream directed stop transfers through bounded endpoint batches.
+//! Native OSR prepares platform-aware matches once into private disk storage;
+//! either OSR or Avens routes those exact matches without country-sized caches.
+use super::transfer_matching::{self, MatchStore, StopMatch};
 use anyhow::{Context, Result, ensure};
-use catenary::routing_common::timetable::Coordinate;
+use catenary::routing_common::{
+    route_manager::PlatformStopMeta,
+    timetable::{Coordinate, TimetableOwned},
+};
 use osr_ffi::{Profile, ffi};
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
-/// Haversine distance is only a conservative geographic candidate filter.
-/// Native OSR supplies the actual legal walking path and travel duration.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferBackend {
+    #[default]
+    Osr,
+    /// Avens integration uses the existing Aster Rust graph implementation.
+    #[value(alias = "aster")]
+    Avens,
+}
+
+#[derive(Clone, Copy)]
+pub struct TransferOptions<'a> {
+    pub backend: TransferBackend,
+    pub osr_dir: &'a Path,
+    pub avens_graph: Option<&'a Path>,
+    pub avens_manifest: Option<&'a Path>,
+    pub max_seconds: u32,
+    pub candidate_meters: f64,
+    pub footpath_memory_mib: usize,
+    pub matching_memory_mib: usize,
+    pub routing_memory_mib: usize,
+    pub batch_size: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct TransferStats {
+    pub backend: TransferBackend,
+    pub direct_edges: u64,
+    pub queries: u64,
+    pub native_graph_fingerprint: String,
+    pub avens_graph_sha256: Option<String>,
+    pub preparation: transfer_matching::PreparationStats,
+    pub matching_cache_limit_bytes: usize,
+    pub matching_cache_peak_bytes: usize,
+    pub matching_cache_hits: u64,
+    pub matching_cache_misses: u64,
+    pub query_batch_peak_bytes: usize,
+    pub avens_retained_label_limit_bytes: usize,
+    pub avens_active_label_peak_bytes: usize,
+    pub avens_queue_peak: usize,
+    pub phase_seconds: BTreeMap<&'static str, f64>,
+}
+
+fn mib(value: usize) -> Result<usize> {
+    ensure!(value > 0, "memory budgets must be positive");
+    value
+        .checked_mul(1024 * 1024)
+        .context("memory budget overflows usize")
+}
+
+/// Haversine is only a candidate filter; the selected street router supplies
+/// every transfer. No station parent/child beelines are introduced here.
 fn meters(a: Coordinate, b: Coordinate) -> f64 {
     let (alat, alon) = (f64::from(a.lat), f64::from(a.lon));
     let (blat, blon) = (f64::from(b.lat), f64::from(b.lon));
@@ -18,227 +76,449 @@ fn meters(a: Coordinate, b: Coordinate) -> f64 {
     12_742_000.0 * h.min(1.0).sqrt().asin()
 }
 
-/// Compute all directed transfers into compact outgoing adjacency vectors.
-/// Each index is the exact LocationIdx produced by Gentian's timetable writer.
-pub fn compute(
-    osr_dir: &Path,
-    tt: &mut catenary::routing_common::timetable::TimetableOwned,
-    metadata: &[catenary::routing_common::route_manager::PlatformStopMeta],
-    max_seconds: u32,
-    candidate_meters: f64,
-) -> Result<Vec<Vec<(u32, u32)>>> {
-    ensure!(
-        (1..=30_660).contains(&max_seconds),
-        "invalid OSR transfer duration"
-    );
-    ensure!(
-        candidate_meters.is_finite() && candidate_meters > 0.0,
-        "candidate radius must be positive and finite"
-    );
-    use catenary::routing_common::timetable::{OsrLocationMatch, OsrMatchGraph, OsrWayCandidate};
-    let fingerprint = catenary::routing_common::osr_graph_identity::fingerprint(osr_dir)?;
-    tt.osr_match_graphs.clear();
-    tt.osr_location_matches.clear();
-    tt.osr_candidates.clear();
-    tt.osr_candidate_offsets = vec![0];
-    let stops = &tt.coordinates;
-    ensure!(
-        u32::try_from(stops.len()).is_ok(),
-        "too many locations for packed indexes"
-    );
-    ensure!(
-        metadata.len() == stops.len(),
-        "GTFS platform metadata count mismatch"
-    );
-    const CELL: f64 = 0.02;
-    let mut tiles: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-    for (idx, stop) in stops.iter().enumerate() {
+const CELL: f64 = 0.02;
+struct Candidates<'a> {
+    stops: &'a [Coordinate],
+    cells: BTreeMap<(i32, i32), Vec<u32>>,
+    radius: f64,
+}
+impl<'a> Candidates<'a> {
+    fn new(stops: &'a [Coordinate], radius: f64) -> Result<Self> {
         ensure!(
-            stop.lat.is_finite() && stop.lon.is_finite(),
-            "non-finite timetable stop coordinate"
+            radius.is_finite() && radius > 0.0 && radius <= 100_000.0,
+            "candidate radius must be in (0, 100000] metres"
         );
-        ensure!(
-            (-90.0..=90.0).contains(&stop.lat) && (-180.0..=180.0).contains(&stop.lon),
-            "timetable stop coordinate outside WGS84"
-        );
-        tiles
-            .entry((
-                (f64::from(stop.lat) / CELL).floor() as i32,
-                (f64::from(stop.lon) / CELL).floor() as i32,
-            ))
-            .or_default()
-            .push(idx);
-    }
-    // Gentian always uses a private copy-on-write mapping of routing.bin and
-    // rtree_meta.bin to reduce heap-backed graph memory during compilation.
-    let open_options = ffi::RouterOpenOptions {
-        metadata_load_mode: ffi::MetadataLoadMode::MmapPrivate,
-    };
-    let graph = ffi::open_router_with_options(
-        osr_dir.to_str().context("non-UTF8 OSR directory")?,
-        &open_options,
-    )
-    .with_context(|| format!("opening mmap-backed OSR graph {}", osr_dir.display()))?;
-    let router = graph.as_ref().context("OSR returned null router")?;
-    let options = ffi::RoutingOptions {
-        max_cost: max_seconds,
-        // Match platforms consistently with the live OSR worker and allow
-        // routing to a valid OSM way beyond the strict 25 m fallback.
-        // OSR still checks platform level and walkable endpoint feasibility.
-        max_match_distance_meters: 100.0,
-        include_segments: false,
-        ..ffi::RoutingOptions::default().profile(Profile::Foot)
-    };
-    // MOTIS-style match preprocessing: the same stop appears in many searches.
-    // Cache its forward-origin and reverse-destination matches once, retaining
-    // the native osr::match_result buckets in C++ rather than re-snapping each
-    // stop on every one-to-many call.
-    let mut origins = router.create_match_store();
-    let mut destinations = router.create_match_store();
-    let match_origin = ffi::MatchOptions {
-        profile: Profile::Foot as u8,
-        reverse: false,
-        max_match_distance_meters: 100.0,
-        ..ffi::MatchOptions::default()
-    };
-    let match_destination = ffi::MatchOptions {
-        reverse: true,
-        ..match_origin.clone()
-    };
-    for (i, stop) in stops.iter().enumerate() {
-        let mut coordinate = ffi::Coordinate::outdoor(f64::from(stop.lat), f64::from(stop.lon));
-        let stop_id = tt
-            .location_id
-            .get(i)
-            .and_then(|v| tt.string(*v))
-            .unwrap_or("");
-        let name = tt
-            .location_name
-            .get(i)
-            .and_then(|v| tt.string(*v))
-            .unwrap_or("");
-        let hint = &metadata[i];
-        let routes = hint.route_names.join("\u{1f}");
-        let matched = router.match_platform(
-            &coordinate,
-            stop_id,
-            name,
-            &hint.platform_code,
-            &routes,
-            25.0,
-        )?;
-        if matched.found {
-            coordinate =
-                ffi::Coordinate::indoor(f64::from(stop.lat), f64::from(stop.lon), matched.level);
+        ensure!(u32::try_from(stops.len()).is_ok(), "too many stop indexes");
+        let mut cells = BTreeMap::<_, Vec<u32>>::new();
+        for (i, stop) in stops.iter().enumerate() {
+            ensure!(
+                stop.lat.is_finite()
+                    && stop.lon.is_finite()
+                    && (-90.0..=90.0).contains(&stop.lat)
+                    && (-180.0..=180.0).contains(&stop.lon),
+                "invalid WGS84 stop coordinate at {i}"
+            );
+            ensure!(
+                111_000.0 * f64::from(stop.lat).to_radians().cos().abs() > 1.0,
+                "near-polar routing needs a different spatial index"
+            );
+            cells
+                .entry((
+                    (f64::from(stop.lat) / CELL).floor() as i32,
+                    (f64::from(stop.lon) / CELL).floor() as i32,
+                ))
+                .or_default()
+                .push(i as u32);
         }
-        tt.osr_location_matches.push(OsrLocationMatch {
-            level: if matched.found { matched.level } else { 0.0 },
-            platform_index: if matched.found {
-                matched.platform_index
-            } else {
-                u32::MAX
-            },
-        });
-        // Profile-independent candidates can be reused for both match roles.
-        let raw = router.get_raw_match(&coordinate, 250.0)?;
-        tt.osr_candidates
-            .extend(raw.iter().map(|c| OsrWayCandidate {
-                distance_to_way: c.distance_to_way,
-                way_index: c.way_index,
-                left_node: c.left.node_index,
-                left_distance: c.left.distance_to_node,
-                right_node: c.right.node_index,
-                right_distance: c.right.distance_to_node,
-            }));
-        tt.osr_candidate_offsets
-            .push(u32::try_from(tt.osr_candidates.len())?);
-        let origin_idx =
-            router.append_lookup_match(origins.pin_mut(), &coordinate, &match_origin, &raw)?;
-        let dest_idx = router.append_lookup_match(
-            destinations.pin_mut(),
-            &coordinate,
-            &match_destination,
-            &raw,
-        )?;
-        ensure!(
-            origin_idx as usize == i && dest_idx as usize == i,
-            "OSR match-store index is not aligned with timetable stops"
-        );
-        if i % 10_000 == 0 {
-            eprintln!("Gentian OSR matching: {}/{} locations", i, stops.len());
-        }
+        Ok(Self {
+            stops,
+            cells,
+            radius,
+        })
     }
-    let origins = origins.as_ref().context("OSR origin match store missing")?;
-    let destinations = destinations
-        .as_ref()
-        .context("OSR destination match store missing")?;
-    let mut out = Vec::with_capacity(stops.len());
-    for (i, &origin) in stops.iter().enumerate() {
+
+    fn visit(&self, from: usize, mut visitor: impl FnMut(u32) -> Result<()>) -> Result<()> {
+        let origin = self.stops[from];
         let y = (f64::from(origin.lat) / CELL).floor() as i32;
         let x = (f64::from(origin.lon) / CELL).floor() as i32;
-        let lat_cells = (candidate_meters / (111_000.0 * CELL)).ceil() as i32 + 1;
+        let lat_cells = (self.radius / (111_000.0 * CELL)).ceil() as i32 + 1;
         let lon_meters = 111_000.0 * f64::from(origin.lat).to_radians().cos().abs();
-        ensure!(
-            lon_meters > 1.0,
-            "near-polar routing needs a different spatial index"
-        );
-        let lon_cells = (candidate_meters / (lon_meters * CELL)).ceil() as i32 + 1;
-        let mut indices = Vec::new();
+        let lon_cells = (self.radius / (lon_meters * CELL)).ceil() as i32 + 1;
+        // The existing main Gentian filter/order is preserved for comparison.
         for dy in -lat_cells..=lat_cells {
             for dx in -lon_cells..=lon_cells {
-                if let Some(candidates) = tiles.get(&(y + dy, x + dx)) {
-                    for &j in candidates {
-                        let target = stops[j];
-                        if i != j && meters(origin, target) <= candidate_meters {
-                            indices.push(j);
+                if let Some(candidates) = self.cells.get(&(y + dy, x + dx)) {
+                    for &to in candidates {
+                        if to as usize != from
+                            && meters(origin, self.stops[to as usize]) <= self.radius
+                        {
+                            visitor(to)?;
                         }
                     }
                 }
             }
         }
-        let mut edges = Vec::new();
-        if !indices.is_empty() {
-            let destination_indices = indices
-                .iter()
-                .map(|&idx| u32::try_from(idx))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let routes = router.route_one_to_many_cached(
-                origins,
-                u32::try_from(i)?,
-                destinations,
-                &destination_indices,
-                &options,
-            )?;
-            ensure!(
-                routes.len() == indices.len(),
-                "OSR one-to-many result count mismatch"
-            );
-            for (target, path) in indices.into_iter().zip(routes) {
-                if path.found && path.duration_seconds <= max_seconds {
-                    // The native router reports seconds. Preserve them in the
-                    // compiled timetable instead of rounding to whole minutes.
-                    let seconds = path.duration_seconds.max(1);
-                    edges.push((u32::try_from(target)?, seconds));
-                }
+        Ok(())
+    }
+}
+
+struct CachedStop {
+    native: StopMatch,
+    origin: Option<aster::PreparedLocation>,
+    destination: Option<aster::PreparedLocation>,
+    charged_bytes: usize,
+}
+
+struct EndpointCache<'a> {
+    store: &'a MatchStore,
+    graph: Option<&'a aster::Graph>,
+    entries: HashMap<u32, Arc<CachedStop>>,
+    fifo: VecDeque<u32>,
+    limit: usize,
+    max_record: usize,
+    used: usize,
+    peak: usize,
+    hits: u64,
+    misses: u64,
+}
+impl<'a> EndpointCache<'a> {
+    fn get(&mut self, id: u32) -> Result<Arc<CachedStop>> {
+        if let Some(entry) = self.entries.get(&id) {
+            self.hits += 1;
+            return Ok(Arc::clone(entry));
+        }
+        self.misses += 1;
+        let native = self.store.read(id)?;
+        let coordinate = aster::Coordinate {
+            lat: native.coordinate.lat,
+            lon: native.coordinate.lon,
+        };
+        let origin = self
+            .graph
+            .map(|g| super::avens::prepare(g, &native.origin, coordinate, true))
+            .transpose()?;
+        let destination = self
+            .graph
+            .map(|g| super::avens::prepare(g, &native.destination, coordinate, false))
+            .transpose()?;
+        // Include map/FIFO/Arc overhead, as well as raw and translated vectors.
+        let charged_bytes = 256
+            + native.heap_bytes()
+            + origin
+                .as_ref()
+                .map_or(0, aster::PreparedLocation::heap_bytes)
+            + destination
+                .as_ref()
+                .map_or(0, aster::PreparedLocation::heap_bytes);
+        ensure!(
+            charged_bytes <= self.max_record,
+            "prepared stop {id} exceeds matching workspace; increase --matching-memory-mib"
+        );
+        while self.used + charged_bytes > self.limit {
+            let old = self
+                .fifo
+                .pop_front()
+                .context("empty endpoint cache eviction queue")?;
+            if let Some(entry) = self.entries.remove(&old) {
+                self.used -= entry.charged_bytes;
             }
         }
-        out.push(edges);
-        if i % 1000 == 0 {
-            eprintln!("Gentian OSR transfers: {}/{} locations", i, stops.len());
+        let entry = Arc::new(CachedStop {
+            native,
+            origin,
+            destination,
+            charged_bytes,
+        });
+        self.used += charged_bytes;
+        self.peak = self.peak.max(self.used);
+        self.entries.insert(id, Arc::clone(&entry));
+        self.fifo.push_back(id);
+        Ok(entry)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_batch(
+    from: u32,
+    source: &CachedStop,
+    ids: &[u32],
+    targets: &[Arc<CachedStop>],
+    native: Option<&ffi::Router>,
+    graph: Option<&aster::Graph>,
+    workspace: &mut aster::SearchWorkspace,
+    options: &TransferOptions<'_>,
+    stats: &mut TransferStats,
+    emit: &mut impl FnMut(u32, u32, u32) -> Result<()>,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    stats.queries += 1;
+    let mut accept = |to: u32, duration: u64| -> Result<()> {
+        if duration <= u64::from(options.max_seconds) {
+            emit(from, to, u32::try_from(duration)?.max(1))?;
+            stats.direct_edges += 1;
+        }
+        Ok(())
+    };
+    if let Some(graph) = graph {
+        let origins = source
+            .origin
+            .as_ref()
+            .context("Avens source preparation missing")?;
+        let destinations = targets
+            .iter()
+            .map(|s| {
+                s.destination
+                    .as_ref()
+                    .context("Avens target preparation missing")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let paths = aster::route_prepared_one_to_many(
+            graph,
+            workspace,
+            origins,
+            &destinations,
+            aster::SearchOptions {
+                max_cost: u64::from(options.max_seconds - 1),
+                max_duration: Some(u64::from(options.max_seconds)),
+                ..Default::default()
+            },
+        )?;
+        for (&to, route) in ids.iter().zip(paths) {
+            if let Some(route) = route {
+                accept(to, route.duration)?;
+            }
+        }
+        stats.avens_active_label_peak_bytes = stats
+            .avens_active_label_peak_bytes
+            .max(workspace.stats().active_label_bytes);
+        stats.avens_queue_peak = stats.avens_queue_peak.max(workspace.stats().queue_peak);
+    } else {
+        let native = native.context("OSR router missing")?;
+        let coordinates: Vec<_> = targets
+            .iter()
+            .map(|t| t.native.coordinate.clone())
+            .collect();
+        let mut matches = transfer_matching::empty_matches();
+        for target in targets {
+            transfer_matching::append_bucket(&mut matches, &target.native.destination)?;
+        }
+        let native_options = ffi::RoutingOptions {
+            max_cost: options.max_seconds,
+            max_match_distance_meters: 100.0,
+            include_segments: false,
+            ..ffi::RoutingOptions::default().profile(Profile::Foot)
+        };
+        let paths = native.route_one_to_many_matched(
+            &source.native.coordinate,
+            &coordinates,
+            &source.native.origin,
+            &matches,
+            &native_options,
+            &[],
+        )?;
+        ensure!(
+            paths.len() == ids.len(),
+            "OSR one-to-many result count mismatch"
+        );
+        for (&to, route) in ids.iter().zip(paths) {
+            if route.found {
+                accept(to, u64::from(route.duration_seconds))?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Prepare all endpoints on disk, then route one bounded target batch at a time.
+/// `emit` writes directly to FootpathRuns; no all-transfer Vec is returned.
+pub fn compute_streaming(
+    options: &TransferOptions<'_>,
+    tt: &mut TimetableOwned,
+    metadata: &[PlatformStopMeta],
+    scratch_root: &Path,
+    mut emit: impl FnMut(u32, u32, u32) -> Result<()>,
+) -> Result<TransferStats> {
     ensure!(
-        fingerprint == catenary::routing_common::osr_graph_identity::fingerprint(osr_dir)?,
-        "OSR graph changed during Gentian compilation; rebuild against a stable graph"
+        (1..=3600).contains(&options.max_seconds),
+        "transfer closure duration must be in 1..=3600"
     );
-    tt.osr_match_graphs.push(OsrMatchGraph {
-        fingerprint,
-        node_count: router.node_count(),
-        way_count: router.way_count(),
-        raw_radius_meters: 250.0,
-        reserved: 0,
-    });
-    Ok(out)
+    ensure!(
+        options.batch_size > 0 && options.batch_size <= 65_536,
+        "transfer batch size must be in 1..=65536"
+    );
+    let native_dir = options
+        .osr_dir
+        .canonicalize()
+        .context("resolving immutable native snapshot")?;
+    let options = &TransferOptions {
+        osr_dir: &native_dir,
+        ..*options
+    };
+    let source_guard = transfer_matching::NativeSnapshotGuard::capture(&native_dir)?;
+    let matching_bytes = mib(options.matching_memory_mib)?;
+    let routing_bytes = mib(options.routing_memory_mib)?;
+    let candidates = Candidates::new(&tt.coordinates, options.candidate_meters)?;
+    let mut stats = TransferStats {
+        backend: options.backend,
+        matching_cache_limit_bytes: matching_bytes / 2,
+        avens_retained_label_limit_bytes: routing_bytes,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut pinned_avens = None;
+    let mut avens_metadata = None;
+    if matches!(options.backend, TransferBackend::Avens) {
+        let file = std::fs::File::open(
+            options
+                .avens_graph
+                .context("--avens-graph is required for Avens")?,
+        )?;
+        let metadata = file.metadata()?;
+        stats.avens_graph_sha256 = Some(transfer_matching::verify_avens_snapshot_file(
+            options.osr_dir,
+            &file,
+            options
+                .avens_manifest
+                .context("--avens-manifest is required for Avens/native identity validation")?,
+        )?);
+        transfer_matching::verify_open_file_unchanged(&file, &metadata)?;
+        avens_metadata = Some(metadata);
+        pinned_avens = Some(file);
+    }
+    source_guard.verify()?;
+    let fingerprint = catenary::routing_common::osr_graph_identity::fingerprint(options.osr_dir)?;
+    stats.native_graph_fingerprint = hex::encode(fingerprint);
+    stats
+        .phase_seconds
+        .insert("snapshot_verification", start.elapsed().as_secs_f64());
+    let start = Instant::now();
+    let native = ffi::open_router_with_options(
+        options.osr_dir.to_str().context("non-UTF8 OSR path")?,
+        &ffi::RouterOpenOptions {
+            metadata_load_mode: ffi::MetadataLoadMode::MmapPrivate,
+        },
+    )?;
+    let router = native.as_ref().context("OSR returned null router")?;
+    stats
+        .phase_seconds
+        .insert("native_open", start.elapsed().as_secs_f64());
+    let start = Instant::now();
+    let store =
+        transfer_matching::prepare(router, tt, metadata, scratch_root, matching_bytes / 16)?;
+    source_guard.verify()?;
+    if let (Some(file), Some(metadata)) = (&pinned_avens, &avens_metadata) {
+        transfer_matching::verify_open_file_unchanged(file, metadata)?;
+    }
+    stats.preparation = store.stats.clone();
+    stats
+        .phase_seconds
+        .insert("matching", start.elapsed().as_secs_f64());
+    // Never serialize Avens IDs in the OSR cache schema. Omitting this optional
+    // cache makes existing Edelweiss perform its validated native fresh match.
+    tt.osr_match_graphs.clear();
+    tt.osr_location_matches.clear();
+    tt.osr_candidate_offsets.clear();
+    tt.osr_candidates.clear();
+    let native = if matches!(options.backend, TransferBackend::Osr) {
+        Some(native)
+    } else {
+        drop(native);
+        None
+    };
+    let start = Instant::now();
+    let graph = if matches!(options.backend, TransferBackend::Avens) {
+        let graph = aster::Graph::open_profile_file(
+            pinned_avens
+                .as_ref()
+                .context("verified Avens handle missing")?,
+            "foot",
+        )?;
+        ensure!(
+            (graph.metadata().speed_mps - f64::from(1.2f32)).abs() < 1e-9,
+            "Avens foot speed differs from Gentian's native 1.2 m/s profile"
+        );
+        Some(graph)
+    } else {
+        None
+    };
+    stats
+        .phase_seconds
+        .insert("routing_graph_open", start.elapsed().as_secs_f64());
+    let mut cache = EndpointCache {
+        store: &store,
+        graph: graph.as_ref(),
+        entries: HashMap::new(),
+        fifo: VecDeque::new(),
+        limit: matching_bytes / 2,
+        max_record: matching_bytes / 16,
+        used: 0,
+        peak: 0,
+        hits: 0,
+        misses: 0,
+    };
+    let mut workspace = aster::SearchWorkspace::with_cache_limit(routing_bytes);
+    let start = Instant::now();
+    // Process adjacent origins together without changing timetable location IDs.
+    // Final external sorting restores canonical row order for both directions.
+    for (processed, &from) in candidates.cells.values().flatten().enumerate() {
+        let from = from as usize;
+        let source = cache
+            .get(from as u32)
+            .with_context(|| format!("preparing transfer origin {from}"))?;
+        let mut ids = Vec::new();
+        let mut targets = Vec::new();
+        let mut batch_bytes = source.charged_bytes;
+        candidates.visit(from, |to| {
+            let target = cache
+                .get(to)
+                .with_context(|| format!("preparing transfer destination {to}"))?;
+            if !targets.is_empty()
+                && (targets.len() >= options.batch_size
+                    || batch_bytes + target.charged_bytes > matching_bytes / 4)
+            {
+                stats.query_batch_peak_bytes = stats.query_batch_peak_bytes.max(batch_bytes);
+                route_batch(
+                    from as u32,
+                    &source,
+                    &ids,
+                    &targets,
+                    native.as_ref().and_then(|p| p.as_ref()),
+                    graph.as_ref(),
+                    &mut workspace,
+                    options,
+                    &mut stats,
+                    &mut emit,
+                )?;
+                ids.clear();
+                targets.clear();
+                batch_bytes = source.charged_bytes;
+            }
+            batch_bytes += target.charged_bytes;
+            ids.push(to);
+            targets.push(target);
+            Ok(())
+        })?;
+        stats.query_batch_peak_bytes = stats.query_batch_peak_bytes.max(batch_bytes);
+        route_batch(
+            from as u32,
+            &source,
+            &ids,
+            &targets,
+            native.as_ref().and_then(|p| p.as_ref()),
+            graph.as_ref(),
+            &mut workspace,
+            options,
+            &mut stats,
+            &mut emit,
+        )?;
+        if processed % 1000 == 0 {
+            eprintln!(
+                "Gentian {:?} transfers: {processed}/{} locations; {} edges; endpoint cache {} bytes; labels {} bytes",
+                options.backend,
+                tt.coordinates.len(),
+                stats.direct_edges,
+                cache.used,
+                workspace.stats().active_label_bytes
+            );
+        }
+    }
+    stats
+        .phase_seconds
+        .insert("routing", start.elapsed().as_secs_f64());
+    source_guard.verify()?;
+    if let (Some(file), Some(metadata)) = (&pinned_avens, &avens_metadata) {
+        transfer_matching::verify_open_file_unchanged(file, metadata)?;
+    }
+    stats.matching_cache_peak_bytes = cache.peak;
+    stats.matching_cache_hits = cache.hits;
+    stats.matching_cache_misses = cache.misses;
+    ensure!(
+        fingerprint == catenary::routing_common::osr_graph_identity::fingerprint(options.osr_dir)?,
+        "native source snapshot changed during transfer compilation"
+    );
+    Ok(stats)
 }
 
 /// Bound and transitively close the directed walking graph at compile time.
@@ -247,6 +527,7 @@ pub fn compute(
 /// Durations are exact seconds. Only paths <= max_seconds are materialized.
 /// To avoid quadratic blow-up, the closure fails explicitly if the configured
 /// transfer network cannot fit the per-source edge budget.
+#[cfg(test)]
 pub fn bounded_closure(
     edges: &[Vec<(u32, u32)>],
     max_seconds: u32,

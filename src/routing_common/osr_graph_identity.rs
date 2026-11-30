@@ -17,9 +17,9 @@ pub struct GraphIdentity {
 
 fn checked_bytes(s: &str) -> Result<[u8; 32]> {
     ensure!(s.len() == 64, "OSR identity must contain 64 hex characters");
-    Ok(hex::decode(s)?
+    hex::decode(s)?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid OSR identity length"))?)
+        .map_err(|_| anyhow::anyhow!("invalid OSR identity length"))
 }
 
 pub fn read_published(dir: &Path) -> Result<Option<GraphIdentity>> {

@@ -23,8 +23,8 @@ pub use graph::{
     load_graph, pack_graphs,
 };
 pub use matching::{
-    Coordinate, MatchOptions, MatchedLocation, match_coordinate, route_coordinates,
-    route_coordinates_one_to_many,
+    Coordinate, MatchOptions, MatchedLocation, PreparedCandidate, PreparedLocation, PreparedRole,
+    match_coordinate, route_coordinates, route_coordinates_one_to_many, route_prepared_one_to_many,
 };
 pub use search::{
     Algorithm, Direction, Route, SearchOptions, SearchStats, SearchWorkspace, Seed, Target,

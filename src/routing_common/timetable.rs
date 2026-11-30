@@ -329,6 +329,32 @@ pub struct OsrWayCandidate {
     pub right_distance: f32,
 }
 
+/// Compiler-owned, private scratch columns in the unchanged v6 wire layout.
+/// The files must remain immutable until publication finishes. These paths are
+/// never persisted in the timetable and do not become runtime dependencies.
+pub struct ExternalFootpathColumns<'a> {
+    pub outgoing_offsets: &'a std::path::Path,
+    pub outgoing: &'a std::path::Path,
+    pub incoming_offsets: &'a std::path::Path,
+    pub incoming: &'a std::path::Path,
+    pub location_count: usize,
+    pub edge_count: u64,
+}
+
+impl ExternalFootpathColumns<'_> {
+    fn section(&self, name: &str) -> Option<(&std::path::Path, u64)> {
+        match name {
+            "footpaths_out_offsets" => {
+                Some((self.outgoing_offsets, self.location_count as u64 + 1))
+            }
+            "footpaths_out" => Some((self.outgoing, self.edge_count)),
+            "footpaths_in_offsets" => Some((self.incoming_offsets, self.location_count as u64 + 1)),
+            "footpaths_in" => Some((self.incoming, self.edge_count)),
+            _ => None,
+        }
+    }
+}
+
 macro_rules! columns {
     ($($name:ident: $ty:ty,)*) => {
         #[repr(C)]
@@ -367,6 +393,34 @@ macro_rules! columns {
                 &self,
                 output: &mut W,
             ) -> anyhow::Result<u64> {
+                self.write_columns(output, None)
+            }
+
+            /// Stream externally assembled footpaths into the same v6 sections
+            /// as the resident writer. The strict mmap reader validates the
+            /// complete result before the publisher replaces an existing file.
+            pub fn write_to_with_footpaths<W: std::io::Write + std::io::Seek>(
+                &self,
+                output: &mut W,
+                footpaths: &ExternalFootpathColumns<'_>,
+            ) -> anyhow::Result<u64> {
+                anyhow::ensure!(self.coordinates.len() == footpaths.location_count,
+                    "external footpath location count mismatch");
+                anyhow::ensure!(footpaths.edge_count <= u64::from(u32::MAX),
+                    "external footpaths exceed v6 CSR index capacity");
+                anyhow::ensure!(self.footpaths_out.is_empty() && self.footpaths_in.is_empty(),
+                    "cannot replace resident footpaths with external columns");
+                anyhow::ensure!(self.footpaths_out_offsets.iter().all(|&x| x == 0)
+                    && self.footpaths_in_offsets.iter().all(|&x| x == 0),
+                    "external footpaths require empty resident CSR offsets");
+                self.write_columns(output, Some(footpaths))
+            }
+
+            fn write_columns<W: std::io::Write + std::io::Seek>(
+                &self,
+                output: &mut W,
+                footpaths: Option<&ExternalFootpathColumns<'_>>,
+            ) -> anyhow::Result<u64> {
                 if self.day_count as usize > MAX_DAYS {
                     return Err(FormatError::Layout.into());
                 }
@@ -376,7 +430,10 @@ macro_rules! columns {
                     magic: MAGIC, version: VERSION, first_utc_day: self.first_utc_day,
                     day_count: self.day_count, ..Default::default()
                 };
-                $(h.$name = write_section(output, &self.$name)?;)*
+                $(h.$name = match footpaths.and_then(|f| f.section(stringify!($name))) {
+                    Some((path, count)) => write_file_section::<W, $ty>(output, path, count)?,
+                    None => write_section(output, &self.$name)?,
+                };)*
                 let len = output.stream_position()?;
                 output.seek(std::io::SeekFrom::Start(0))?;
                 output.write_all(bytemuck::bytes_of(&h))?;
@@ -442,7 +499,7 @@ macro_rules! columns {
     }
 }
 fn push<T: Pod>(b: &mut Vec<u8>, a: &[T]) -> Result<Section, FormatError> {
-    while b.len() % 8 != 0 {
+    while !b.len().is_multiple_of(8) {
         b.push(0);
     }
     let offset = u64::try_from(b.len()).map_err(|_| FormatError::Overflow)?;
@@ -467,7 +524,36 @@ fn write_section<W: std::io::Write + std::io::Seek, T: Pod>(
     Ok(Section { offset, count })
 }
 
-fn view<'a, T: Pod>(b: &'a [u8], sec: Section) -> Result<&'a [T], FormatError> {
+fn write_file_section<W: std::io::Write + std::io::Seek, T: Pod>(
+    output: &mut W,
+    path: &std::path::Path,
+    count: u64,
+) -> anyhow::Result<Section> {
+    let expected = count
+        .checked_mul(std::mem::size_of::<T>() as u64)
+        .ok_or(FormatError::Overflow)?;
+    let mut input = std::fs::File::open(path)?;
+    anyhow::ensure!(
+        input.metadata()?.len() == expected,
+        "external footpath column has unexpected length: {}",
+        path.display()
+    );
+    let at = output.stream_position()?;
+    let padding = ((8 - at % 8) % 8) as usize;
+    output.write_all(&[0u8; 8][..padding])?;
+    let offset = at
+        .checked_add(padding as u64)
+        .ok_or(FormatError::Overflow)?;
+    let copied = std::io::copy(&mut input, output)?;
+    anyhow::ensure!(
+        copied == expected,
+        "external footpath column changed during publication: {}",
+        path.display()
+    );
+    Ok(Section { offset, count })
+}
+
+fn view<T: Pod>(b: &[u8], sec: Section) -> Result<&[T], FormatError> {
     let at = usize::try_from(sec.offset).map_err(|_| FormatError::Overflow)?;
     let n = usize::try_from(sec.count)
         .map_err(|_| FormatError::Overflow)?

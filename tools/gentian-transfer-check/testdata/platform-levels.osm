@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="gentian-platform-regression">
+  <!-- Upper walking route takes a long detour. The shorter overlapping
+       ground route is disconnected: platform levels must not be discarded. -->
+  <node id="1" version="1" lat="52.1000000" lon="13.0000000">
+    <tag k="public_transport" v="platform"/><tag k="level" v="1"/>
+    <tag k="name" v="Upper West"/><tag k="ref" v="UP-W"/>
+  </node>
+  <node id="2" version="1" lat="52.1010000" lon="13.0000000"/>
+  <node id="3" version="1" lat="52.1010000" lon="13.0040000"/>
+  <node id="4" version="1" lat="52.1000000" lon="13.0040000">
+    <tag k="public_transport" v="platform"/><tag k="level" v="1"/>
+    <tag k="name" v="Upper East"/><tag k="ref" v="UP-E"/>
+  </node>
+  <node id="11" version="1" lat="52.1000000" lon="13.0000000"/>
+  <node id="12" version="1" lat="52.1000000" lon="13.0015000">
+    <tag k="public_transport" v="platform"/><tag k="level" v="0"/>
+    <tag k="name" v="Ground West"/><tag k="ref" v="GR-W"/>
+  </node>
+  <node id="13" version="1" lat="52.1000000" lon="13.0025000">
+    <tag k="public_transport" v="platform"/><tag k="level" v="0"/>
+    <tag k="name" v="Ground East"/><tag k="ref" v="GR-E"/>
+  </node>
+  <node id="14" version="1" lat="52.1000000" lon="13.0040000"/>
+  <way id="100" version="1">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/>
+    <tag k="highway" v="footway"/><tag k="level" v="1"/>
+    <tag k="foot" v="yes"/><tag k="bicycle" v="yes"/>
+    <tag k="name" v="Upper detour"/>
+  </way>
+  <way id="200" version="1">
+    <nd ref="11"/><nd ref="12"/><nd ref="13"/><nd ref="14"/>
+    <tag k="highway" v="footway"/><tag k="level" v="0"/>
+    <tag k="foot" v="yes"/><tag k="bicycle" v="yes"/>
+    <tag k="name" v="Ground shortcut"/>
+  </way>
+</osm>

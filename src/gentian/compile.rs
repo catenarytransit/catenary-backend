@@ -4,9 +4,8 @@ use catenary::gtfs_schedule_protobuf::GtfsFrequenciesProto;
 use catenary::routing_common::realtime_identity::GtfsIdentityBuilder;
 use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{
-    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedFootpath, PackedStop, Range,
-    RouteIdx, TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx,
-    TripTransportRange,
+    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range, RouteIdx,
+    TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
 };
 use catenary_time::Tz;
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
@@ -1044,7 +1043,9 @@ fn compile_source(
     Ok(())
 }
 
+#[cfg(test)]
 fn add_footpaths(tt: &mut TimetableOwned, mut transfers: Vec<Vec<(u32, u32)>>) -> Result<()> {
+    use catenary::routing_common::timetable::PackedFootpath;
     ensure!(
         transfers.len() == tt.coordinates.len(),
         "footpath location count mismatch"
@@ -1147,14 +1148,21 @@ pub fn build(
     sources: &[ChateauSource],
     first_utc_day: i32,
     day_count: u32,
-    osr_dir: &Path,
-    max_seconds: u32,
-    candidate_meters: f64,
+    transfer_options: &super::footpaths::TransferOptions<'_>,
     output: &Path,
     scratch_dir: Option<&Path>,
     schedule_memory_mib: usize,
 ) -> Result<()> {
     ensure!((1..=512).contains(&day_count), "invalid timetable horizon");
+    // Reserve this name across the timetable and every companion publication.
+    // Avens shadow builds use a fresh generation, preserving the serving files.
+    let _reservation = super::build_generation::Reservation::acquire(
+        output,
+        matches!(
+            transfer_options.backend,
+            super::footpaths::TransferBackend::Avens
+        ),
+    )?;
     for source in sources {
         ensure!(
             !catenary::routing_common::feed_policy::excluded_routing_source(
@@ -1193,20 +1201,28 @@ pub fn build(
     }
     let identities = assemble_routes(&mut tt, schedules)?;
     let platform_metadata = load_platform_metadata(client, sources, &tt)?;
-    let transfers = super::footpaths::compute(
-        osr_dir,
+    let mut runs = super::footpath_runs::FootpathRuns::new(
+        scratch_root,
+        transfer_options.footpath_memory_mib,
+        tt.coordinates.len(),
+    )?;
+    let transfer_stats = super::footpaths::compute_streaming(
+        transfer_options,
         &mut tt,
         &platform_metadata,
-        max_seconds,
-        candidate_meters,
+        scratch_root,
+        |from, to, seconds| runs.push(from, to, seconds),
     )?;
     // Every edge must be routed through the OSM pedestrian network. Avoid
     // parent/child beelines that can jump over tracks or between OSR levels.
     // Closing the directed, OSR-verified graph preserves this invariant.
-    let transfers = super::footpaths::bounded_closure(&transfers, max_seconds)?;
-    add_footpaths(&mut tt, transfers)?;
+    let footpaths = runs.finish(transfer_options.max_seconds)?;
     transfer_rules.finish(&mut tt);
-    let bytes = catenary::routing_common::timetable_mmap::publish(&tt, output)?;
+    let bytes = catenary::routing_common::timetable_mmap::publish_with_footpaths(
+        &tt,
+        &footpaths.columns(),
+        output,
+    )?;
     // Static-build-only sidecar. Realtime updates never write it; Edelweiss
     // validates the timetable fingerprint before using it to resolve trips.
     let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(output)?;
@@ -1216,18 +1232,54 @@ pub fn build(
     std::fs::write(&identity_staging, catenary::bincode_serialize(&catalog)?)?;
     std::fs::rename(&identity_staging, &identity_path)?;
     // Generate a zero-copy routing companion once, not at every Edelweiss boot.
-    catenary::routing_common::routing_index::build_for_timetable(output)?;
+    let routing_index = catenary::routing_common::routing_index::build_for_timetable(output)?;
     let sidecar = output.with_extension("platforms.json");
     let staging = sidecar.with_extension("platforms.json.tmp");
     std::fs::write(&staging, serde_json::to_vec(&platform_metadata)?)?;
     std::fs::rename(&staging, &sidecar)?;
+    // Completion is recorded only after the timetable and all companions exist.
+    // Rollout tooling must verify these content hashes, not just this flag.
+    let mut artifacts = Vec::new();
+    for path in [
+        output,
+        identity_path.as_path(),
+        routing_index.as_path(),
+        sidecar.as_path(),
+    ] {
+        artifacts.push(serde_json::json!({
+            "path": path.file_name().and_then(|p| p.to_str()).context("non-UTF8 generation filename")?,
+            "bytes": std::fs::metadata(path)?.len(),
+            "sha256": super::transfer_matching::sha256_file(path)?,
+        }));
+    }
+    let report = serde_json::json!({
+        "schema_version": 1,
+        "scope": "gentian-timetable-build",
+        "generation_id": uuid::Uuid::new_v4().to_string(),
+        "complete": true,
+        "timetable_version": catenary::routing_common::timetable::VERSION,
+        "first_utc_day": first_utc_day, "day_count": day_count,
+        "stops": tt.coordinates.len(), "footpaths": footpaths.edge_count(),
+        "options": { "backend": transfer_options.backend, "max_seconds": transfer_options.max_seconds,
+            "candidate_meters": transfer_options.candidate_meters,
+            "footpath_memory_mib": transfer_options.footpath_memory_mib,
+            "matching_memory_mib": transfer_options.matching_memory_mib,
+            "routing_memory_mib": transfer_options.routing_memory_mib,
+            "transfer_batch_size": transfer_options.batch_size },
+        "transfer": transfer_stats, "external_storage": footpaths.stats(), "artifacts": artifacts,
+        "routing_index_portable": false,
+    });
+    let report_path = output.with_extension("transfer-build.json");
+    let report_staging = report_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&report_staging, serde_json::to_vec_pretty(&report)?)?;
+    std::fs::rename(&report_staging, &report_path)?;
     println!(
         "Wrote {} bytes; {} stops, {} RAPTOR routes, {} trips, {} footpaths",
         bytes,
         tt.coordinates.len(),
         tt.route_transport_ranges.len(),
         tt.trip_public_route_ids.len(),
-        tt.footpaths_out.len()
+        footpaths.edge_count()
     );
     Ok(())
 }

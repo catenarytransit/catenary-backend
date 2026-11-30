@@ -1,0 +1,244 @@
+name: Gentian Avens footpath memory experiment
+
+on:
+  push:
+    branches: [experiment/gentian-avens-transfers]
+    paths:
+      - '.github/workflows/gentian-avens-memory.yml'
+      - '.github/actions/aster-build/**'
+      - 'src/gentian/**'
+      - 'src/aster/**'
+      - 'src/routing_common/timetable*.rs'
+      - 'benchmarks/gentian-avens/**'
+      - 'tools/gentian-transfer-check/**'
+      - 'Cargo.toml'
+  pull_request:
+    paths:
+      - '.github/workflows/gentian-avens-memory.yml'
+      - 'src/gentian/**'
+      - 'src/routing_common/timetable*.rs'
+      - 'benchmarks/gentian-avens/**'
+      - 'tools/gentian-transfer-check/**'
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: 'Baseline branch or SHA; resolved to an immutable commit before building'
+        type: string
+        default: main
+      region:
+        description: 'Geofabrik source; this measures the footpath stage, not a full GTFS compile'
+        type: choice
+        options: [berlin, bremen, hamburg]
+        default: berlin
+      max_stops:
+        description: 'Maximum real OSM transit-stop nodes; 0 selects all (no synthetic duplication)'
+        type: string
+        default: '10000'
+      repetitions:
+        description: 'Fresh measured processes per variant, after one excluded warm-up'
+        type: string
+        default: '3'
+      footpath_memory_mib:
+        description: 'External footpath sorting/closure buffer budget, not a total RSS cap'
+        type: string
+        default: '32'
+      max_rss_ratio:
+        description: 'Fail if either streaming candidate median peak RSS / main exceeds this'
+        type: string
+        default: '1.05'
+      max_wall_ratio:
+        description: 'Fail if Avens median elapsed time / main exceeds this'
+        type: string
+        default: '1.25'
+      memory_limit_mib:
+        description: 'Optional dedicated cgroup memory.max; 0 measures without a hard cap'
+        type: string
+        default: '0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gentian-avens-memory-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transfer-memory:
+    name: Main OSR vs streaming OSR vs Avens transfers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      CARGO_BUILD_JOBS: '2'
+      OSR_BUILD_JOBS: '2'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.gentian-target
+      BASELINE_REF: ${{ inputs.baseline_ref || 'main' }}
+      BENCH_REGION: ${{ inputs.region || 'berlin' }}
+      MAX_STOPS: ${{ inputs.max_stops || '10000' }}
+      REPETITIONS: ${{ inputs.repetitions || '3' }}
+      FOOTPATH_MEMORY_MIB: ${{ inputs.footpath_memory_mib || '32' }}
+      MAX_RSS_RATIO: ${{ inputs.max_rss_ratio || '1.05' }}
+      MAX_WALL_RATIO: ${{ inputs.max_wall_ratio || '1.25' }}
+      MEMORY_LIMIT_MIB: ${{ inputs.memory_limit_mib || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Freeze main and candidate revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/results work/bin work/source
+          [[ "$BASELINE_REF" != -* ]]
+          git fetch --no-tags origin "$BASELINE_REF"
+          baseline_sha=$(git rev-parse FETCH_HEAD)
+          candidate_sha=$(git rev-parse HEAD)
+          echo "GENTIAN_BASELINE_SHA=$baseline_sha" >> "$GITHUB_ENV"
+          echo "GENTIAN_CANDIDATE_SHA=$candidate_sha" >> "$GITHUB_ENV"
+          printf 'Baseline: %s\nCandidate: %s\n' "$baseline_sha" "$candidate_sha" > work/results/revisions.txt
+          git worktree add --detach "$RUNNER_TEMP/gentian-main" "$baseline_sha"
+          python3 benchmarks/gentian-avens/instrument_main.py \
+            --repository "$RUNNER_TEMP/gentian-main" \
+            --metadata work/results/baseline-instrumentation.json \
+            --diff work/results/baseline-instrumentation.patch
+
+      - name: Test measurement, comparison and source instrumentation
+        run: python3 -m unittest discover -s benchmarks/gentian-avens -p 'test_*.py' -v
+
+      - name: Build and verify pinned native graph tooling
+        uses: ./.github/actions/aster-build
+
+      - name: Verify real native transfers through the production Gentian modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          GENTIAN_NATIVE_FIXTURE_DIR="$GITHUB_WORKSPACE/work/smoke" \
+            cargo test --release --locked --manifest-path tools/gentian-transfer-check/Cargo.toml \
+              --test native_fixture -- --ignored \
+              2>&1 | tee work/results/native-transfer-fixture.log
+
+      - name: Verify native platform levels and disconnected floors
+        shell: bash
+        run: |
+          set -euo pipefail
+          osmium cat tools/gentian-transfer-check/testdata/platform-levels.osm \
+            -o work/source/platform-levels.osm.pbf
+          python3 benchmarks/gentian-avens/prepare.py \
+            --source-pbf work/source/platform-levels.osm.pbf \
+            --source-url fixture://gentian/platform-levels \
+            --native-dir work/native/bin \
+            --aster-bin "$CARGO_TARGET_DIR/release/aster" \
+            --output-dir work/platform-fixture --max-stops 0 --leaf-size 4 \
+            2>&1 | tee work/results/platform-fixture-prepare.log
+          GENTIAN_PLATFORM_FIXTURE_DIR="$GITHUB_WORKSPACE/work/platform-fixture" \
+            cargo test --release --locked --manifest-path tools/gentian-transfer-check/Cargo.toml \
+              --test native_platforms -- --ignored --nocapture \
+              2>&1 | tee work/results/native-platform-fixture.log
+
+      - name: Install full Gentian build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils lld protobuf-compiler \
+            libpq-dev libssl-dev libcoinutils-dev coinor-libcbc-dev \
+            libboost-all-dev libzstd-dev liblz4-dev
+
+      - name: Build original main Gentian with benchmark entry point
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Cargo.lock is intentionally ignored by the full backend. Independent
+          # Aster crates above retain their checked-in lockfiles.
+          (
+            cd "$RUNNER_TEMP/gentian-main"
+            cargo build --release --bin gentian
+          ) 2>&1 | tee work/results/main-build.log
+          cp "$CARGO_TARGET_DIR/release/gentian" work/bin/main-gentian
+
+      - name: Test and build candidate Gentian
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --bin gentian 2>&1 | tee work/results/candidate-tests.log
+          cargo build --release --bin gentian 2>&1 | tee work/results/candidate-build.log
+          cp "$CARGO_TARGET_DIR/release/gentian" work/bin/candidate-gentian
+
+      - name: Download one frozen regional OSM input
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$BENCH_REGION" in berlin|bremen|hamburg) ;; *) exit 2 ;; esac
+          source_url="https://download.geofabrik.de/europe/germany/${BENCH_REGION}-latest.osm.pbf"
+          echo "GENTIAN_SOURCE_URL=$source_url" >> "$GITHUB_ENV"
+          wget --continue --tries=3 --timeout=60 --progress=dot:giga \
+            --output-document=work/source/region.osm.pbf "$source_url" \
+            2>&1 | tee work/results/download.log
+          sha256sum work/source/region.osm.pbf > work/results/source.sha256
+          osmium fileinfo --json work/source/region.osm.pbf > work/results/source-header.json
+
+      - name: Prepare shared physical graph and real stop sample outside timed runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 benchmarks/gentian-avens/prepare.py \
+            --source-pbf work/source/region.osm.pbf \
+            --source-url "$GENTIAN_SOURCE_URL" \
+            --native-dir work/native/bin \
+            --aster-bin "$CARGO_TARGET_DIR/release/aster" \
+            --output-dir work/input --max-stops "$MAX_STOPS" \
+            2>&1 | tee work/results/prepare.log
+
+      - name: Compare transfer correctness, memory and elapsed time
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Each observation gets its own disposable cgroup where supported.
+          # Only that cgroup is touched; no parent limits or global caches change.
+          sudo python3 benchmarks/gentian-avens/run.py \
+            --baseline-bin work/bin/main-gentian \
+            --candidate-bin work/bin/candidate-gentian \
+            --baseline-sha "$GENTIAN_BASELINE_SHA" \
+            --candidate-sha "$GENTIAN_CANDIDATE_SHA" \
+            --stops work/input/stops.json --osr-dir work/input/osr \
+            --avens-graph work/input/region.aster \
+            --avens-manifest work/input/manifest.json \
+            --output-dir work/measurements --repetitions "$REPETITIONS" \
+            --footpath-memory-mib "$FOOTPATH_MEMORY_MIB" \
+            --matching-memory-mib 32 --routing-memory-mib 64 --transfer-batch-size 256 \
+            --max-seconds 900 --candidate-meters 1200 \
+            --max-rss-ratio "$MAX_RSS_RATIO" --max-wall-ratio "$MAX_WALL_RATIO" \
+            --cgroup-root /sys/fs/cgroup --memory-limit-mib "$MEMORY_LIMIT_MIB" \
+            2>&1 | tee work/results/comparison.log
+
+      - name: Publish measured summary even on a failed gate
+        if: always()
+        shell: bash
+        run: |
+          if [ -f work/measurements/summary.md ]; then
+            cat work/measurements/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Gentian transfer experiment did not reach measured comparisons. See build/preparation logs.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Retain measurements, input identities and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gentian-avens-memory-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            work/results/
+            work/measurements/
+            work/input/manifest.json
+            work/input/stages.json
+            work/input/stops.json
+            work/input/*.log
+            work/input/*-export/metadata.json
+            work/platform-fixture/manifest.json
+            work/platform-fixture/*.log
+            work/native/manifest.json
