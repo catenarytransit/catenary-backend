@@ -1047,67 +1047,28 @@ fn compile_source(
 fn add_footpaths(
     tt: &mut TimetableOwned,
     transfers: &super::footpath_spool::DiskFootpaths,
-) -> Result<()> {
-    let locations = tt.coordinates.len();
-    ensure!(transfers.len() == locations, "footpath location count mismatch");
-    // Two scans construct the reverse CSR with exact-size columns. Avoid the
-    // old Vec<Vec<Edge>> incoming graph and its millions of individual headers.
-    let mut incoming_counts = vec![0u32; locations];
-    let mut outgoing_count: usize = 0;
-    for from in 0..locations {
-        for (to, seconds) in transfers.row(from) {
-            ensure!((to as usize) < locations, "unknown footpath target");
-            ensure!(seconds > 0, "nonpositive OSR transfer duration");
-            if from == to as usize {
-                continue;
-            }
-            outgoing_count = outgoing_count.checked_add(1).context("footpath count overflow")?;
-            incoming_counts[to as usize] = incoming_counts[to as usize]
-                .checked_add(1).context("incoming degree overflow")?;
-        }
-    }
-    let total = as_u32(outgoing_count)?;
-    let mut incoming_offsets = Vec::with_capacity(locations + 1);
-    incoming_offsets.push(0u32);
-    for count in incoming_counts {
-        let next = incoming_offsets.last().copied().unwrap()
-            .checked_add(count).context("incoming footpath offsets overflow")?;
-        incoming_offsets.push(next);
-    }
-    ensure!(incoming_offsets[locations] == total, "incoming/outgoing footpath mismatch");
-    let mut cursor = incoming_offsets[..locations].to_vec();
-    tt.footpaths_in.clear();
-    tt.footpaths_in.resize(outgoing_count, PackedFootpath::default());
+    scratch_root: &Path,
+) -> Result<super::footpath_columns::IncomingFootpaths> {
+    ensure!(
+        transfers.len() == tt.coordinates.len(),
+        "footpath location count mismatch"
+    );
+    // Closure output is already a duration-sorted, directed, deduplicated CSR.
+    // Its little-endian records are byte-identical to PackedFootpath(u64).
+    // The only O(stops) allocations here are the outgoing/incoming offsets.
+    // Never construct an O(edges) Vec<PackedFootpath> in the compiler.
     tt.footpaths_out.clear();
-    tt.footpaths_out.reserve(outgoing_count);
-    tt.footpaths_out_offsets.clear();
-    tt.footpaths_out_offsets.push(0);
-    for from in 0..locations {
-        for (to, seconds) in transfers.row(from) {
-            if from == to as usize {
-                continue;
-            }
-            tt.footpaths_out
-                .push(PackedFootpath::new(LocationIdx(to), seconds)?);
-            let position = cursor[to as usize] as usize;
-            tt.footpaths_in[position] =
-                PackedFootpath::new(LocationIdx(as_u32(from)?), seconds)?;
-            cursor[to as usize] += 1;
-        }
-        tt.footpaths_out_offsets.push(as_u32(tt.footpaths_out.len())?);
-    }
-    for location in 0..locations {
-        ensure!(
-            cursor[location] == incoming_offsets[location + 1],
-            "incomplete incoming CSR"
-        );
-        let from = incoming_offsets[location] as usize;
-        let to = incoming_offsets[location + 1] as usize;
-        tt.footpaths_in[from..to]
-            .sort_unstable_by_key(|edge| (edge.seconds(), edge.target().0));
-    }
-    tt.footpaths_in_offsets = incoming_offsets;
-    Ok(())
+    tt.footpaths_out.shrink_to_fit();
+    tt.footpaths_in.clear();
+    tt.footpaths_in.shrink_to_fit();
+    tt.footpaths_out_offsets = transfers.offsets().to_vec();
+    let incoming = super::footpath_columns::transpose(transfers, scratch_root)?;
+    ensure!(
+        incoming.count() == transfers.edge_count(),
+        "in/out footpath count mismatch"
+    );
+    tt.footpaths_in_offsets = incoming.offsets().to_vec();
+    Ok(incoming)
 }
 
 fn load_platform_metadata(
@@ -1241,10 +1202,26 @@ pub fn build(
         closed_transfers.edge_count()
     );
     drop(raw_transfers);
-    add_footpaths(&mut tt, &closed_transfers)?;
-    drop(closed_transfers);
+    let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
     transfer_rules.finish(&mut tt);
-    let bytes = catenary::routing_common::timetable_mmap::publish(&tt, output)?;
+    let footpath_columns = [
+        catenary::routing_common::timetable::ExternalTimetableSection {
+            name: "footpaths_out",
+            path: closed_transfers.scratch_path(),
+            count: u64::from(closed_transfers.edge_count()),
+        },
+        catenary::routing_common::timetable::ExternalTimetableSection {
+            name: "footpaths_in",
+            path: incoming.path(),
+            count: u64::from(incoming.count()),
+        },
+    ];
+    let bytes = catenary::routing_common::timetable_mmap::publish_with_external_sections(
+        &tt, output, &footpath_columns,
+    )?;
+    drop(footpath_columns);
+    drop(incoming);
+    drop(closed_transfers);
     // Static-build-only sidecar. Realtime updates never write it; Edelweiss
     // validates the timetable fingerprint before using it to resolve trips.
     let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(output)?;
@@ -1265,7 +1242,7 @@ pub fn build(
         tt.coordinates.len(),
         tt.route_transport_ranges.len(),
         tt.trip_public_route_ids.len(),
-        tt.footpaths_out.len()
+        tt.footpaths_out_offsets.last().copied().unwrap_or(0)
     );
     Ok(())
 }
@@ -1337,20 +1314,24 @@ mod tests {
         ];
         tt.footpaths_out_offsets.push(0);
         tt.footpaths_in_offsets.push(0);
-        add_footpaths(&mut tt, &disk).unwrap();
+        let incoming = add_footpaths(&mut tt, &disk, &root).unwrap();
         assert_eq!(tt.footpaths_out_offsets, vec![0, 2, 3, 4]);
         assert_eq!(tt.footpaths_in_offsets, vec![0, 1, 2, 4]);
+        assert!(tt.footpaths_out.is_empty());
+        assert!(tt.footpaths_in.is_empty());
+        let unpack = |bytes: Vec<u8>| -> Vec<(u32, u32)> {
+            bytes.chunks_exact(8).map(|edge| (
+                u32::from_le_bytes(edge[..4].try_into().unwrap()),
+                u32::from_le_bytes(edge[4..].try_into().unwrap()),
+            )).collect()
+        };
         assert_eq!(
-            tt.footpaths_in[2..4]
-                .iter().map(|edge| (edge.target().0, edge.seconds()))
-                .collect::<Vec<_>>(),
-            vec![(1, 3), (0, 4)]
+            unpack(std::fs::read(incoming.path()).unwrap()),
+            vec![(2, 8), (0, 10), (1, 3), (0, 4)]
         );
         assert_eq!(
-            tt.footpaths_out[0..2]
-                .iter().map(|edge| (edge.target().0, edge.seconds()))
-                .collect::<Vec<_>>(),
-            vec![(2, 4), (1, 10)]
+            unpack(std::fs::read(disk.scratch_path()).unwrap()),
+            vec![(2, 4), (1, 10), (2, 3), (0, 8)]
         );
     }
 
@@ -1386,7 +1367,7 @@ mod tests {
             let mut spool = super::super::footpath_spool::FootpathSpool::create(&root, stops.len()).unwrap();
             for _ in 0..stops.len() { spool.append(&[]).unwrap(); }
             let disk = spool.finish().unwrap();
-            add_footpaths(&mut tt, &disk).unwrap();
+            add_footpaths(&mut tt, &disk, &root).unwrap();
         }
 
         let bytes = tt.encode().unwrap();
