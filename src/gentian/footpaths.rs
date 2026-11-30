@@ -251,8 +251,8 @@ pub fn compute(
 /// Runtime RAPTOR can relax these shortcuts once per round rather than
 /// running a potentially unbounded Dijkstra from every marked stop.
 /// Durations are exact seconds. Only paths <= max_seconds are materialized.
-/// To avoid quadratic blow-up, the closure fails explicitly if the configured
-/// transfer network cannot fit the per-source edge budget.
+/// Completed closure rows are spilled to disk; the per-origin Dijkstra
+/// frontier remains memory-resident and needs separate resource monitoring.
 pub fn bounded_closure(
     edges: &DiskFootpaths,
     max_seconds: u32,
@@ -304,7 +304,7 @@ pub fn bounded_closure(
         if source % 1000 == 0 {
             eprintln!(
                 "Gentian footpath closure: {}/{} sources, {} edges (raw {}), search_capacity={}",
-                source, edges.len(), source, edges.edge_count(), distances.capacity()
+                source, edges.len(), shortcuts.len(), edges.edge_count(), distances.capacity()
             );
         }
     }
