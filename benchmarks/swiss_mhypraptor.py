@@ -236,6 +236,15 @@ def table_counts(mode):
     dump(OUT / f"{mode}-database.json", result)
     return result
 
+def benchmark_geometry():
+    profile = os.environ.get("BENCH_GEOMETRY", "production")
+    if profile == "production":
+        return {"profile": profile, "days":35, "candidate_meters":1200, "max_seconds":900, "pre_days":7}
+    if profile == "paper-style":
+        return {"profile": profile, "days":7, "candidate_meters":200, "max_seconds":200, "pre_days":1}
+    raise ValueError(f"unknown benchmark geometry: {profile}")
+
+
 def compile_mode(mode, first_day):
     url = database(mode)
     env = env_for(mode)
@@ -253,9 +262,10 @@ def compile_mode(mode, first_day):
     dump(OUT / f"{mode}-selection.json", selection)
     assert {s["onestop_feed_id"] for s in selection["sources"]} == {FEED}, selection
     started = time.perf_counter()
+    geometry=benchmark_geometry()
     run([binaries(mode) / "gentian", "--region", "switzerland", "--regions-config", rc,
-         "--first-utc-day", first_day, "--day-count", "35",
-         "--osr-dir", OSR, "--max-seconds", "900", "--candidate-meters", "1200",
+         "--first-utc-day", first_day, "--day-count", str(geometry["days"]),
+         "--osr-dir", OSR, "--max-seconds", str(geometry["max_seconds"]), "--candidate-meters", str(geometry["candidate_meters"]),
          "--schedule-memory-mib", "128", "--scratch-dir", WORK / "scratch",
          "--build", "--output", dest], f"{mode}-gentian.log", env=env, timeout=7200)
     compile_seconds = time.perf_counter() - started
@@ -350,7 +360,17 @@ def query(mode, name, request, iteration, partition_enabled=True):
     if mode == "mhypraptor" and partition_enabled:
         assert stats["mhypraptor_allowed_routes"] is not None, f"partition filter not active: {prefix}"
         assert "MhypRAPTOR fill-in loaded" in log, f"fill-in was not loaded at startup: {prefix}"
-    timing.update(routes_scanned=stats["routes_scanned"],
+    timing.update(route_scan_ms=stats.get("route_scan_ms",0),
+                  route_mark_ms=stats.get("mhypraptor_route_mark_ms",0),
+                  walking_ms=stats.get("walking_ms",0),
+                  footpath_edges_examined=stats.get("footpath_edges_examined",0),
+                  transport_lookup_calls=stats.get("transport_lookup_calls",0),
+                  transport_lookup_probes=stats.get("transport_lookup_probes",0),
+                  compressed_stop_events=stats.get("mhypraptor_compressed_stop_events",0),
+                  source_cells=stats.get("mhypraptor_source_cells",0),
+                  target_cells=stats.get("mhypraptor_target_cells",0),
+                  expanded_routes=stats.get("mhypraptor_expanded_routes",0),
+                  routes_scanned=stats["routes_scanned"],
                   stop_events_scanned=stats["stop_events_scanned"],
                   allowed_routes=stats.get("mhypraptor_allowed_routes"),
                   total_routes=stats.get("mhypraptor_total_routes"),
@@ -623,7 +643,8 @@ def prepare_inputs():
     if not day_text:
         while day.weekday() >= 5:
             day += timedelta(days=1)
-    first_day = (day - date(1970, 1, 1)).days - 7
+    geometry=benchmark_geometry()
+    first_day = (day - date(1970, 1, 1)).days - geometry["pre_days"]
     manifest = OUT / "inputs.json"
     manifest.unlink(missing_ok=True)
     osm_inputs = prepare_osm()
@@ -631,7 +652,7 @@ def prepare_inputs():
     snapshot = download_snapshot(ATLAS, archive)
     dump(manifest, {"feed": FEED, **snapshot, **osm_inputs,
                     "service_date": day.isoformat(), "first_utc_day": first_day,
-                    "days": 35, "rounds": rounds})
+                    "days": geometry["days"], "geometry":geometry, "rounds": rounds})
 
 
 def prepared_inputs():
@@ -652,6 +673,8 @@ def prepared_inputs():
     explicit_day = os.environ.get("BENCH_SERVICE_DATE")
     if rounds != manifest["rounds"] or (explicit_day and day != date.fromisoformat(explicit_day)):
         raise ValueError("prepared input settings differ from benchmark")
+    if manifest.get("geometry") != benchmark_geometry():
+        raise ValueError("prepared geometry differs from benchmark")
     return day, manifest["first_utc_day"], rounds
 
 
@@ -775,11 +798,14 @@ def main():
         run([BIN / "mhypraptor-index", WORK / "main" / "switzerland.bin", sidecar],
             "mhypraptor-preprocess.log", timeout=int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800")) + 600)
         fill = json.loads(sidecar.read_text())
+        shutil.copyfile(sidecar.with_suffix(".diagnostics.json"),OUT/"partition-layout-diagnostics.json")
         # Record the actual KaHyPar assignments and objective in the artifact.
         shutil.copyfile(sidecar.with_suffix(".partitions.json"), OUT / "kahypar-partitions.json")
         fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
                       "root_routes": len(fill["root"]["routes"]),
-                      "levels": [{"cells": level["cell_count"], "complete_cells": sum(f["complete"] for f in level["fill"]),
+                      "levels": [{"cells": level["cell_count"], "core_cells": int(level.get("core_cell") is not None),
+                                  "core_routes": len(level["fill"][level["core_cell"]]["routes"]) if level.get("core_cell") is not None else 0,
+                                  "complete_cells": sum(f["complete"] for f in level["fill"]),
                                   "structural_cells": sum(f["structural_coverage"] for f in level["fill"]),
                                   "covered_cells": sum(f["complete"] or f["structural_coverage"] for f in level["fill"]),
                                   "retained_routes": sum(len(f["routes"]) for f in level["fill"]),
@@ -799,13 +825,13 @@ def main():
             "partition_bytes": sidecar.stat().st_size + sidecar.with_suffix(".bin").stat().st_size,
             "sizes": sizes("mhypraptor")}
         dump(OUT / "builds-and-sizes.json", builds)
-        assert all(level["covered_cells"] == level["cells"] for level in fill_stats["levels"]), (
+        assert all(level["covered_cells"] + level["core_cells"] == level["cells"] for level in fill_stats["levels"]), (
             "Uncertified fill-in; refusing to benchmark full-cell fallback. See fill-in-stats.json."
         )
         if any(level["structural_cells"] for level in fill_stats["levels"]):
             print("NOTICE: certified structural fill used for unfinished profile cells; this is a hybrid experiment, not a completed temporal HypRAPTOR-cr build.", flush=True)
         if os.environ.get("MHYPRAPTOR_REQUIRE_TEMPORAL_FILL", "0") == "1":
-            assert all(level["complete_cells"] == level["cells"] for level in fill_stats["levels"]), (
+            assert all(level["complete_cells"] + level["core_cells"] == level["cells"] for level in fill_stats["levels"]), (
                 "Strict temporal HypRAPTOR-cr experiment: profile refinement incomplete."
             )
         for mode in VARIANTS:
@@ -861,7 +887,12 @@ def main():
             samples = [r for r in rows if r["route"] == name and r["variant"] == "mhypraptor"]
             a=samples[0]
             activation.append(f"| {name} | {a['active_cells']}/{a['total_cells']} | {a['restricted_routes']} | {a['groups_scanned']}/{a['groups_considered']} |")
-        diagnostics = "\n".join(activation) + f"\n\nSame-binary partition speedup: {control_speedup:.3f}x; event ratio: {control_events:.3f}\n"
+        costs=["| Route | Main/CR scan ms | Main/CR walk ms | CR marking ms | Main/CR footpath edges | Main/CR lookup probes | CR compressed stops | Source/target cells | Expanded routes |",
+               "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for name in names:
+            a=next(r for r in rows if r["route"]==name and r["variant"]=="mhypraptor")
+            costs.append(f"| {name} | {med(name,'main','route_scan_ms'):.2f}/{med(name,'mhypraptor','route_scan_ms'):.2f} | {med(name,'main','walking_ms'):.2f}/{med(name,'mhypraptor','walking_ms'):.2f} | {med(name,'mhypraptor','route_mark_ms'):.2f} | {med(name,'main','footpath_edges_examined'):.0f}/{med(name,'mhypraptor','footpath_edges_examined'):.0f} | {med(name,'main','transport_lookup_probes'):.0f}/{med(name,'mhypraptor','transport_lookup_probes'):.0f} | {a['compressed_stop_events']} | {a['source_cells']}/{a['target_cells']} | {a['expanded_routes']} |")
+        diagnostics = "\n".join(activation+[""]+costs) + f"\n\nSame-binary partition speedup: {control_speedup:.3f}x; event ratio: {control_events:.3f}\n"
         print(diagnostics, flush=True)
         with (OUT / "summary.md").open("a") as summary:
             summary.write("\n" + diagnostics)

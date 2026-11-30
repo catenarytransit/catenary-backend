@@ -170,6 +170,11 @@ impl NigiriRaptor {
             stats.mhypraptor_total_cells=index.cell_count();
             stats.mhypraptor_active_cells=Some(route_mask.as_ref().map_or(stats.mhypraptor_total_cells,|m|m.active_cells));
             stats.mhypraptor_restricted_routes=route_mask.as_ref().map_or(0,|m|m.restricted_routes());
+            if let Some(m)=&route_mask{
+                stats.mhypraptor_source_cells=m.source_cells;
+                stats.mhypraptor_target_cells=m.target_cells;
+                stats.mhypraptor_expanded_routes=m.expanded_routes;
+            }
             stats.mhypraptor_total_routes = tt.route_transport_ranges().len() as u64;
             stats.mhypraptor_allowed_routes = Some(route_mask.as_ref().map_or(stats.mhypraptor_total_routes, |mask| mask.routes.iter().filter(|&&x| x).count() as u64));
             stats.mhypraptor_setup_ms = mask_started.elapsed().as_secs_f64() * 1000.0;
@@ -384,6 +389,7 @@ impl NigiriRaptor {
                 *value = best(self.round_times_[k][at], *value, self.reverse);
             }
             self.update_time_at_dest(k, self.best_[self.target]);
+            let mark_started=Instant::now();
             self.route_mark_.clear();
             for id in self.compressed_touched.drain(..){self.compressed_first[id]=usize::MAX;}
             let marked = self.station_mark_.indices();
@@ -408,6 +414,7 @@ impl NigiriRaptor {
                     self.route_mark_.set(route.idx());
                 }
             }
+            self.stats_.mhypraptor_route_mark_ms+=mark_started.elapsed().as_secs_f64()*1000.0;
             if !any_marked
                 && self.realtime.as_ref().is_none_or(|rt| {
                     !marked.iter().any(|&stop| {
@@ -767,6 +774,7 @@ impl RouteScan<'_> {
             self.update_full_route(tt,route,stats,emit);
             return;
         };
+        let scanned_before=stats.stop_events_scanned;
         stats.mhypraptor_groups_considered+=sparse.groups.len() as u64;
         for (g,group) in sparse.groups.iter().enumerate(){
             let first_step=self.compressed_first[sparse.group_base+g];
@@ -866,6 +874,7 @@ impl RouteScan<'_> {
             }
             }
         }
+        stats.mhypraptor_compressed_stop_events+=stats.stop_events_scanned-scanned_before;
     }
 
     fn update_full_route(
@@ -1011,6 +1020,7 @@ impl RouteBuffer {
         to.stop_events_scanned += from.stop_events_scanned;
         to.mhypraptor_groups_considered+=from.mhypraptor_groups_considered;
         to.mhypraptor_groups_scanned+=from.mhypraptor_groups_scanned;
+        to.mhypraptor_compressed_stop_events+=from.mhypraptor_compressed_stop_events;
         to.labels_improved += from.labels_improved;
         to.transport_lookup_calls += from.transport_lookup_calls;
         to.transport_lookup_probes += from.transport_lookup_probes;
