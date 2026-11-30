@@ -4,7 +4,7 @@ use catenary::gtfs_schedule_protobuf::GtfsFrequenciesProto;
 use catenary::routing_common::realtime_identity::GtfsIdentityBuilder;
 use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{
-    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedFootpath, PackedStop, Range,
+    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range,
     RouteIdx, TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx,
     TripTransportRange,
 };
@@ -1307,13 +1307,17 @@ mod tests {
         writer.append(&[(0, 8)]).unwrap();
         let disk = writer.finish().unwrap();
         let mut tt = TimetableOwned::empty(0, 1);
-        tt.coordinates = vec![
-            Coordinate { lat: 0.0, lon: 0.0 },
-            Coordinate { lat: 0.0, lon: 0.1 },
-            Coordinate { lat: 0.0, lon: 0.2 },
-        ];
-        tt.footpaths_out_offsets.push(0);
-        tt.footpaths_in_offsets.push(0);
+        tt.add_source("demo", "feed", "attempt").unwrap();
+        let stops = (0..3).map(|i| Stop {
+            id: format!("stop-{i}"),
+            name: format!("Stop {i}"),
+            lat: 33.65,
+            lon: -117.82 + f64::from(i) * 0.001,
+            parent: None,
+            kind: 0,
+        }).collect::<Vec<_>>();
+        add_locations(&mut tt, 0, &stops).unwrap();
+        tt.location_routes_offsets.extend_from_slice(&[0, 0, 0]);
         let incoming = add_footpaths(&mut tt, &disk, &root).unwrap();
         assert_eq!(tt.footpaths_out_offsets, vec![0, 2, 3, 4]);
         assert_eq!(tt.footpaths_in_offsets, vec![0, 1, 2, 4]);
@@ -1333,6 +1337,39 @@ mod tests {
             unpack(std::fs::read(disk.scratch_path()).unwrap()),
             vec![(2, 4), (1, 10), (2, 3), (0, 8)]
         );
+        // Publish the standard timetable file, verify Edelweiss reads exactly
+        // the same two directed columns without ever building them on heap.
+        let target = root.join(format!("gentian-external-test-{}.bin", uuid::Uuid::new_v4()));
+        let external = [
+            catenary::routing_common::timetable::ExternalTimetableSection {
+                name: "footpaths_out",
+                path: disk.scratch_path(),
+                count: u64::from(disk.edge_count()),
+            },
+            catenary::routing_common::timetable::ExternalTimetableSection {
+                name: "footpaths_in",
+                path: incoming.path(),
+                count: u64::from(incoming.count()),
+            },
+        ];
+        catenary::routing_common::timetable_mmap::publish_with_external_sections(
+            &tt, &target, &external,
+        ).unwrap();
+        let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(&target).unwrap();
+        let view = mapped.view().unwrap();
+        assert_eq!(view.footpaths_out_offsets(), &[0, 2, 3, 4]);
+        assert_eq!(view.footpaths_in_offsets(), &[0, 1, 2, 4]);
+        assert_eq!(
+            view.footpaths_in().iter().map(|e| (e.target().0, e.seconds())).collect::<Vec<_>>(),
+            vec![(2, 8), (0, 10), (1, 3), (0, 4)]
+        );
+        assert_eq!(
+            view.footpaths_out().iter().map(|e| (e.target().0, e.seconds())).collect::<Vec<_>>(),
+            vec![(2, 4), (1, 10), (2, 3), (0, 8)]
+        );
+        drop(view);
+        drop(mapped);
+        std::fs::remove_file(target).unwrap();
     }
 
     #[test]
