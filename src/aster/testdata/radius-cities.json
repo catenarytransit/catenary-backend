@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "minimum_pair_distance_m": 20,
+  "maximum_pair_distance_m": 2000,
+  "cities": [
+    {
+      "id": "radius",
+      "name": "Expanded radius reaches native feasible candidates",
+      "bbox": [12.995, 52.015, 13.01, 52.025],
+      "landmarks": [
+        {"name": "Beyond initial 20m match radius", "lat": 52.0188, "lon": 13.0006},
+        {"name": "Connected east street", "lat": 52.0200, "lon": 13.0034}
+      ]
+    }
+  ]
+}

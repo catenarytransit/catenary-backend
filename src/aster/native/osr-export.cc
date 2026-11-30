@@ -121,12 +121,11 @@ template <typename P> void run(options const& opt) {
     auto const backward = allowed(way, osr::direction::kBackward);
     if (!forward && !backward) { continue; }
     auto const property = r.way_properties_[way];
-    auto const ground = [](osr::level_t const level) {
-      return level == osr::kNoLevel || level == osr::level_t{0.F};
-    };
-    // Matching currently accepts outdoor/ground-level requests only. Routing
-    // itself retains all levels discovered by the native profile expansion.
-    auto const outdoor = ground(property.from_level()) && ground(property.to_level());
+    // Coordinates have an unspecified level, exactly like OSR's kNoLevel
+    // requests. In particular, kNoLevel does not mean floor zero: native
+    // resolve_start_node accepts elevated footways and initializes the state
+    // from the matched way's level. Keep their matching geometry/endpoints as
+    // well as their routing states.
     auto const geometry = w.way_polylines_[way];
     auto const osm_nodes = w.way_osm_nodes_[way];
     if (geometry.size() != osm_nodes.size()) {
@@ -186,18 +185,18 @@ template <typename P> void run(options const& opt) {
       segments.write({first_point,
                       aster::checked_u32(piece.end - piece.begin + 1, "segment point count"),
                       wi, piece.from, piece.to,
-                      (forward ? 1U : 0U) | (backward ? 2U : 0U) | (outdoor ? 4U : 0U),
-                      cost_speed, static_cast<double>(speed), fixed_cost, 0});
+                      (forward ? 1U : 0U) | (backward ? 2U : 0U) | 4U,
+                      cost_speed, static_cast<double>(speed), fixed_cost,
+                      to_idx(r.way_component_[way])});
 
       for (std::uint32_t side = 0; side != 2; ++side) {
         auto const native_node = side == 0 ? piece.from : piece.to;
         if (native_node == invalid) { continue; }
         auto const n = osr::node_idx_t{native_node};
         if (P::node_cost(params, r.node_properties_[n]).cost_ == osr::kInfeasible) { continue; }
-        // Also seed non-outdoor state components, which may be traversed by a
-        // route whose endpoints both happen to be outdoors.
+        // Seed every native level and emit endpoint roles according to the
+        // native profile, including ways above/below floor zero.
         P::resolve_all(r, n, osr::kNoLevel, [&](auto const nd) { state.get(nd); });
-        if (!outdoor) { continue; }
         auto const source_direction = side == 0 ? osr::direction::kBackward : osr::direction::kForward;
         auto const destination_direction = osr::opposite(source_direction);
         if (allowed(way, source_direction)) {
@@ -256,9 +255,10 @@ template <typename P> void run(options const& opt) {
       << ",\n  \"segment_count\": " << segments.count()
       << ",\n  \"point_count\": " << points.count()
       << ",\n  \"endpoint_count\": " << endpoints.count()
+      << ",\n  \"native_way_components\": true"
       << ",\n  \"costing\": \"" << (opt.profile == "foot" ? "osr-foot" : "osr-bike-fast")
       << "\",\n  \"elevation\": false,\n  \"foot_level_states\": \"raw codes; unspecified and zero remain distinct\","
-         "\n  \"matching_scope\": \"outdoor and ground-level coordinates\"\n}\n";
+         "\n  \"matching_scope\": \"unspecified-level coordinates (native kNoLevel)\"\n}\n";
   metadata.close();
   std::cerr << "exported " << nodes.count() << " states, " << arcs.count()
             << " directed arcs, " << segments.count() << " segments\n";

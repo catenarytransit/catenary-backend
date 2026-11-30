@@ -55,7 +55,9 @@ pub struct SearchOptions {
     pub direction: Direction,
     /// A* accepts at most one target, which can have several connectors.
     pub algorithm: Algorithm,
-    /// Inclusive bound on complete route cost, including both endpoint legs.
+    /// Inclusive bound on complete graph-route cost, including both endpoint
+    /// legs. Coordinate routing preserves OSR's separate <8 m proximity result
+    /// (cost/duration 60), which bypasses this bound.
     pub max_cost: u64,
     /// Inclusive filter on the duration of the minimum `(cost, duration)` path.
     pub max_duration: Option<u64>,
@@ -96,7 +98,9 @@ pub struct SearchStats {
     pub relaxed_arcs: u64,
     pub improved_labels: u64,
     pub queue_peak: usize,
+    /// Unique touched partitions across all stages of a coordinate query.
     pub active_partitions: usize,
+    /// Peak active label-array bytes of a stage, before cache trimming.
     pub active_label_bytes: usize,
     pub retained_label_bytes: usize,
 }
@@ -159,6 +163,7 @@ pub struct SearchWorkspace {
     queue: BinaryHeap<QueueEntry>,
     cache_limit_bytes: usize,
     stats: SearchStats,
+    cost_limit_reached: bool,
 }
 
 impl Default for SearchWorkspace {
@@ -182,11 +187,20 @@ impl SearchWorkspace {
             queue: BinaryHeap::new(),
             cache_limit_bytes: bytes,
             stats: SearchStats::default(),
+            cost_limit_reached: false,
         }
     }
 
     pub fn stats(&self) -> SearchStats {
         self.stats
+    }
+
+    pub(crate) fn active_partition_ids(&self) -> &[usize] {
+        &self.active
+    }
+
+    pub(crate) fn record_coordinate_stats(&mut self, stats: SearchStats) {
+        self.stats = stats;
     }
 
     pub fn retained_label_bytes(&self) -> usize {
@@ -206,6 +220,7 @@ impl SearchWorkspace {
         self.active.clear();
         self.queue = BinaryHeap::new();
         self.stats = SearchStats::default();
+        self.cost_limit_reached = false;
     }
 
     fn begin(&mut self, graph: &Graph) {
@@ -220,6 +235,7 @@ impl SearchWorkspace {
         self.active.clear();
         self.queue.clear();
         self.stats = SearchStats::default();
+        self.cost_limit_reached = false;
     }
 
     fn finish(&mut self) {
@@ -448,9 +464,36 @@ pub fn search_one_to_many(
         );
     }
     workspace.begin(graph);
-    let result = run_search(graph, workspace, seeds, targets, options);
+    let result = run_search(graph, workspace, seeds, targets, options, false);
     workspace.finish();
     result
+}
+
+/// Native coordinate matching tries candidate ways in priority order. Its
+/// bounded stages search through max(900, native exclusive cost limit), then
+/// select the first reachable destination way even when its final connector
+/// exceeds the requested bound. Keep these compatibility rules out of the
+/// public fixed-seed shortest-path API.
+pub(crate) fn search_coordinate_stage(
+    graph: &Graph,
+    workspace: &mut SearchWorkspace,
+    seeds: &[Seed],
+    targets: &[Target],
+    options: SearchOptions,
+) -> Result<(Vec<Option<Route>>, bool)> {
+    for connector in seeds
+        .iter()
+        .chain(targets.iter().flat_map(|t| &t.connectors))
+    {
+        ensure!(
+            (connector.node as usize) < graph.node_count(),
+            "endpoint node out of range"
+        );
+    }
+    workspace.begin(graph);
+    let result = run_search(graph, workspace, seeds, targets, options, true);
+    workspace.finish();
+    result.map(|routes| (routes, workspace.cost_limit_reached))
 }
 
 /// Route to a single target, optionally using A*. A* scales chord distance by
@@ -509,13 +552,36 @@ fn run_search(
     seeds: &[Seed],
     targets: &[Target],
     options: SearchOptions,
+    coordinate_stage: bool,
 ) -> Result<Vec<Option<Route>>> {
+    let traversal_limit = if coordinate_stage {
+        options.max_cost.max(899)
+    } else {
+        options.max_cost
+    };
+    let final_limit = if coordinate_stage {
+        u64::MAX
+    } else {
+        options.max_cost
+    };
+    // Native's retry policy depends on whether the bounded search reached its
+    // frontier. A* cannot prune that diagnostic scan. Unbounded coordinate
+    // queries can still use the heuristic and terminate once candidates settle.
+    let exhaustive = coordinate_stage && options.max_cost != u64::MAX;
     let mut best: Vec<Option<CompleteRoute>> = vec![None; targets.len()];
     let needed = targets.iter().filter(|t| !t.connectors.is_empty()).count();
-    if needed == 0 || seeds.is_empty() {
+    if (needed == 0 && !exhaustive) || seeds.is_empty() {
         return Ok(vec![None; targets.len()]);
     }
-    let heuristic_target = (options.algorithm == Algorithm::AStar).then(|| &targets[0]);
+    let combined_target = (coordinate_stage && targets.len() > 1).then(|| Target {
+        connectors: targets
+            .iter()
+            .flat_map(|target| target.connectors.iter().copied())
+            .collect(),
+    });
+    let heuristic_target = (options.algorithm == Algorithm::AStar && !exhaustive)
+        .then(|| combined_target.as_ref().or_else(|| targets.first()))
+        .flatten();
     let mut goals: Vec<_> = targets
         .iter()
         .enumerate()
@@ -559,7 +625,7 @@ fn run_search(
     }
 
     let mut found = 0;
-    let mut horizon = options.max_cost;
+    let mut horizon = traversal_limit;
     while let Some(Reverse((priority, cost, duration, node))) = workspace.queue.pop() {
         workspace.stats.popped_labels += 1;
         if priority > horizon {
@@ -579,7 +645,7 @@ fn run_search(
             let Some(total_cost) = current.cost.checked_add(connector.cost) else {
                 continue;
             };
-            if total_cost > options.max_cost {
+            if total_cost > final_limit {
                 continue;
             }
             let Some(total_duration) = current.duration.checked_add(connector.duration) else {
@@ -603,8 +669,9 @@ fn run_search(
                     source_seed_index: current.source_seed_index,
                     target_connector_index: goal.connector,
                 });
-                if found == needed {
-                    horizon = best.iter().flatten().map(|b| b.cost).max().unwrap_or(0);
+                if found == needed && !exhaustive {
+                    horizon = traversal_limit
+                        .min(best.iter().flatten().map(|b| b.cost).max().unwrap_or(0));
                 }
             }
         }
@@ -627,6 +694,10 @@ fn run_search(
             let Some(next_cost) = current.cost.checked_add(u64::from(arc.cost)) else {
                 continue;
             };
+            if next_cost > traversal_limit {
+                workspace.cost_limit_reached = true;
+                continue;
+            }
             if next_cost > horizon {
                 continue;
             }

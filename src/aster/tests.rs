@@ -270,7 +270,7 @@ fn duration_filter_applies_to_the_cheapest_of_direct_and_network_routes() {
 }
 
 #[test]
-fn antimeridian_projection_preserves_short_partial_routes() {
+fn antimeridian_projection_preserves_native_endpoint_routes() {
     let graph = street(&[179.999, -179.999], 3);
     let mut workspace = SearchWorkspace::new();
     let matched = match_coordinate(&graph, coordinate(180.0), MatchOptions::default()).unwrap();
@@ -287,12 +287,14 @@ fn antimeridian_projection_preserves_short_partial_routes() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(route.cost, 111);
-    assert!((110_000..112_000).contains(&route.distance_mm));
+    // Native-style coordinate routing connects through graph endpoints; it
+    // does not add a direct path between two positions inside one segment.
+    assert_eq!(route.cost, 221);
+    assert!((220_000..224_000).contains(&route.distance_mm));
 }
 
 #[test]
-fn stationary_query_is_valid_on_a_backward_only_segment() {
+fn stationary_query_uses_native_proximity_cost_on_a_backward_only_segment() {
     let graph = street(&[0.0, 0.001], 2);
     let mut workspace = SearchWorkspace::new();
     let point = coordinate(0.0005);
@@ -310,7 +312,7 @@ fn stationary_query_is_valid_on_a_backward_only_segment() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!((route.cost, route.duration, route.distance_mm), (0, 0, 0));
+        assert_eq!((route.cost, route.duration, route.distance_mm), (60, 60, 0));
     }
 }
 

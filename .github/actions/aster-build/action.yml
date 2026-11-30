@@ -1,0 +1,87 @@
+name: Build independent Aster tools
+description: Build the pinned OSR comparator, exporter, IFC partitioner, and Rust router.
+inputs:
+  validate:
+    description: Run unit tests and the native regression fixture
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Install native build and OSM tools
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-14 g++-14 cmake ninja-build libtbb-dev \
+          libreadline-dev zlib1g-dev libbz2-dev libexpat1-dev pkg-config osmium-tool wget time
+
+    - name: Record machine, compiler, and revision
+      shell: bash
+      run: |
+        mkdir -p work/results
+        python3 - <<'PY'
+        import json, platform, subprocess
+        from datetime import datetime, timezone
+        from pathlib import Path
+        commands = {
+            "cpu": ["lscpu", "-J"], "kernel": ["uname", "-a"],
+            "rustc": ["rustc", "-Vv"], "cargo": ["cargo", "-V"],
+            "cxx": ["g++-14", "--version"], "cmake": ["cmake", "--version"],
+            "osmium": ["osmium", "--version"], "commit": ["git", "rev-parse", "HEAD"],
+            "memory": ["free", "-b"], "disk": ["df", "-B1", "."],
+        }
+        result = {name: subprocess.check_output(command, text=True) for name, command in commands.items()}
+        result["started_utc"] = datetime.now(timezone.utc).isoformat()
+        result["architecture"] = platform.machine()
+        Path("work/results/environment.json").write_text(json.dumps(result, indent=2) + "\n")
+        PY
+
+    - name: Test independent Aster module
+      if: inputs.validate == 'true'
+      shell: bash
+      run: |
+        cargo test --locked --manifest-path src/aster/Cargo.toml
+        python3 benchmarks/aster-germany/test_run.py -v
+
+    - name: Build pinned native comparator and independent Rust binaries
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --release --locked --manifest-path tools/aster-bench/Cargo.toml \
+          2>&1 | tee work/results/bench-build.log
+        cargo build --release --locked --manifest-path src/aster/Cargo.toml --bin aster \
+          2>&1 | tee work/results/aster-build.log
+        if [ "${{ inputs.validate }}" = true ]; then
+          cargo test --release --locked --manifest-path tools/aster-bench/Cargo.toml
+        fi
+
+    - name: Build OSR exporter and actual InertialFlowCutter
+      shell: bash
+      run: |
+        set -euo pipefail
+        ASTER_FFI_OUT=$(python3 - <<'PY'
+        import os
+        from pathlib import Path
+        root = Path(os.environ["CARGO_TARGET_DIR"])
+        # Cargo has used both package-hash/out and package/hash/out layouts.
+        candidates = list(root.glob("release/build/osr-ffi-*/out")) + list(root.glob("release/build/osr-ffi/*/out"))
+        candidates = [p for p in candidates if (p / "build/CMakeCache.txt").is_file()]
+        if len(candidates) != 1:
+            raise SystemExit(f"expected exactly one osr-ffi build, found {candidates}")
+        print(candidates[0])
+        PY
+        )
+        python3 tools/build-aster-native.py --ffi-build-dir "$ASTER_FFI_OUT" \
+          --output-dir work/native --jobs 2 2>&1 | tee work/results/native-build.log
+        cp work/native/manifest.json work/results/native-build-manifest.json
+
+    - name: Check native extraction, IFC, mmap routing, and matched parity on a fixture
+      if: inputs.validate == 'true'
+      shell: bash
+      run: |
+        python3 src/aster/native/check-ifc.py work/native/bin/aster-ifc-order
+        python3 tools/test-aster-native.py --native-dir work/native/bin \
+          --aster-bin "$CARGO_TARGET_DIR/release/aster" \
+          --bench-bin "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
+          --work-dir work/smoke --results-dir work/results/smoke
+

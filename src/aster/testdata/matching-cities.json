@@ -1,0 +1,17 @@
+{
+  "format_version": 1,
+  "minimum_pair_distance_m": 20,
+  "maximum_pair_distance_m": 2000,
+  "cities": [
+    {
+      "id": "matching",
+      "name": "Native candidate fallback and expanded radius",
+      "bbox": [12.995, 52.015, 13.01, 52.025],
+      "landmarks": [
+        {"name": "Beside disconnected nearest loop", "lat": 52.0201, "lon": 13.001},
+        {"name": "Connected east street", "lat": 52.0200, "lon": 13.0034},
+        {"name": "Connected north street", "lat": 52.0220, "lon": 13.0030}
+      ]
+    }
+  ]
+}

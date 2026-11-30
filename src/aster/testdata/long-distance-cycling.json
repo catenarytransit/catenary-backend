@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "profile": "bike",
+  "id": "fixture-long-distance",
+  "name": "Synthetic cycling route over 50km",
+  "bbox": [4.99, 49.99, 5.02, 50.61],
+  "distance_measure": "beeline",
+  "minimum_pair_distance_m": 50000.0,
+  "maximum_pair_distance_m": 300000.0,
+  "landmarks": [
+    {"name": "Southern cycleway", "lat": 50.02, "lon": 5.0},
+    {"name": "Northern cycleway", "lat": 50.58, "lon": 5.0}
+  ],
+  "pairs": [
+    {"id": "south-to-north", "origin": 0, "destination": 1},
+    {"id": "north-to-south", "origin": 1, "destination": 0}
+  ]
+}

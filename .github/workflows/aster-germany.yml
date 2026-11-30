@@ -9,6 +9,7 @@ on:
       - "aster-germany-*"
     paths:
       - ".github/workflows/aster-germany.yml"
+      - ".github/actions/aster-build/**"
       - "src/aster/**"
       - "tools/aster-bench/**"
       - "tools/build-aster-native.py"
@@ -24,6 +25,10 @@ on:
         description: Warm timed repetitions per query and engine (at least 3)
         type: number
         default: 25
+      long_distance_repetitions:
+        description: Warm repetitions for the additional 50–300 km cycling queries
+        type: number
+        default: 3
       leaf_size:
         description: Maximum IFC leaf / label-block size
         type: number
@@ -32,6 +37,10 @@ on:
         description: "Linux runner label; use a larger provisioned runner for additional RAM/disk"
         type: string
         default: ubuntu-24.04
+      fail_on_coordinate_mismatch:
+        description: Fail after saving results when coordinate routing differs from OSR
+        type: boolean
+        default: true
       fail_on_matched_mismatch:
         description: Fail after saving results when matched OSR costs/durations differ
         type: boolean
@@ -44,91 +53,34 @@ concurrency:
   group: aster-germany-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/.aster-target
+  CC: gcc-14
+  CXX: g++-14
+  OSR_BUILD_JOBS: "2"
+  CMAKE_BUILD_PARALLEL_LEVEL: "2"
+  RUST_BACKTRACE: "1"
+  ASTER_CITIES: ${{ github.event_name == 'workflow_dispatch' && inputs.cities || 'all' }}
+  ASTER_REPETITIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.repetitions || 25 }}
+  ASTER_LONG_REPETITIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.long_distance_repetitions || 3 }}
+  ASTER_LEAF_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.leaf_size || 4096 }}
+  ASTER_STRICT: ${{ github.event_name != 'workflow_dispatch' || inputs.fail_on_matched_mismatch }}
+  ASTER_STRICT_COORDINATES: ${{ github.event_name != 'workflow_dispatch' || inputs.fail_on_coordinate_mismatch }}
+
 jobs:
-  germany:
+  extract:
+    name: Extract and verify all Germany
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-24.04' }}
-    timeout-minutes: 360
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/.aster-target
-      CC: gcc-14
-      CXX: g++-14
-      OSR_BUILD_JOBS: "2"
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
-      RUST_BACKTRACE: "1"
-      ASTER_CITIES: ${{ github.event_name == 'workflow_dispatch' && inputs.cities || 'all' }}
-      ASTER_REPETITIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.repetitions || 25 }}
-      ASTER_LEAF_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.leaf_size || 4096 }}
-      # Preserve an explicit manual false; tags default to strict parity.
-      ASTER_STRICT: ${{ github.event_name != 'workflow_dispatch' || inputs.fail_on_matched_mismatch }}
+    timeout-minutes: 90
+    outputs:
+      dataset_artifact: ${{ steps.dataset.outputs.name }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install native build and OSM tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-14 g++-14 cmake ninja-build libtbb-dev \
-            libreadline-dev zlib1g-dev libbz2-dev libexpat1-dev pkg-config osmium-tool wget time
+      - uses: ./.github/actions/aster-build
 
-      - name: Record machine, compiler, and revision
-        run: |
-          mkdir -p work/results
-          python3 - <<'PY'
-          import json, platform, subprocess
-          from datetime import datetime, timezone
-          from pathlib import Path
-          commands = {
-              "cpu": ["lscpu", "-J"], "kernel": ["uname", "-a"],
-              "rustc": ["rustc", "-Vv"], "cargo": ["cargo", "-V"],
-              "cxx": ["g++-14", "--version"], "cmake": ["cmake", "--version"],
-              "osmium": ["osmium", "--version"], "commit": ["git", "rev-parse", "HEAD"],
-              "memory": ["free", "-b"], "disk": ["df", "-B1", "."],
-          }
-          result = {name: subprocess.check_output(command, text=True) for name, command in commands.items()}
-          result["started_utc"] = datetime.now(timezone.utc).isoformat()
-          result["architecture"] = platform.machine()
-          Path("work/results/environment.json").write_text(json.dumps(result, indent=2) + "\n")
-          PY
-
-      - name: Test independent Aster module
-        run: |
-          cargo test --locked --manifest-path src/aster/Cargo.toml
-          python3 benchmarks/aster-germany/test_run.py -v
-
-      - name: Build pinned native comparator and independent Rust binaries
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --manifest-path tools/aster-bench/Cargo.toml \
-            2>&1 | tee work/results/bench-build.log
-          cargo build --release --locked --manifest-path src/aster/Cargo.toml --bin aster \
-            2>&1 | tee work/results/aster-build.log
-          cargo test --release --locked --manifest-path tools/aster-bench/Cargo.toml
-
-      - name: Build OSR exporter and actual InertialFlowCutter
-        run: |
-          set -euo pipefail
-          ASTER_FFI_OUT=$(python3 - <<'PY'
-          import os
-          from pathlib import Path
-          root = Path(os.environ["CARGO_TARGET_DIR"])
-          # Cargo has used both package-hash/out and package/hash/out layouts.
-          candidates = list(root.glob("release/build/osr-ffi-*/out")) + list(root.glob("release/build/osr-ffi/*/out"))
-          candidates = [p for p in candidates if (p / "build/CMakeCache.txt").is_file()]
-          if len(candidates) != 1:
-              raise SystemExit(f"expected exactly one osr-ffi build, found {candidates}")
-          print(candidates[0])
-          PY
-          )
-          python3 tools/build-aster-native.py --ffi-build-dir "$ASTER_FFI_OUT" \
-            --output-dir work/native --jobs 2 2>&1 | tee work/results/native-build.log
-          cp work/native/manifest.json work/results/native-build-manifest.json
-
-      - name: Check native extraction, IFC, mmap routing, and matched parity on a fixture
-        run: |
-          python3 src/aster/native/check-ifc.py work/native/bin/aster-ifc-order
-          python3 tools/test-aster-native.py --native-dir work/native/bin \
-            --aster-bin "$CARGO_TARGET_DIR/release/aster" \
-            --bench-bin "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
-            --work-dir work/smoke --results-dir work/results/smoke
+      - name: Record the extraction artifact for dependent job retries
+        id: dataset
+        run: echo "name=aster-germany-osr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Download Germany with wget
         run: |
@@ -139,7 +91,7 @@ jobs:
             2>&1 | tee work/results/download.log
           sha256sum work/germany-latest.osm.pbf > work/results/germany.sha256
           osmium fileinfo --json work/germany-latest.osm.pbf > work/results/germany-header.json
-          python3 - <<'PY'
+          python3 - <<'PYDATA'
           import json
           from datetime import datetime, timezone
           from pathlib import Path
@@ -150,56 +102,129 @@ jobs:
               "bytes": path.stat().st_size,
               "sha256": Path("work/results/germany.sha256").read_text().split()[0],
           }, indent=2) + "\n")
-          PY
+          PYDATA
 
-      - name: Build countrywide OSR and IFC graphs, then compare landmark queries
+      - name: Extract one countrywide OSR dataset for both profile jobs
         run: |
           set -euo pipefail
-          # City selection changes only the queries. The full Germany PBF is
-          # extracted once, with no geographic clipping before partitioning.
           python3 benchmarks/aster-germany/prepare.py --cities "$ASTER_CITIES" --work-dir work
-          ASTER_STRICT_ARGS=()
+          python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
+            --aster "$CARGO_TARGET_DIR/release/aster" \
+            --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" --extract-only \
+            2>&1 | tee work/results/experiment.log
+
+      - name: Upload the verified countrywide OSR dataset
+        if: success() && hashFiles('work/germany/native-osr-complete.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dataset.outputs.name }}
+          path: work/germany/
+          include-hidden-files: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload extraction measurements and regression checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-germany-results-${{ github.run_id }}-${{ github.run_attempt }}-extract
+          path: work/results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  germany:
+    name: Germany ${{ matrix.profile }} routing
+    needs: extract
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [foot, bike]
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/aster-build
+        with:
+          # The extraction job already passed the same commit's regression suite.
+          validate: 'false'
+
+      - name: Download the shared countrywide OSR dataset
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.extract.outputs.dataset_artifact }}
+          path: work/germany
+
+      - name: Partition the country profile and benchmark local and long routes
+        env:
+          ASTER_PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          python3 benchmarks/aster-germany/prepare.py --cities "$ASTER_CITIES" --work-dir work
+          ASTER_ARGS=()
           if [ "$ASTER_STRICT" = true ]; then
-            ASTER_STRICT_ARGS+=(--fail-on-matched-mismatch)
+            ASTER_ARGS+=(--fail-on-matched-mismatch)
+          fi
+          if [ "$ASTER_STRICT_COORDINATES" = true ]; then
+            ASTER_ARGS+=(--fail-on-coordinate-mismatch)
+          fi
+          if [ "$ASTER_PROFILE" = bike ]; then
+            ASTER_ARGS+=(--long-distance-cycling benchmarks/aster-germany/long-distance-cycling.json
+                         --long-distance-repetitions "$ASTER_LONG_REPETITIONS" --long-distance-warmups 1)
           fi
           python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
             --aster "$CARGO_TARGET_DIR/release/aster" \
             --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
+            --profiles "$ASTER_PROFILE" --reuse-osr-manifest work/germany/native-osr-complete.json \
             --repetitions "$ASTER_REPETITIONS" --warmups 3 \
-            --leaf-size "$ASTER_LEAF_SIZE" --ifc-threads 1 "${ASTER_STRICT_ARGS[@]}" \
+            --leaf-size "$ASTER_LEAF_SIZE" --ifc-threads 1 "${ASTER_ARGS[@]}" \
             2>&1 | tee work/results/experiment.log
 
-      - name: Render results and parity failures
+      - name: Render profile results and failures
         if: always()
         run: |
           python3 benchmarks/aster-germany/summarize.py work/results
           cat work/results/summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload measurements, provenance, and logs
+      - name: Upload profile measurements, provenance, and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aster-germany-${{ github.run_id }}-${{ github.run_attempt }}
+          name: aster-germany-results-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
           path: work/results/
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Upload countrywide Aster routing files
-        if: always()
+      - name: Upload the completed countrywide routing file
+        if: always() && hashFiles(format('work/results/germany-{0}-graph-complete.json', matrix.profile)) != ''
         uses: actions/upload-artifact@v4
         with:
-          name: aster-germany-routing-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/germany/*.aster
+          name: aster-germany-routing-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: work/germany/${{ matrix.profile }}.aster
           compression-level: 0
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Upload countrywide native OSR dataset
-        if: always() && hashFiles('work/results/native-osr-complete.json') != ''
-        uses: actions/upload-artifact@v4
+  report:
+    name: Summarize Germany experiment
+    if: always()
+    needs: [extract, germany]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: aster-germany-osr-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/germany/osr/
-          compression-level: 0
-          if-no-files-found: warn
-          retention-days: 7
+          # A failed-profile retry reuses successful jobs from an earlier
+          # attempt. The summarizer selects the latest artifact for each job.
+          pattern: aster-germany-results-${{ github.run_id }}-*
+          path: work/reports
+      - name: Keep local and long-distance results separate
+        run: |
+          python3 benchmarks/aster-germany/summarize.py work/reports --recursive
+          cat work/reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aster-germany-${{ github.run_id }}-${{ github.run_attempt }}
+          path: work/reports/
+          retention-days: 14

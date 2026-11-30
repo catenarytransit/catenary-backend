@@ -4,9 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -24,6 +27,9 @@ assert record["status"] == "running", "stage must be checkpointed before launchi
 with (work / "calls.jsonl").open("a") as log:
     log.write(json.dumps({"stage": record["name"], "name": name, "args": args}) + "\\n")
 print("running " + record["name"], flush=True)
+if record["name"] == os.environ.get("ASTER_TEST_WAIT_STAGE"):
+    import time
+    time.sleep(60)
 if record["name"] == os.environ.get("ASTER_TEST_FAIL_STAGE"):
     print("injected failure", flush=True)
     sys.exit(42)
@@ -149,6 +155,7 @@ class CountryRunTests(unittest.TestCase):
         self.assertEqual([failure["stage"] for failure in manifest["failures"]], ["germany-foot-benchmark"])
         for profile in ("foot", "bike"):
             self.assertTrue((self.work / f"germany/{profile}.aster").is_file())
+            self.assertTrue((self.work / f"results/germany-{profile}-graph-complete.json").is_file())
         self.assertTrue((self.work / "germany/osr/ways.bin").is_file())
         self.assertTrue((self.work / "results/east-bike.json").is_file())
         failed = next(record for record in manifest["commands"] if record["name"] == "germany-foot-benchmark")
@@ -161,6 +168,7 @@ class CountryRunTests(unittest.TestCase):
         manifest = self.manifest()
         self.assertEqual(manifest["failures"][0]["stage"], "germany-foot-ifc")
         self.assertFalse((self.work / "germany/foot.aster").exists())
+        self.assertFalse((self.work / "results/germany-foot-graph-complete.json").exists())
         self.assertTrue((self.work / "germany/bike.aster").is_file())
         self.assertNotIn("germany-foot-benchmark", [record["name"] for record in manifest["commands"]])
 
@@ -180,6 +188,79 @@ class CountryRunTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.work / "germany-latest.osm.pbf").read_bytes(), SOURCE)
         self.assertTrue(self.manifest()["source"]["retained"])
+
+    def prepare_reused_bundle(self):
+        result = self.run_pipeline(None, "--extract-only")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([record["name"] for record in self.manifest()["commands"]], ["germany-extract"])
+        self.assertEqual(self.manifest()["graphs"], [])
+        shared = self.work / "germany"
+        self.work = self.work / "profile-job"
+        self.work.mkdir()
+        shutil.copytree(shared, self.work / "germany")
+        (self.work / "selected-cities.json").write_text(json.dumps(self.corpus))
+        return self.work / "germany/native-osr-complete.json"
+
+    def test_profile_job_reuses_verified_country_bundle_without_extracting(self):
+        marker = self.prepare_reused_bundle()
+        result = self.run_pipeline(None, "--profiles", "bike", "--reuse-osr-manifest", str(marker))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        manifest = self.manifest()
+        self.assertEqual(manifest["profiles"], ["bike"])
+        self.assertEqual(manifest["status"], "succeeded")
+        self.assertTrue((self.work / "germany/bike.aster").is_file())
+        self.assertFalse((self.work / "germany/foot.aster").exists())
+        self.assertNotIn("germany-extract", [record["name"] for record in manifest["commands"]])
+        self.assertEqual(manifest["source"]["sha256"], hashlib.sha256(SOURCE).hexdigest())
+
+    def test_reuse_rejects_corrupted_country_bundle_before_export(self):
+        marker = self.prepare_reused_bundle()
+        (self.work / "germany/osr/ways.bin").write_bytes(b"different country snapshot")
+        result = self.run_pipeline(None, "--profiles", "foot", "--reuse-osr-manifest", str(marker))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from its completed extraction manifest", result.stderr)
+        self.assertEqual(self.manifest()["failures"][0]["stage"], "germany-verify-osr")
+        self.assertEqual(self.manifest()["commands"], [])
+
+    def test_long_cycling_uses_country_graph_and_separate_measurement_budget(self):
+        long_corpus = self.work / "long.json"
+        long_corpus.write_text('{"format_version": 1}')
+        result = self.run_pipeline(None, "--long-distance-cycling", str(long_corpus),
+                                   "--long-distance-repetitions", "5", "--long-distance-warmups", "1",
+                                   "--fail-on-coordinate-mismatch")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        commands = {item["name"]: item["command"] for item in self.manifest()["commands"]}
+        foot, bike = commands["germany-foot-benchmark"], commands["germany-bike-benchmark"]
+        self.assertNotIn("--long-distance-cycling", foot)
+        self.assertEqual(bike[bike.index("--long-distance-cycling") + 1], str(long_corpus))
+        self.assertEqual(bike[bike.index("--long-distance-repetitions") + 1], "5")
+        self.assertEqual(bike[bike.index("--ifc-graph") + 1], str(self.work / "germany/bike.aster"))
+        self.assertIn("--fail-on-coordinate-mismatch", bike)
+        self.assertEqual((self.work / "results/long-distance-cycling.json").read_bytes(), long_corpus.read_bytes())
+
+    def test_cancellation_checkpoints_interrupted_stage_and_stops_native_child(self):
+        command = [sys.executable, str(HERE / "run.py"), "--work-dir", str(self.work),
+                   "--native-dir", str(self.native), "--aster", str(self.native / "aster"),
+                   "--bench", str(self.native / "bench"), "--time-bin", str(self.native / "time")]
+        environment = dict(os.environ, ASTER_TEST_WORK=str(self.work), ASTER_TEST_WAIT_STAGE="germany-foot-ifc")
+        process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            path = self.work / "results/run-manifest.json"
+            if path.is_file():
+                manifest = json.loads(path.read_text())
+                if manifest["commands"] and manifest["commands"][-1]["name"] == "germany-foot-ifc":
+                    break
+            time.sleep(0.02)
+        else:
+            self.fail("native IFC fixture did not start")
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 143, stdout + stderr)
+        self.assertEqual(self.manifest()["status"], "interrupted")
+        self.assertEqual(self.manifest()["commands"][-1]["status"], "interrupted")
+        self.assertFalse((self.work / "germany/bike.aster").exists())
 
     def test_rejects_each_kind_of_previous_output_without_modifying_it(self):
         for relative in ("germany/foot.aster", "results/run-manifest.json", "results/west-foot.json",
@@ -221,6 +302,89 @@ class CountryRunTests(unittest.TestCase):
         self.assertEqual(output["bbox_role"], "query_metadata_only")
         self.assertFalse((selected / "extracts.json").exists())
         self.assertFalse((selected / "data").exists())
+
+
+class SummaryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.results = Path(temporary.name)
+
+    def report(self, workload, status="succeeded"):
+        city = {"id": workload, "name": workload, "landmarks": [{"name": "A"}, {"name": "B"}]}
+        meta = {"city": city, "profile": "bike", "workload": workload, "status": status,
+                "planned_observations": 2, "completed_observations": 1,
+                "matched_mismatched_measurements": 0, "coordinate_mismatched_measurements": 0,
+                "graphs": {"aster_nodes": 10, "aster_arcs": 20, "aster_ifc_partitions": 3,
+                           "aster_ifc_file_bytes": 1000},
+                "first_open_ms": {"osr_ffi": 1, "aster_ifc": 2}}
+        measurements = [{"engine": engine, "outcomes": [{"found": True, "cost": 100}],
+                         "agrees_with_osr": True, "all_reachable": True, "samples_us": [10, 20, 30],
+                         "p50_us": 20, "p95_us": 30, "speedup_vs_osr_p50": None,
+                         "route_distances_m": [60000], "search_stats": None}
+                        for engine in ("osr_ffi", "aster_identity_dijkstra", "aster_ifc_dijkstra")]
+        observation = {"suite": "matched", "query": {"id": "a-b", "origin": 0, "destinations": [1],
+                       "shape": "point_to_point", "beeline_distances_m": [55000]}, "measurements": measurements,
+                       "distance_verification": {"passed": True} if workload == "long_distance" else None}
+        return {"metadata": meta, "observations": [observation]}
+
+    def summarize(self, *extra):
+        return subprocess.run([sys.executable, str(HERE / "summarize.py"), str(self.results), *extra],
+                              capture_output=True, text=True)
+
+    def test_recursive_summary_keeps_workloads_separate_and_excludes_fixture_results(self):
+        bike = self.results / "bike"
+        (bike / "smoke").mkdir(parents=True)
+        for workload in ("local", "long_distance"):
+            (bike / f"{workload}-bike.json").write_text(json.dumps(self.report(workload)))
+        (bike / "smoke/fixture-bike.json").write_text(json.dumps(self.report("fixture")))
+        (bike / "run-manifest.json").write_text(json.dumps({
+            "graph_scope": "germany", "profiles": ["bike"], "status": "succeeded",
+            "graphs": [{"profile": "bike", "layout": "ifc", "retained": True, "bytes": 1000, "sha256": "abc"}],
+            "native_osr": {"bytes": 500}}))
+        result = self.summarize("--recursive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| local | bike | matched |", result.stdout)
+        self.assertIn("| long_distance | bike | matched |", result.stdout)
+        self.assertIn("| a-b | matched | 55.00 | 60.00 | passed |", result.stdout)
+        self.assertIn("`bike.aster`", result.stdout)
+        self.assertNotIn("`foot.aster`", result.stdout)
+        self.assertNotIn("fixture", (self.results / "queries.csv").read_text())
+
+    def test_partial_query_checkpoint_is_reported_as_unfinished(self):
+        (self.results / "long-bike.json").write_text(json.dumps(self.report("long_distance", "running")))
+        result = self.summarize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("unfinished benchmark: 1 / 2 observations saved", result.stdout)
+
+    def test_refuses_to_pool_different_country_snapshots(self):
+        for profile, digest in (("foot", "aaa"), ("bike", "bbb")):
+            directory = self.results / profile
+            directory.mkdir()
+            (directory / "run-manifest.json").write_text(json.dumps({"source": {"sha256": digest}}))
+        result = self.summarize("--recursive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("different Germany snapshots", result.stderr)
+
+    def test_retry_uses_latest_profile_results_without_pooling_stale_success(self):
+        for attempt in (1, 2):
+            directory = self.results / f"aster-germany-results-123-{attempt}-bike"
+            directory.mkdir()
+            (directory / "bike.json").write_text(json.dumps(self.report(
+                "local" if attempt == 1 else "long_distance", "running")))
+        result = self.summarize("--recursive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("| local | bike | matched |", result.stdout)
+        self.assertIn("| long_distance | bike | matched |", result.stdout)
+
+    def test_profile_setup_failure_is_visible_without_a_pipeline_manifest(self):
+        directory = self.results / "aster-germany-results-123-1-bike"
+        directory.mkdir()
+        (directory / "bench-build.log").write_text("compiler failed")
+        result = self.summarize("--recursive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("`bike-setup`", result.stdout)
+        self.assertIn("job did not reach the country pipeline", result.stdout)
 
 
 if __name__ == "__main__":

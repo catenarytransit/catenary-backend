@@ -1,17 +1,19 @@
-//! Outdoor coordinate matching against the mmap geometry index.
+//! Unspecified-level coordinate matching against the mmap geometry index.
 //!
-//! Aster uses the nearest usable way(s), a fixed matching radius, and explicit
-//! same-segment paths. OSR's candidate retry policy is different. Use identical
-//! precomputed `Seed`/`Target` attachments when comparing search kernels.
+//! Match every profile-feasible way in the current radius, as the pinned OSR
+//! coordinate API does. Retry a missing endpoint role at doubled radii; do not
+//! widen the radius merely because its matched component has no route. Callers
+//! can opt into a finite candidate cap or a strict radius explicitly.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::graph::{Graph, NO_SEGMENT, Point, distance_m, valid_coordinate};
+use super::graph::{Graph, NO_SEGMENT, Point, valid_coordinate};
 use super::search::{
-    Direction, Route, SearchOptions, SearchWorkspace, Seed, Target, search_one_to_many,
+    Algorithm, Direction, Route, SearchOptions, SearchStats, SearchWorkspace, Seed, Target,
+    search_coordinate_stage,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -22,17 +24,22 @@ pub struct Coordinate {
 
 #[derive(Clone, Copy, Debug)]
 pub struct MatchOptions {
+    /// Initial matching radius, in metres. The boundary is exclusive, as in OSR.
     pub max_distance_m: f64,
-    /// Number of nearest distinct usable ways. One avoids jumping onto a more
-    /// distant parallel street solely because its routing cost is lower.
+    /// Maximum nearest distinct feasible ways per endpoint role. The default
+    /// keeps every way in the radius; one explicitly requests nearest-way matching.
     pub max_candidates: usize,
+    /// Retry an unmatched origin/destination at doubled radii, at most four
+    /// times like pinned OSR. Zero makes `max_distance_m` a strict radius.
+    pub radius_doublings: u8,
 }
 
 impl Default for MatchOptions {
     fn default() -> Self {
         Self {
             max_distance_m: 100.0,
-            max_candidates: 1,
+            max_candidates: usize::MAX,
+            radius_doublings: 4,
         }
     }
 }
@@ -45,6 +52,9 @@ pub struct Snap {
     pub distance_from_start_m: f64,
     pub segment_length_m: f64,
     pub projected: Coordinate,
+    /// Selected endpoint roles: bit 0 for origins, bit 1 for destinations.
+    /// The roles can have different feasible ways and retry radii.
+    pub roles: u8,
 }
 
 /// Matched endpoints are owned and can be cached for this Graph instance.
@@ -57,13 +67,23 @@ pub struct MatchedLocation {
     pub graph_identity: u64,
 }
 
-/// Match outdoor coordinates to directed, profile-feasible endpoint states.
-/// No result within the radius is represented by empty connector vectors.
-/// Indoor matching and dynamic access are deliberately not part of v1.
+/// Match an unspecified-level coordinate to profile-feasible endpoint states.
+/// Origins and destinations select candidates and retry independently. Empty
+/// connector vectors mean no match within the configured retry radii. Explicit
+/// indoor-level requests and dynamic access are not part of this API.
 pub fn match_coordinate(
     graph: &Graph,
     coordinate: Coordinate,
     options: MatchOptions,
+) -> Result<MatchedLocation> {
+    match_coordinate_roles(graph, coordinate, options, 3)
+}
+
+fn match_coordinate_roles(
+    graph: &Graph,
+    coordinate: Coordinate,
+    options: MatchOptions,
+    roles: u8,
 ) -> Result<MatchedLocation> {
     ensure!(
         valid_coordinate(coordinate.lat, coordinate.lon),
@@ -73,20 +93,87 @@ pub fn match_coordinate(
         options.max_distance_m.is_finite()
             && options.max_distance_m > 0.0
             && options.max_distance_m <= 100_000.0,
-        "matching radius must be in (0, 100000] metres"
+        "initial matching radius must be in (0, 100000] metres"
     );
     ensure!(
-        options.max_candidates > 0 && options.max_candidates <= 64,
-        "max_candidates must be in 1..=64"
+        options.max_candidates > 0,
+        "max_candidates must be positive"
     );
+    ensure!(
+        options.radius_doublings <= 4,
+        "radius_doublings must be in 0..=4"
+    );
+    let mut matched = MatchedLocation {
+        source_seeds: Vec::new(),
+        target: Target::default(),
+        candidates: Vec::new(),
+        graph_identity: graph.identity(),
+    };
+    let mut selected_segments = HashMap::<u32, usize>::new();
+    let mut pending = roles;
+    let mut radius = options.max_distance_m;
+    for _ in 0..=options.radius_doublings {
+        let mut source_ways = 0;
+        let mut destination_ways = 0;
+        for mut snap in candidates_in_radius(graph, coordinate, radius) {
+            let (origins, destinations) = connectors(graph, &snap);
+            if pending & 1 != 0 && source_ways < options.max_candidates && !origins.is_empty() {
+                source_ways += 1;
+                snap.roles |= 1;
+                matched.source_seeds.extend(origins);
+            }
+            if pending & 2 != 0
+                && destination_ways < options.max_candidates
+                && !destinations.is_empty()
+            {
+                destination_ways += 1;
+                snap.roles |= 2;
+                matched.target.connectors.extend(destinations);
+            }
+            if snap.roles == 0 {
+                continue;
+            }
+            if let Some(&index) = selected_segments.get(&snap.segment_id) {
+                matched.candidates[index].roles |= snap.roles;
+            } else {
+                selected_segments.insert(snap.segment_id, matched.candidates.len());
+                matched.candidates.push(snap);
+            }
+        }
+        if source_ways > 0 {
+            pending &= !1;
+        }
+        if destination_ways > 0 {
+            pending &= !2;
+        }
+        if pending == 0 {
+            break;
+        }
+        radius *= 2.0;
+    }
+    matched.candidates.sort_by(compare_snaps);
+    deduplicate(&mut matched.source_seeds);
+    deduplicate(&mut matched.target.connectors);
+    Ok(matched)
+}
+
+fn compare_snaps(a: &Snap, b: &Snap) -> std::cmp::Ordering {
+    a.distance_to_way_m
+        .total_cmp(&b.distance_to_way_m)
+        .then(a.way.cmp(&b.way))
+        .then(a.segment_id.cmp(&b.segment_id))
+}
+
+fn candidates_in_radius(graph: &Graph, coordinate: Coordinate, radius: f64) -> Vec<Snap> {
+    let lon_metres_per_degree =
+        2.0 * 6_371_000.0 * (coordinate.lat.to_radians().cos() * 0.5_f64.to_radians().sin()).asin();
     let mut candidates = Vec::new();
     let mut stack = Vec::new();
     if !graph.spatial().is_empty() {
         stack.push(0_usize);
     }
-    // Latitude bound is conservative for the spherical metric. Longitude
-    // radius grows near the poles; no pruning at all across the antimeridian.
-    let lat_delta = (options.max_distance_m / 6_371_008.8).to_degrees() * 1.01;
+    // Conservative geographic boxes; no longitude pruning across the antimeridian.
+    let lat_delta = (radius / 6_371_000.0).to_degrees() * 1.01;
     let extreme_lat = (coordinate.lat.abs() + lat_delta).min(90.0).to_radians();
     let lon_delta = (lat_delta / extreme_lat.cos().max(1e-8)).min(180.0);
     let wraps = coordinate.lon - lon_delta < -180.0 || coordinate.lon + lon_delta > 180.0;
@@ -108,7 +195,7 @@ pub fn match_coordinate(
         }
         let id = node.segment as usize;
         let segment = graph.segment(id);
-        if segment.flags & 4 == 0 || graph.segment_endpoints(id).is_empty() {
+        if segment.flags & 4 == 0 {
             continue;
         }
         let snap = project(
@@ -116,54 +203,50 @@ pub fn match_coordinate(
             graph.segment_points(id),
             node.segment,
             segment.way,
+            lon_metres_per_degree,
         );
-        if snap.distance_to_way_m <= options.max_distance_m {
+        if snap.distance_to_way_m < radius {
             candidates.push(snap);
         }
     }
-    candidates.sort_by(|a, b| {
-        a.distance_to_way_m
-            .total_cmp(&b.distance_to_way_m)
-            .then(a.way.cmp(&b.way))
-            .then(a.segment_id.cmp(&b.segment_id))
-    });
+    candidates.sort_by(compare_snaps);
     let mut ways = HashSet::new();
-    candidates.retain(|c| ways.insert(c.way));
-    candidates.truncate(options.max_candidates);
-    let mut matched = MatchedLocation {
-        source_seeds: Vec::new(),
-        target: Target::default(),
-        candidates,
-        graph_identity: graph.identity(),
-    };
-    for snap in &matched.candidates {
-        let segment = graph.segment(snap.segment_id as usize);
-        for endpoint in graph.segment_endpoints(snap.segment_id as usize) {
-            let along = if endpoint.side == 0 {
-                snap.distance_from_start_m
-            } else {
-                snap.segment_length_m - snap.distance_from_start_m
+    // OSR projects onto the whole way before testing endpoint feasibility.
+    // A closer unusable segment must not be replaced by a farther segment of
+    // the same way, which could jump past a barrier or wrong-way endpoint.
+    candidates.retain(|candidate| ways.insert(candidate.way));
+    candidates
+}
+
+fn connectors(graph: &Graph, snap: &Snap) -> (Vec<Seed>, Vec<Seed>) {
+    let mut origins = Vec::new();
+    let mut destinations = Vec::new();
+    let segment = graph.segment(snap.segment_id as usize);
+    for endpoint in graph.segment_endpoints(snap.segment_id as usize) {
+        let along = if endpoint.side == 0 {
+            snap.distance_from_start_m
+        } else {
+            snap.segment_length_m - snap.distance_from_start_m
+        };
+        // Native match_result stores endpoint distance as float before the
+        // routing layer truncates to integer metres and recomputes its cost.
+        let distance = f64::from((snap.distance_to_way_m + along.max(0.0)) as f32);
+        if let Some((cost, duration)) = segment.partial_cost(distance) {
+            let seed = Seed {
+                node: endpoint.node,
+                cost,
+                duration,
+                distance_mm: (distance * 1000.0).round() as u64,
             };
-            let distance = snap.distance_to_way_m + along.max(0.0);
-            if let Some((cost, duration)) = segment.partial_cost(distance) {
-                let seed = Seed {
-                    node: endpoint.node,
-                    cost,
-                    duration,
-                    distance_mm: (distance * 1000.0).round() as u64,
-                };
-                if endpoint.roles & 1 != 0 {
-                    matched.source_seeds.push(seed);
-                }
-                if endpoint.roles & 2 != 0 {
-                    matched.target.connectors.push(seed);
-                }
+            if endpoint.roles & 1 != 0 {
+                origins.push(seed);
+            }
+            if endpoint.roles & 2 != 0 {
+                destinations.push(seed);
             }
         }
     }
-    deduplicate(&mut matched.source_seeds);
-    deduplicate(&mut matched.target.connectors);
-    Ok(matched)
+    (origins, destinations)
 }
 
 fn deduplicate(seeds: &mut Vec<Seed>) {
@@ -171,9 +254,17 @@ fn deduplicate(seeds: &mut Vec<Seed>) {
     seeds.dedup_by_key(|s| s.node);
 }
 
-/// The great-circle distance is used for total segment length. Projection is
-/// local tangent-plane projection onto each individual polyline piece.
-fn project(query: Coordinate, points: &[Point], segment_id: u32, way: u32) -> Snap {
+/// Pinned OSR uses a local planar metric with a 6,371,000 m Earth radius,
+/// not great-circle lengths for the endpoint walk along the polyline. Using
+/// the same metric matters when integer-metre truncation crosses a cost boundary.
+fn project(
+    query: Coordinate,
+    points: &[Point],
+    segment_id: u32,
+    way: u32,
+    lon_metres_per_degree: f64,
+) -> Snap {
+    const LAT_METRES_PER_DEGREE: f64 = 6_371_000.0 * std::f64::consts::PI / 180.0;
     let mut best = Snap {
         segment_id,
         way,
@@ -181,32 +272,32 @@ fn project(query: Coordinate, points: &[Point], segment_id: u32, way: u32) -> Sn
         distance_from_start_m: 0.0,
         segment_length_m: 0.0,
         projected: query,
+        roles: 0,
     };
     let mut length = 0.0;
+    let wrap_delta = |degrees: f64| (degrees + 180.0).rem_euclid(360.0) - 180.0;
     for pair in points.windows(2) {
         let a = pair[0];
         let b = pair[1];
-        let wrap_delta = |degrees: f64| (degrees + 180.0).rem_euclid(360.0) - 180.0;
-        let ax = wrap_delta(a.lon - query.lon) * query.lat.to_radians().cos();
-        let ay = a.lat - query.lat;
-        let dx = wrap_delta(b.lon - a.lon) * query.lat.to_radians().cos();
-        let dy = b.lat - a.lat;
+        let ax = wrap_delta(a.lon - query.lon) * lon_metres_per_degree;
+        let ay = (a.lat - query.lat) * LAT_METRES_PER_DEGREE;
+        let dx = wrap_delta(b.lon - a.lon) * lon_metres_per_degree;
+        let dy = (b.lat - a.lat) * LAT_METRES_PER_DEGREE;
         let square = dx * dx + dy * dy;
-        let t = if square > 0.0 {
+        let t = if square >= 1e-9 {
             (-(ax * dx + ay * dy) / square).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let projected = Coordinate {
-            lat: a.lat + t * dy,
-            lon: (a.lon + t * wrap_delta(b.lon - a.lon) + 180.0).rem_euclid(360.0) - 180.0,
-        };
-        let distance = distance_m(query.lat, query.lon, projected.lat, projected.lon);
-        let piece = distance_m(a.lat, a.lon, b.lat, b.lon);
+        let distance = ((ax + t * dx).powi(2) + (ay + t * dy).powi(2)).sqrt();
+        let piece = square.sqrt();
         if distance < best.distance_to_way_m {
             best.distance_to_way_m = distance;
             best.distance_from_start_m = length + t * piece;
-            best.projected = projected;
+            best.projected = Coordinate {
+                lat: a.lat + t * (b.lat - a.lat),
+                lon: (a.lon + t * wrap_delta(b.lon - a.lon) + 180.0).rem_euclid(360.0) - 180.0,
+            };
         }
         length += piece;
     }
@@ -237,9 +328,11 @@ pub fn route_coordinates(
     )
 }
 
-/// One graph search for all coordinate targets. In backward mode `from` is the
-/// common destination and each target coordinate is an origin. Returned arc
-/// IDs remain in forward travel order. A* is accepted only for one target.
+/// Coordinate routing uses pinned OSR's closest-reachable candidate policy.
+/// Origin candidates are added in distance order, and each result is frozen at
+/// its first reachable stage and destination way. In backward mode `from` is
+/// the common destination; targets are origins. Fixed-seed search APIs retain
+/// their ordinary minimum-cost semantics.
 pub fn route_coordinates_one_to_many(
     graph: &Graph,
     workspace: &mut SearchWorkspace,
@@ -248,102 +341,168 @@ pub fn route_coordinates_one_to_many(
     match_options: MatchOptions,
     search_options: SearchOptions,
 ) -> Result<Vec<Option<Route>>> {
-    let root = match_coordinate(graph, from, match_options)?;
+    ensure!(
+        search_options.algorithm != Algorithm::AStar || destinations.len() <= 1,
+        "A* accepts one target; use Dijkstra for one-to-many queries"
+    );
+    let backward = search_options.direction == Direction::Backward;
+    let root_role = if backward { 2 } else { 1 };
+    let target_role = if backward { 1 } else { 2 };
+    let root = match_coordinate_roles(graph, from, match_options, root_role)?;
     let targets = destinations
         .iter()
-        .map(|&point| match_coordinate(graph, point, match_options))
+        .map(|&point| match_coordinate_roles(graph, point, match_options, target_role))
         .collect::<Result<Vec<_>>>()?;
-    let backward = search_options.direction == Direction::Backward;
-    let seeds = if backward {
-        &root.target.connectors
-    } else {
-        &root.source_seeds
-    };
-    let search_targets: Vec<Target> = targets
-        .iter()
-        .map(|m| {
-            if backward {
-                Target {
-                    connectors: m.source_seeds.clone(),
-                }
-            } else {
-                m.target.clone()
-            }
-        })
-        .collect();
-    // Optimize over both graph paths and direct same-segment paths before
-    // filtering duration. Otherwise a feasible, more expensive graph path
-    // could incorrectly survive when the true optimum exceeds the filter.
+    let mut results = vec![None; targets.len()];
+    let mut aggregate = SearchStats::default();
+    let mut touched = HashSet::new();
     let unfiltered = SearchOptions {
         max_duration: None,
         ..search_options
     };
-    let mut result = search_one_to_many(graph, workspace, seeds, &search_targets, unfiltered)?;
-    for (result, target) in result.iter_mut().zip(&targets) {
-        let direct = if backward {
-            same_segment(graph, target, &root, unfiltered)
-        } else {
-            same_segment(graph, &root, target, unfiltered)
-        };
-        if let Some(direct) = direct
-            && result
-                .as_ref()
-                .is_none_or(|r| (direct.cost, direct.duration) < (r.cost, r.duration))
-        {
-            *result = Some(direct);
+    let limits: Vec<_> = destinations
+        .iter()
+        .map(|&point| planar_squared_distance(from, point) / 9.0)
+        .collect();
+    // OSR returns a fixed 60-second proximity result (<8 metres), before
+    // applying the graph-search cost bound. Only the query root needs a match;
+    // native route() checks this shortcut before inspecting destination matches.
+    if !root.candidates.is_empty() {
+        for (result, &point) in results.iter_mut().zip(destinations) {
+            let distance = spherical_distance(from, point);
+            if distance < 8.0 {
+                *result = Some(Route {
+                    cost: 60,
+                    duration: 60,
+                    distance_mm: (distance * 1000.0).round() as u64,
+                    arcs: Vec::new(),
+                    source_seed_index: usize::MAX,
+                    target_connector_index: usize::MAX,
+                });
+            }
         }
+    }
+    let mut prefix_seeds = Vec::new();
+    let mut seen_components = HashSet::new();
+    let mut should_continue = true;
+    for (origin_index, origin) in root.candidates.iter().enumerate() {
+        if results.iter().all(Option::is_some) {
+            break;
+        }
+        let component = graph.native_way_component(origin.segment_id as usize);
+        let seen = component.is_some_and(|id| !seen_components.insert(id));
+        if !should_continue && seen {
+            continue;
+        }
+        let (origin_seeds, destination_seeds) = connectors(graph, origin);
+        prefix_seeds.extend(if backward {
+            destination_seeds
+        } else {
+            origin_seeds
+        });
+        let mut candidate_targets = Vec::new();
+        let mut target_slots = vec![Vec::new(); targets.len()];
+        for (target_index, target) in targets.iter().enumerate() {
+            if results[target_index].is_some()
+                || (origin_index > 5
+                    && f64::from(origin.distance_to_way_m as f32).powi(2) > limits[target_index])
+            {
+                continue;
+            }
+            for (candidate_index, candidate) in target.candidates.iter().enumerate() {
+                let destination_component =
+                    graph.native_way_component(candidate.segment_id as usize);
+                if matches!((component, destination_component), (Some(a), Some(b)) if a != b) {
+                    continue;
+                }
+                if candidate_index > 5
+                    && f64::from(candidate.distance_to_way_m as f32).powi(2) > limits[target_index]
+                {
+                    break;
+                }
+                let (origin_seeds, destination_seeds) = connectors(graph, candidate);
+                target_slots[target_index].push(candidate_targets.len());
+                candidate_targets.push(Target {
+                    connectors: if backward {
+                        origin_seeds
+                    } else {
+                        destination_seeds
+                    },
+                });
+            }
+        }
+        let (mut candidate_routes, reached_limit) = search_coordinate_stage(
+            graph,
+            workspace,
+            &prefix_seeds,
+            &candidate_targets,
+            unfiltered,
+        )?;
+        should_continue &= !reached_limit;
+        accumulate_stats(&mut aggregate, &mut touched, workspace);
+        for (target_index, slots) in target_slots.iter().enumerate() {
+            for &slot in slots
+                .iter()
+                .take(if !should_continue && component.is_some() {
+                    1
+                } else {
+                    usize::MAX
+                })
+            {
+                if let Some(route) = candidate_routes[slot].take() {
+                    // Native stops at the first reachable way even when that
+                    // way's final endpoint connection exceeds the result bound.
+                    if route.cost <= search_options.max_cost {
+                        results[target_index] = Some(route);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    aggregate.active_partitions = touched.len();
+    aggregate.retained_label_bytes = workspace.retained_label_bytes();
+    workspace.record_coordinate_stats(aggregate);
+    for result in &mut results {
         if search_options
             .max_duration
-            .is_some_and(|max| result.as_ref().is_some_and(|r| r.duration > max))
+            .is_some_and(|limit| result.as_ref().is_some_and(|route| route.duration > limit))
         {
             *result = None;
         }
     }
-    Ok(result)
+    Ok(results)
 }
 
-fn same_segment(
-    graph: &Graph,
-    from: &MatchedLocation,
-    to: &MatchedLocation,
-    options: SearchOptions,
-) -> Option<Route> {
-    let mut best: Option<Route> = None;
-    for a in &from.candidates {
-        for b in &to.candidates {
-            if a.segment_id != b.segment_id {
-                continue;
-            }
-            let segment = graph.segment(a.segment_id as usize);
-            let delta = b.distance_from_start_m - a.distance_from_start_m;
-            if (delta > 0.0 && segment.flags & 1 == 0)
-                || (delta < 0.0 && segment.flags & 2 == 0)
-                || segment.flags & 3 == 0
-            {
-                continue;
-            }
-            let distance = delta.abs() + a.distance_to_way_m + b.distance_to_way_m;
-            let (cost, duration) = segment.partial_cost(distance)?;
-            if cost > options.max_cost || options.max_duration.is_some_and(|max| duration > max) {
-                continue;
-            }
-            let route = Route {
-                cost,
-                duration,
-                distance_mm: (distance * 1000.0).round() as u64,
-                arcs: Vec::new(),
-                source_seed_index: usize::MAX,
-                target_connector_index: usize::MAX,
-            };
-            if best
-                .as_ref()
-                .is_none_or(|r| (cost, duration) < (r.cost, r.duration))
-            {
-                best = Some(route);
-            }
-        }
-    }
-    best
+fn accumulate_stats(
+    total: &mut SearchStats,
+    touched: &mut HashSet<usize>,
+    workspace: &SearchWorkspace,
+) {
+    let stage = workspace.stats();
+    total.popped_labels += stage.popped_labels;
+    total.settled_labels += stage.settled_labels;
+    total.relaxed_arcs += stage.relaxed_arcs;
+    total.improved_labels += stage.improved_labels;
+    total.queue_peak = total.queue_peak.max(stage.queue_peak);
+    total.active_label_bytes = total.active_label_bytes.max(stage.active_label_bytes);
+    touched.extend(workspace.active_partition_ids());
+}
+
+fn spherical_distance(a: Coordinate, b: Coordinate) -> f64 {
+    let h = ((b.lat - a.lat).to_radians() / 2.0).sin().powi(2)
+        + a.lat.to_radians().cos()
+            * b.lat.to_radians().cos()
+            * ((b.lon - a.lon).to_radians() / 2.0).sin().powi(2);
+    2.0 * 6_371_000.0 * h.clamp(0.0, 1.0).sqrt().asin()
+}
+
+fn planar_squared_distance(a: Coordinate, b: Coordinate) -> f64 {
+    let lon_scale =
+        2.0 * 6_371_000.0 * (a.lat.to_radians().cos() * 0.5_f64.to_radians().sin()).asin();
+    let longitude = ((b.lon - a.lon + 180.0).rem_euclid(360.0) - 180.0) * lon_scale;
+    let latitude = (b.lat - a.lat) * (6_371_000.0 * std::f64::consts::PI / 180.0);
+    longitude * longitude + latitude * latitude
 }
 
 #[cfg(test)]
@@ -424,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_edge_routes_and_one_way_are_respected() {
+    fn one_way_endpoint_roles_do_not_invent_a_same_segment_native_shortcut() {
         let graph = street(true);
         let mut workspace = SearchWorkspace::new();
         let from = Coordinate {
@@ -435,44 +594,46 @@ mod tests {
             lat: 52.0,
             lon: 13.008,
         };
-        let route = route_coordinates(
-            &graph,
-            &mut workspace,
-            from,
-            to,
-            MatchOptions::default(),
-            SearchOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!((400..420).contains(&route.cost));
-        assert!(route.arcs.is_empty());
-        assert!(
-            route_coordinates(
-                &graph,
-                &mut workspace,
-                to,
-                from,
-                MatchOptions::default(),
-                SearchOptions::default()
-            )
-            .unwrap()
-            .is_none()
+        let matched = match_coordinate(&graph, from, MatchOptions::default()).unwrap();
+        assert_eq!(
+            matched
+                .source_seeds
+                .iter()
+                .map(|seed| seed.node)
+                .collect::<Vec<_>>(),
+            vec![1]
         );
-        let reverse = route_coordinates(
-            &graph,
-            &mut workspace,
-            to,
-            from,
-            MatchOptions::default(),
-            SearchOptions {
-                direction: Direction::Backward,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(route.cost, reverse.cost);
+        assert_eq!(
+            matched
+                .target
+                .connectors
+                .iter()
+                .map(|seed| seed.node)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        // Pinned OSR's cost-only coordinate API routes through attachments. On
+        // this isolated one-way segment the legal origin and destination
+        // attachments cannot connect; only its <8m proximity case bypasses them.
+        for direction in [Direction::Forward, Direction::Backward] {
+            for (from, to) in [(from, to), (to, from)] {
+                assert!(
+                    route_coordinates(
+                        &graph,
+                        &mut workspace,
+                        from,
+                        to,
+                        MatchOptions::default(),
+                        SearchOptions {
+                            direction,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+            }
+        }
     }
 
     #[test]
@@ -533,5 +694,642 @@ mod tests {
         .unwrap();
         assert_eq!(matched.candidates.len(), 1);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The nearest way is a small disconnected loop, as in the Albertplatz
+    /// regression. A connected street is only 22 m away and remains a valid
+    /// native matching alternative. Its two halves cross a partition boundary.
+    fn disconnected_nearest_way() -> Graph {
+        let mut data = OwnedData::default();
+        data.nodes = vec![
+            Node {
+                lon: 0.0,
+                osr_node: 0,
+                ..Default::default()
+            },
+            Node {
+                lon: 0.01,
+                osr_node: 1,
+                ..Default::default()
+            },
+            Node {
+                lon: 0.02,
+                osr_node: 2,
+                ..Default::default()
+            },
+            Node {
+                lat: 0.0002,
+                lon: 0.01,
+                osr_node: 3,
+                ..Default::default()
+            },
+        ];
+        data.partitions = vec![0, 1, 2, 3, 4];
+        for (way, source, target, points) in [
+            (
+                0,
+                0,
+                1,
+                vec![
+                    Point { lat: 0.0, lon: 0.0 },
+                    Point {
+                        lat: 0.0,
+                        lon: 0.01,
+                    },
+                ],
+            ),
+            (
+                1,
+                1,
+                2,
+                vec![
+                    Point {
+                        lat: 0.0,
+                        lon: 0.01,
+                    },
+                    Point {
+                        lat: 0.0,
+                        lon: 0.02,
+                    },
+                ],
+            ),
+            (
+                2,
+                3,
+                3,
+                vec![
+                    Point {
+                        lat: 0.0002,
+                        lon: 0.01,
+                    },
+                    Point {
+                        lat: 0.00021,
+                        lon: 0.01001,
+                    },
+                    Point {
+                        lat: 0.0002,
+                        lon: 0.01,
+                    },
+                ],
+            ),
+        ] {
+            let segment = data.segments.len() as u32;
+            data.segments.push(Segment {
+                first_point: data.points.len() as u32,
+                point_count: points.len() as u32,
+                way,
+                from_osr_node: source,
+                to_osr_node: target,
+                flags: 7,
+                cost_speed_mps: 1.0,
+                duration_speed_mps: 1.0,
+                ..Default::default()
+            });
+            data.points.extend(points);
+            data.endpoints.extend([
+                Endpoint {
+                    segment,
+                    node: source,
+                    roles: 3,
+                    side: 0,
+                },
+                Endpoint {
+                    segment,
+                    node: target,
+                    roles: 3,
+                    side: 1,
+                },
+            ]);
+            if source != target {
+                data.arcs.extend([
+                    Arc {
+                        source,
+                        target,
+                        cost: 1111,
+                        duration: 1111,
+                        distance_mm: 1_111_000,
+                        segment_id: segment,
+                        ..Default::default()
+                    },
+                    Arc {
+                        source: target,
+                        target: source,
+                        cost: 1111,
+                        duration: 1111,
+                        distance_mm: 1_111_000,
+                        segment_id: segment,
+                        flags: 1,
+                        ..Default::default()
+                    },
+                ]);
+            }
+        }
+        Graph::from_data(data, Metadata::default()).unwrap()
+    }
+
+    #[test]
+    fn nearby_connected_way_recovers_route_from_an_isolated_nearest_match() {
+        let graph = disconnected_nearest_way();
+        let from = Coordinate {
+            lat: 0.0002,
+            lon: 0.01,
+        };
+        let destinations = [
+            Coordinate {
+                lat: 0.0,
+                lon: 0.001,
+            },
+            Coordinate {
+                lat: 0.0,
+                lon: 0.019,
+            },
+        ];
+        let nearest = MatchOptions {
+            max_candidates: 1,
+            ..Default::default()
+        };
+        let mut workspace = SearchWorkspace::new();
+        assert!(
+            route_coordinates_one_to_many(
+                &graph,
+                &mut workspace,
+                from,
+                &destinations,
+                nearest,
+                SearchOptions::default()
+            )
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+        );
+        let matches = match_coordinate(&graph, from, MatchOptions::default()).unwrap();
+        assert_eq!(matches.candidates.len(), 3);
+        assert_eq!(matches.candidates[0].way, 2);
+        let routes = route_coordinates_one_to_many(
+            &graph,
+            &mut workspace,
+            from,
+            &destinations,
+            MatchOptions::default(),
+            SearchOptions::default(),
+        )
+        .unwrap();
+        assert!(routes.iter().all(Option::is_some));
+        let stats = workspace.stats();
+        assert_eq!(stats.active_partitions, 3);
+        assert_eq!(
+            stats.settled_labels, 3,
+            "one isolated-stage pop plus both labels in the successful stage"
+        );
+        for (destination, expected) in destinations.into_iter().zip(routes) {
+            let expected = expected.unwrap();
+            for algorithm in [
+                super::super::search::Algorithm::Dijkstra,
+                super::super::search::Algorithm::AStar,
+            ] {
+                let forward = route_coordinates(
+                    &graph,
+                    &mut workspace,
+                    from,
+                    destination,
+                    MatchOptions::default(),
+                    SearchOptions {
+                        algorithm,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let reverse = route_coordinates(
+                    &graph,
+                    &mut workspace,
+                    destination,
+                    from,
+                    MatchOptions::default(),
+                    SearchOptions {
+                        algorithm,
+                        direction: Direction::Backward,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    (forward.cost, forward.duration),
+                    (expected.cost, expected.duration)
+                );
+                assert_eq!(
+                    (reverse.cost, reverse.duration),
+                    (expected.cost, expected.duration)
+                );
+            }
+        }
+    }
+
+    fn opposite_terminal_roles() -> Graph {
+        let mut data = OwnedData::default();
+        data.nodes = vec![
+            Node {
+                lon: 0.001,
+                osr_node: 0,
+                ..Default::default()
+            },
+            Node {
+                lat: 0.003,
+                lon: 0.0,
+                osr_node: 1,
+                ..Default::default()
+            },
+        ];
+        data.partitions = vec![0, 1, 2];
+        for (way, lat, from, to, node, roles, side) in [
+            (0, 0.0, u32::MAX, 0, 0, 1, 1),
+            (1, 0.003, 1, u32::MAX, 1, 2, 0),
+        ] {
+            data.segments.push(Segment {
+                first_point: data.points.len() as u32,
+                point_count: 2,
+                way,
+                from_osr_node: from,
+                to_osr_node: to,
+                flags: 5,
+                cost_speed_mps: 1.0,
+                duration_speed_mps: 1.0,
+                ..Default::default()
+            });
+            data.points
+                .extend([Point { lat, lon: 0.0 }, Point { lat, lon: 0.001 }]);
+            data.endpoints.push(Endpoint {
+                segment: way,
+                node,
+                roles,
+                side,
+            });
+        }
+        Graph::from_data(data, Metadata::default()).unwrap()
+    }
+
+    #[test]
+    fn missing_endpoint_roles_retry_independently_and_strict_radius_is_opt_in() {
+        let graph = opposite_terminal_roles();
+        let point = Coordinate {
+            lat: 0.0,
+            lon: 0.0005,
+        };
+        let options = MatchOptions {
+            max_candidates: 1,
+            ..Default::default()
+        };
+        let matched = match_coordinate(&graph, point, options).unwrap();
+        assert_eq!(matched.source_seeds.len(), 1);
+        assert_eq!(matched.source_seeds[0].node, 0);
+        assert_eq!(matched.target.connectors.len(), 1);
+        assert_eq!(matched.target.connectors[0].node, 1);
+        assert_eq!(
+            matched
+                .candidates
+                .iter()
+                .map(|s| (s.way, s.roles))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (1, 2)]
+        );
+        for radius_doublings in [0, 1] {
+            let strict = match_coordinate(
+                &graph,
+                point,
+                MatchOptions {
+                    radius_doublings,
+                    ..options
+                },
+            )
+            .unwrap();
+            assert_eq!(strict.source_seeds.len(), 1);
+            assert!(strict.target.connectors.is_empty());
+        }
+        let far = Coordinate {
+            lat: 0.03,
+            lon: 0.0005,
+        };
+        assert!(
+            match_coordinate(&graph, far, options)
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn native_planar_endpoint_distance_and_exclusive_radius_are_preserved() {
+        let graph = street(false);
+        let point = Coordinate {
+            lat: 52.0001,
+            lon: 13.005,
+        };
+        let matched = match_coordinate(&graph, point, MatchOptions::default()).unwrap();
+        let snap = &matched.candidates[0];
+        let native_lat_scale = 6_371_000.0 * std::f64::consts::PI / 180.0;
+        let native_lon_scale =
+            2.0 * 6_371_000.0 * (point.lat.to_radians().cos() * 0.5_f64.to_radians().sin()).asin();
+        let expected = 0.0001 * native_lat_scale + 0.005 * native_lon_scale;
+        assert!((matched.source_seeds[0].distance_mm as f64 / 1000.0 - expected).abs() < 0.001);
+        assert_eq!(matched.source_seeds[0].cost, expected.trunc() as u64);
+        let strict = MatchOptions {
+            max_distance_m: snap.distance_to_way_m,
+            radius_doublings: 0,
+            ..Default::default()
+        };
+        assert!(
+            match_coordinate(&graph, point, strict)
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+        assert_eq!(
+            match_coordinate(
+                &graph,
+                point,
+                MatchOptions {
+                    max_distance_m: strict.max_distance_m + 1e-6,
+                    ..strict
+                }
+            )
+            .unwrap()
+            .candidates
+            .len(),
+            1
+        );
+    }
+
+    fn preferred_near_way() -> Graph {
+        let mut data = OwnedData::default();
+        data.nodes = vec![
+            Node {
+                lon: 0.0,
+                osr_node: 0,
+                ..Default::default()
+            },
+            Node {
+                lon: 0.0001,
+                osr_node: 1,
+                ..Default::default()
+            },
+            Node {
+                lat: 0.0002,
+                lon: 0.0,
+                osr_node: 2,
+                ..Default::default()
+            },
+            Node {
+                lat: 0.0002,
+                lon: 0.0001,
+                osr_node: 3,
+                ..Default::default()
+            },
+            Node {
+                lon: 0.01,
+                osr_node: 4,
+                ..Default::default()
+            },
+            Node {
+                lon: 0.0101,
+                osr_node: 5,
+                ..Default::default()
+            },
+        ];
+        data.partitions = (0..=6).collect();
+        for (way, first) in [(0, 0), (1, 2), (2, 4)] {
+            let a = data.nodes[first];
+            let b = data.nodes[first + 1];
+            data.segments.push(Segment {
+                first_point: data.points.len() as u32,
+                point_count: 2,
+                way,
+                from_osr_node: a.osr_node,
+                to_osr_node: b.osr_node,
+                flags: 7,
+                cost_speed_mps: 1.0,
+                duration_speed_mps: 1.0,
+                ..Default::default()
+            });
+            data.points.extend([
+                Point {
+                    lat: a.lat,
+                    lon: a.lon,
+                },
+                Point {
+                    lat: b.lat,
+                    lon: b.lon,
+                },
+            ]);
+            data.endpoints.extend([
+                Endpoint {
+                    segment: way,
+                    node: first as u32,
+                    roles: 3,
+                    side: 0,
+                },
+                Endpoint {
+                    segment: way,
+                    node: first as u32 + 1,
+                    roles: 3,
+                    side: 1,
+                },
+            ]);
+        }
+        for (source, cost) in [(0, 500), (1, 500), (2, 10), (3, 10)] {
+            data.arcs.extend([
+                Arc {
+                    source,
+                    target: 4,
+                    cost,
+                    duration: cost,
+                    ..Default::default()
+                },
+                Arc {
+                    source: 4,
+                    target: source,
+                    cost,
+                    duration: cost,
+                    ..Default::default()
+                },
+            ]);
+        }
+        let mut metadata = Metadata::default();
+        metadata
+            .extra
+            .insert("native_way_components".into(), serde_json::json!(true));
+        Graph::from_data(data, metadata).unwrap()
+    }
+
+    #[test]
+    fn closest_reachable_way_wins_over_a_cheaper_more_distant_attachment() {
+        let graph = preferred_near_way();
+        let from = Coordinate { lat: 0.0, lon: 0.0 };
+        let to = Coordinate {
+            lat: 0.0,
+            lon: 0.01,
+        };
+        let origins = match_coordinate(&graph, from, MatchOptions::default()).unwrap();
+        let destination = match_coordinate(&graph, to, MatchOptions::default()).unwrap();
+        let mut workspace = SearchWorkspace::new();
+        let merged = super::super::search::search_one_to_many(
+            &graph,
+            &mut workspace,
+            &origins.source_seeds,
+            &[destination.target],
+            SearchOptions::default(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            merged.cost, 32,
+            "the unchanged low-level API minimizes over all seeds"
+        );
+        for max_cost in [999, u64::MAX] {
+            for algorithm in [Algorithm::Dijkstra, Algorithm::AStar] {
+                for (origin, destination, direction) in [
+                    (from, to, Direction::Forward),
+                    (to, from, Direction::Backward),
+                ] {
+                    let route = route_coordinates(
+                        &graph,
+                        &mut workspace,
+                        origin,
+                        destination,
+                        MatchOptions::default(),
+                        SearchOptions {
+                            algorithm,
+                            direction,
+                            max_cost,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!((route.cost, route.duration), (500, 500));
+                }
+            }
+        }
+        // Native's bounded search reaches its frontier on the near route.
+        // It must not retry another source/destination way in that component
+        // merely to replace it with the 32-cost farther attachment.
+        for (origin, destination, direction) in [
+            (from, to, Direction::Forward),
+            (to, from, Direction::Backward),
+        ] {
+            assert!(
+                route_coordinates(
+                    &graph,
+                    &mut workspace,
+                    origin,
+                    destination,
+                    MatchOptions::default(),
+                    SearchOptions {
+                        direction,
+                        max_cost: 399,
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        let routes = route_coordinates_one_to_many(
+            &graph,
+            &mut workspace,
+            from,
+            &[to, to],
+            MatchOptions::default(),
+            SearchOptions::default(),
+        )
+        .unwrap();
+        assert!(routes.into_iter().all(|route| route.unwrap().cost == 500));
+    }
+
+    #[test]
+    fn connector_cost_uses_native_float_rounding_before_integer_metres() {
+        let graph = opposite_terminal_roles();
+        let latitude_scale = 6_371_000.0 * std::f64::consts::PI / 180.0;
+        let point = Coordinate {
+            lat: -170.999_998 / latitude_scale,
+            lon: 0.001,
+        };
+        let matched = match_coordinate(
+            &graph,
+            point,
+            MatchOptions {
+                max_distance_m: 200.0,
+                radius_doublings: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(matched.source_seeds.len(), 1);
+        assert_eq!(
+            (
+                matched.source_seeds[0].cost,
+                matched.source_seeds[0].duration,
+                matched.source_seeds[0].distance_mm
+            ),
+            (171, 171, 171_000)
+        );
+    }
+
+    #[test]
+    fn native_proximity_shortcut_requires_only_a_matched_query_root() {
+        let graph = opposite_terminal_roles();
+        let from = Coordinate {
+            lat: 0.0,
+            lon: 0.0005,
+        };
+        let to = Coordinate {
+            lat: 0.0,
+            lon: 0.0005001,
+        };
+        let matching = MatchOptions {
+            radius_doublings: 0,
+            ..Default::default()
+        };
+        assert!(
+            match_coordinate(&graph, to, matching)
+                .unwrap()
+                .target
+                .connectors
+                .is_empty()
+        );
+        let mut workspace = SearchWorkspace::new();
+        let route = route_coordinates(
+            &graph,
+            &mut workspace,
+            from,
+            to,
+            matching,
+            SearchOptions {
+                max_cost: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((route.cost, route.duration), (60, 60));
+        assert!(route.arcs.is_empty());
+        assert!(
+            route_coordinates(
+                &graph,
+                &mut workspace,
+                from,
+                to,
+                matching,
+                SearchOptions {
+                    direction: Direction::Backward,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .is_none(),
+            "the backward query root has no destination-role match"
+        );
     }
 }

@@ -33,6 +33,35 @@
   <node id="32" lat="52.0080000" lon="13.0020000" />
   <node id="33" lat="52.0080000" lon="13.0000000" />
 
+  <!-- A connected street has a closer, disconnected walking-only loop
+       beside it. Native coordinate routing must try the farther street when
+       the nearest match cannot reach the destination (the Albertplatz case).
+       Bike endpoint preparation must reject raw geometric loop candidates
+       instead of accepting complete_match's fallback as a one-way match. -->
+  <node id="40" lat="52.0200000" lon="13.0000000" />
+  <node id="41" lat="52.0200000" lon="13.0020000" />
+  <node id="42" lat="52.0200000" lon="13.0040000" />
+  <node id="43" lat="52.0220000" lon="13.0000000" />
+  <node id="44" lat="52.0220000" lon="13.0020000" />
+  <node id="45" lat="52.0220000" lon="13.0040000" />
+  <node id="50" lat="52.0200500" lon="13.0009500" />
+  <node id="51" lat="52.0200500" lon="13.0010500" />
+  <node id="52" lat="52.0201500" lon="13.0010500" />
+  <node id="53" lat="52.0201500" lon="13.0009500" />
+
+  <!-- An eight-junction cycleway tests a real >50km route with only a handful
+       of states. Intermediate junctions force traversal of a full 22km arc. -->
+  <node id="60" lat="50.0000000" lon="5.0000000" />
+  <node id="61" lat="50.2000000" lon="5.0000000" />
+  <node id="62" lat="50.6000000" lon="5.0000000" />
+  <node id="63" lat="50.6000000" lon="5.0100000" />
+  <node id="64" lat="50.2000000" lon="5.0100000" />
+  <node id="65" lat="50.0000000" lon="5.0100000" />
+  <node id="66" lat="50.4000000" lon="5.0000000" />
+  <node id="67" lat="50.4000000" lon="5.0100000" />
+  <node id="70" lat="52.0199500" lon="13.0000000" />
+  <node id="71" lat="52.0199500" lon="13.0040000" />
+
   <!-- Bicycles may travel east only; pedestrians may use both directions. -->
   <way id="100">
     <nd ref="1" /><nd ref="2" /><nd ref="3" />
@@ -104,5 +133,71 @@
   <way id="303">
     <nd ref="33" /><nd ref="30" />
     <tag k="highway" v="residential" />
+  </way>
+  <way id="400">
+    <nd ref="40" /><nd ref="41" /><nd ref="42" />
+    <tag k="highway" v="residential" />
+  </way>
+  <way id="401">
+    <nd ref="40" /><nd ref="43" /><nd ref="44" /><nd ref="45" /><nd ref="42" />
+    <tag k="highway" v="residential" />
+  </way>
+  <way id="402">
+    <nd ref="41" /><nd ref="44" />
+    <tag k="highway" v="residential" />
+  </way>
+  <!-- A second usable bike way within the initial radius makes the native
+       fallback return multiple ways after a foot-only raw candidate fails. -->
+  <way id="410">
+    <nd ref="40" /><nd ref="70" /><nd ref="71" /><nd ref="42" />
+    <tag k="highway" v="residential" />
+  </way>
+  <way id="500">
+    <nd ref="50" /><nd ref="51" />
+    <tag k="highway" v="footway" /><tag k="bicycle" v="no" />
+  </way>
+  <way id="501">
+    <nd ref="51" /><nd ref="52" />
+    <tag k="highway" v="footway" /><tag k="bicycle" v="no" />
+  </way>
+  <way id="502">
+    <nd ref="52" /><nd ref="53" />
+    <tag k="highway" v="footway" /><tag k="bicycle" v="no" />
+  </way>
+  <way id="503">
+    <nd ref="53" /><nd ref="50" />
+    <tag k="highway" v="footway" /><tag k="bicycle" v="no" />
+  </way>
+  <way id="600">
+    <nd ref="60" /><nd ref="61" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="601">
+    <nd ref="61" /><nd ref="66" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="602">
+    <nd ref="66" /><nd ref="62" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="603">
+    <nd ref="62" /><nd ref="63" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="604">
+    <nd ref="63" /><nd ref="67" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="605">
+    <nd ref="67" /><nd ref="64" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="606">
+    <nd ref="64" /><nd ref="65" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="607">
+    <nd ref="65" /><nd ref="60" />
+    <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
   </way>
 </osm>
