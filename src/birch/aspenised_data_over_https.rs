@@ -1,6 +1,7 @@
 use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use ahash::AHashMap;
+use catenary::map_layer_category::MapLayerCategory;
 use catenary::EtcdConnectionIps;
 use catenary::aspen::lib::ChateauMetadataEtcd;
 use catenary::aspen::lib::GetVehicleLocationsResponse;
@@ -22,8 +23,21 @@ use tarpc::context;
 pub enum CategoryOfRealtimeVehicleData {
     Metro,
     Bus,
+    Coach,
     Rail,
     Other,
+}
+
+impl CategoryOfRealtimeVehicleData {
+    fn layer(&self) -> MapLayerCategory {
+        match self {
+            CategoryOfRealtimeVehicleData::Metro => MapLayerCategory::Metro,
+            CategoryOfRealtimeVehicleData::Bus => MapLayerCategory::Bus,
+            CategoryOfRealtimeVehicleData::Coach => MapLayerCategory::Coach,
+            CategoryOfRealtimeVehicleData::Rail => MapLayerCategory::Rail,
+            CategoryOfRealtimeVehicleData::Other => MapLayerCategory::Other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Hash)]
@@ -84,13 +98,23 @@ fn convert_to_output(input: &AspenisedVehiclePosition) -> AspenisedVehiclePositi
     }
 }
 
-fn category_to_allowed_route_ids(category: &CategoryOfRealtimeVehicleData) -> Vec<i16> {
-    match category {
-        CategoryOfRealtimeVehicleData::Metro => vec![0, 1, 5, 7, 12],
-        CategoryOfRealtimeVehicleData::Bus => vec![3, 11],
-        CategoryOfRealtimeVehicleData::Rail => vec![2],
-        CategoryOfRealtimeVehicleData::Other => vec![4, 6],
+/// Route types to ask aspen for. `None` means "no filter": `Other` is defined as
+/// every route type not claimed by another category, so it cannot be expressed as
+/// an allow-list. Callers must still filter per category with
+/// `CategoryOfRealtimeVehicleData::layer().contains(..)`.
+fn route_types_to_request(categories: &[CategoryOfRealtimeVehicleData]) -> Option<Vec<i16>> {
+    if categories
+        .iter()
+        .any(|c| matches!(c, CategoryOfRealtimeVehicleData::Other))
+    {
+        return None;
     }
+    Some(
+        categories
+            .iter()
+            .flat_map(|c| c.layer().explicit_route_types().iter().copied())
+            .collect(),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +158,7 @@ pub struct SubCategoryAskParamsV2 {
 
 #[derive(Serialize, Deserialize)]
 pub struct CategoryAskParamsV2 {
+    coach: Option<SubCategoryAskParamsV2>,
     bus: Option<SubCategoryAskParamsV2>,
     metro: Option<SubCategoryAskParamsV2>,
     rail: Option<SubCategoryAskParamsV2>,
@@ -206,6 +231,7 @@ pub struct EachChateauResponseV2 {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct PositionDataCategoryV2 {
+    coach: Option<EachCategoryPayloadV2>,
     metro: Option<EachCategoryPayloadV2>,
     bus: Option<EachCategoryPayloadV2>,
     rail: Option<EachCategoryPayloadV2>,
@@ -276,6 +302,7 @@ pub async fn bulk_realtime_fetch_v3(
             "metro" => Some(CategoryOfRealtimeVehicleData::Metro),
             "bus" => Some(CategoryOfRealtimeVehicleData::Bus),
             "rail" => Some(CategoryOfRealtimeVehicleData::Rail),
+            "coach" => Some(CategoryOfRealtimeVehicleData::Coach),
             "other" => Some(CategoryOfRealtimeVehicleData::Other),
             _ => None,
         })
@@ -292,15 +319,7 @@ pub async fn bulk_realtime_fetch_v3(
         })
         .collect();
 
-    let route_types_wanted = Arc::new(match categories_requested.len() {
-        4 => None,
-        _ => Some(
-            categories_requested
-                .iter()
-                .flat_map(|category| category_to_allowed_route_ids(category))
-                .collect::<Vec<i16>>(),
-        ),
-    });
+    let route_types_wanted = Arc::new(route_types_to_request(&categories_requested));
 
     let parallel_chateau_data_fetch = futures::stream::iter(chateaux_data.into_iter().map(
         |(chateau_id, chateau_params, assigned_chateau_data)| {
@@ -345,6 +364,7 @@ pub async fn bulk_realtime_fetch_v3(
                     CategoryOfRealtimeVehicleData::Metro => &chateau_params.category_params.metro,
                     CategoryOfRealtimeVehicleData::Bus => &chateau_params.category_params.bus,
                     CategoryOfRealtimeVehicleData::Rail => &chateau_params.category_params.rail,
+                    CategoryOfRealtimeVehicleData::Coach => &chateau_params.category_params.coach,
                     CategoryOfRealtimeVehicleData::Other => &chateau_params.category_params.other,
                 };
 
@@ -354,7 +374,7 @@ pub async fn bulk_realtime_fetch_v3(
                         .map_or(0, |x| x.last_updated_time_ms);
 
                 let no_previous_tiles = match category {
-                    CategoryOfRealtimeVehicleData::Metro => {
+                    CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
                         let bounds = &params.bounds_input.level8;
                         chateau_params_for_this_category.as_ref().map_or(true, |p| {
                             p.prev_user_min_x.is_none()
@@ -394,13 +414,13 @@ pub async fn bulk_realtime_fetch_v3(
 
                 let replace_all_tiles = mismatched_times || no_previous_tiles;
 
-                let route_types_allowed = category_to_allowed_route_ids(category);
+                let layer = category.layer();
 
                 let filtered_vehicle_positions = response
                     .vehicle_positions
                     .iter()
                     .filter(|vehicle_position| {
-                        route_types_allowed.contains(&vehicle_position.1.route_type)
+                        layer.contains(vehicle_position.1.route_type)
                     })
                     //.map(|(a, b)| (a.clone(), b))
                     .map(|(a, b)| (a.clone(), convert_to_output(&b)))
@@ -415,7 +435,7 @@ pub async fn bulk_realtime_fetch_v3(
                 > = BTreeMap::new();
 
                 let zoom = match category {
-                    CategoryOfRealtimeVehicleData::Metro => 8,
+                    CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
                     CategoryOfRealtimeVehicleData::Rail => 7,
                     CategoryOfRealtimeVehicleData::Bus => 12,
                     CategoryOfRealtimeVehicleData::Other => 5,
@@ -426,7 +446,7 @@ pub async fn bulk_realtime_fetch_v3(
                         for (vehicle_id, vehicle_position) in filtered_vehicle_positions {
                             if let Some(pos) = &vehicle_position.position {
                                 let bounds = match category {
-                                    CategoryOfRealtimeVehicleData::Metro => {
+                                    CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
                                         &params.bounds_input.level8
                                     }
                                     CategoryOfRealtimeVehicleData::Rail => {
@@ -467,7 +487,7 @@ pub async fn bulk_realtime_fetch_v3(
                     false => {
                         // We only send back vehicle positions for tiles that are new to the user.
                         let (bounds, prev_bounds_params) = match category {
-                            CategoryOfRealtimeVehicleData::Metro => (
+                            CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => (
                                 &params.bounds_input.level8,
                                 chateau_params_for_this_category.as_ref(),
                             ),
@@ -535,7 +555,7 @@ pub async fn bulk_realtime_fetch_v3(
                     cache
                         .values()
                         .filter_map(|route_cache| {
-                            if route_types_allowed.contains(&route_cache.route_type) {
+                            if layer.contains(route_cache.route_type) {
                                 route_cache.agency_id.clone()
                             } else {
                                 None
@@ -554,7 +574,7 @@ pub async fn bulk_realtime_fetch_v3(
                     last_updated_time_ms: response.last_updated_time_ms,
                     replaces_all: replace_all_tiles,
                     z_level: match category {
-                        CategoryOfRealtimeVehicleData::Metro => 8,
+                        CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
                         CategoryOfRealtimeVehicleData::Rail => 7,
                         CategoryOfRealtimeVehicleData::Bus => 12,
                         CategoryOfRealtimeVehicleData::Other => 5,
@@ -576,6 +596,9 @@ pub async fn bulk_realtime_fetch_v3(
                     }
                     CategoryOfRealtimeVehicleData::Bus => {
                         each_chateau_response.categories.as_mut().unwrap().bus = Some(payload);
+                    }
+                    CategoryOfRealtimeVehicleData::Coach => {
+                        each_chateau_response.categories.as_mut().unwrap().coach = Some(payload);
                     }
                 }
             }
@@ -606,6 +629,7 @@ pub async fn get_realtime_locations(
         "metro" => CategoryOfRealtimeVehicleData::Metro,
         "bus" => CategoryOfRealtimeVehicleData::Bus,
         "rail" => CategoryOfRealtimeVehicleData::Rail,
+        "coach" => CategoryOfRealtimeVehicleData::Coach,
         "other" => CategoryOfRealtimeVehicleData::Other,
         _ => return HttpResponse::NotFound().body("Invalid category"),
     };
@@ -655,12 +679,12 @@ pub async fn get_realtime_locations(
         Some(response) => match client_last_updated_time_ms == response.last_updated_time_ms {
             true => HttpResponse::NoContent().finish(),
             false => {
-                let route_ids_allowed = category_to_allowed_route_ids(&category_requested);
+                let layer = category_requested.layer();
                 let filtered_vehicle_positions = response
                     .vehicle_positions
                     .into_iter()
                     .filter(|vehicle_position| {
-                        route_ids_allowed.contains(&vehicle_position.1.route_type)
+                        layer.contains(vehicle_position.1.route_type)
                     })
                     .collect::<AHashMap<String, AspenisedVehiclePosition>>();
 
@@ -670,7 +694,7 @@ pub async fn get_realtime_locations(
                             let filtered_vehicle_route_cache = vehicle_route_cache
                                 .into_iter()
                                 .filter(|(route_id, vehicle_route_cache)| {
-                                    route_ids_allowed.contains(&vehicle_route_cache.route_type)
+                                    layer.contains(vehicle_route_cache.route_type)
                                 })
                                 .collect::<AHashMap<String, AspenisedVehicleRouteCache>>();
                             Some(filtered_vehicle_route_cache)
