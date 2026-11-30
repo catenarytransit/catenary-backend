@@ -74,6 +74,9 @@ impl MapLayerCategory {
         }
     }
 
+    /// Order matters: the partial index `shapes_linestring_other` (migration
+    /// 2026-11-29-120000_shapes_coach_and_other_indexes) uses this exact list, and
+    /// Postgres only uses a partial index when the query implies its predicate.
     fn claimed_list() -> String {
         let all: Vec<i16> = [RAIL_ROUTE_TYPES, METRO_ROUTE_TYPES, BUS_ROUTE_TYPES, COACH_ROUTE_TYPES]
             .concat();
