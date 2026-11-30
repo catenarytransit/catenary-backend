@@ -157,7 +157,7 @@ def choose_partition(graph, factors):
             best = (quality["score"], levels, quality)
     if best is None:
         raise ValueError("no valid transit partition candidate")
-    print(f"KaHyPar selected quality={best[2]} full_transfer_quality={partition_quality(graph, best[1])}", flush=True)
+    print(f"KaHyPar selected quality={best[2]} full_transfer_quality={partition_quality(graph, best[1][-1])}", flush=True)
     return best[1]
 
 
