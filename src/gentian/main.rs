@@ -20,6 +20,7 @@ mod external_assembly;
 mod file_sizes;
 mod footpaths;
 mod footpath_spool;
+mod footpath_columns;
 mod transfer_rules;
 
 #[derive(Parser, Debug)]
