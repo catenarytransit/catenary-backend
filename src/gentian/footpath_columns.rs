@@ -150,8 +150,17 @@ pub(super) fn transpose(
     outgoing: &DiskFootpaths,
     root: &Path,
 ) -> Result<IncomingFootpaths> {
+    transpose_with_run_limit(outgoing, root, RUN_RECORDS)
+}
+
+fn transpose_with_run_limit(
+    outgoing: &DiskFootpaths,
+    root: &Path,
+    run_records: usize,
+) -> Result<IncomingFootpaths> {
+    ensure!(run_records > 0, "external sort must hold at least one record");
     let scratch = ScratchDirectory::create(root)?;
-    let mut batch = Vec::<ReverseEdge>::with_capacity(RUN_RECORDS);
+    let mut batch = Vec::<ReverseEdge>::with_capacity(run_records);
     let mut runs = Vec::<PathBuf>::new();
     let mut serial = 0usize;
     let mut observed = 0u32;
@@ -163,7 +172,7 @@ pub(super) fn transpose(
             ensure!(from_id != to, "closed footpath contains a self edge");
             observed = observed.checked_add(1).context("footpath edge count overflow")?;
             batch.push(ReverseEdge { to, seconds, from: from_id });
-            if batch.len() >= RUN_RECORDS {
+            if batch.len() >= run_records {
                 flush_run(&scratch.0, &mut serial, &mut batch, &mut runs)?;
             }
         }
@@ -233,6 +242,36 @@ pub(super) fn transpose(
 mod tests {
     use super::*;
     use super::super::footpath_spool::FootpathSpool;
+
+    #[test]
+    fn incoming_transpose_merges_multiple_generations_of_runs() {
+        let root = std::env::temp_dir();
+        let mut spool = FootpathSpool::create(&root, 6).unwrap();
+        for from in 0..6u32 {
+            let row = (0..6u32)
+                .filter(|&to| to != from)
+                .map(|to| (to, to + 1))
+                .collect::<Vec<_>>();
+            spool.append(&row).unwrap();
+        }
+        let outgoing = spool.finish().unwrap();
+        // One edge per run forces the 16-way merge into a second pass.
+        let incoming = transpose_with_run_limit(&outgoing, &root, 1).unwrap();
+        assert_eq!(incoming.count(), 30);
+        assert_eq!(incoming.offsets(), &[0, 5, 10, 15, 20, 25, 30]);
+        let bytes = fs::read(incoming.path()).unwrap();
+        let all = bytes.chunks_exact(8).map(|edge| (
+            u32::from_le_bytes(edge[0..4].try_into().unwrap()),
+            u32::from_le_bytes(edge[4..8].try_into().unwrap())
+        )).collect::<Vec<_>>();
+        for to in 0..6u32 {
+            let expected = (0..6u32)
+                .filter(|&from| from != to)
+                .map(|from| (from, to + 1))
+                .collect::<Vec<_>>();
+            assert_eq!(&all[to as usize * 5..to as usize * 5 + 5], expected);
+        }
+    }
 
     #[test]
     fn incoming_transpose_handles_empty_and_directed_rows() {
