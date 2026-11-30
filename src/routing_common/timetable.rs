@@ -329,6 +329,18 @@ pub struct OsrWayCandidate {
     pub right_distance: f32,
 }
 
+/// A compiler-owned immutable column payload whose bytes live on disk.
+///
+/// The section is copied into the ordinary timetable container during atomic
+/// publication. This is intentionally restricted to packed footpath payloads;
+/// offsets and all other columns retain the existing in-memory writer.
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalTimetableSection<'a> {
+    pub name: &'static str,
+    pub path: &'a std::path::Path,
+    pub count: u64,
+}
+
 macro_rules! columns {
     ($($name:ident: $ty:ty,)*) => {
         #[repr(C)]
@@ -367,8 +379,31 @@ macro_rules! columns {
                 &self,
                 output: &mut W,
             ) -> anyhow::Result<u64> {
+                self.write_to_with_external_sections(output, &[])
+            }
+
+            /// Serialize the exact same wire format, copying selected large
+            /// packed-footpath columns from immutable disk scratch files.
+            /// No input column is mmap-copied or rehydrated into a Vec.
+            pub fn write_to_with_external_sections<W: std::io::Write + std::io::Seek>(
+                &self,
+                output: &mut W,
+                external: &[ExternalTimetableSection<'_>],
+            ) -> anyhow::Result<u64> {
                 if self.day_count as usize > MAX_DAYS {
                     return Err(FormatError::Layout.into());
+                }
+                for (idx, section) in external.iter().enumerate() {
+                    anyhow::ensure!(
+                        matches!(section.name, "footpaths_out" | "footpaths_in"),
+                        "external timetable section {} is not supported",
+                        section.name
+                    );
+                    anyhow::ensure!(
+                        !external[..idx].iter().any(|earlier| earlier.name == section.name),
+                        "duplicate external timetable section {}",
+                        section.name
+                    );
                 }
                 output.seek(std::io::SeekFrom::Start(0))?;
                 output.write_all(bytemuck::bytes_of(&TimetableHeader::default()))?;
@@ -376,7 +411,9 @@ macro_rules! columns {
                     magic: MAGIC, version: VERSION, first_utc_day: self.first_utc_day,
                     day_count: self.day_count, ..Default::default()
                 };
-                $(h.$name = write_section(output, &self.$name)?;)*
+                $(h.$name = write_section_or_external(
+                    output, &self.$name, stringify!($name), external,
+                )?;)*
                 let len = output.stream_position()?;
                 output.seek(std::io::SeekFrom::Start(0))?;
                 output.write_all(bytemuck::bytes_of(&h))?;
@@ -465,6 +502,41 @@ fn write_section<W: std::io::Write + std::io::Seek, T: Pod>(
     let count = u64::try_from(values.len()).map_err(|_| FormatError::Overflow)?;
     output.write_all(bytemuck::cast_slice(values))?;
     Ok(Section { offset, count })
+}
+
+/// Write one column from RAM or copy its exact on-disk representation. The
+/// published header's offsets/counts and 8-byte alignment are unchanged.
+fn write_section_or_external<W: std::io::Write + std::io::Seek, T: Pod>(
+    output: &mut W,
+    values: &[T],
+    name: &str,
+    external: &[ExternalTimetableSection<'_>],
+) -> anyhow::Result<Section> {
+    use anyhow::{Context, ensure};
+    let Some(section) = external.iter().find(|section| section.name == name) else {
+        return write_section(output, values);
+    };
+    ensure!(values.is_empty(), "external section {name} must have an empty in-memory column");
+    let bytes = section
+        .count
+        .checked_mul(u64::try_from(std::mem::size_of::<T>())?)
+        .ok_or(FormatError::Overflow)?;
+    let source = std::fs::File::open(section.path)
+        .with_context(|| format!("opening external timetable column {}", section.path.display()))?;
+    ensure!(
+        source.metadata()?.len() == bytes,
+        "external timetable column {name} has unexpected byte size"
+    );
+    let at = output.stream_position()?;
+    let padding = ((8 - at % 8) % 8) as usize;
+    output.write_all(&[0u8; 8][..padding])?;
+    let offset = at.checked_add(padding as u64).ok_or(FormatError::Overflow)?;
+    let copied = std::io::copy(
+        &mut std::io::BufReader::with_capacity(1024 * 1024, source),
+        output,
+    )?;
+    ensure!(copied == bytes, "external timetable column {name} changed during publication");
+    Ok(Section { offset, count: section.count })
 }
 
 fn view<'a, T: Pod>(b: &'a [u8], sec: Section) -> Result<&'a [T], FormatError> {
