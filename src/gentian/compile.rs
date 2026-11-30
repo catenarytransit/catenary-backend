@@ -1322,6 +1322,39 @@ mod tests {
     }
 
     #[test]
+    fn disk_footpath_csr_preserves_directed_edges_and_sorted_incoming() {
+        let root = std::env::temp_dir();
+        let mut writer = super::super::footpath_spool::FootpathSpool::create(&root, 3).unwrap();
+        writer.append(&[(2, 4), (1, 10)]).unwrap();
+        writer.append(&[(2, 3)]).unwrap();
+        writer.append(&[(0, 8)]).unwrap();
+        let disk = writer.finish().unwrap();
+        let mut tt = TimetableOwned::empty(0, 1);
+        tt.coordinates = vec![
+            Coordinate { lat: 0.0, lon: 0.0 },
+            Coordinate { lat: 0.0, lon: 0.1 },
+            Coordinate { lat: 0.0, lon: 0.2 },
+        ];
+        tt.footpaths_out_offsets.push(0);
+        tt.footpaths_in_offsets.push(0);
+        add_footpaths(&mut tt, &disk).unwrap();
+        assert_eq!(tt.footpaths_out_offsets, vec![0, 2, 3, 4]);
+        assert_eq!(tt.footpaths_in_offsets, vec![0, 1, 2, 4]);
+        assert_eq!(
+            tt.footpaths_in[2..4]
+                .iter().map(|edge| (edge.target().0, edge.seconds()))
+                .collect::<Vec<_>>(),
+            vec![(1, 3), (0, 4)]
+        );
+        assert_eq!(
+            tt.footpaths_out[0..2]
+                .iter().map(|edge| (edge.target().0, edge.seconds()))
+                .collect::<Vec<_>>(),
+            vec![(2, 4), (1, 10)]
+        );
+    }
+
+    #[test]
     fn empty_schedule_set_produces_valid_zero_trip_timetable() {
         use catenary::routing_common::timetable::ZeroCopyTimetable;
         let root = std::env::temp_dir().join(format!("gentian-empty-{}", uuid::Uuid::new_v4()));
