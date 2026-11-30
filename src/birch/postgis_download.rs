@@ -1,6 +1,7 @@
 use actix_web::middleware::DefaultHeaders;
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, middleware, web};
 use catenary::EtcdConnectionIps;
+use catenary::map_layer_category::MapLayerCategory;
 use catenary::models::IpToGeoAddr;
 use catenary::postgis_to_diesel::diesel_multi_polygon_to_geo;
 use catenary::postgres_tools::{CatenaryPostgresPool, make_async_pool};
@@ -106,7 +107,7 @@ pub async fn bus_stops(
         z,
         x,
         y,
-        "ARRAY[3,11,200,1700,1500,1702]::smallint[] && route_types::smallint[] OR ARRAY[3,11,200,1700,1500,1702]::smallint[] && children_route_types::smallint[]",
+        &stops_where(&[MapLayerCategory::Bus]),
     );
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
 }
@@ -161,7 +162,7 @@ pub async fn rail_stops(
         z,
         x,
         y,
-        "ARRAY[0,1,2,5,12]::smallint[] && route_types::smallint[] OR ARRAY[0,1,2,5,12]::smallint[] && children_route_types::smallint[]",
+        &stops_where(&[MapLayerCategory::Rail, MapLayerCategory::Metro]),
     );
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
 }
@@ -198,7 +199,7 @@ pub async fn other_stops(
         z,
         x,
         y,
-        "ARRAY[4,6,7]::smallint[] && route_types::smallint[] OR ARRAY[4,6,7]::smallint[] && children_route_types::smallint[]",
+        &stops_where(&[MapLayerCategory::Other]),
     );
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
 }
@@ -235,7 +236,10 @@ pub async fn unmatched_rail_stops(
         z,
         x,
         y,
-        "(ARRAY[0,1,2,5,12]::smallint[] && route_types::smallint[] OR ARRAY[0,1,2,5,12]::smallint[] && children_route_types::smallint[]) AND osm_station_id IS NULL AND NOT (chateau = 'sncf' AND gtfs_id LIKE 'StopArea:%')",
+        &format!(
+            "({}) AND osm_station_id IS NULL AND NOT (chateau = 'sncf' AND gtfs_id LIKE 'StopArea:%')",
+            stops_where(&[MapLayerCategory::Rail, MapLayerCategory::Metro])
+        ),
     );
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
 }
@@ -380,7 +384,13 @@ pub async fn shapes_ferry(
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
 
-    let query_str = build_shapes_query(z, x, y, simplification_threshold, "route_type = 4");
+    let query_str = build_shapes_query(
+        z,
+        x,
+        y,
+        simplification_threshold,
+        &MapLayerCategory::Other.sql_predicate("route_type"),
+    );
 
     let max_age = match z {
         4 => 36000,
@@ -416,7 +426,7 @@ pub async fn shapes_local_rail(
         x,
         y,
         simplification_threshold,
-        "route_type IN (0,1,5,7,11,12)",
+        &MapLayerCategory::Metro.sql_predicate("route_type"),
     );
 
     let max_age = match z {
@@ -461,10 +471,94 @@ pub async fn shapes_bus(
         x,
         y,
         simplification_threshold,
-        "route_type IN (3,11,200) AND routes != '{}' AND chateau != 'flixbus~europe' AND chateau != 'flixbus~america' AND chateau != 'ouibus' AND onestop_feed_id NOT LIKE 'f-tds~%'",
+        &format!(
+            "{} AND routes != '{{}}'",
+            MapLayerCategory::Bus.sql_predicate("route_type")
+        ),
     );
 
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+}
+
+#[actix_web::get("/shapes_coach/{z}/{x}/{y}")]
+pub async fn shapes_coach(
+    sqlx_pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
+    pool: web::Data<Arc<CatenaryPostgresPool>>,
+    path: web::Path<(u8, u32, u32)>,
+    req: HttpRequest,
+) -> impl Responder {
+    let (z, x, y) = path.into_inner();
+
+    if z < 4 {
+        return HttpResponse::BadRequest().body("Zoom level too low");
+    }
+
+    let tile_width_degrees = tile_width_degrees_from_z(z);
+
+    let simp_amount: f32 = match z {
+        6 => 0.005,
+        7 => 0.004,
+        8 => 0.004,
+        _ => 0.003,
+    };
+
+    let simplification_threshold = tile_width_degrees * simp_amount;
+
+    let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
+
+    let query_str = build_shapes_query(
+        z,
+        x,
+        y,
+        simplification_threshold,
+        &format!(
+            "{} AND routes != '{{}}'",
+            MapLayerCategory::Coach.sql_predicate("route_type")
+        ),
+    );
+
+    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+}
+
+#[actix_web::get("/shapes_coach")]
+pub async fn shapes_coach_meta(req: HttpRequest) -> impl Responder {
+    serve_tilejson(
+        get_shapes_fields(),
+        String::from("shapes_coach"),
+        vec![String::from(
+            "https://birch.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
+        )],
+        None,
+        Some(15),
+        1000,
+    )
+}
+
+#[actix_web::get("/coachstops/{z}/{x}/{y}")]
+pub async fn coach_stops(
+    sqlx_pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
+    pool: web::Data<Arc<CatenaryPostgresPool>>,
+    path: web::Path<(u8, u32, u32)>,
+    req: HttpRequest,
+) -> impl Responder {
+    let (z, x, y) = path.into_inner();
+    let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
+    let query_str = build_stops_query(z, x, y, &stops_where(&[MapLayerCategory::Coach]));
+    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+}
+
+#[actix_web::get("/coachstops")]
+pub async fn coach_stops_meta(req: HttpRequest) -> impl Responder {
+    serve_tilejson(
+        get_stops_fields(),
+        String::from("coachstops"),
+        vec![String::from(
+            "https://birch_stops_tiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
+        )],
+        None,
+        Some(15),
+        1000,
+    )
 }
 
 #[actix_web::get("/shapes_ferry")]
@@ -656,6 +750,18 @@ async fn fetch_mvt(
             HttpResponse::InternalServerError().body("Failed to fetch from postgres!")
         }
     }
+}
+
+/// WHERE clause matching stops that serve any of the given map layers, via either
+/// the stop's own route types or its children's.
+fn stops_where(categories: &[MapLayerCategory]) -> String {
+    let mut clauses = Vec::new();
+    for column in ["route_types", "children_route_types"] {
+        for category in categories {
+            clauses.push(category.sql_array_predicate(column));
+        }
+    }
+    clauses.join(" OR ")
 }
 
 fn build_stops_query(z: u8, x: u32, y: u32, where_clause: &str) -> String {
