@@ -4,7 +4,7 @@ use catenary::gtfs_schedule_protobuf::GtfsFrequenciesProto;
 use catenary::routing_common::realtime_identity::GtfsIdentityBuilder;
 use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{
-    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedFootpath, PackedStop, Range,
+    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range,
     RouteIdx, TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx,
     TripTransportRange,
 };
@@ -1044,41 +1044,31 @@ fn compile_source(
     Ok(())
 }
 
-fn add_footpaths(tt: &mut TimetableOwned, mut transfers: Vec<Vec<(u32, u32)>>) -> Result<()> {
+fn add_footpaths(
+    tt: &mut TimetableOwned,
+    transfers: &super::footpath_spool::DiskFootpaths,
+    scratch_root: &Path,
+) -> Result<super::footpath_columns::IncomingFootpaths> {
     ensure!(
         transfers.len() == tt.coordinates.len(),
         "footpath location count mismatch"
     );
-    let mut incoming = vec![Vec::<(u32, u32)>::new(); transfers.len()];
-    for (from, edges) in transfers.iter_mut().enumerate() {
-        // Keep the fastest edge for each directed stop pair.
-        edges.sort_unstable_by_key(|&(to, seconds)| (to, seconds));
-        edges.dedup_by_key(|entry| entry.0);
-        // Store by ascending duration (ties by target) so RAPTOR can stop
-        // scanning a stop's footpaths early once they cannot improve.
-        edges.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
-        for &(to, seconds) in edges.iter() {
-            ensure!((to as usize) < incoming.len(), "unknown footpath target");
-            ensure!(seconds > 0, "nonpositive OSR transfer duration");
-            if from == to as usize {
-                continue;
-            }
-            tt.footpaths_out
-                .push(PackedFootpath::new(LocationIdx(to), seconds)?);
-            incoming[to as usize].push((u32::try_from(from)?, seconds));
-        }
-        tt.footpaths_out_offsets
-            .push(as_u32(tt.footpaths_out.len())?);
-    }
-    for edges in &mut incoming {
-        edges.sort_unstable_by_key(|&(from, seconds)| (seconds, from));
-        for &(from, seconds) in edges.iter() {
-            tt.footpaths_in
-                .push(PackedFootpath::new(LocationIdx(from), seconds)?);
-        }
-        tt.footpaths_in_offsets.push(as_u32(tt.footpaths_in.len())?);
-    }
-    Ok(())
+    // Closure output is already a duration-sorted, directed, deduplicated CSR.
+    // Its little-endian records are byte-identical to PackedFootpath(u64).
+    // The only O(stops) allocations here are the outgoing/incoming offsets.
+    // Never construct an O(edges) Vec<PackedFootpath> in the compiler.
+    tt.footpaths_out.clear();
+    tt.footpaths_out.shrink_to_fit();
+    tt.footpaths_in.clear();
+    tt.footpaths_in.shrink_to_fit();
+    tt.footpaths_out_offsets = transfers.offsets().to_vec();
+    let incoming = super::footpath_columns::transpose(transfers, scratch_root)?;
+    ensure!(
+        incoming.count() == transfers.edge_count(),
+        "in/out footpath count mismatch"
+    );
+    tt.footpaths_in_offsets = incoming.offsets().to_vec();
+    Ok(incoming)
 }
 
 fn load_platform_metadata(
@@ -1193,20 +1183,45 @@ pub fn build(
     }
     let identities = assemble_routes(&mut tt, schedules)?;
     let platform_metadata = load_platform_metadata(client, sources, &tt)?;
-    let transfers = super::footpaths::compute(
+    let raw_transfers = super::footpaths::compute(
         osr_dir,
         &mut tt,
         &platform_metadata,
         max_seconds,
         candidate_meters,
+        scratch_root,
     )?;
     // Every edge must be routed through the OSM pedestrian network. Avoid
     // parent/child beelines that can jump over tracks or between OSR levels.
-    // Closing the directed, OSR-verified graph preserves this invariant.
-    let transfers = super::footpaths::bounded_closure(&transfers, max_seconds)?;
-    add_footpaths(&mut tt, transfers)?;
+    // Preserve exact directed closure while spilling each completed source row.
+    let closed_transfers =
+        super::footpaths::bounded_closure(&raw_transfers, max_seconds, scratch_root)?;
+    eprintln!(
+        "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
+        raw_transfers.edge_count(),
+        closed_transfers.edge_count()
+    );
+    drop(raw_transfers);
+    let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
     transfer_rules.finish(&mut tt);
-    let bytes = catenary::routing_common::timetable_mmap::publish(&tt, output)?;
+    let footpath_columns = [
+        catenary::routing_common::timetable::ExternalTimetableSection {
+            name: "footpaths_out",
+            path: closed_transfers.scratch_path(),
+            count: u64::from(closed_transfers.edge_count()),
+        },
+        catenary::routing_common::timetable::ExternalTimetableSection {
+            name: "footpaths_in",
+            path: incoming.path(),
+            count: u64::from(incoming.count()),
+        },
+    ];
+    let bytes = catenary::routing_common::timetable_mmap::publish_with_external_sections(
+        &tt, output, &footpath_columns,
+    )?;
+    drop(footpath_columns);
+    drop(incoming);
+    drop(closed_transfers);
     // Static-build-only sidecar. Realtime updates never write it; Edelweiss
     // validates the timetable fingerprint before using it to resolve trips.
     let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(output)?;
@@ -1227,7 +1242,7 @@ pub fn build(
         tt.coordinates.len(),
         tt.route_transport_ranges.len(),
         tt.trip_public_route_ids.len(),
-        tt.footpaths_out.len()
+        tt.footpaths_out_offsets.last().copied().unwrap_or(0)
     );
     Ok(())
 }
@@ -1284,6 +1299,80 @@ mod tests {
     }
 
     #[test]
+    fn disk_footpath_csr_preserves_directed_edges_and_sorted_incoming() {
+        let root = std::env::temp_dir();
+        let mut writer = super::super::footpath_spool::FootpathSpool::create(&root, 3).unwrap();
+        writer.append(&[(2, 4), (1, 10)]).unwrap();
+        writer.append(&[(2, 3)]).unwrap();
+        writer.append(&[(0, 8)]).unwrap();
+        let disk = writer.finish().unwrap();
+        let mut tt = TimetableOwned::empty(0, 1);
+        tt.add_source("demo", "feed", "attempt").unwrap();
+        let stops = (0..3).map(|i| Stop {
+            id: format!("stop-{i}"),
+            name: format!("Stop {i}"),
+            lat: 33.65,
+            lon: -117.82 + f64::from(i) * 0.001,
+            parent: None,
+            kind: 0,
+        }).collect::<Vec<_>>();
+        add_locations(&mut tt, 0, &stops).unwrap();
+        tt.location_routes_offsets.extend_from_slice(&[0, 0, 0]);
+        let incoming = add_footpaths(&mut tt, &disk, &root).unwrap();
+        assert_eq!(tt.footpaths_out_offsets, vec![0, 2, 3, 4]);
+        assert_eq!(tt.footpaths_in_offsets, vec![0, 1, 2, 4]);
+        assert!(tt.footpaths_out.is_empty());
+        assert!(tt.footpaths_in.is_empty());
+        let unpack = |bytes: Vec<u8>| -> Vec<(u32, u32)> {
+            bytes.chunks_exact(8).map(|edge| (
+                u32::from_le_bytes(edge[..4].try_into().unwrap()),
+                u32::from_le_bytes(edge[4..].try_into().unwrap()),
+            )).collect()
+        };
+        assert_eq!(
+            unpack(std::fs::read(incoming.path()).unwrap()),
+            vec![(2, 8), (0, 10), (1, 3), (0, 4)]
+        );
+        assert_eq!(
+            unpack(std::fs::read(disk.scratch_path()).unwrap()),
+            vec![(2, 4), (1, 10), (2, 3), (0, 8)]
+        );
+        // Publish the standard timetable file, verify Edelweiss reads exactly
+        // the same two directed columns without ever building them on heap.
+        let target = root.join(format!("gentian-external-test-{}.bin", uuid::Uuid::new_v4()));
+        let external = [
+            catenary::routing_common::timetable::ExternalTimetableSection {
+                name: "footpaths_out",
+                path: disk.scratch_path(),
+                count: u64::from(disk.edge_count()),
+            },
+            catenary::routing_common::timetable::ExternalTimetableSection {
+                name: "footpaths_in",
+                path: incoming.path(),
+                count: u64::from(incoming.count()),
+            },
+        ];
+        catenary::routing_common::timetable_mmap::publish_with_external_sections(
+            &tt, &target, &external,
+        ).unwrap();
+        let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(&target).unwrap();
+        let view = mapped.view().unwrap();
+        assert_eq!(view.footpaths_out_offsets(), &[0, 2, 3, 4]);
+        assert_eq!(view.footpaths_in_offsets(), &[0, 1, 2, 4]);
+        assert_eq!(
+            view.footpaths_in().iter().map(|e| (e.target().0, e.seconds())).collect::<Vec<_>>(),
+            vec![(2, 8), (0, 10), (1, 3), (0, 4)]
+        );
+        assert_eq!(
+            view.footpaths_out().iter().map(|e| (e.target().0, e.seconds())).collect::<Vec<_>>(),
+            vec![(2, 4), (1, 10), (2, 3), (0, 8)]
+        );
+        drop(view);
+        drop(mapped);
+        std::fs::remove_file(target).unwrap();
+    }
+
+    #[test]
     fn empty_schedule_set_produces_valid_zero_trip_timetable() {
         use catenary::routing_common::timetable::ZeroCopyTimetable;
         let root = std::env::temp_dir().join(format!("gentian-empty-{}", uuid::Uuid::new_v4()));
@@ -1311,7 +1400,12 @@ mod tests {
         let schedules = ScheduleRuns::new(&root, 1).unwrap();
         assert!(schedules.is_empty());
         assemble_routes(&mut tt, schedules).unwrap();
-        add_footpaths(&mut tt, vec![Vec::new(); stops.len()]).unwrap();
+        {
+            let mut spool = super::super::footpath_spool::FootpathSpool::create(&root, stops.len()).unwrap();
+            for _ in 0..stops.len() { spool.append(&[]).unwrap(); }
+            let disk = spool.finish().unwrap();
+            add_footpaths(&mut tt, &disk, &root).unwrap();
+        }
 
         let bytes = tt.encode().unwrap();
         let timetable = ZeroCopyTimetable::new(&bytes).unwrap();
