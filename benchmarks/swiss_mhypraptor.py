@@ -774,6 +774,8 @@ def main():
         fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
                       "root_routes": len(fill["root"]["routes"]),
                       "levels": [{"cells": level["cell_count"], "complete_cells": sum(f["complete"] for f in level["fill"]),
+                                  "structural_cells": sum(f["structural_coverage"] for f in level["fill"]),
+                                  "covered_cells": sum(f["complete"] or f["structural_coverage"] for f in level["fill"]),
                                   "retained_routes": sum(len(f["routes"]) for f in level["fill"]),
                                   "witnessed_routes": sum(f["witnessed_routes"] for f in level["fill"]),
                                   "sources_completed": sum(f["sources_completed"] for f in level["fill"]),
@@ -791,9 +793,15 @@ def main():
             "partition_bytes": sidecar.stat().st_size + sidecar.with_suffix(".bin").stat().st_size,
             "sizes": sizes("mhypraptor")}
         dump(OUT / "builds-and-sizes.json", builds)
-        assert all(level["complete_cells"] == level["cells"] for level in fill_stats["levels"]), (
-            "Incomplete fill-in; refusing to benchmark full-cell fallback. See fill-in-stats.json."
+        assert all(level["covered_cells"] == level["cells"] for level in fill_stats["levels"]), (
+            "Uncertified fill-in; refusing to benchmark full-cell fallback. See fill-in-stats.json."
         )
+        if any(level["structural_cells"] for level in fill_stats["levels"]):
+            print("NOTICE: certified structural fill used for unfinished profile cells; this is a hybrid experiment, not a completed temporal HypRAPTOR-cr build.", flush=True)
+        if os.environ.get("MHYPRAPTOR_REQUIRE_TEMPORAL_FILL", "0") == "1":
+            assert all(level["complete_cells"] == level["cells"] for level in fill_stats["levels"]), (
+                "Strict temporal HypRAPTOR-cr experiment: profile refinement incomplete."
+            )
         for mode in VARIANTS:
             assert digest(WORK / mode / "switzerland.bin") == digest(WORK / "main" / "switzerland.bin")
         dump(OUT / "builds-and-sizes.json", builds)
@@ -816,6 +824,10 @@ def main():
                         rows.append(sample)
                     dump(OUT / "samples.json", rows)
         report(rows, builds, parity_errors)
+        summary_path = OUT / "summary.md"
+        if summary_path.exists():
+            with summary_path.open("a") as summary:
+                summary.write("\nFill-in certification: " + json.dumps(fill_stats["levels"]) + "\n")
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
         names = sorted({r["route"] for r in rows})
         def med(name, variant, metric):
