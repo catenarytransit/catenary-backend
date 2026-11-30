@@ -526,7 +526,7 @@ pub async fn shapes_coach_meta(req: HttpRequest) -> impl Responder {
         get_shapes_fields(),
         String::from("shapes_coach"),
         vec![String::from(
-            "https://birch.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
+            "https://birch_shapes_bus.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
         )],
         None,
         Some(15),

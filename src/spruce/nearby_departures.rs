@@ -7,7 +7,10 @@ use ahash::AHashMap;
 use ahash::AHashSet;
 use catenary::EtcdConnectionIps;
 use catenary::aspen::lib::ChateauMetadataEtcd;
-use catenary::nearby_departures::{dense_nearby_bus_radius, is_bus_route_type};
+use catenary::nearby_departures::{
+    dense_nearby_bus_radius, is_bus_route_type, is_local_priority_route_type, is_metro_route_type,
+    is_tram_route_type,
+};
 use catenary::postgres_tools::CatenaryPostgresPool;
 use chrono::NaiveDate;
 use chrono::TimeZone;
@@ -320,7 +323,7 @@ pub async fn nearby_from_coords_v3(
         {
             continue;
         }
-        if stop.primary_route_type == Some(3) {
+        if stop.primary_route_type.is_some_and(is_bus_route_type) {
             if stops.len() > 100 && dist > 4000.0 {
                 continue;
             }
@@ -472,7 +475,9 @@ async fn fetch_chateau_intermediate(
         for stop_id in &stop_ids {
             if let Some(stop) = stop_full_info_map.get(stop_id) {
                 match stop.primary_route_type {
-                    Some(0) | Some(1) | Some(3) => stops_to_check.push(stop_id.clone()),
+                    Some(route_type) if is_local_priority_route_type(route_type) => {
+                        stops_to_check.push(stop_id.clone())
+                    }
                     _ => final_stop_ids.push(stop_id.clone()),
                 }
             } else {
@@ -1054,7 +1059,7 @@ pub async fn get_nearby_departures_stream(
         {
             continue;
         }
-        if stop.primary_route_type == Some(3) {
+        if stop.primary_route_type.is_some_and(is_bus_route_type) {
             if stops.len() > 100 && dist > 4000.0 {
                 continue;
             }
@@ -1611,11 +1616,12 @@ async fn render_chateau_response(
                         );
                     }
 
-                    let is_subway_or_tram = route.route_type == 0 || route.route_type == 1;
+                    let is_subway_or_tram = is_metro_route_type(route.route_type)
+                        || is_tram_route_type(route.route_type);
 
                     if !is_subway_or_tram
                         && (is_long_distance
-                            || (matches!(station_key, StationKey::Osm(_)) && route.route_type != 3))
+                            || (matches!(station_key, StationKey::Osm(_)) && !is_bus_route_type(route.route_type)))
                     {
                         let item = DepartureItem {
                             scheduled_departure: Some(departure_ts as u64),
@@ -1907,7 +1913,7 @@ async fn finalize_chunk_response(
                 }
             }
         }
-        if limit_buses && route.route_type == 3 && min_dist > bus_cutoff_m {
+        if limit_buses && is_bus_route_type(route.route_type) && min_dist > bus_cutoff_m {
             continue;
         }
 

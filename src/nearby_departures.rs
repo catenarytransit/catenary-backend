@@ -131,7 +131,7 @@ eligible_routes AS MATERIALIZED (
           AND r.route_id = k.route_id
           AND r.chateau = $1
           AND r.route_type <> $6
-          AND (r.route_type <> ALL(ARRAY[0, 1, 3]::smallint[])
+          AND (r.route_type <> ALL(ARRAY[0, 1, 3, 5, 7, 11, 12]::smallint[])
                OR r.route_id <> ALL($5))
         OFFSET 0
     ) r
@@ -364,8 +364,32 @@ impl DepartureDistanceLimits {
     }
 }
 
+// Route types are normalised at ingest (see enum_to_int and MapLayerCategory), so
+// only the standard values below can occur. Extended types such as 7xx or 9xx are
+// already stored as 3 or 0, and every 2xx coach type is stored as 200.
+
+/// Local buses: bus and trolleybus. Coach (200) is deliberately not a bus here.
 pub fn is_bus_route_type(route_type: i16) -> bool {
-    matches!(route_type, 3 | 11 | 201..=209 | 700..=799 | 800)
+    matches!(route_type, 3 | 11)
+}
+
+/// Metro, funicular and monorail.
+pub fn is_metro_route_type(route_type: i16) -> bool {
+    matches!(route_type, 1 | 7 | 12)
+}
+
+/// Tram, light rail and cable tram.
+pub fn is_tram_route_type(route_type: i16) -> bool {
+    matches!(route_type, 0 | 5)
+}
+
+/// The local modes that the progressive priority selection can include or exclude
+/// route by route. Keep NEARBY_ITINERARY_SQL and the maple_v2_reader queries in
+/// sync with this list: `ARRAY[0, 1, 3, 5, 7, 11, 12]`.
+pub fn is_local_priority_route_type(route_type: i16) -> bool {
+    is_bus_route_type(route_type)
+        || is_metro_route_type(route_type)
+        || is_tram_route_type(route_type)
 }
 
 fn dense_stop_bus_radius(distances: impl Iterator<Item = f64>) -> Option<f64> {
@@ -2593,7 +2617,10 @@ mod pattern_batch_tests {
 
 #[cfg(test)]
 mod distance_limit_tests {
-    use super::{DepartureDistanceLimits, dense_stop_bus_radius, has_non_coach_mode};
+    use super::{
+        DepartureDistanceLimits, dense_stop_bus_radius, has_non_coach_mode, is_bus_route_type,
+        is_local_priority_route_type, is_metro_route_type, is_tram_route_type,
+    };
 
     #[test]
     fn mixed_stop_keeps_metro_but_rejects_bus_beyond_dense_bus_radius() {
@@ -2604,6 +2631,25 @@ mod distance_limit_tests {
         assert!(!limits.allows_stop(Some(3), &[Some(3)], &[], 1500.0));
         // A parent's child modes can also preserve eligible rail service.
         assert!(limits.allows_stop(Some(3), &[], &[Some(1)], 1500.0));
+    }
+
+    #[test]
+    fn nearby_modes_agree_with_the_map_layers() {
+        use crate::map_layer_category::MapLayerCategory;
+        for route_type in -5i16..2000 {
+            let layer = MapLayerCategory::from_route_type(route_type);
+            assert_eq!(is_bus_route_type(route_type), layer == MapLayerCategory::Bus);
+            assert_eq!(
+                is_metro_route_type(route_type) || is_tram_route_type(route_type),
+                layer == MapLayerCategory::Metro,
+                "{route_type}"
+            );
+            assert_eq!(
+                is_local_priority_route_type(route_type),
+                matches!(layer, MapLayerCategory::Bus | MapLayerCategory::Metro),
+                "{route_type}"
+            );
+        }
     }
 
     #[test]
@@ -2640,7 +2686,7 @@ mod distance_limit_tests {
         let sparse = DepartureDistanceLimits::new(5000.0, 302, 0, sparse_radius);
         let dense = DepartureDistanceLimits::new(5000.0, 303, 0, dense_radius);
         assert!(sparse.allows(3, 1500.1));
-        for mode in [3, 11, 209, 700, 799, 800] {
+        for mode in [3, 11] {
             assert!(dense.allows(mode, 1500.0));
             assert!(!dense.allows(mode, 1500.1));
         }
@@ -2665,13 +2711,13 @@ mod distance_limit_tests {
     }
 
     #[test]
-    fn extended_bus_modes_use_the_same_cutoff() {
+    fn bus_and_trolleybus_use_the_same_cutoff() {
         let limits = DepartureDistanceLimits::new(5000.0, 801, 0, None);
-        for mode in [3, 11, 209, 700, 701, 799, 800] {
+        for mode in [3, 11] {
             assert!(limits.allows(mode, 1000.0));
             assert!(!limits.allows(mode, 1000.1));
         }
-        for mode in [0, 1, 2, 100, 400, 900] {
+        for mode in [0, 1, 2, 5, 7, 12] {
             assert!(limits.allows(mode, 1500.0));
         }
     }
@@ -2692,7 +2738,7 @@ mod distance_limit_tests {
     #[test]
     fn requested_radius_caps_every_mode_including_unknown_stops() {
         let limits = DepartureDistanceLimits::new(500.0, 1000, 300, None);
-        for mode in [0, 1, 2, 3, 700] {
+        for mode in [0, 1, 2, 3, 11] {
             assert!(limits.allows(mode, 500.0));
             assert!(!limits.allows(mode, 500.1));
             assert!(!limits.allows(mode, f64::NAN));
@@ -2745,9 +2791,8 @@ fn priority_routes(
         .iter()
         .filter(|candidate| {
             candidate.station.is_none()
-                && ((matches!(candidate.mode, 1 | 7 | 12 | 400..=499)
-                    && candidate.distance < 500.0)
-                    || (matches!(candidate.mode, 0 | 5 | 900..=999) && candidate.distance < 400.0))
+                && ((is_metro_route_type(candidate.mode) && candidate.distance < 500.0)
+                    || (is_tram_route_type(candidate.mode) && candidate.distance < 400.0))
         })
         .map(|candidate| (&candidate.chateau, &candidate.route))
         .collect();
@@ -2775,9 +2820,9 @@ fn priority_routes(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let is_bus = matches!(candidate.mode, 3 | 11 | 201..=209 | 700..=799 | 800);
-        let is_metro = matches!(candidate.mode, 1 | 7 | 12 | 400..=499);
-        let is_tram = matches!(candidate.mode, 0 | 5 | 900..=999);
+        let is_bus = is_bus_route_type(candidate.mode);
+        let is_metro = is_metro_route_type(candidate.mode);
+        let is_tram = is_tram_route_type(candidate.mode);
         let hoisted = (is_metro && (!metro || candidate.distance < 500.0))
             || (is_tram && candidate.distance < 400.0);
         if hoisted || (is_bus && buses < bus_limit) {
@@ -2971,9 +3016,9 @@ mod progressive_tests {
             candidate("city", "metro", 1, 100.0),
             candidate("city", "metro-2", 1, 499.0),
             candidate("city", "metro-far", 1, 500.0),
-            candidate("city", "tram", 900, 399.0),
+            candidate("city", "tram", 5, 399.0),
             candidate("city", "tram-far", 0, 400.0),
-            candidate("other", "0", 700, 5.0),
+            candidate("other", "0", 11, 5.0),
         ];
         for n in 0..7 {
             candidates.push(candidate("bus", &n.to_string(), 3, 10.0 + n as f64));
@@ -3022,13 +3067,13 @@ mod progressive_tests {
             ),
             (vec![candidate("city", "metro", 1, 499.0)], 1000.0, 4),
             (vec![candidate("city", "metro", 1, 500.0)], 1000.0, 5),
-            (vec![candidate("city", "tram", 900, 399.0)], 1000.0, 4),
-            (vec![candidate("city", "tram", 900, 400.0)], 1000.0, 5),
+            (vec![candidate("city", "tram", 5, 399.0)], 1000.0, 4),
+            (vec![candidate("city", "tram", 5, 400.0)], 1000.0, 5),
             (
                 vec![
                     station_candidate("rail", "train", 1, 999.0),
                     candidate("city", "metro", 1, 499.0),
-                    candidate("city", "tram", 900, 399.0),
+                    candidate("city", "tram", 5, 399.0),
                 ],
                 999.0,
                 2,
@@ -3336,7 +3381,7 @@ mod nearby_metadata_projection_tests {
         assert!(sql.contains("ip.stop_id = ANY($2)"));
         assert!(sql.contains("im.direction_pattern_id = ANY($3)"));
         assert!(sql.contains("$4::text[] IS NULL"));
-        assert!(sql.contains("r.route_type <> ALL(ARRAY[0, 1, 3]::smallint[])"));
+        assert!(sql.contains("r.route_type <> ALL(ARRAY[0, 1, 3, 5, 7, 11, 12]::smallint[])"));
     }
 
     // Opt-in integration test: all fixture tables are connection-local
