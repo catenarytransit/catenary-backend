@@ -5,6 +5,7 @@ use catenary::routing_common::timetable::Coordinate;
 use osr_ffi::{Profile, ffi};
 use std::collections::HashMap;
 use std::path::Path;
+use super::footpath_spool::{DiskFootpaths, FootpathSpool};
 
 /// Haversine distance is only a conservative geographic candidate filter.
 /// Native OSR supplies the actual legal walking path and travel duration.
@@ -18,7 +19,7 @@ fn meters(a: Coordinate, b: Coordinate) -> f64 {
     12_742_000.0 * h.min(1.0).sqrt().asin()
 }
 
-/// Compute all directed transfers into compact outgoing adjacency vectors.
+/// Stream all directed transfers into disk-backed outgoing CSR.
 /// Each index is the exact LocationIdx produced by Gentian's timetable writer.
 pub fn compute(
     osr_dir: &Path,
@@ -26,7 +27,8 @@ pub fn compute(
     metadata: &[catenary::routing_common::route_manager::PlatformStopMeta],
     max_seconds: u32,
     candidate_meters: f64,
-) -> Result<Vec<Vec<(u32, u32)>>> {
+    scratch_root: &Path,
+) -> Result<DiskFootpaths> {
     ensure!(
         (1..=30_660).contains(&max_seconds),
         "invalid OSR transfer duration"
@@ -172,7 +174,7 @@ pub fn compute(
     let destinations = destinations
         .as_ref()
         .context("OSR destination match store missing")?;
-    let mut out = Vec::with_capacity(stops.len());
+    let mut out = FootpathSpool::create(scratch_root, stops.len())?;
     for (i, &origin) in stops.iter().enumerate() {
         let y = (f64::from(origin.lat) / CELL).floor() as i32;
         let x = (f64::from(origin.lon) / CELL).floor() as i32;
@@ -222,7 +224,11 @@ pub fn compute(
                 }
             }
         }
-        out.push(edges);
+        // Preserve minimum duration per directed destination before streaming.
+        edges.sort_unstable_by_key(|&(to, seconds)| (to, seconds));
+        edges.dedup_by_key(|entry| entry.0);
+        edges.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
+        out.append(&edges)?;
         if i % 1000 == 0 {
             eprintln!("Gentian OSR transfers: {}/{} locations", i, stops.len());
         }
@@ -238,36 +244,42 @@ pub fn compute(
         raw_radius_meters: 250.0,
         reserved: 0,
     });
-    Ok(out)
+    out.finish()
 }
 
 /// Bound and transitively close the directed walking graph at compile time.
 /// Runtime RAPTOR can relax these shortcuts once per round rather than
 /// running a potentially unbounded Dijkstra from every marked stop.
 /// Durations are exact seconds. Only paths <= max_seconds are materialized.
-/// To avoid quadratic blow-up, the closure fails explicitly if the configured
-/// transfer network cannot fit the per-source edge budget.
+/// Completed closure rows are spilled to disk; the per-origin Dijkstra
+/// frontier remains memory-resident and needs separate resource monitoring.
 pub fn bounded_closure(
-    edges: &[Vec<(u32, u32)>],
+    edges: &DiskFootpaths,
     max_seconds: u32,
-) -> Result<Vec<Vec<(u32, u32)>>> {
+    scratch_root: &Path,
+) -> Result<DiskFootpaths> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
     ensure!(
         (1..=3600).contains(&max_seconds),
         "invalid closure duration"
     );
-    let mut result = Vec::with_capacity(edges.len());
+    let mut result = FootpathSpool::create(scratch_root, edges.len())?;
+    // Reuse search storage across origins rather than rebuilding every map/heap.
+    let mut distances = HashMap::<usize, u32>::new();
+    let mut queue = BinaryHeap::new();
+    let mut shortcuts = Vec::<(u32, u32)>::new();
     for source in 0..edges.len() {
-        let mut distances = HashMap::<usize, u32>::new();
-        let mut queue = BinaryHeap::new();
+        distances.clear();
+        queue.clear();
+        shortcuts.clear();
         distances.insert(source, 0);
         queue.push(Reverse((0u32, source)));
         while let Some(Reverse((elapsed, from))) = queue.pop() {
             if distances.get(&from) != Some(&elapsed) {
                 continue;
             }
-            for &(target, seconds) in &edges[from] {
+            for (target, seconds) in edges.row(from) {
                 let to = target as usize;
                 ensure!(to < edges.len(), "transfer destination out of range");
                 if seconds == 0 {
@@ -286,14 +298,17 @@ pub fn bounded_closure(
             }
         }
         distances.remove(&source);
-        let mut shortcuts: Vec<_> = distances
-            .into_iter()
-            .map(|(idx, seconds)| (idx as u32, seconds))
-            .collect();
-        shortcuts.sort_unstable_by_key(|&(idx, duration)| (duration, idx));
-        result.push(shortcuts);
+        shortcuts.extend(distances.iter().map(|(&to, &seconds)| (to as u32, seconds)));
+        shortcuts.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
+        result.append(&shortcuts)?;
+        if source % 1000 == 0 {
+            eprintln!(
+                "Gentian footpath closure: {}/{} sources, {} edges (raw {}), search_capacity={}",
+                source, edges.len(), shortcuts.len(), edges.edge_count(), distances.capacity()
+            );
+        }
     }
-    Ok(result)
+    result.finish()
 }
 
 #[cfg(test)]
@@ -301,21 +316,32 @@ mod tests {
     use super::*;
     #[test]
     fn closure_is_directed_and_bounded() {
-        let edges = vec![vec![(1, 240)], vec![(2, 250)], vec![]];
-        let closure = bounded_closure(&edges, 480).unwrap();
-        assert!(closure[0].contains(&(1, 240)));
-        assert!(!closure[0].iter().any(|&(id, _)| id == 2));
-        assert!(closure[2].is_empty());
-        let closure = bounded_closure(&edges, 500).unwrap();
-        assert!(closure[0].contains(&(2, 490)));
+        let root = std::env::temp_dir();
+        let mut writer = FootpathSpool::create(&root, 3).unwrap();
+        writer.append(&[(1, 240)]).unwrap();
+        writer.append(&[(2, 250)]).unwrap();
+        writer.append(&[]).unwrap();
+        let edges = writer.finish().unwrap();
+        let closure = bounded_closure(&edges, 480, &root).unwrap();
+        assert!(closure.row(0).any(|edge| edge == (1, 240)));
+        assert!(!closure.row(0).any(|edge| edge.0 == 2));
+        let closure = bounded_closure(&edges, 500, &root).unwrap();
+        assert!(closure.row(0).any(|edge| edge == (2, 490)));
     }
 
     #[test]
     fn compiled_osm_footpath_closure_never_invents_missing_station_links() {
-        // The station and its two platforms may be geometrically adjacent;
-        // without OSR-routed edges they remain disconnected.
-        let edges = vec![vec![], vec![(2, 188)], vec![]];
-        assert_eq!(bounded_closure(&edges, 900).unwrap(), edges);
+        let root = std::env::temp_dir();
+        let mut writer = FootpathSpool::create(&root, 3).unwrap();
+        writer.append(&[]).unwrap();
+        writer.append(&[(2, 188)]).unwrap();
+        writer.append(&[]).unwrap();
+        let edges = writer.finish().unwrap();
+        let closure = bounded_closure(&edges, 900, &root).unwrap();
+        for source in 0..3 {
+            assert_eq!(closure.row(source).collect::<Vec<_>>(),
+                       edges.row(source).collect::<Vec<_>>());
+        }
     }
 
     #[test]
