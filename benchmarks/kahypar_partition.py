@@ -1,107 +1,220 @@
 #!/usr/bin/env python3
-"""Offline KaHyPar weighted route hypergraph partitioner (paper Sc3).
+"""Offline Mt-KaHyPar partitioning of the HypRAPTOR route/footpath hypergraph.
 
-No Python dependency is required by Edelweiss or Gentian at runtime.
-Each level partitions the induced hypergraph inside its parent independently.
+The filename remains stable for the Rust preprocessor's helper interface.
+Only preprocessing needs Python. The output is a list of assignment vectors;
+the production experiment uses one flat level with eight cells.
 """
 import argparse
+from importlib.metadata import version
 import json
 import math
 import os
 from pathlib import Path
 
-import kahypar
+import mtkahypar
 
-CONFIG = Path(__file__).with_name("cut_kKaHyPar_sea20.ini")
+MTKAHYPAR_VERSION = "1.7.1"
+# Native weights, their sums, and gains use signed 32-bit integers. Keep
+# headroom for arithmetic instead of rounding weights or replacing zero by one.
 LIMIT = 2**30 - 1
+SEEDS = (42, 73, 101)
+# Flow refinement's debug checks require positive node weights in 1.7.1.
+# Footpaths must stay zero-weight, so use the reproducible non-flow preset.
+PRESETS = {
+    "deterministic": mtkahypar.PresetType.DETERMINISTIC,
+}
+_initializer = None
+_initialized_threads = None
 
 
-def bounded_weights(values):
-    # KaHyPar uses signed integer weights; preserve proportional weights
-    # and ensure even the sum fits its integer range.
-    scale = max(1, math.ceil(sum(values) / LIMIT))
-    while True:
-        scaled = [max(1, v // scale) for v in values]
-        if sum(scaled) <= LIMIT:
-            return scaled
-        if len(values) > LIMIT:
-            raise ValueError("too many positive weights for KaHyPar")
-        scale *= 2
+def partition_settings():
+    """Effective, JSON-serializable configuration; does not start a thread pool."""
+    installed = version("mtkahypar")
+    if installed != MTKAHYPAR_VERSION:
+        raise ValueError(f"install mtkahypar=={MTKAHYPAR_VERSION}; found {installed}")
+    preset = os.environ.get("MHYPRAPTOR_PARTITION_PRESET", "deterministic")
+    if preset not in PRESETS:
+        raise ValueError("MHYPRAPTOR_PARTITION_PRESET must be deterministic; "
+                         "flow presets are not validated for zero-weight footpaths")
+    available = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                 else os.cpu_count() or 1)
+    requested = int(os.environ.get("MHYPRAPTOR_PARTITION_THREADS", "2"))
+    if not 1 <= requested <= 64:
+        raise ValueError("MHYPRAPTOR_PARTITION_THREADS must be between 1 and 64")
+    epsilon = float(os.environ.get("MHYPRAPTOR_PARTITION_EPSILON", "0.03"))
+    if not math.isfinite(epsilon) or not 0 <= epsilon < 1:
+        raise ValueError("MHYPRAPTOR_PARTITION_EPSILON must be finite and in [0, 1)")
+    factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "8").split(",")))
+    validate_factors(factors)
+    return {"engine": "Mt-KaHyPar", "version": installed, "preset": preset,
+            "objective": "CUT", "threads": min(requested, available),
+            "requested_threads": requested, "epsilon": epsilon,
+            "seeds": list(SEEDS), "factors": list(factors)}
 
 
-def split(group, weights, edges, k, seed, epsilon=0.2):
-    if len(group) <= 1:
-        return [group]
-    k = min(k, len(group))
+def validate_factors(factors):
+    if (not 1 <= len(factors) <= 3 or any(type(k) is not int or k < 2 for k in factors)
+            or math.prod(factors) > 64):
+        raise ValueError("invalid hierarchy factors")
+
+
+def validate_graph(graph):
+    weights, edges = graph["node_weights"], graph["edges"]
+    if (not weights or any(type(w) is not int or w < 0 for w in weights)
+            or sum(weights) <= 0):
+        raise ValueError("node weights must be nonnegative integers with positive total")
+    if sum(weights) > LIMIT:
+        raise ValueError(f"total node weight exceeds safe native integer limit {LIMIT}; "
+                         "weights are not rescaled")
+    if any(type(w) is not int or w <= 0 or not vertices
+           or any(type(v) is not int for v in vertices)
+           or sorted(set(vertices)) != vertices
+           or vertices[0] < 0 or vertices[-1] >= len(weights)
+           for vertices, w in edges):
+        raise ValueError("invalid weighted hyperedge")
+    if sum(w for _, w in edges) > LIMIT:
+        raise ValueError(f"total hyperedge weight exceeds safe native integer limit {LIMIT}")
+    if "route_count" in graph:
+        n = graph["route_count"]
+        if (type(n) is not int or not 1 <= n <= len(weights)
+                or any(w <= 0 for w in weights[:n]) or any(weights[n:])):
+            raise ValueError("route vertices must have positive weights and footpath vertices zero")
+        if any(any(type(r) is not int or not 0 <= r < n for r in routes)
+               for routes in graph["stop_routes"]):
+            raise ValueError("invalid stop route incidence")
+        stops = len(graph["stop_routes"])
+        for field in ("transfer_pairs", "partition_transfer_pairs", "footpath_vertices"):
+            if any(len(pair) != 2 or any(type(s) is not int or not 0 <= s < stops for s in pair)
+                   for pair in graph.get(field, [])):
+                raise ValueError(f"invalid {field} endpoints")
+        if ("footpath_vertices" in graph
+                and len(graph["footpath_vertices"]) != len(weights) - n):
+            raise ValueError("footpath vertex metadata does not match auxiliary vertices")
+    if "stop_hyperedges" in graph and any(
+            e is not None and (type(e) is not int or not 0 <= e < len(edges))
+            for e in graph["stop_hyperedges"]):
+        raise ValueError("invalid stop to hyperedge mapping")
+    if ("stop_hyperedges" in graph and "stop_routes" in graph
+            and len(graph["stop_hyperedges"]) != len(graph["stop_routes"])):
+        raise ValueError("stop to hyperedge mapping must cover every stop")
+
+
+def native_hypergraph(weights, edges, k, seed, settings):
+    """Construct a weighted hypergraph, retaining zero weights and hyperedges."""
+    global _initializer, _initialized_threads
+    threads = settings["threads"]
+    if _initializer is None:
+        _initializer = mtkahypar.initialize(threads)
+        _initialized_threads = threads
+    elif threads != _initialized_threads:
+        raise ValueError("Mt-KaHyPar threads cannot change within a running helper process")
+    mtkahypar.set_seed(seed)
+    context = _initializer.context_from_preset(PRESETS[settings["preset"]])
+    context.set_partitioning_parameters(k, settings["epsilon"], mtkahypar.Objective.CUT)
+    context.logging = False
+    graph = _initializer.create_hypergraph(
+        context, len(weights), len(edges), [vertices for vertices, _ in edges],
+        weights, [weight for _, weight in edges])
+    if graph.num_nodes() != len(weights) or graph.total_weight() != sum(weights):
+        raise RuntimeError("Mt-KaHyPar did not preserve the supplied vertex weights")
+    if context.objective != mtkahypar.Objective.CUT:
+        raise RuntimeError("Mt-KaHyPar context did not retain the CUT objective")
+    return context, graph
+
+
+def weighted_cut(edges, cells):
+    return sum(weight for vertices, weight in edges
+               if len({cells[v] for v in vertices}) > 1)
+
+
+def partition_metrics(graph, cells, k, epsilon):
+    """Validate exact assignments and native balance using unmodified weights."""
+    weights = graph["node_weights"]
+    if len(cells) != len(weights) or any(type(c) is not int or not 0 <= c < k for c in cells):
+        raise ValueError("invalid Mt-KaHyPar vertex assignments")
+    mass = [0] * k
+    for cell, weight in zip(cells, weights):
+        mass[cell] += weight
+    # Mt-KaHyPar 1.7.1 context.cpp: floor((1+epsilon)*ceil(total/k)).
+    maximum = int((1 + epsilon) * math.ceil(sum(weights) / k))
+    if min(mass) <= 0:
+        raise ValueError("Mt-KaHyPar produced a cell without positive transit weight")
+    if max(mass) > maximum:
+        raise ValueError(f"Mt-KaHyPar violated the balance bound: {mass}, maximum={maximum}")
+    n = graph.get("route_count", len(weights))
+    if set(cells[:n]) != set(range(k)):
+        raise ValueError("Mt-KaHyPar produced a cell without transit routes")
+    cut_edges = [len({cells[v] for v in vertices}) > 1 for vertices, _ in graph["edges"]]
+    metrics = {"weighted_cut": weighted_cut(graph["edges"], cells),
+               "cut_hyperedges": sum(cut_edges), "cell_weights": mass,
+               "maximum_cell_weight": maximum,
+               "implied_minimum_cell_weight": max(1, sum(weights) - (k-1)*maximum),
+               "transit_balance": max(mass) / min(mass)}
+    if "stop_hyperedges" in graph:
+        metrics["cut_stops"] = sum(e is not None and cut_edges[e]
+                                   for e in graph["stop_hyperedges"])
+    return metrics
+
+
+def split(group, weights, edges, k, seed, settings):
+    if sum(weights[v] > 0 for v in group) < k:
+        raise ValueError("fewer positive transit vertices than requested cells")
+    maximum = int((1 + settings["epsilon"]) * math.ceil(sum(weights[v] for v in group) / k))
+    heaviest = max(group, key=lambda v: weights[v])
+    if weights[heaviest] > maximum:
+        raise ValueError(f"route vertex {heaviest} has weight {weights[heaviest]}, exceeding "
+                         f"maximum cell weight {maximum} for k={k}, "
+                         f"epsilon={settings['epsilon']}; no feasible partition")
     local = {v: i for i, v in enumerate(group)}
-    offsets, pins, costs = [0], [], []
+    local_edges = []
     for vertices, weight in edges:
         inside = [local[v] for v in vertices if v in local]
         if len(inside) > 1:
-            pins.extend(inside)
-            offsets.append(len(pins))
-            costs.append(weight)
-    if not costs:
-        # No hyperedge can be cut: deterministic balancing is optimal.
-        groups = [[] for _ in range(k)]
-        loads = [0] * k
-        for v in sorted(group, key=lambda v: (-weights[v], v)):
-            part = min(range(k), key=lambda p: (loads[p], p))
-            groups[part].append(v)
-            loads[part] += weights[v]
-        return [sorted(g) for g in groups if g]
-    node_weights = bounded_weights([weights[v] for v in group])
-    graph = kahypar.Hypergraph(len(group), len(costs), offsets, pins, k,
-                              bounded_weights(costs), node_weights)
-    ctx = kahypar.Context()
-    ctx.loadINIconfiguration(str(CONFIG))
-    ctx.setK(k)
-    ctx.setEpsilon(epsilon)
-    ctx.setSeed(seed)
-    kahypar.partition(graph, ctx)
+            local_edges.append((inside, weight))
+    node_weights = [weights[v] for v in group]
+    context, hypergraph = native_hypergraph(node_weights, local_edges, k, seed, settings)
+    result = hypergraph.partition(context)
+    cells = [result.block_id(i) for i in range(len(group))]
+    metrics = partition_metrics({"node_weights": node_weights, "edges": local_edges},
+                                cells, k, settings["epsilon"])
+    if result.cut() != metrics["weighted_cut"]:
+        raise RuntimeError("native CUT does not match the recomputed weighted hyperedge cut")
+    if [result.block_weight(c) for c in range(k)] != metrics["cell_weights"]:
+        raise RuntimeError("native block weights do not match the supplied transit weights")
     blocks = [[] for _ in range(k)]
-    for local_id, global_id in enumerate(group):
-        block = graph.blockID(local_id)
-        if not 0 <= block < k:
-            raise ValueError("KaHyPar returned invalid block")
-        blocks[block].append(global_id)
-    if any(not block for block in blocks):
-        raise ValueError("KaHyPar returned an empty block")
+    for v, cell in zip(group, cells):
+        blocks[cell].append(v)
     return blocks
 
 
-def partition(graph, factors=(4, 2, 2), seed=42, epsilon=0.2):
+def partition(graph, factors=(8,), seed=42, epsilon=None, *, settings=None):
+    settings = dict(partition_settings() if settings is None else settings)
+    if epsilon is not None:
+        if not math.isfinite(epsilon) or not 0 <= epsilon < 1:
+            raise ValueError("epsilon must be finite and in [0, 1)")
+        settings["epsilon"] = epsilon
+    validate_graph(graph)
+    validate_factors(factors)
     weights, edges = graph["node_weights"], graph["edges"]
-    if not weights or any(w <= 0 for w in weights):
-        raise ValueError("invalid node weights")
-    if any(w <= 0 or len(v) < 2 or sorted(set(v)) != v or
-           v[0] < 0 or v[-1] >= len(weights) for v, w in edges):
-        raise ValueError("invalid weighted hyperedge")
-    if not 1 <= len(factors) <= 3 or any(k < 2 for k in factors) or math.prod(factors) > 64:
-        raise ValueError("invalid hierarchy factors")
     groups, levels = [list(range(len(weights)))], []
     for depth, factor in enumerate(factors):
         groups = [child for group in groups
-                  for child in split(group, weights, edges, factor, seed + depth, epsilon)]
+                  for child in split(group, weights, edges, factor, seed + depth, settings)]
         cells = [-1] * len(weights)
         for cell, group in enumerate(groups):
             for v in group:
-                if cells[v] != -1:
-                    raise ValueError("duplicate node")
                 cells[v] = cell
-        if min(cells) < 0:
-            raise ValueError("unassigned node")
-        cut = sum(w for v, w in edges if len({cells[i] for i in v}) > 1)
-        print(f"KaHyPar level={depth} cells={len(groups)} weighted_cut={cut} "
+        print(f"Mt-KaHyPar level={depth} cells={len(groups)} "
+              f"weighted_cut={weighted_cut(edges, cells)} "
               f"cell_weights={[sum(weights[v] for v in g) for g in groups]}", flush=True)
         levels.append(cells)
     return levels
 
 
 def partition_quality(graph, cells, *, selected_only=False):
-    # Actual transit-cell membership, independent of the assigned auxiliary
-    # vertices. Count cross-cell transfer endpoints conservatively, and the
-    # expected full route-event mass exposed by two independent stop endpoints.
+    # Conservative route-incidence diagnostics, not the optimization objective.
+    # The full transfer network remains the default, including for ablations.
     n = graph["route_count"]
     weights = graph["node_weights"][:n]
     if set(cells[:n]) != set(cells):
@@ -119,7 +232,8 @@ def partition_quality(graph, cells, *, selected_only=False):
             mask |= 1 << cells[r]
         masks.append(mask)
     boundaries = [m if m.bit_count() > 1 else 0 for m in masks]
-    pairs = graph.get("partition_transfer_pairs", graph["transfer_pairs"]) if selected_only else graph["transfer_pairs"]
+    pairs = (graph.get("partition_transfer_pairs", graph["transfer_pairs"])
+             if selected_only else graph["transfer_pairs"])
     for a, b in pairs:
         if (masks[a] | masks[b]).bit_count() > 1:
             boundaries[a] |= masks[a]
@@ -132,33 +246,61 @@ def partition_quality(graph, cells, *, selected_only=False):
     active_mass = sum(w * (1 - (1 - count / max(1, nonempty)) ** 2)
                       for w, count in zip(mass, incidence)) / sum(mass)
     cut_memberships = sum(m.bit_count() for m in boundaries)
-    # Both terms are dimensionless. Boundary memberships proxy profile work;
-    # active mass proxies the unavoidable full-cell scan working set.
-    score = active_mass + cut_memberships / max(1, nonempty)
-    return {"score": score, "expected_active_mass": active_mass,
+    return {"score": active_mass + cut_memberships / max(1, nonempty),
+            "expected_active_mass": active_mass,
             "boundary_memberships": cut_memberships,
             "unique_boundary_stops": sum(bool(m) for m in boundaries),
             "transit_balance": max(mass) / min(mass)}
 
 
-def choose_partition(graph, factors):
-    if "route_count" not in graph or len(factors) != 1:
-        return partition(graph, factors)
-    # Paper's Swiss eight-way partition has a 3.6 largest/smallest event
-    # ratio. A tight direct k-way balance can unnecessarily split a city.
-    candidates = [(42, 0.2), (42, 0.65), (73, 0.65)]
+def choose_partition(graph, factors, *, settings=None, diagnostics=None):
+    settings = dict(partition_settings() if settings is None else settings)
+    settings["factors"] = list(factors)
+    validate_graph(graph)
+    validate_factors(factors)
+    report = diagnostics if diagnostics is not None else {}
+    report.update(settings, selection_objective="weighted_hyperedge_cut",
+                  vertices=len(graph["node_weights"]), hyperedges=len(graph["edges"]),
+                  total_vertex_weight=sum(graph["node_weights"]),
+                  zero_weight_vertices=sum(w == 0 for w in graph["node_weights"]),
+                  candidates=[])
+    if len(factors) != 1:
+        raise ValueError("HypRAPTOR requires one flat partition level")
     best = None
-    for seed, epsilon in candidates:
-        levels = partition(graph, factors, seed=seed, epsilon=epsilon)
-        quality = partition_quality(graph, levels[-1], selected_only=True)
-        actual = partition_quality(graph, levels[-1])
-        print(f"KaHyPar candidate seed={seed} epsilon={epsilon} selection_quality={quality} full_transfer_quality={actual}", flush=True)
-        if quality is not None and (best is None or quality["score"] < best[0]):
-            best = (quality["score"], levels, quality)
+    for seed in settings["seeds"]:
+        candidate = {"seed": seed}
+        report["candidates"].append(candidate)
+        try:
+            levels = partition(graph, factors, seed=seed, settings=settings)
+            metrics = partition_metrics(graph, levels[-1], factors[0], settings["epsilon"])
+            actual = partition_quality(graph, levels[-1]) if "route_count" in graph else None
+            candidate.update(valid=True, **metrics, full_transfer_quality=actual)
+        except ValueError as error:
+            candidate.update(valid=False, error=str(error))
+            print(f"Mt-KaHyPar candidate seed={seed} rejected: {error}", flush=True)
+            continue
+        print(f"Mt-KaHyPar candidate seed={seed} epsilon={settings['epsilon']} "
+              f"weighted_cut={metrics['weighted_cut']} "
+              f"full_transfer_quality={actual}", flush=True)
+        key = (metrics["weighted_cut"], seed)
+        if best is None or key < best[0]:
+            best = (key, levels, candidate)
     if best is None:
-        raise ValueError("no valid transit partition candidate")
-    print(f"KaHyPar selected quality={best[2]} full_transfer_quality={partition_quality(graph, best[1][-1])}", flush=True)
+        raise ValueError("no valid balanced transit partition candidate")
+    report["selected_seed"] = best[2]["seed"]
+    report["selected"] = best[2]
+    print(f"Mt-KaHyPar selected seed={best[2]['seed']} "
+          f"weighted_cut={best[2]['weighted_cut']} "
+          f"full_transfer_quality={best[2]['full_transfer_quality']}", flush=True)
     return best[1]
+
+
+def diagnostics_path(output):
+    for suffix in (".vertex-partitions.json", ".partitions.json"):
+        if output.name.endswith(suffix):
+            return output.with_name(output.name.removesuffix(suffix)
+                                    + ".partition-diagnostics.json")
+    return output.with_suffix(".partition-diagnostics.json")
 
 
 def main():
@@ -166,9 +308,15 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "8").split(",")))
-    levels = choose_partition(json.loads(args.input.read_text()), factors)
-    args.output.write_text(json.dumps(levels))
+    settings = partition_settings()
+    print("Mt-KaHyPar configuration=" + json.dumps(settings, sort_keys=True), flush=True)
+    report = dict(settings)
+    try:
+        levels = choose_partition(json.loads(args.input.read_text()), tuple(settings["factors"]),
+                                  settings=settings, diagnostics=report)
+        args.output.write_text(json.dumps(levels))
+    finally:
+        diagnostics_path(args.output).write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

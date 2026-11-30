@@ -1,4 +1,4 @@
-name: Switzerland flat HypRAPTOR experiment
+name: Switzerland HypRAPTOR with Mt-KaHyPar
 
 on:
   push:
@@ -21,7 +21,7 @@ on:
           - paper-style
         default: production
       partition_footpath_meters:
-        description: "KaHyPar-only geographic footpath radius (0 = route-only; all = unrestricted)"
+        description: "Partition footpaths (all = full transfer graph; finite radii are explicit ablations)"
         type: choice
         options:
           - '0'
@@ -29,7 +29,15 @@ on:
           - '400'
           - '800'
           - all
-        default: '200'
+        default: all
+      partition_threads:
+        description: "Mt-KaHyPar worker threads"
+        type: string
+        default: '2'
+      partition_epsilon:
+        description: "Mt-KaHyPar maximum cell weight above the average (0.03 = 3%)"
+        type: string
+        default: '0.03'
       footpath_policy:
         description: "Runtime no-boarding footpath diagnostics; prune is experimental PONG-only"
         type: choice
@@ -37,11 +45,11 @@ on:
           - 'off'
           - count
           - prune
-        default: count
+        default: 'off'
       backbone_km:
         description: "Always-full interregional route span threshold in km (0 disables)"
         type: string
-        default: '50'
+        default: '0'
       osm_source:
         description: 'OSM provider (auto tries BBBike, then Geofabrik; rejects incomplete inputs)'
         type: choice
@@ -78,10 +86,15 @@ jobs:
       # entire benchmark within the six-hour Actions job limit.
       MHYPRAPTOR_FILL_BUDGET_SECONDS: '1800'
       MHYPRAPTOR_PARTITION_FACTORS: '8'
-      MHYPRAPTOR_BACKBONE_KM: ${{ inputs.backbone_km || '50' }}
+      MHYPRAPTOR_BACKBONE_KM: ${{ inputs.backbone_km || '0' }}
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
-      MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || '200' }}
-      MHYPRAPTOR_FOOTPATH_POLICY: ${{ inputs.footpath_policy || 'count' }}
+      MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
+      MHYPRAPTOR_PARTITION_THREADS: ${{ inputs.partition_threads || '2' }}
+      MHYPRAPTOR_PARTITION_EPSILON: ${{ inputs.partition_epsilon || '0.03' }}
+      # The pinned flow refinement assumes positive node weights. Keep the
+      # verified preset without flow for zero-weight footpath vertices.
+      MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
+      MHYPRAPTOR_FOOTPATH_POLICY: ${{ inputs.footpath_policy || 'off' }}
       PYTHONUNBUFFERED: '1'
       BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
@@ -115,10 +128,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install and test OSM integrity checker
+      - name: Install Mt-KaHyPar and test benchmark helpers
         run: |
-          python3 -m pip install 'osmium==4.3.2' 'kahypar==1.3.6'
+          python3 -m pip install 'osmium==4.3.2' 'mtkahypar==1.7.1'
           python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
+          python3 -m unittest discover -s benchmarks -p test_swiss_mhypraptor.py -v
           python3 -m unittest discover -s benchmarks -p test_check_swiss_osm.py -v
           python3 -m unittest discover -s benchmarks -p test_swiss_osm_providers.py -v
       - name: Prepare and verify shared Swiss benchmark inputs
@@ -167,6 +181,7 @@ jobs:
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
           cargo test --release --lib routing_common::mhypraptor
+          MHYPRAPTOR_KAHYPAR_HELPER="$GITHUB_WORKSPACE/benchmarks/kahypar_partition.py" cargo test --release --lib mt_kahypar_partitions_the_rust_exported_hypergraph -- --ignored
           cargo test --release --lib routing_common::routing_index
       - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, partition and benchmark
         run: python3 benchmarks/swiss_mhypraptor.py --use-prepared-inputs
