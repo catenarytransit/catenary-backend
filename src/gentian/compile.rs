@@ -1044,40 +1044,69 @@ fn compile_source(
     Ok(())
 }
 
-fn add_footpaths(tt: &mut TimetableOwned, mut transfers: Vec<Vec<(u32, u32)>>) -> Result<()> {
-    ensure!(
-        transfers.len() == tt.coordinates.len(),
-        "footpath location count mismatch"
-    );
-    let mut incoming = vec![Vec::<(u32, u32)>::new(); transfers.len()];
-    for (from, edges) in transfers.iter_mut().enumerate() {
-        // Keep the fastest edge for each directed stop pair.
-        edges.sort_unstable_by_key(|&(to, seconds)| (to, seconds));
-        edges.dedup_by_key(|entry| entry.0);
-        // Store by ascending duration (ties by target) so RAPTOR can stop
-        // scanning a stop's footpaths early once they cannot improve.
-        edges.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
-        for &(to, seconds) in edges.iter() {
-            ensure!((to as usize) < incoming.len(), "unknown footpath target");
+fn add_footpaths(
+    tt: &mut TimetableOwned,
+    transfers: &super::footpath_spool::DiskFootpaths,
+) -> Result<()> {
+    let locations = tt.coordinates.len();
+    ensure!(transfers.len() == locations, "footpath location count mismatch");
+    // Two scans construct the reverse CSR with exact-size columns. Avoid the
+    // old Vec<Vec<Edge>> incoming graph and its millions of individual headers.
+    let mut incoming_counts = vec![0u32; locations];
+    let mut outgoing_count: usize = 0;
+    for from in 0..locations {
+        for (to, seconds) in transfers.row(from) {
+            ensure!((to as usize) < locations, "unknown footpath target");
             ensure!(seconds > 0, "nonpositive OSR transfer duration");
+            if from == to as usize {
+                continue;
+            }
+            outgoing_count = outgoing_count.checked_add(1).context("footpath count overflow")?;
+            incoming_counts[to as usize] = incoming_counts[to as usize]
+                .checked_add(1).context("incoming degree overflow")?;
+        }
+    }
+    let total = as_u32(outgoing_count)?;
+    let mut incoming_offsets = Vec::with_capacity(locations + 1);
+    incoming_offsets.push(0u32);
+    for count in incoming_counts {
+        let next = incoming_offsets.last().copied().unwrap()
+            .checked_add(count).context("incoming footpath offsets overflow")?;
+        incoming_offsets.push(next);
+    }
+    ensure!(incoming_offsets[locations] == total, "incoming/outgoing footpath mismatch");
+    let mut cursor = incoming_offsets[..locations].to_vec();
+    tt.footpaths_in.clear();
+    tt.footpaths_in.resize(outgoing_count, PackedFootpath::default());
+    tt.footpaths_out.clear();
+    tt.footpaths_out.reserve(outgoing_count);
+    tt.footpaths_out_offsets.clear();
+    tt.footpaths_out_offsets.push(0);
+    for from in 0..locations {
+        for (to, seconds) in transfers.row(from) {
             if from == to as usize {
                 continue;
             }
             tt.footpaths_out
                 .push(PackedFootpath::new(LocationIdx(to), seconds)?);
-            incoming[to as usize].push((u32::try_from(from)?, seconds));
+            let position = cursor[to as usize] as usize;
+            tt.footpaths_in[position] =
+                PackedFootpath::new(LocationIdx(as_u32(from)?), seconds)?;
+            cursor[to as usize] += 1;
         }
-        tt.footpaths_out_offsets
-            .push(as_u32(tt.footpaths_out.len())?);
+        tt.footpaths_out_offsets.push(as_u32(tt.footpaths_out.len())?);
     }
-    for edges in &mut incoming {
-        edges.sort_unstable_by_key(|&(from, seconds)| (seconds, from));
-        for &(from, seconds) in edges.iter() {
-            tt.footpaths_in
-                .push(PackedFootpath::new(LocationIdx(from), seconds)?);
-        }
-        tt.footpaths_in_offsets.push(as_u32(tt.footpaths_in.len())?);
+    for location in 0..locations {
+        ensure!(
+            cursor[location] == incoming_offsets[location + 1],
+            "incomplete incoming CSR"
+        );
+        let from = incoming_offsets[location] as usize;
+        let to = incoming_offsets[location + 1] as usize;
+        tt.footpaths_in[from..to]
+            .sort_unstable_by_key(|edge| (edge.seconds(), edge.target().0));
     }
+    tt.footpaths_in_offsets = incoming_offsets;
     Ok(())
 }
 
@@ -1193,18 +1222,27 @@ pub fn build(
     }
     let identities = assemble_routes(&mut tt, schedules)?;
     let platform_metadata = load_platform_metadata(client, sources, &tt)?;
-    let transfers = super::footpaths::compute(
+    let raw_transfers = super::footpaths::compute(
         osr_dir,
         &mut tt,
         &platform_metadata,
         max_seconds,
         candidate_meters,
+        scratch_root,
     )?;
     // Every edge must be routed through the OSM pedestrian network. Avoid
     // parent/child beelines that can jump over tracks or between OSR levels.
-    // Closing the directed, OSR-verified graph preserves this invariant.
-    let transfers = super::footpaths::bounded_closure(&transfers, max_seconds)?;
-    add_footpaths(&mut tt, transfers)?;
+    // Preserve exact directed closure while spilling each completed source row.
+    let closed_transfers =
+        super::footpaths::bounded_closure(&raw_transfers, max_seconds, scratch_root)?;
+    eprintln!(
+        "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
+        raw_transfers.edge_count(),
+        closed_transfers.edge_count()
+    );
+    drop(raw_transfers);
+    add_footpaths(&mut tt, &closed_transfers)?;
+    drop(closed_transfers);
     transfer_rules.finish(&mut tt);
     let bytes = catenary::routing_common::timetable_mmap::publish(&tt, output)?;
     // Static-build-only sidecar. Realtime updates never write it; Edelweiss
@@ -1311,7 +1349,12 @@ mod tests {
         let schedules = ScheduleRuns::new(&root, 1).unwrap();
         assert!(schedules.is_empty());
         assemble_routes(&mut tt, schedules).unwrap();
-        add_footpaths(&mut tt, vec![Vec::new(); stops.len()]).unwrap();
+        {
+            let mut spool = super::super::footpath_spool::FootpathSpool::create(&root, stops.len()).unwrap();
+            for _ in 0..stops.len() { spool.append(&[]).unwrap(); }
+            let disk = spool.finish().unwrap();
+            add_footpaths(&mut tt, &disk).unwrap();
+        }
 
         let bytes = tt.encode().unwrap();
         let timetable = ZeroCopyTimetable::new(&bytes).unwrap();
