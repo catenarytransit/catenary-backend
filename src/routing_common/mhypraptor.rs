@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const DAY: i64 = 86_400;
 const MAX_PROFILE_DURATION: i64 = 5 * DAY;
 // The benchmark CLI RouterSettings already limits queries to five boardings.
@@ -81,7 +81,7 @@ pub(crate) struct Index {
     #[serde(skip)]
     sparse: Arc<Vec<Option<SparseRoute>>>,
     #[serde(skip)]
-    endpoint_masks: Vec<u64>,
+    endpoint_masks: Vec<(u64,u64)>,
 }
 
 fn fingerprint(path: &Path) -> Result<String> {
@@ -392,12 +392,12 @@ fn envelope_positions(board:&[usize],alight:&[usize])->Vec<u32>{
     }
     keep.iter().enumerate().filter_map(|(i,&v)|v.then_some(i as u32)).collect()
 }
-fn structural_fill(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork)->Vec<RouteEvents>{
+fn structural_fill(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,entry_ready:&[usize])->Vec<RouteEvents>{
     let mut events=Vec::new();
     for &r in &net.routes{
         let pattern=tt.stops_on(RouteIdx(r as u32));
         let board:Vec<_>=pattern.iter().enumerate().map(|(i,s)|
-            if i+1<pattern.len() && s.outbound(){net.entry_ready[net.local[s.location().idx()]]}else{UNREACHABLE}).collect();
+            if i+1<pattern.len() && s.outbound(){entry_ready[net.local[s.location().idx()]]}else{UNREACHABLE}).collect();
         let alight:Vec<_>=pattern.iter().enumerate().map(|(i,s)|
             if i>0 && s.inbound(){net.exit_arrival[net.local[s.location().idx()]]}else{UNREACHABLE}).collect();
         let positions=envelope_positions(&board,&alight);
@@ -408,6 +408,32 @@ fn structural_fill(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork)->Vec<RouteEvents>
     }
     events.sort_unstable_by_key(|e|e.route);
     events
+}
+
+// Union completed temporal witnesses with the structural envelope of only
+// the unfinished sources. Merge per original transport (not Cartesian
+// products), then group equal stop sequences for the compressed index.
+fn merge_source_coverage(mut witnesses:Witnesses,envelope:Vec<RouteEvents>)->Vec<RouteEvents>{
+    let mut result=Vec::new();
+    for e in envelope {
+        let mut trips=witnesses.remove(&(e.route as usize)).unwrap_or_default();
+        let mut groups=BTreeMap::<Vec<u32>,Vec<u32>>::new();
+        for g in e.groups {
+            for t in g.transports {
+                let positions=if let Some(mut p)=trips.remove(&t){
+                    p.extend(g.positions.iter().copied());p.into_iter().collect()
+                }else{g.positions.clone()};
+                groups.entry(positions).or_default().push(t);
+            }
+        }
+        for (t,p) in trips{groups.entry(p.into_iter().collect()).or_default().push(t);}
+        result.push(RouteEvents{route:e.route,groups:groups.into_iter().map(|(positions,mut transports)|{
+            transports.sort_unstable();TripGroup{positions,transports}
+        }).collect()});
+    }
+    result.extend(witnesses.into_iter().map(|(route,trips)|group_witnesses(route,trips)));
+    result.sort_unstable_by_key(|e|e.route);
+    result
 }
 
 // Every UTC departure day with the same sequence of service-day bitsets
@@ -710,13 +736,14 @@ fn compute_fill(
     cuts: &CutStops, cell: usize, horizon: i64, deadline: Instant,
 ) -> Fill {
     let net = CellNetwork::new(tt,routes,cuts,cell);
-    let envelope=structural_fill(tt,&net);
+    let envelope=structural_fill(tt,&net,&net.entry_ready);
     let envelope_routes=envelope.len();
     let envelope_events:u64=envelope.iter().flat_map(|e|&e.groups).map(|g|g.positions.len() as u64*g.transports.len() as u64).sum();
     eprintln!("HypRAPTOR structural cell={cell} routes={envelope_routes}/{} retained_trip_events={envelope_events} entries={} exits={}",net.routes.len(),net.sources.len(),net.boundary.iter().filter(|&&x|x).count());
     let mut retained = vec![false; net.allowed.len()];
     let mut count = 0;
     let mut sources_completed = 0;
+    let mut completed_sources=HashSet::new();
     let mut anchor_count = 0;
     let mut complete = true;
     let mut witnesses=Witnesses::new();
@@ -738,16 +765,18 @@ fn compute_fill(
                 let mut anchors=0;
                 let mut events=Witnesses::new();
                 let done=profile_source(tt,transports,&net,source,&days,horizon,deadline,&mut mask,&mut found,&mut anchors,&mut events);
-                (done,retained_routes(&net.routes,&mask,true),anchors,events)
+                (source,done,retained_routes(&net.routes,&mask,true),anchors,events)
             }).collect();
-            for (done,routes,anchors,events) in results {
+            for (source,done,routes,anchors,events) in results {
+                anchor_count+=anchors;
+                complete &= done;
+                if !done{continue;}
+                completed_sources.insert(source);
+                sources_completed+=1;
                 for (r,trips) in events {
                     let dst=witnesses.entry(r).or_default();
                     for (t,positions) in trips { dst.entry(t).or_default().extend(positions); }
                 }
-                anchor_count+=anchors;
-                sources_completed+=usize::from(done);
-                complete &= done;
                 for r in routes {
                     let r=r as usize;
                     if !retained[r]{retained[r]=true;count+=1;}
@@ -763,9 +792,15 @@ fn compute_fill(
     let events=if complete {
         witnesses.into_iter().map(|(route,trips)|group_witnesses(route,trips)).collect::<Vec<_>>()
     }else{
-        // Never publish a partial profile as if it were complete. Discard its
-        // partial witnesses and use the independently certified envelope.
-        envelope
+        // Completed sources retain their timetable witnesses. Only sources
+        // without a finished profile need the broader structural certificate.
+        let pending:Vec<_>=net.sources.iter().copied().filter(|s|!completed_sources.contains(s)).collect();
+        let residual=if completed_sources.is_empty(){envelope}else{
+            let (entry,_,_)=boundary_distances(tt,&net.routes,&net.local,&net.transfers,&pending,&net.boundary);
+            structural_fill(tt,&net,&entry)
+        };
+        eprintln!("HypRAPTOR source coverage cell={cell} temporal_sources={} structural_sources={} residual_routes={}",completed_sources.len(),pending.len(),residual.len());
+        merge_source_coverage(witnesses,residual)
     };
     let routes=events.iter().map(|e|e.route).collect();
     Fill { routes, events, complete, structural_coverage:!complete, cutstops:net.cut_count, sources_completed, witnessed_routes:count, anchors:anchor_count }
@@ -892,18 +927,57 @@ pub(crate) struct SparseGroup {
 }
 pub(crate) struct SparseRoute {
     pub(crate) groups:Vec<SparseGroup>,
-    locations:Vec<u32>,
+    groups_at:Vec<(u32,Vec<(usize,usize)>)>,
+    transport_group:Vec<(u32,usize)>,
 }
 impl SparseRoute {
-    pub(crate) fn transport_allowed(&self,t:TransportIdx)->bool {
-        self.groups.iter().any(|g|g.chains.iter().any(|c|c.transports.binary_search_by_key(&t.0,|v|v.0).is_ok()))
+    fn group_for_transport(&self,t:TransportIdx)->Option<&SparseGroup>{
+        let i=self.transport_group.binary_search_by_key(&t.0,|v|v.0).ok()?;
+        self.groups.get(self.transport_group[i].1)
     }
+    pub(crate) fn transport_allowed(&self,t:TransportIdx)->bool {self.group_for_transport(t).is_some()}
     pub(crate) fn ride_allowed(&self,t:TransportIdx,start:usize,finish:usize)->bool {
-        self.groups.iter().any(|g|g.positions.binary_search(&(start as u32)).is_ok()
-            && g.positions.binary_search(&(finish as u32)).is_ok()
-            && g.chains.iter().any(|c|c.transports.binary_search_by_key(&t.0,|v|v.0).is_ok()))
+        self.group_for_transport(t).is_some_and(|g|g.positions.binary_search(&(start as u32)).is_ok()
+            && g.positions.binary_search(&(finish as u32)).is_ok())
     }
-    pub(crate) fn serves(&self,loc:usize)->bool {self.locations.binary_search(&(loc as u32)).is_ok()}
+    fn groups_at(&self,loc:usize)->&[(usize,usize)]{
+        self.groups_at.binary_search_by_key(&(loc as u32),|v|v.0).ok()
+            .map_or(&[],|i|self.groups_at[i].1.as_slice())
+    }
+    fn boardable(&self,g:usize,pos:usize,reverse:bool)->bool{
+        let stops=&self.groups[g].stops;
+        if reverse {pos>0 && stops[pos].inbound()}else{pos+1<stops.len() && stops[pos].outbound()}
+    }
+    pub(crate) fn serves(&self,loc:usize,reverse:bool)->bool{
+        self.groups_at(loc).iter().any(|&(g,pos)|self.boardable(g,pos,reverse))
+    }
+    pub(crate) fn marked_groups(&self,original:&[super::timetable::PackedStop],reverse:bool,marked:impl Fn(usize)->bool)->Vec<(usize,usize)>{
+        let mut candidates=Vec::new();
+        if self.groups.len()==1{
+            let stops=&self.groups[0].stops;
+            for step in 0..stops.len(){
+                let pos=if reverse{stops.len()-step-1}else{step};
+                if self.boardable(0,pos,reverse) && marked(stops[pos].location().idx()){
+                    candidates.push((0,step));break;
+                }
+            }
+            return candidates;
+        }
+        for stop in original{
+            let loc=stop.location().idx();
+            if !marked(loc){continue;}
+            for &(g,pos) in self.groups_at(loc){
+                if !self.boardable(g,pos,reverse){continue;}
+                let step=if reverse{self.groups[g].stops.len()-pos-1}else{pos};
+                candidates.push((g,step));
+            }
+        }
+        // First marked position in scan direction, once per group. Sort by
+        // group ID to keep deterministic route/timing ties.
+        candidates.sort_unstable();
+        candidates.dedup_by_key(|v|v.0);
+        candidates
+    }
 }
 fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex)->Result<()> {
     ensure!(cfg!(target_endian="little") && std::mem::size_of::<usize>()==8,"HypRAPTOR-cr requires 64-bit little-endian");
@@ -1000,12 +1074,23 @@ fn map_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>)->Resul
             }
             actual.sort_unstable();
             ensure!(actual==g.transports,"compressed transport list mismatch");
-            let entry=sparse[route as usize].get_or_insert_with(||SparseRoute{groups:Vec::new(),locations:Vec::new()});
-            entry.locations.extend(stops.iter().map(|s|s.location().0));
+            let entry=sparse[route as usize].get_or_insert_with(||SparseRoute{groups:Vec::new(),groups_at:Vec::new(),transport_group:Vec::new()});
+            let group_id=entry.groups.len();
+            entry.transport_group.extend(actual.iter().map(|&t|(t,group_id)));
             entry.groups.push(SparseGroup{positions,stops,chains});
         }
     }
-    for route in sparse.iter_mut().flatten(){route.locations.sort_unstable();route.locations.dedup();}
+    for route in sparse.iter_mut().flatten(){
+        let mut by_stop=BTreeMap::<u32,Vec<(usize,usize)>>::new();
+        for (g,group) in route.groups.iter().enumerate(){
+            for (pos,stop) in group.stops.iter().enumerate(){
+                by_stop.entry(stop.location().0).or_default().push((g,pos));
+            }
+        }
+        route.groups_at=by_stop.into_iter().collect();
+        route.transport_group.sort_unstable();
+        ensure!(route.transport_group.windows(2).all(|w|w[0].0<w[1].0),"duplicate compressed transport group");
+    }
     Ok(sparse)
 }
 
@@ -1013,14 +1098,19 @@ pub(crate) struct QueryMask {
     pub(crate) routes:Vec<bool>,
     restricted:Vec<bool>,
     sparse:Arc<Vec<Option<SparseRoute>>>,
+    pub(crate) active_cells:u64,
 }
 impl QueryMask {
+    pub(crate) fn restricted_routes(&self)->u64 {
+        self.restricted.iter().filter(|&&v|v).count() as u64
+    }
     pub(crate) fn sparse_route(&self,route:RouteIdx)->Option<&SparseRoute> {
         if self.restricted[route.idx()] {self.sparse[route.idx()].as_ref()}else{None}
     }
 }
 
 impl Index {
+    pub(crate) fn cell_count(&self)->u64 {self.levels[0].cell_count as u64}
     fn validate(&self, n: usize) -> Result<()> {
         ensure!(self.version==VERSION && self.levels.len()==1,"invalid flat fill-in version/levels");
         ensure!(self.root.routes.iter().all(|&r| (r as usize)<n)
@@ -1071,9 +1161,8 @@ impl Index {
         let n=tt.route_transport_ranges().len();
         if q.allowed_modes!=u16::MAX || q.max_boardings>BOARDINGS || i64::from(q.max_duration_seconds)>MAX_PROFILE_DURATION {return None;}
         let level=self.levels.last().expect("validated partition");
-        let mask=|eps:&[WalkingEndpoint]|eps.iter().fold(0u64,|m,e|m|self.endpoint_masks[e.stop.idx()]);
-        let src=mask(&q.access);
-        let dst=mask(&q.egress);
+        let src=q.access.iter().fold(0u64,|m,e|m|self.endpoint_masks[e.stop.idx()].0);
+        let dst=q.egress.iter().fold(0u64,|m,e|m|self.endpoint_masks[e.stop.idx()].1);
         if src==0 || dst==0 {return None;}
         let active=src|dst;
         let mut routes=vec![false;n];
@@ -1086,7 +1175,16 @@ impl Index {
             for e in &f.events {let r=e.route as usize;routes[r]=true;restricted[r]=true;}
         }
         if routes.iter().all(|&v|v) && restricted.iter().all(|&v|!v) {return None;}
-        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse)})
+        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),active_cells:active.count_ones() as u64})
+    }
+}
+
+fn add_endpoint_route(masks:&mut [(u64,u64)],stops:&[super::timetable::PackedStop],cell:u8) {
+    let bit=1u64<<cell;
+    for (pos,stop) in stops.iter().enumerate() {
+        let entry=&mut masks[stop.location().idx()];
+        if pos+1<stops.len() && stop.outbound(){entry.0|=bit;}
+        if pos>0 && stop.inbound(){entry.1|=bit;}
     }
 }
 
@@ -1100,13 +1198,14 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>)->Res
     idx.validate(tt.route_transport_ranges().len())?;
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
     let level=&idx.levels[0];
-    let direct:Vec<u64>=(0..tt.coordinates().len()).map(|s|tt.routes_at(LocationIdx(s as u32)).iter()
-        .fold(0u64,|mask,r|mask|(1u64<<level.cells[r.idx()]))).collect();
-    idx.endpoint_masks=(0..direct.len()).map(|s|{
-        let p=LocationIdx(s as u32);
-        tt.footpaths_from(p).iter().chain(tt.footpaths_to(p).iter())
-            .fold(direct[s],|mask,fp|mask|direct[fp.target().idx()])
-    }).collect();
+    // OSR access/egress are already explicit walking endpoints. execute_point
+    // initializes round zero at those locations, and applies transit footpaths
+    // only after a ride. Expanding them through the transfer graph here makes
+    // unrelated cells active and defeats HypRAPTOR (particularly at rail hubs).
+    idx.endpoint_masks=vec![(0,0);tt.coordinates().len()];
+    for (r,&cell) in level.cells.iter().enumerate() {
+        add_endpoint_route(&mut idx.endpoint_masks,tt.stops_on(RouteIdx(r as u32)),cell);
+    }
     eprintln!("Edelweiss startup: MhypRAPTOR fill-in loaded (compressed mmap) in {:.3}s",start.elapsed().as_secs_f64());
     Ok(Some(Arc::new(idx)))
 }
@@ -1114,6 +1213,28 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>)->Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn endpoint_cells_respect_direction_and_terminal_positions(){
+        use super::super::timetable::PackedStop;
+        let stop=|loc,alight,board|PackedStop::new(LocationIdx(loc),alight,board,true,true).unwrap();
+        let mut masks=vec![(0,0);4];
+        add_endpoint_route(&mut masks,&[stop(0,true,true),stop(1,true,false),stop(2,true,true)],1);
+        add_endpoint_route(&mut masks,&[stop(1,true,true),stop(3,true,true)],2);
+        assert_eq!(masks,vec![(2,0),(4,2),(0,2),(0,4)]);
+    }
+    #[test]
+    fn unfinished_source_envelope_merges_by_original_transport(){
+        let mut witnesses=Witnesses::new();
+        witnesses.entry(1).or_default().insert(10,BTreeSet::from([0,3]));
+        witnesses.entry(2).or_default().insert(20,BTreeSet::from([0,1]));
+        let fill=merge_source_coverage(witnesses,vec![RouteEvents{route:1,groups:vec![TripGroup{positions:vec![1,2],transports:vec![10,11]}]}]);
+        assert_eq!(fill.len(),2);
+        assert_eq!(fill[0].groups[0].positions,vec![0,1,2,3]);
+        assert_eq!(fill[0].groups[0].transports,vec![10]);
+        assert_eq!(fill[0].groups[1].positions,vec![1,2]);
+        assert_eq!(fill[0].groups[1].transports,vec![11]);
+        assert_eq!(fill[1].route,2);
+    }
     #[test]
     fn structural_envelope_keeps_only_rides_that_fit_both_boundaries() {
         let inf=UNREACHABLE;
