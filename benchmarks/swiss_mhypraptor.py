@@ -322,14 +322,15 @@ def queries(day):
         dump(path, request)
         yield name, path
 
-def query(mode, name, request, iteration):
-    prefix = OUT / f"{name}-{mode}-{iteration}"
+def query(mode, name, request, iteration, partition_enabled=True):
+    label = mode if partition_enabled else "same-engine-unpartitioned"
+    prefix = OUT / f"{name}-{label}-{iteration}"
     timing_path = prefix.with_suffix(".timings.json")
     cfg = config(database(mode))
     rc = WORK / mode / "regions.toml"
     env = env_for(mode)
     env.pop("EDELWEISS_MHYPRAPTOR_INDEX", None)
-    if mode == "mhypraptor":
+    if mode == "mhypraptor" and partition_enabled:
         env["EDELWEISS_MHYPRAPTOR_INDEX"] = str(WORK / mode / "switzerland.mhypraptor.json")
     cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
            "--query", request, "--query-timings", timing_path, "--database-url", database(mode)]
@@ -346,14 +347,19 @@ def query(mode, name, request, iteration):
     response = json.loads(prefix.with_suffix(".response.json").read_text())
     timing = json.loads(timing_path.read_text())
     stats = response["debugOutput"]["raptor"]
-    if mode == "mhypraptor":
+    if mode == "mhypraptor" and partition_enabled:
         assert stats["mhypraptor_allowed_routes"] is not None, f"partition filter not active: {prefix}"
         assert "MhypRAPTOR fill-in loaded" in log, f"fill-in was not loaded at startup: {prefix}"
     timing.update(routes_scanned=stats["routes_scanned"],
                   stop_events_scanned=stats["stop_events_scanned"],
                   allowed_routes=stats.get("mhypraptor_allowed_routes"),
                   total_routes=stats.get("mhypraptor_total_routes"),
-                  partition_setup_ms=stats.get("mhypraptor_setup_ms", 0))
+                  partition_setup_ms=stats.get("mhypraptor_setup_ms", 0),
+                  active_cells=stats.get("mhypraptor_active_cells"),
+                  total_cells=stats.get("mhypraptor_total_cells", 0),
+                  restricted_routes=stats.get("mhypraptor_restricted_routes", 0),
+                  groups_considered=stats.get("mhypraptor_groups_considered", 0),
+                  groups_scanned=stats.get("mhypraptor_groups_scanned", 0))
     assert not stats.get("profile_budget_exhausted"), f"query budget exhausted: {prefix}"
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
@@ -361,7 +367,7 @@ def query(mode, name, request, iteration):
     assert itineraries, f"{prefix}: no transit itineraries; inspect logs"
     # Compare Pareto objectives, not volatile internal source attempt IDs.
     signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
-    return signature, {"route": name, "group": "urban" if name in URBAN else "intercity", "variant": mode, "round": iteration,
+    return signature, {"route": name, "group": "urban" if name in URBAN else "intercity", "variant": label, "round": iteration,
                        "journey_count": len(itineraries), "cli_wall_ms": wall, **timing}
 
 def percentile(xs, p):
@@ -369,7 +375,7 @@ def percentile(xs, p):
 
 def report(rows, builds, parity_errors):
     with (OUT / "samples.csv").open("w") as f:
-        fields = ["route", "group", "variant", "round", "journey_count", "raptor_ms", "query_total_ms", "cli_wall_ms", "routes_scanned", "stop_events_scanned", "allowed_routes", "total_routes", "partition_setup_ms"]
+        fields = ["route", "group", "variant", "round", "journey_count", "raptor_ms", "query_total_ms", "cli_wall_ms", "routes_scanned", "stop_events_scanned", "allowed_routes", "total_routes", "partition_setup_ms", "active_cells", "total_cells", "restricted_routes", "groups_considered", "groups_scanned"]
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
@@ -806,6 +812,7 @@ def main():
             assert digest(WORK / mode / "switzerland.bin") == digest(WORK / "main" / "switzerland.bin")
         dump(OUT / "builds-and-sizes.json", builds)
         rows = []
+        ablation = []
         parity_errors = []
         for name, request in queries(day):
             baseline = None
@@ -823,6 +830,15 @@ def main():
                     if iteration:
                         rows.append(sample)
                     dump(OUT / "samples.json", rows)
+                # Same executable, same timetable, no HypRAPTOR sidecar.
+                # Keep these samples separate from the pinned main comparison.
+                sig, sample = query("mhypraptor", name, request, iteration, partition_enabled=False)
+                if sig != baseline:
+                    parity_errors.append({"route": name, "variant": sample["variant"], "round": iteration,
+                                          "expected": baseline, "actual": sig})
+                if iteration:
+                    ablation.append(sample)
+                dump(OUT / "same-engine-unpartitioned.json", ablation)
         report(rows, builds, parity_errors)
         summary_path = OUT / "summary.md"
         if summary_path.exists():
@@ -834,6 +850,24 @@ def main():
             return statistics.median(r[metric] for r in rows if r["route"] == name and r["variant"] == variant)
         speedup = statistics.geometric_mean(med(n, "main", "raptor_ms") / med(n, "mhypraptor", "raptor_ms") for n in names)
         event_ratio = sum(med(n, "mhypraptor", "stop_events_scanned") for n in names) / max(1, sum(med(n, "main", "stop_events_scanned") for n in names))
+        control_speedup = statistics.geometric_mean(
+            statistics.median(r["raptor_ms"] for r in ablation if r["route"] == n)
+            / med(n, "mhypraptor", "raptor_ms") for n in names)
+        control_events = sum(med(n, "mhypraptor", "stop_events_scanned") for n in names) / max(1, sum(
+            statistics.median(r["stop_events_scanned"] for r in ablation if r["route"] == n) for n in names))
+        activation = ["| Route | Active cells / total | Restricted routes | Groups scanned / considered |",
+                      "|---|---:|---:|---:|"]
+        for name in names:
+            samples = [r for r in rows if r["route"] == name and r["variant"] == "mhypraptor"]
+            a=samples[0]
+            activation.append(f"| {name} | {a['active_cells']}/{a['total_cells']} | {a['restricted_routes']} | {a['groups_scanned']}/{a['groups_considered']} |")
+        diagnostics = "\n".join(activation) + f"\n\nSame-binary partition speedup: {control_speedup:.3f}x; event ratio: {control_events:.3f}\n"
+        print(diagnostics, flush=True)
+        with (OUT / "summary.md").open("a") as summary:
+            summary.write("\n" + diagnostics)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                summary.write("\n" + diagnostics)
         print(f"Acceptance: RAPTOR geometric speedup {speedup:.3f}x; stop-event scan ratio {event_ratio:.3f}", flush=True)
         assert event_ratio < 0.95, "HypRAPTOR did not reduce actual stop-event scans by 5%"
         assert speedup > 1.0, "HypRAPTOR remains slower than main"

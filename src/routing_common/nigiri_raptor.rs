@@ -164,7 +164,10 @@ impl NigiriRaptor {
         let invalid = if reverse { NEG_INF } else { INF };
         let mask_started = Instant::now();
         let route_mask = topology.mhypraptor.as_ref().and_then(|index| index.mask(tt, q));
-        if topology.mhypraptor.is_some() {
+        if let Some(index)=topology.mhypraptor.as_ref() {
+            stats.mhypraptor_total_cells=index.cell_count();
+            stats.mhypraptor_active_cells=Some(route_mask.as_ref().map_or(stats.mhypraptor_total_cells,|m|m.active_cells));
+            stats.mhypraptor_restricted_routes=route_mask.as_ref().map_or(0,|m|m.restricted_routes());
             stats.mhypraptor_total_routes = tt.route_transport_ranges().len() as u64;
             stats.mhypraptor_allowed_routes = Some(route_mask.as_ref().map_or(stats.mhypraptor_total_routes, |mask| mask.routes.iter().filter(|&&x| x).count() as u64));
             stats.mhypraptor_setup_ms = mask_started.elapsed().as_secs_f64() * 1000.0;
@@ -221,6 +224,8 @@ impl NigiriRaptor {
         self.bounds_ = None;
         self.route_mask = None;
         self.stats_.mhypraptor_allowed_routes = None;
+        self.stats_.mhypraptor_active_cells = None;
+        self.stats_.mhypraptor_restricted_routes = 0;
         self.realtime = Some(region);
         Ok(())
     }
@@ -383,7 +388,7 @@ impl NigiriRaptor {
                     continue;
                 }
                 for &route in tt.routes_at(LocationIdx(stop as u32)) {
-                    if !self.route_allowed(route) || self.sparse_route(route).is_some_and(|r|!r.serves(stop)) { continue; }
+                    if !self.route_allowed(route) || self.sparse_route(route).is_some_and(|r|!r.serves(stop,self.reverse)) { continue; }
                     if !crate::routing_common::mode_filter::allows_route(
                         tt,
                         route,
@@ -750,14 +755,21 @@ impl RouteScan<'_> {
         // an independent Nigiri loader route for transport selection.
         let transports = self.transports;
         let sparse=self.route_mask.and_then(|m|m.sparse_route(route));
-        let full=sparse.is_none().then(||transports.chains(route)).into_iter().flatten().map(|chain|(chain,None));
-        let compressed=sparse.into_iter().flat_map(|s|s.groups.iter()).flat_map(|g|
-            g.chains.iter().map(move |chain|(chain,Some(&g.stops[..]))));
-        for (chain,packed) in full.chain(compressed) {
+        let selected=sparse.map(|s|s.marked_groups(stops,self.reverse,|loc|self.marked.test(loc))).unwrap_or_default();
+        if let Some(s)=sparse {
+            stats.mhypraptor_groups_considered+=s.groups.len() as u64;
+            stats.mhypraptor_groups_scanned+=selected.len() as u64;
+        }
+        let full=sparse.is_none().then(||transports.chains(route)).into_iter().flatten().map(|chain|(chain,None,0));
+        let compressed=selected.iter().flat_map(|&(g,first)|{
+            let group=&sparse.expect("selected compressed group").groups[g];
+            group.chains.iter().map(move |chain|(chain,Some(&group.stops[..]),first))
+        });
+        for (chain,packed,first_step) in full.chain(compressed) {
             let stops=packed.unwrap_or(stops);
             let len=stops.len();
             let mut onboard: Option<(DeltaTime, &[Delta], usize)> = None;
-            for step in 0..len {
+            for step in first_step..len {
                 let pos=if self.reverse {len-step-1}else{step};
                 let stop=stops[pos];
                 let loc = stop.location().idx();
@@ -888,6 +900,8 @@ impl RouteBuffer {
         let from = &self.stats;
         to.routes_scanned += from.routes_scanned;
         to.stop_events_scanned += from.stop_events_scanned;
+        to.mhypraptor_groups_considered+=from.mhypraptor_groups_considered;
+        to.mhypraptor_groups_scanned+=from.mhypraptor_groups_scanned;
         to.labels_improved += from.labels_improved;
         to.transport_lookup_calls += from.transport_lookup_calls;
         to.transport_lookup_probes += from.transport_lookup_probes;
