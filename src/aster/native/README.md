@@ -41,15 +41,35 @@ files actually used by the separator.
 ```sh
 /path/to/aster-native/bin/osr-extract -i germany-latest.osm.pbf -o osr-germany
 /path/to/aster-native/bin/aster-osr-export \
+  --osr-dir osr-germany --source-osm germany-latest.osm.pbf \
+  --write-cycling-policy osr-germany/aster-cycling-policy.bin
+/path/to/aster-native/bin/aster-osr-export \
   --osr-dir osr-germany --output foot-export --profile foot
+/path/to/aster-native/bin/aster-osr-export \
+  --osr-dir osr-germany --output bike-export --profile bike
 /path/to/aster-native/bin/aster-ifc-order \
-  --input foot-export --output foot-order --leaf-size 4096 --threads 1
+  --profile-input foot=foot-export --profile-input bike=bike-export \
+  --output shared-order --leaf-size 4096 --threads 1
 ```
 
-Repeat the last two commands with `--profile bike` for BikeFast. Profile speed
-is fixed at import time: defaults are native OSR floats 1.2 and 4.2 m/s; `--speed`
+This runs genuine IFC once on the physical native-node union, then writes
+`shared-order/foot` and `shared-order/bike` permutations and partition offsets.
+`shared-order/physical` records the common physical order and cut provenance.
+Each level/profile state remains in its directed routing graph; projection
+changes locality only. Leaf size counts physical nodes, so a profile leaf may
+contain more routing states. The older `--input EXPORT --output ORDER` form
+remains supported for standalone single-profile experiments.
+
+Profile speed is fixed at import time: defaults are native OSR floats 1.2 and 4.2 m/s; `--speed`
 supports the same ranges as osr-ffi. Output directories must be empty. Metadata
 is written last, so failed exports cannot look like complete graphs.
+
+Generate the cycling policy before deleting the source PBF or fingerprinting
+the shared native bundle. Each subsequent profile export automatically reads
+`aster-cycling-policy.bin` from its native directory; `--cycling-policy FILE`
+can supply an explicit path. A missing policy remains supported for strict
+native foot/bike comparisons, but the metadata then has `cycling_policy: false`
+and mixed bicycle/pushing routing must reject the graph.
 
 ## Interchange format, version 1
 
@@ -67,8 +87,20 @@ except the segment's final field when `native_way_components` is true.
 | `points.bin` | `f64 lat, lon` | 16 |
 | `endpoints.bin` | `u32 segment, node, roles, side` | 16 |
 
-Node state is the raw native foot level code, or bike direction (0 forward,
-1 backward). Native level code 0 is **unspecified**, and code 33 is floor zero.
+Node state is the raw native foot level code, or canonical bike state 0.
+With `canonical_bike_states: true`, both native bicycle direction labels map
+to that single state. The pinned static BikeFast profile never reads incoming
+direction in adjacency or destination feasibility; outgoing directed arcs
+still preserve bicycle one-way restrictions. This removes duplicate states
+and duplicate outgoing arcs without changing native costs or durations. Old
+exports without this metadata retain direction codes 0 and 1. Native foot
+level code 0 is **unspecified**, and code 33 is floor zero.
+The bounded strict-native coordinate adapter retains two virtual direction
+labels over the compact bicycle CSR: native retry decisions inspect whether
+either directional frontier reaches its search limit, including dominated
+alternatives. This runtime compatibility detail does not duplicate stored
+states or arcs. Ordinary shortest paths and mixed bicycle routing use one
+label lane per graph state.
 Arc flag bit 0 means the geometry is traversed backward. Arc costs, durations,
 and lengths come directly from `Profile::adjacent`; lengths convert checked
 whole metres to millimetres. Native duration is saturating u16 seconds, stored
@@ -86,12 +118,61 @@ cost_speed_mps)` and duration uses `duration_speed_mps`, matching the native
 profile's distance truncation and positive-number rounding. Endpoint attachments
 do not add the entry node's full-arc cost. Endpoint roles are origin (1) and
 destination (2); side 0 is the segment's first point and side 1 its last point.
-Source and destination records are separate when both roles are possible.
+Source and destination roles for the same segment, node and side are combined
+into bitmask 3. Endpoint consumers must test role bits, not compare the entire
+role value to 1 or 2.
 With metadata `native_way_components: true`, the segment's final `reserved`
 field carries OSR's native `way_component_` ID. Matching uses these IDs to
 apply native component filtering while trying candidates in distance order.
 The flag preserves compatibility with older files whose zero reserved field
 did not describe a component.
+
+### Bicycle pushing policy
+
+The native bicycle profile has no owned-bicycle dismounting state. Its pinned
+tag parser also does not distinguish `bicycle=dismount` from a missing bicycle
+override, so the original PBF supplies a separate policy. This does not alter
+the strict native graph used for performance/parity comparisons. Instead,
+`cycling_policy: true` and `cycling_policy_version: 1` mark policy bits embedded
+in the existing node, arc and segment flag fields:
+
+| Bit | Value | Meaning |
+|---|---:|---|
+| 8 | 256 | Pushing a bicycle is allowed |
+| 9 | 512 | Riding a bicycle is allowed, subject to the existing directed arc |
+| 10 | 1024 | A way or incident node explicitly requires dismounting |
+| 11 | 2048 | Genuine native foot access, without the bike-only walking fallback |
+
+Segment bits describe the native way. Node bits describe the native node.
+Arc permissions intersect the way and both incident nodes; dismount reasons
+are combined. Partial-coordinate connectors must check both segment and
+endpoint-node permissions. A foot arc's existence alone is insufficient:
+native foot routing can use some bike-only ways with a 90-unit penalty.
+
+`bicycle=dismount` disables riding. `bicycle:pushing=no` disables pushing even
+where the way otherwise permits walking. Explicit pushing permission can
+allow pushing on a `bicycle=no` way; otherwise ambiguous bicycle prohibitions
+are conservatively excluded from pushing. Walking permission is always
+required. Unknown or narrow barriers require an explicit passability tag;
+ordinary gates, bollards and entrances retain native access restrictions.
+These static policies do not interpret time-dependent access conditions.
+
+Native OSR may discard a degree-two node whose only additional restriction is
+`bicycle=dismount` or `bicycle:pushing=no`. The policy pass retains such raw
+node restrictions and applies them conservatively to containing ways. This
+can extend a required walking section beyond the original node; it prevents a
+contracted edge from silently bypassing the instruction. Source-object order
+does not affect this pass. Every native way must occur in the source PBF.
+
+The sidecar has a 40-byte little-endian header (`ASTRCY01`, four `u64` values:
+node count, way count, node-ID fingerprint, way-ID fingerprint), followed by
+one byte per native node and one byte per native way. Each byte is the flag
+word shifted right by eight. ID fingerprints are deterministic FNV-1a over
+little-endian native OSM IDs and detect an index-map mismatch; they are not a
+replacement for the bundle's SHA-256 verification. The extraction manifest
+records the source PBF SHA-256 and includes this file in its per-file hashes.
+Malformed, truncated or mismatched sidecars fail export. Output is published
+by rename only after generation and source-way coverage checks succeed.
 
 The ordered output contains:
 

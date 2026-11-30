@@ -62,6 +62,38 @@
   <node id="70" lat="52.0199500" lon="13.0000000" />
   <node id="71" lat="52.0199500" lon="13.0040000" />
 
+  <!-- Owned bicycle: riding on either side of an explicitly dismounted link. -->
+  <node id="1000" lat="52.0400000" lon="13.0000000" />
+  <node id="1001" lat="52.0400000" lon="13.0020000" />
+  <node id="1002" lat="52.0400000" lon="13.0040000" />
+  <node id="1003" lat="52.0400000" lon="13.0060000" />
+  <node id="1004" lat="52.0410000" lon="13.0000000" />
+  <node id="1005" lat="52.0410000" lon="13.0060000" />
+  <!-- A walking-only link explicitly prohibits taking a bicycle through. -->
+  <node id="1100" lat="52.0500000" lon="13.0000000" />
+  <node id="1101" lat="52.0500000" lon="13.0020000" />
+  <node id="1102" lat="52.0500000" lon="13.0040000" />
+  <node id="1103" lat="52.0500000" lon="13.0060000" />
+  <node id="1104" lat="52.0510000" lon="13.0020000" />
+  <node id="1105" lat="52.0510000" lon="13.0040000" />
+  <!-- The way permits pushing, but a gate's node policy prohibits bicycles. -->
+  <node id="1200" lat="52.0600000" lon="13.0000000" />
+  <node id="1201" lat="52.0600000" lon="13.0020000" />
+  <node id="1202" lat="52.0600000" lon="13.0030000">
+    <tag k="barrier" v="gate" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="no" /><tag k="bicycle:pushing" v="no" />
+  </node>
+  <node id="1203" lat="52.0600000" lon="13.0040000" />
+  <node id="1204" lat="52.0600000" lon="13.0060000" />
+  <!-- Native OSR removes this degree-two dismount node from routing nodes. -->
+  <node id="1300" lat="52.0700000" lon="13.0000000" />
+  <node id="1301" lat="52.0700000" lon="13.0020000">
+    <tag k="bicycle" v="dismount" />
+  </node>
+  <node id="1302" lat="52.0700000" lon="13.0040000" />
+  <node id="1303" lat="52.0710000" lon="13.0000000" />
+  <node id="1304" lat="52.0710000" lon="13.0040000" />
+
   <!-- Bicycles may travel east only; pedestrians may use both directions. -->
   <way id="100">
     <nd ref="1" /><nd ref="2" /><nd ref="3" />
@@ -199,5 +231,85 @@
   <way id="607">
     <nd ref="65" /><nd ref="60" />
     <tag k="highway" v="cycleway" /><tag k="bicycle" v="yes" />
+  </way>
+  <way id="700">
+    <nd ref="1000" /><nd ref="1001" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" /><tag k="oneway" v="yes" />
+  </way>
+  <way id="701">
+    <nd ref="1001" /><nd ref="1002" />
+    <tag k="highway" v="footway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="dismount" />
+  </way>
+  <way id="702">
+    <nd ref="1002" /><nd ref="1003" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" /><tag k="oneway" v="yes" />
+  </way>
+  <way id="703">
+    <nd ref="1000" /><nd ref="1004" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="704">
+    <nd ref="1003" /><nd ref="1005" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="710">
+    <nd ref="1100" /><nd ref="1101" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="711">
+    <nd ref="1101" /><nd ref="1102" />
+    <tag k="highway" v="footway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="dismount" /><tag k="bicycle:pushing" v="no" />
+  </way>
+  <way id="712">
+    <nd ref="1102" /><nd ref="1103" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="713">
+    <nd ref="1101" /><nd ref="1104" />
+    <tag k="highway" v="footway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="no" /><tag k="bicycle:pushing" v="yes" />
+  </way>
+  <way id="714">
+    <nd ref="1102" /><nd ref="1105" />
+    <tag k="highway" v="footway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="no" />
+  </way>
+  <way id="720">
+    <nd ref="1200" /><nd ref="1201" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="721">
+    <nd ref="1201" /><nd ref="1202" /><nd ref="1203" />
+    <tag k="highway" v="footway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="dismount" />
+  </way>
+  <way id="722">
+    <nd ref="1203" /><nd ref="1204" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="730">
+    <nd ref="1300" /><nd ref="1301" /><nd ref="1302" />
+    <tag k="highway" v="residential" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="731">
+    <nd ref="1300" /><nd ref="1303" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
+  </way>
+  <way id="732">
+    <nd ref="1302" /><nd ref="1304" />
+    <tag k="highway" v="cycleway" /><tag k="foot" v="yes" />
+    <tag k="bicycle" v="yes" />
   </way>
 </osm>

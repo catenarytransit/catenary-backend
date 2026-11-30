@@ -30,7 +30,7 @@ on:
         type: number
         default: 3
       leaf_size:
-        description: Maximum IFC leaf / label-block size
+        description: "Maximum physical nodes per IFC leaf; profile state blocks can be larger"
         type: number
         default: 4096
       runner:
@@ -104,7 +104,7 @@ jobs:
           }, indent=2) + "\n")
           PYDATA
 
-      - name: Extract one countrywide OSR dataset for both profile jobs
+      - name: Extract countrywide OSR and preserve raw cycling policy
         run: |
           set -euo pipefail
           python3 benchmarks/aster-germany/prepare.py --cities "$ASTER_CITIES" --work-dir work
@@ -133,9 +133,83 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  germany:
-    name: Germany ${{ matrix.profile }} routing
+  build:
+    name: Build one shared Germany routing file
     needs: extract
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    outputs:
+      routing_artifact: ${{ steps.datasets.outputs.routing }}
+      control_artifact: ${{ steps.datasets.outputs.control }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/aster-build
+        with:
+          validate: 'false'
+
+      - name: Record shared artifact names for dependent job retries
+        id: datasets
+        run: |
+          echo "routing=aster-germany-routing-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "control=aster-germany-control-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the verified country OSR and cycling-policy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.extract.outputs.dataset_artifact }}
+          path: work/germany
+
+      - name: Partition the physical network once and pack both profile views
+        run: |
+          set -euo pipefail
+          python3 benchmarks/aster-germany/prepare.py --cities "$ASTER_CITIES" --work-dir work
+          python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
+            --aster "$CARGO_TARGET_DIR/release/aster" \
+            --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" --build-only \
+            --reuse-osr-manifest work/germany/native-osr-complete.json \
+            --leaf-size "$ASTER_LEAF_SIZE" --ifc-threads 1 \
+            2>&1 | tee work/results/experiment.log
+
+      - name: Render shared storage accounting and build failures
+        if: always()
+        run: |
+          python3 benchmarks/aster-germany/summarize.py work/results
+          cat work/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the completed countrywide routing file
+        if: always() && hashFiles('work/results/germany-routing-complete.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.datasets.outputs.routing }}
+          path: |
+            work/germany/germany.aster
+            work/germany/germany-routing-complete.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the temporary shared benchmark control
+        if: always() && hashFiles('work/results/germany-routing-complete.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.datasets.outputs.control }}
+          path: work/germany/benchmark-control/identity.aster
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload shared construction measurements and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-germany-results-${{ github.run_id }}-${{ github.run_attempt }}-build
+          path: work/results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  benchmark:
+    name: Benchmark Germany ${{ matrix.profile }} profile
+    needs: [extract, build]
     strategy:
       fail-fast: false
       matrix:
@@ -146,16 +220,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/aster-build
         with:
-          # The extraction job already passed the same commit's regression suite.
+          # The extraction job already passed this commit's regression suite.
           validate: 'false'
 
-      - name: Download the shared countrywide OSR dataset
+      - name: Download the native country dataset
         uses: actions/download-artifact@v4
         with:
           name: ${{ needs.extract.outputs.dataset_artifact }}
           path: work/germany
 
-      - name: Partition the country profile and benchmark local and long routes
+      - name: Download the shared routing file and completion manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.routing_artifact }}
+          path: work/germany
+
+      - name: Download the temporary layout control
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.control_artifact }}
+          path: work/germany/benchmark-control
+
+      - name: Verify the shared files and benchmark local and long routes
         env:
           ASTER_PROFILE: ${{ matrix.profile }}
         run: |
@@ -175,9 +261,10 @@ jobs:
           python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
             --aster "$CARGO_TARGET_DIR/release/aster" \
             --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
-            --profiles "$ASTER_PROFILE" --reuse-osr-manifest work/germany/native-osr-complete.json \
-            --repetitions "$ASTER_REPETITIONS" --warmups 3 \
-            --leaf-size "$ASTER_LEAF_SIZE" --ifc-threads 1 "${ASTER_ARGS[@]}" \
+            --profiles "$ASTER_PROFILE" --benchmark-only \
+            --reuse-osr-manifest work/germany/native-osr-complete.json \
+            --reuse-routing-manifest work/germany/germany-routing-complete.json \
+            --repetitions "$ASTER_REPETITIONS" --warmups 3 "${ASTER_ARGS[@]}" \
             2>&1 | tee work/results/experiment.log
 
       - name: Render profile results and failures
@@ -195,20 +282,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Upload the completed countrywide routing file
-        if: always() && hashFiles(format('work/results/germany-{0}-graph-complete.json', matrix.profile)) != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: aster-germany-routing-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: work/germany/${{ matrix.profile }}.aster
-          compression-level: 0
-          if-no-files-found: warn
-          retention-days: 7
-
   report:
     name: Summarize Germany experiment
     if: always()
-    needs: [extract, germany]
+    needs: [extract, build, benchmark]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

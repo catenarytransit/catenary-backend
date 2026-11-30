@@ -1040,7 +1040,7 @@ pub async fn match_stops_for_feed(
     }
 
     let mut stale_updates = Vec::new();
-    for (gtfs_id, _) in &existing_matches {
+    for gtfs_id in existing_matches.keys() {
         if !processed_stops.contains(gtfs_id) {
             stale_updates.push((gtfs_id.clone(), None, None));
         }

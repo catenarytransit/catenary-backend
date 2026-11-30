@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Germany once, partition each full profile, and benchmark shared graphs."""
+"""Build one shared Germany routing file and benchmark its profile views."""
 import argparse
 import hashlib
 import json
@@ -9,6 +9,15 @@ import shutil
 import signal
 import subprocess
 import time
+
+PROFILES = ("foot", "bike")
+POLICY_FILE = "aster-cycling-policy.bin"
+
+
+def write_json(path, document):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(document, indent=2) + "\n")
+    temporary.replace(path)
 
 
 def sha256(path):
@@ -20,7 +29,7 @@ def sha256(path):
 
 
 def bundle_files(directory):
-    """Fingerprint the completed OSR bundle before sharing it across profile jobs."""
+    """Fingerprint every native and raw-policy file before sharing the bundle."""
     files = []
     for path in sorted(directory.rglob("*")):
         if path.is_symlink():
@@ -31,6 +40,13 @@ def bundle_files(directory):
     if not files or not sum(item["bytes"] for item in files):
         raise ValueError("OSR extraction produced an empty country bundle")
     return files
+
+
+def verify_file(path, record):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"completed routing file is missing or a symlink: {path}")
+    if path.stat().st_size != record.get("bytes") or sha256(path) != record.get("sha256"):
+        raise ValueError(f"routing file differs from its completed manifest: {path}")
 
 
 class RunInterrupted(BaseException):
@@ -47,12 +63,18 @@ def main():
     parser.add_argument("--bench", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, default=25)
     parser.add_argument("--warmups", type=int, default=3)
-    parser.add_argument("--leaf-size", type=int, default=4096)
+    parser.add_argument("--leaf-size", type=int, default=4096,
+                        help="maximum physical nodes per IFC leaf; the identity control uses this many profile states")
     parser.add_argument("--ifc-threads", type=int, default=1)
-    parser.add_argument("--profiles", default="foot,bike", help="foot, bike, or foot,bike; graphs always cover Germany")
-    parser.add_argument("--extract-only", action="store_true", help="produce a verified country OSR bundle for profile jobs")
+    parser.add_argument("--profiles", default="foot,bike", help="benchmark profiles; the shared file always includes foot and bike")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--extract-only", action="store_true", help="produce a verified country OSR and cycling-policy bundle")
+    mode.add_argument("--build-only", action="store_true", help="build the shared routing file and benchmark control, without querying")
+    mode.add_argument("--benchmark-only", action="store_true", help="verify and query completed shared files without rebuilding")
     parser.add_argument("--reuse-osr-manifest", type=Path,
                         help="reuse work/germany/osr after verifying the completed extraction manifest")
+    parser.add_argument("--reuse-routing-manifest", type=Path,
+                        help="completed shared routing/control manifest; required by --benchmark-only")
     parser.add_argument("--long-distance-cycling", type=Path, help="additional 50–300 km cycling query corpus")
     parser.add_argument("--long-distance-repetitions", type=int, default=3)
     parser.add_argument("--long-distance-warmups", type=int, default=1)
@@ -68,6 +90,10 @@ def main():
         parser.error("--profiles must select foot, bike, or foot,bike without duplicates")
     if args.extract_only and args.reuse_osr_manifest:
         parser.error("--extract-only and --reuse-osr-manifest are mutually exclusive")
+    if args.benchmark_only != bool(args.reuse_routing_manifest):
+        parser.error("--benchmark-only and --reuse-routing-manifest must be supplied together")
+    if args.benchmark_only and not args.reuse_osr_manifest:
+        parser.error("--benchmark-only requires --reuse-osr-manifest")
     if args.long_distance_repetitions < 3 or args.long_distance_warmups < 0:
         parser.error("long-distance repetitions must be at least 3 and warmups nonnegative")
     if args.long_distance_cycling and not args.long_distance_cycling.is_file():
@@ -84,6 +110,9 @@ def main():
         allowed = {country / "osr"}
         if args.reuse_osr_manifest:
             allowed.add(args.reuse_osr_manifest.resolve())
+        if args.benchmark_only:
+            allowed.update({country / "germany.aster", country / "benchmark-control",
+                            args.reuse_routing_manifest.resolve()})
         if not country.is_dir() or any(
                 not args.reuse_osr_manifest or item not in allowed for item in country.iterdir()):
             previous.append(country)
@@ -102,23 +131,22 @@ def main():
     if not cities:
         parser.error("selected-cities.json contains no query cities")
     shutil.copyfile(corpus_path, results / corpus_path.name)
-    manifest = {"graph_scope": "germany", "query_cities": cities, "status": "running",
+    stage = "extract" if args.extract_only else "build" if args.build_only else "benchmark" if args.benchmark_only else "all"
+    manifest = {"graph_scope": "germany", "query_cities": cities, "status": "running", "job_stage": stage,
                 "profiles": [] if args.extract_only else profiles,
                 "commands": [], "graphs": [], "failures": []}
     active_stage = "germany-source"
     active_process = None
 
     def checkpoint():
-        temporary = results / "run-manifest.json.tmp"
-        temporary.write_text(json.dumps(manifest, indent=2) + "\n")
-        temporary.replace(results / "run-manifest.json")
+        write_json(results / "run-manifest.json", manifest)
 
     def save_provenance(name, exported, order):
         for kind, directory in (("export", exported), ("ifc", order)):
             for meta in directory.glob("*.json"):
                 shutil.copyfile(meta, results / f"{name}-{kind}-{meta.name}")
 
-    def run(name, command):
+    def run(name, command, json_output=False):
         nonlocal active_stage, active_process
         active_stage = name
         print(f"[{name}] {' '.join(map(str, command))}", flush=True)
@@ -130,6 +158,7 @@ def main():
         # Per-command RSS is measured in a fresh child process; no global process
         # peak is mislabeled as memory for one of the routing implementations.
         wrapped = [args.time_bin, "-v", "-o", str(results / record["resource_log"])]
+        captured = []
         try:
             with (results / record["log"]).open("w") as output:
                 with subprocess.Popen(wrapped + record["command"], stdout=subprocess.PIPE,
@@ -140,10 +169,14 @@ def main():
                         print(line, end="", flush=True)
                         output.write(line)
                         output.flush()
+                        if json_output:
+                            captured.append(line)
                     record["returncode"] = process.wait()
             if record["returncode"]:
                 raise RuntimeError(f"{name}: exit {record['returncode']}")
+            value = json.loads("".join(captured)) if json_output else None
             record["status"] = "succeeded"
+            return value
         except RunInterrupted as error:
             record.update(status="interrupted", error=str(error))
             raise
@@ -202,7 +235,14 @@ def main():
             manifest["source"] = {"path": str(pbf), "bytes": pbf.stat().st_size, "sha256": sha256(pbf),
                                   "url": corpus["source_url"], "retained": True}
             run("germany-extract", [native / "osr-extract", "-i", pbf, "-o", osr])
+            # Native OSR's static cycling profile does not preserve dismount and
+            # bicycle-carrying policy. Capture the original tags before removing
+            # the PBF, then fingerprint this sidecar with the native dataset.
+            run("germany-cycling-policy", [native / "aster-osr-export", "--osr-dir", osr,
+                "--source-osm", pbf, "--write-cycling-policy", osr / POLICY_FILE])
             files = bundle_files(osr)
+        if not any(item["path"] == POLICY_FILE and item["bytes"] > 0 for item in files):
+            raise ValueError("country bundle lacks the raw cycling-policy sidecar; extract again from the PBF")
         osr_bytes = sum(item["bytes"] for item in files)
         manifest["native_osr"] = {"path": str(osr), "bytes": osr_bytes, "retained": True, "files": files}
         checkpoint()
@@ -211,7 +251,7 @@ def main():
             "source": {key: manifest["source"][key] for key in ("bytes", "sha256", "url")}
         }
         for output in (results / "native-osr-complete.json", country / "native-osr-complete.json"):
-            output.write_text(json.dumps(completed, indent=2) + "\n")
+            write_json(output, completed)
         if not args.keep_source and not args.reuse_osr_manifest:
             active_stage = "germany-source-cleanup"
             pbf.unlink()
@@ -226,49 +266,135 @@ def main():
     if args.extract_only:
         manifest["status"] = "succeeded"
         checkpoint()
-        print("Completed verified countrywide OSR extraction; profile jobs can reuse the bundle", flush=True)
+        print("Completed verified countrywide OSR and cycling-policy extraction", flush=True)
+        return
+
+    shared = country / "germany.aster"
+    control_dir = country / "benchmark-control"
+    identity = control_dir / "identity.aster"
+    routing_marker = country / "germany-routing-complete.json"
+    build = country / "build"
+    orders = build / "order"
+
+    def record_graph(path, layout, storage):
+        if (storage.get("format_version") != 2
+                or sorted(item["profile"] for item in storage["profiles"]) != sorted(PROFILES)):
+            raise ValueError("packed graph must contain both profiles in the shared format")
+        if (storage["shared_bytes"] != sum(storage["shared_sections"].values())
+                or any(item["bytes"] != sum(item["sections"].values()) for item in storage["profiles"])
+                or storage["shared_bytes"] + storage["overhead_bytes"]
+                + sum(item["bytes"] for item in storage["profiles"]) != storage["file_bytes"]):
+            raise ValueError("shared storage section accounting does not add up to the complete file")
+        if storage["file_bytes"] != path.stat().st_size:
+            raise ValueError("shared storage report does not match the completed file size")
+        return {"graph_scope": "germany", "query_cities": cities, "profile": "shared",
+                "profiles": list(PROFILES), "layout": layout, "path": str(path), "retained": False,
+                "bytes": path.stat().st_size, "sha256": sha256(path), "native_osr_bytes": osr_bytes,
+                "storage": storage}
+
+    try:
+        if args.benchmark_only:
+            active_stage = "germany-verify-routing"
+            completed = json.loads(args.reuse_routing_manifest.read_text())
+            expected_source = {key: manifest["source"][key] for key in ("bytes", "sha256", "url")}
+            if (completed.get("format_version") != 1 or completed.get("graph_scope") != "germany"
+                    or completed.get("profiles") != list(PROFILES) or completed.get("source") != expected_source):
+                raise ValueError("shared routing manifest does not match the country source and both profiles")
+            if completed.get("native_files") != files:
+                raise ValueError("shared routing files were built from a different native or policy bundle")
+            if control_dir.is_symlink() or sorted(control_dir.iterdir()) != [identity]:
+                raise ValueError("benchmark control directory must contain only the completed identity.aster")
+            for path, key in ((shared, "routing"), (identity, "control")):
+                record = completed[key]
+                verify_file(path, record)
+                manifest["graphs"].append(dict(record, path=str(path), query_cities=cities))
+            shutil.copyfile(args.reuse_routing_manifest, results / routing_marker.name)
+            manifest["reused_routing_manifest"] = str(args.reuse_routing_manifest.resolve())
+            manifest["storage"] = completed["routing"]["storage"]
+            (results / "germany-storage.json").write_text(json.dumps(manifest["storage"], indent=2) + "\n")
+            checkpoint()
+        else:
+            build.mkdir()
+            control_dir.mkdir()
+            exported = {}
+            for profile in PROFILES:
+                exported[profile] = build / profile / "export"
+                run(f"germany-{profile}-export", [native / "aster-osr-export", "--osr-dir", osr,
+                    "--output", exported[profile], "--profile", profile])
+                active_stage = f"germany-{profile}-provenance"
+                metadata_path = exported[profile] / "metadata.json"
+                metadata = json.loads(metadata_path.read_text())
+                if metadata.get("format_version") != 1 or metadata.get("profile") != profile:
+                    raise ValueError(f"{profile} export has an unexpected interchange version or profile")
+                if any(not isinstance(metadata.get(key), int) or metadata[key] <= 0
+                       for key in ("node_count", "arc_count", "segment_count")):
+                    raise ValueError(f"countrywide {profile} export is empty or lacks routing counts")
+                metadata.update(graph_scope="germany", source_pbf_sha256=manifest["source"]["sha256"],
+                                source_url=manifest["source"]["url"])
+                metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+            # One genuine IFC pass on the union physical topology. The native
+            # adapter projects its order to both profile-state graphs; it never
+            # removes directed edges or clips searches at partition boundaries.
+            run("germany-shared-ifc", [native / "aster-ifc-order",
+                "--profile-input", f"foot={exported['foot']}", "--profile-input", f"bike={exported['bike']}",
+                "--output", orders, "--leaf-size", args.leaf_size, "--threads", args.ifc_threads])
+            for profile in PROFILES:
+                profile_work, order = build / profile, orders / profile
+                run(f"germany-{profile}-identity-import", [aster, "import", "--input", exported[profile],
+                    "--output", profile_work / "identity.aster", "--identity-order", "--partition-size", args.leaf_size])
+                run(f"germany-{profile}-ifc-import", [aster, "import", "--input", exported[profile],
+                    "--output", profile_work / "ifc.aster", "--order", order / "order.u32",
+                    "--partitions", order / "partitions.u32"])
+                save_provenance(f"germany-{profile}", exported[profile], order)
+                # Both imported layouts now include these temporary arrays.
+                shutil.rmtree(exported[profile])
+            physical_metadata = orders / "physical" / "metadata.json"
+            shutil.copyfile(physical_metadata, results / "germany-physical-ifc-metadata.json")
+            for path, layout in ((shared, "ifc"), (identity, "identity")):
+                run(f"germany-{layout}-pack", [aster, "pack", "--foot", build / "foot" / f"{layout}.aster",
+                    "--bike", build / "bike" / f"{layout}.aster", "--output", path])
+                info = run(f"germany-{layout}-info", [aster, "info", "--graph", path], json_output=True)
+                active_stage = f"germany-{layout}-graph-provenance"
+                manifest["graphs"].append(record_graph(path, layout, info["storage"]))
+                checkpoint()
+                # Release old per-profile containers as soon as their shared
+                # replacement has been validated and fingerprinted.
+                for profile in PROFILES:
+                    (build / profile / f"{layout}.aster").unlink()
+            for graph in manifest["graphs"]:
+                graph["retained"] = True
+            manifest["storage"] = manifest["graphs"][0]["storage"]
+            (results / "germany-storage.json").write_text(json.dumps(manifest["storage"], indent=2) + "\n")
+            completed = {"format_version": 1, "graph_scope": "germany", "profiles": list(PROFILES),
+                         "source": {key: manifest["source"][key] for key in ("bytes", "sha256", "url")},
+                         "native_files": files, "routing": manifest["graphs"][0], "control": manifest["graphs"][1]}
+            # Mark complete only after both packed files were opened, validated,
+            # and hashed. Interrupted imports/packs cannot publish a valid marker.
+            for output in (routing_marker, results / routing_marker.name):
+                write_json(output, completed)
+            checkpoint()
+    except Exception as error:
+        manifest["failures"].append({"stage": active_stage, "error": str(error)})
+        manifest["status"] = "failed"
+        checkpoint()
+        raise SystemExit(str(error)) from error
+    finally:
+        if build.exists():
+            for profile in PROFILES:
+                save_provenance(f"germany-{profile}", build / profile / "export", orders / profile)
+            shutil.rmtree(build)
+
+    if args.build_only:
+        manifest["status"] = "succeeded"
+        checkpoint()
+        print("Completed one shared Germany routing file and its temporary benchmark control", flush=True)
         return
 
     if args.long_distance_cycling:
         shutil.copyfile(args.long_distance_cycling, results / "long-distance-cycling.json")
     for profile in profiles:
-        name = f"germany-{profile}"
-        profile_work = country / f"build-{profile}"
-        exported, order = profile_work / "export", profile_work / "order"
-        identity, ifc = profile_work / "identity.aster", country / f"{profile}.aster"
-        profile_work.mkdir(exist_ok=True)
         try:
-            run(f"{name}-export", [native / "aster-osr-export", "--osr-dir", osr,
-                "--output", exported, "--profile", profile])
-            active_stage = f"{name}-provenance"
-            metadata_path = exported / "metadata.json"
-            metadata = json.loads(metadata_path.read_text())
-            metadata.update(graph_scope="germany", source_pbf_sha256=manifest["source"]["sha256"],
-                            source_url=manifest["source"]["url"])
-            metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
-            run(f"{name}-ifc", [native / "aster-ifc-order", "--input", exported,
-                "--output", order, "--leaf-size", args.leaf_size, "--threads", args.ifc_threads])
-            run(f"{name}-identity-import", [aster, "import", "--input", exported,
-                "--output", identity, "--identity-order", "--partition-size", args.leaf_size])
-            run(f"{name}-ifc-import", [aster, "import", "--input", exported,
-                "--output", ifc, "--order", order / "order.u32", "--partitions", order / "partitions.u32"])
-            active_stage = f"{name}-graph-provenance"
-            for kind, graph in (("identity", identity), ("ifc", ifc)):
-                manifest["graphs"].append({"graph_scope": "germany", "query_cities": cities,
-                    "profile": profile, "layout": kind, "path": str(graph), "retained": kind == "ifc",
-                    "bytes": graph.stat().st_size, "sha256": sha256(graph), "native_osr_bytes": osr_bytes})
-            checkpoint()
-            # Artifact upload must not mistake an interrupted import's partial
-            # file for a completed, fingerprinted routing graph.
-            (results / f"{name}-graph-complete.json").write_text(
-                json.dumps(manifest["graphs"][-1], indent=2) + "\n")
-            active_stage = f"{name}-intermediate-cleanup"
-            save_provenance(name, exported, order)
-            # The imported layouts now contain everything needed for comparison.
-            # Release country-sized temporary arrays before starting the benchmark.
-            shutil.rmtree(exported)
-            shutil.rmtree(order)
-            command = [bench, "--osr-dir", osr, "--ifc-graph", ifc, "--identity-graph", identity,
+            command = [bench, "--osr-dir", osr, "--ifc-graph", shared, "--identity-graph", identity,
                 "--cities", corpus_path, "--city", "all", "--profile", profile,
                 "--output", results, "--repetitions", args.repetitions, "--warmups", args.warmups]
             if args.fail_on_matched_mismatch:
@@ -279,19 +405,17 @@ def main():
                 command += ["--long-distance-cycling", args.long_distance_cycling.resolve(),
                             "--long-distance-repetitions", args.long_distance_repetitions,
                             "--long-distance-warmups", args.long_distance_warmups]
-            run(f"{name}-benchmark", command)
+            run(f"germany-{profile}-benchmark", command)
         except Exception as error:
             manifest["failures"].append({"stage": active_stage, "error": str(error)})
             checkpoint()
-        finally:
-            # Keep the country OSR bundle and final IFC graphs even if comparison
-            # fails. Only temporary exports, ordering and the control are removed.
-            try:
-                save_provenance(name, exported, order)
-                shutil.rmtree(profile_work)
-            except Exception as error:
-                manifest["failures"].append({"stage": f"{name}-cleanup", "error": str(error)})
-                checkpoint()
+    # Shared routing and native snapshots survive benchmark failures. Identity
+    # is a transient experimental control, never a second production artifact.
+    identity.unlink()
+    control_dir.rmdir()
+    for graph in manifest["graphs"]:
+        if graph["layout"] == "identity":
+            graph["retained"] = False
     manifest["status"] = "failed" if manifest["failures"] else "succeeded"
     checkpoint()
     if manifest["failures"]:

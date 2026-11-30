@@ -1,6 +1,7 @@
 // OSR profile semantics are provided by the pinned MIT-licensed MOTIS library.
 // See licenses/OSR-MIT.txt and README.md for provenance and supported scope.
 #include "records.h"
+#include "cycling-policy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,8 @@ constexpr auto invalid = std::numeric_limits<std::uint32_t>::max();
 
 struct options {
   std::filesystem::path osr_dir, output;
+  std::filesystem::path source_osm, write_policy, policy;
+  bool inspect_policy{false};
   std::string profile;
   std::optional<float> speed;
 };
@@ -30,19 +33,47 @@ options parse(int argc, char** argv) {
     auto const key = std::string_view(argv[i]);
     if (key == "--help") {
       std::cout << "aster-osr-export --osr-dir DIR --output DIR "
-                   "--profile foot|bike [--speed METRES_PER_SECOND]\n";
+                   "--profile foot|bike [--speed METRES_PER_SECOND] "
+                   "[--cycling-policy FILE]\n"
+                   "aster-osr-export --osr-dir DIR --source-osm SOURCE.osm.pbf "
+                   "--write-cycling-policy DIR/aster-cycling-policy.bin\n"
+                   "aster-osr-export --osr-dir DIR --inspect-cycling-policy "
+                   "[--cycling-policy FILE]\n";
       std::exit(0);
     }
+    if (key == "--inspect-cycling-policy") { o.inspect_policy = true; continue; }
     if (i + 1 == argc) { throw std::runtime_error("missing value for " + std::string(key)); }
     auto const value = std::string(argv[++i]);
     if (key == "--osr-dir") { o.osr_dir = value; }
     else if (key == "--output") { o.output = value; }
     else if (key == "--profile") { o.profile = value; }
+    else if (key == "--source-osm") { o.source_osm = value; }
+    else if (key == "--write-cycling-policy") { o.write_policy = value; }
+    else if (key == "--cycling-policy") { o.policy = value; }
     else if (key == "--speed") {
       std::size_t end = 0;
       o.speed = std::stof(value, &end);
       if (end != value.size()) { throw std::runtime_error("invalid speed"); }
     } else { throw std::runtime_error("unknown option: " + std::string(key)); }
+  }
+  if (o.inspect_policy) {
+    if (o.osr_dir.empty() || !o.write_policy.empty() || !o.source_osm.empty() ||
+        !o.output.empty() || !o.profile.empty() || o.speed) {
+      throw std::runtime_error("policy inspection requires only --osr-dir "
+          "and optional --cycling-policy");
+    }
+    return o;
+  }
+  if (!o.write_policy.empty()) {
+    if (o.osr_dir.empty() || o.source_osm.empty() || !o.output.empty() ||
+        !o.profile.empty() || !o.policy.empty() || o.speed) {
+      throw std::runtime_error("policy generation requires only --osr-dir, "
+          "--source-osm and --write-cycling-policy");
+    }
+    return o;
+  }
+  if (!o.source_osm.empty()) {
+    throw std::runtime_error("--source-osm requires --write-cycling-policy");
   }
   if (o.osr_dir.empty() || o.output.empty() ||
       (o.profile != "foot" && o.profile != "bike")) {
@@ -58,15 +89,21 @@ options parse(int argc, char** argv) {
 
 template <typename P> std::uint32_t state_code(typename P::node const n) {
   if constexpr (std::is_same_v<P, walking>) { return to_idx(n.lvl_); }
-  else { return n.dir_ == osr::direction::kForward ? 0U : 1U; }
+  // The pinned static bike profile never reads the incoming direction when
+  // expanding a node or checking a destination, so one stored state preserves
+  // shortest-path costs. Strict bounded coordinate queries separately retain
+  // virtual direction labels to reproduce native frontier/retry diagnostics.
+  // Directed outgoing arcs retain every way's one-way restrictions.
+  else { return 0U; }
 }
 
 // A compact per-OSR-node chain avoids a graph-sized hash table during export.
 // Raw foot level codes remain distinct; see the documented OSR alias caveat.
 template <typename P> class states {
  public:
-  states(osr::ways const& w, aster::record_writer<aster::node_record>& writer)
-      : ways_(w), writer_(writer), first_(w.n_nodes(), invalid) {}
+  states(osr::ways const& w, aster::record_writer<aster::node_record>& writer,
+         aster::cycling_policy const& policy)
+      : ways_(w), writer_(writer), policy_(policy), first_(w.n_nodes(), invalid) {}
   std::uint32_t get(typename P::node const n) {
     auto const osm = to_idx(n.n_);
     if (osm >= first_.size()) { throw std::runtime_error("profile emitted invalid node"); }
@@ -76,7 +113,7 @@ template <typename P> class states {
     }
     auto const id = aster::checked_u32(nodes_.size(), "state count");
     auto const pos = ways_.get_node_pos(n.n_).as_latlng();
-    writer_.write({pos.lat_, pos.lng_, osm, code, 0, 0});
+    writer_.write({pos.lat_, pos.lng_, osm, code, policy_.node(osm), 0});
     nodes_.push_back(n);
     next_.push_back(first_[osm]);
     first_[osm] = id;
@@ -87,6 +124,7 @@ template <typename P> class states {
  private:
   osr::ways const& ways_;
   aster::record_writer<aster::node_record>& writer_;
+  aster::cycling_policy const& policy_;
   std::vector<std::uint32_t> first_, next_;
   std::vector<typename P::node> nodes_;
 };
@@ -95,6 +133,10 @@ template <typename P> void run(options const& opt) {
   // The third argument is supplied by osr-ffi's metadata-mmap patch.
   auto const w = osr::ways(opt.osr_dir, cista::mmap::protection::READ, true);
   auto const& r = *w.r_;
+  auto const policy_path = opt.policy.empty()
+      ? opt.osr_dir / aster::kCyclingPolicyFile : opt.policy;
+  auto const policy = !opt.policy.empty() || std::filesystem::exists(policy_path)
+      ? aster::read_cycling_policy(policy_path, w) : aster::cycling_policy{};
   auto params = typename P::parameters{};
   if (opt.speed) { params.speed_meters_per_second_ = *opt.speed; }
   auto const speed = params.speed_meters_per_second_;
@@ -104,7 +146,7 @@ template <typename P> void run(options const& opt) {
   auto segments = aster::record_writer<aster::segment_record>(opt.output / "segments.bin");
   auto points = aster::record_writer<aster::point_record>(opt.output / "points.bin");
   auto endpoints = aster::record_writer<aster::endpoint_record>(opt.output / "endpoints.bin");
-  auto state = states<P>(w, nodes);
+  auto state = states<P>(w, nodes, policy);
   auto segment_base = std::vector<std::uint32_t>(w.n_ways(), invalid);
 
   auto const allowed = [&](osr::way_idx_t const way, osr::direction const dir) {
@@ -185,7 +227,7 @@ template <typename P> void run(options const& opt) {
       segments.write({first_point,
                       aster::checked_u32(piece.end - piece.begin + 1, "segment point count"),
                       wi, piece.from, piece.to,
-                      (forward ? 1U : 0U) | (backward ? 2U : 0U) | 4U,
+                      (forward ? 1U : 0U) | (backward ? 2U : 0U) | 4U | policy.way(wi),
                       cost_speed, static_cast<double>(speed), fixed_cost,
                       to_idx(r.way_component_[way])});
 
@@ -199,10 +241,21 @@ template <typename P> void run(options const& opt) {
         P::resolve_all(r, n, osr::kNoLevel, [&](auto const nd) { state.get(nd); });
         auto const source_direction = side == 0 ? osr::direction::kBackward : osr::direction::kForward;
         auto const destination_direction = osr::opposite(source_direction);
+        auto attachments = std::vector<aster::endpoint_record>{};
+        auto const add_attachment = [&](auto const nd, std::uint32_t const roles) {
+          auto const node = state.get(nd);
+          auto const existing = std::find_if(attachments.begin(), attachments.end(),
+              [&](auto const& e) { return e.node == node; });
+          if (existing == attachments.end()) {
+            attachments.push_back({segment_id, node, roles, side});
+          } else {
+            existing->roles |= roles;
+          }
+        };
         if (allowed(way, source_direction)) {
           P::resolve_start_node(r, way, n, osr::kNoLevel, osr::direction::kForward,
                                [&](auto const nd) {
-            endpoints.write({segment_id, state.get(nd), 1U, side});
+            add_attachment(nd, 1U);
           });
         }
         if (allowed(way, destination_direction)) {
@@ -210,10 +263,11 @@ template <typename P> void run(options const& opt) {
             if (P::is_dest_reachable(params, r, w.timezones_, nd, way,
                                      destination_direction, osr::direction::kForward,
                                      std::nullopt, osr::duration_t{0})) {
-              endpoints.write({segment_id, state.get(nd), 2U, side});
+              add_attachment(nd, 2U);
             }
           });
         }
+        for (auto const& e : attachments) { endpoints.write(e); }
       }
     }
     if (wi % 1000000U == 0) { std::cerr << "exported way " << wi << '/' << w.n_ways() << '\n'; }
@@ -236,10 +290,14 @@ template <typename P> void run(options const& opt) {
           }
           auto const segment_id = aster::checked_u32(static_cast<std::uint64_t>(base) + std::min(from, to), "segment id");
           if (segment_id >= segments.count()) { throw std::runtime_error("invalid adjacency geometry reference"); }
+          auto const flags = aster::policy_intersection(
+              aster::policy_intersection(policy.way(to_idx(way)),
+                                        policy.node(to_idx(nd.n_))),
+              policy.node(to_idx(target.n_)));
           arcs.write({aster::checked_u32(source, "source"), state.get(target), cost,
                       static_cast<std::uint32_t>(duration.count()),
                       aster::checked_u32(static_cast<std::uint64_t>(distance) * 1000U, "arc millimetres"),
-                      segment_id, from > to ? 1U : 0U, 0});
+                      segment_id, (from > to ? 1U : 0U) | flags, 0});
         });
     if (source % 1000000U == 0) { std::cerr << "expanded state " << source << '/' << state.size() << '\n'; }
   }
@@ -256,6 +314,9 @@ template <typename P> void run(options const& opt) {
       << ",\n  \"point_count\": " << points.count()
       << ",\n  \"endpoint_count\": " << endpoints.count()
       << ",\n  \"native_way_components\": true"
+      << ",\n  \"canonical_bike_states\": " << (std::is_same_v<P, cycling> ? "true" : "false")
+      << ",\n  \"cycling_policy\": " << (policy.present ? "true" : "false")
+      << ",\n  \"cycling_policy_version\": " << (policy.present ? 1 : 0)
       << ",\n  \"costing\": \"" << (opt.profile == "foot" ? "osr-foot" : "osr-bike-fast")
       << "\",\n  \"elevation\": false,\n  \"foot_level_states\": \"raw codes; unspecified and zero remain distinct\","
          "\n  \"matching_scope\": \"unspecified-level coordinates (native kNoLevel)\"\n}\n";
@@ -268,6 +329,32 @@ template <typename P> void run(options const& opt) {
 int main(int argc, char** argv) {
   try {
     auto const opt = parse(argc, argv);
+    if (opt.inspect_policy) {
+      auto const w = osr::ways(opt.osr_dir, cista::mmap::protection::READ, true);
+      auto const policy = aster::read_cycling_policy(opt.policy.empty()
+          ? opt.osr_dir / aster::kCyclingPolicyFile : opt.policy, w);
+      std::cout << "{\"version\":1,\"nodes\":[";
+      for (std::uint32_t i = 0; i != w.n_nodes(); ++i) {
+        if (i != 0) { std::cout << ','; }
+        std::cout << "{\"native\":" << i << ",\"osm_id\":"
+                  << osr::decode_osm_id(w.node_to_osm_[osr::node_idx_t{i}])
+                  << ",\"flags\":" << policy.node(i) << '}';
+      }
+      std::cout << "],\"ways\":[";
+      for (std::uint32_t i = 0; i != w.n_ways(); ++i) {
+        if (i != 0) { std::cout << ','; }
+        std::cout << "{\"native\":" << i << ",\"osm_id\":"
+                  << osr::decode_osm_id(w.way_osm_idx_[osr::way_idx_t{i}])
+                  << ",\"flags\":" << policy.way(i) << '}';
+      }
+      std::cout << "]}\n";
+      return 0;
+    }
+    if (!opt.write_policy.empty()) {
+      auto w = osr::ways(opt.osr_dir, cista::mmap::protection::READ, true);
+      aster::write_cycling_policy(opt.source_osm, opt.write_policy, w);
+      return 0;
+    }
     if (opt.profile == "foot") { run<walking>(opt); }
     else { run<cycling>(opt); }
     return 0;

@@ -444,8 +444,7 @@ pub async fn assign_production_tables(
 
         let start_timer = std::time::Instant::now();
 
-        let _ =
-            catenary::shape_fetcher::wipe_all_relevant_tiles_for_bbox(conn, &bbox_slippy).await?;
+        catenary::shape_fetcher::wipe_all_relevant_tiles_for_bbox(conn, &bbox_slippy).await?;
 
         println!(
             "Wiped tile cache for feed {}, took {:?}",

@@ -5,6 +5,7 @@
 //! Queries use partition-local labels and never invoke OSR or transit code.
 //! See `README.md` for the file contract, importer, and experiment instructions.
 
+pub mod bicycle;
 pub mod graph;
 pub mod import;
 pub mod matching;
@@ -13,7 +14,14 @@ pub mod search;
 #[cfg(test)]
 mod tests;
 
-pub use graph::{Arc, ArcId, Graph, Metadata, Node, NodeId, load_graph};
+pub use bicycle::{
+    BicycleConnector, BicycleMode, BicycleOptions, BicycleRoute, BicycleRouter, BicycleSeed,
+    BicycleStep, BicycleTarget, BicycleWorkspace,
+};
+pub use graph::{
+    Arc, ArcId, Graph, GraphBundle, Metadata, Node, NodeId, ProfileStorageInfo, StorageInfo,
+    load_graph, pack_graphs,
+};
 pub use matching::{
     Coordinate, MatchOptions, MatchedLocation, match_coordinate, route_coordinates,
     route_coordinates_one_to_many,

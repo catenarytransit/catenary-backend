@@ -16,6 +16,16 @@
 
 namespace aster {
 
+// Shared mixed-cycling permissions. Low bits retain each record's original
+// meaning (arc direction / segment matching). These bits never change the
+// strict native foot or bicycle adjacency/costs exported for comparison.
+inline constexpr std::uint32_t kPushAllowed = 1U << 8U;
+inline constexpr std::uint32_t kRideAllowed = 1U << 9U;
+inline constexpr std::uint32_t kDismountRequired = 1U << 10U;
+inline constexpr std::uint32_t kFootAccessible = 1U << 11U;
+inline constexpr std::uint32_t kCyclingPolicyMask =
+    kPushAllowed | kRideAllowed | kDismountRequired | kFootAccessible;
+
 static_assert(std::endian::native == std::endian::little,
               "ASTER interchange writers require little-endian hosts");
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);

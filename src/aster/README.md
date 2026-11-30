@@ -13,6 +13,11 @@ The initial implementation provides:
   are remapped to that numbering.
 - Immutable **memory-mapped** graph, geometry, partition, and spatial-index
   arrays. All large runtime arrays remain in the map.
+- A **shared v2 dataset** containing walking and cycling profile views with
+  one physical geometry, spatial lookup, and way index. Profile costs, state
+  graphs, and partition boundaries remain explicit.
+- Owned-bicycle routing across both views, with explicit riding/pushing modes,
+  walking-speed sections, and dismount/remount instructions. See [BICYCLE.md](BICYCLE.md).
 - **Partition-local label arrays**, allocated lazily per query worker, reused
   using epochs, with a configurable retention budget.
 - One-to-many Dijkstra and point-to-point Dijkstra/A*, in either search
@@ -33,11 +38,11 @@ arbitrary indoor endpoint matching, and transit integration are not implemented.
 flowchart TD
   PBF["OSM PBF"] --> OSR["Pinned OSR extractor"]
   OSR --> Export["Static profile state export"]
-  Export --> IFC["InertialFlowCutter cuts"]
+  Export --> IFC["IFC cuts on physical node union"]
   Export --> Base["Original-order control"]
-  IFC --> CSR["Partition-ordered CSR file"]
-  CSR --> Map["Rust read-only map"]
-  Map --> Search["Dijkstra or A* with local labels"]
+  IFC --> CSR["Partition-ordered profile views"]
+  CSR --> Map["Shared country file and read-only map"]
+  Map --> Search["Foot, bike and riding/pushing queries"]
 ```
 
 **Partitioning is offline.** The runtime speed benefit being tested comes from
@@ -47,8 +52,11 @@ and page locality. Actual physical page placement remains the operating system's
 responsibility.
 
 Only the partitioner's topology projection is symmetrized and deduplicated.
-The routing graph keeps every original directed profile arc, its cost and
-duration, parallel edges, level transitions, and geometry reference.
+The routing graph preserves directed profile connections, their costs and
+durations, parallel ways, level transitions, and geometry references. The
+static bike profile shares the identical outgoing arcs of its two native
+direction states; bounded coordinate queries retain virtual direction labels
+where native retry semantics require them.
 The order is for runtime locality; it is not a contraction-hierarchy rank.
 
 ## Build and test without the transit backend
@@ -65,7 +73,7 @@ also registered, but the standalone manifest avoids building database and
 transit dependencies when developing the street router.
 
 The runtime has no dependency on OSR, C++, InertialFlowCutter, or an OSM parser.
-Those are offline build/import tools. V1 is designed and tested on little-endian
+Those are offline build/import tools. The formats are designed and tested on little-endian
 64-bit Linux.
 
 ## Build an OSR-derived routing file
@@ -126,6 +134,24 @@ Use `--profile bike` to export OSR's **BikeFast** profile. Defaults are OSR's
 profile or speed requires reexporting its weights. Walking generalized cost
 can include road preferences and fixed penalties in addition to travel time.
 
+After importing both profiles from the same native dataset, publish one file:
+
+```bash
+.aster-target/release/aster pack \
+  --foot work/region/foot.aster --bike work/region/bike.aster \
+  --output work/region/germany.aster
+
+.aster-target/release/aster info --graph work/region/germany.aster
+.aster-target/release/aster info --graph work/region/germany.aster --profile bike
+```
+
+Packing compares the native revision and available source hashes, validates
+native node coordinates across profiles, and shares only exact geometry. It
+preserves f64 coordinates, profile weights, directed arcs, policy flags, and
+partition orders. Identical endpoint roles are combined and stored in compact
+8-byte records. Spatial leaves hold up to eight segments. The emitted storage
+report separates shared bytes, each profile's bytes, and headers/alignment.
+
 `--identity-order --partition-size 4096` produces the experimental control;
 it does not run or pretend to implement IFC. An IFC order always has
 `order[new_id] = old_id`. Import rejects non-bijections, invalid indices, and
@@ -134,10 +160,12 @@ incomplete or overlapping partition ranges.
 The importer and native partitioner are offline tools and retain substantial
 working state. Runtime mmap usage does not imply that preprocessing Germany
 fits in the memory needed by one city. The workflow downloads Germany once,
-extracts one countrywide OSR graph, and applies IFC to each complete profile
+extracts one countrywide OSR graph, and applies IFC once to the union of physical
+native nodes and connections. It projects that order into each complete profile
 graph. City landmarks select benchmark queries; they do not cut the routing
-graph into city files. All partitions and their connecting arcs remain in one
-Aster file per profile. Preprocessing requires enough RAM and disk for the
+graph into city files. The final shared file contains both complete profiles
+and all of their cross-partition arcs. The profile-specific files are build
+intermediates and remain readable for compatibility. Preprocessing requires enough RAM and disk for the
 national export, partitioner, indexes, and graph files. Import reads each native
 array directly into aligned records and permutes nodes in place to avoid
 retaining duplicate multi-gigabyte buffers.
@@ -148,15 +176,29 @@ retaining duplicate multi-gigabyte buffers.
 
 ```rust,no_run
 use std::sync::Arc;
-use aster::{load_graph, SearchWorkspace};
+use aster::{GraphBundle, SearchWorkspace};
 
 fn example() -> anyhow::Result<()> {
-    let graph = Arc::new(load_graph("work/region/foot.aster")?);
+    let dataset = GraphBundle::open("work/region/germany.aster")?;
+    let foot = Arc::new(dataset.graph("foot")?);
+    let bike = Arc::new(dataset.graph("bike")?);
     let mut workspace = SearchWorkspace::with_cache_limit(64 * 1024 * 1024);
-    // Give each concurrent worker its own workspace and clone the graph Arc.
+    // Both views share one mmap. Give each worker its own workspace.
     Ok(())
 }
 ```
+
+`Graph::open_profile(path, "foot")` and `Graph::open_profile(path, "bike")`
+are convenient when only one view is needed. `Graph::open`/`load_graph` still
+open legacy v1 and single-profile v2 files; a multi-profile file requires an
+explicit selection. The CLI accepts `route --profile foot|bike`, or
+`route --profile bike-with-dismount` to use both views in one query.
+`Graph::states_for_osr_node` uses a mapped index in v2, so cross-profile state
+lookup does not allocate a country-sized hash map. A shared file alone does
+not make every pedestrian edge legal for someone pushing a bicycle; mode
+changes must respect the recorded bicycle and pedestrian access policy.
+`BicycleRouter` implements those mode changes; [BICYCLE.md](BICYCLE.md) covers
+the API, costs, route instructions, and conservative access cases.
 
 `Graph::open`/`load_graph` validate the header, all section bounds, every CSR and
 partition index, the spatial tree, reverse-edge uniqueness, and the stored A*
@@ -296,8 +338,9 @@ records the bound so a degenerate heuristic is visible.
 
 The exporter directly calls pinned OSR `foot<false>::adjacent` or
 `bike<kFast, 0>::adjacent`. It does not duplicate OSM tag interpretation in Rust.
-Walking states contain raw indoor level codes, and cycling states retain the
-native direction field. A work queue closes newly discovered level/elevator
+Walking states contain raw indoor level codes. The static cycling export
+stores one canonical state per native node because both incoming directions
+have identical future edges and destination feasibility. A work queue closes newly discovered level/elevator
 states during export.
 
 The pinned OSR walking key aliases unspecified level and explicit level zero,
@@ -341,6 +384,14 @@ heuristic. Candidate stages currently repeat searches over origin seed prefixes;
 query work counters aggregate all stages, touched partitions count their union,
 and active label bytes report the peak stage before cache trimming.
 
+For canonical cycling graphs, bounded strict-native coordinate stages keep
+two virtual incoming-direction labels per physical state in the touched
+partitions. A higher-cost native direction can reach the search limit even
+when the minimum-cost direction does not; this affects native candidate
+retry decisions. Virtual labels preserve that behavior without duplicating
+stored states or arcs. Ordinary fixed-seed searches, unbounded coordinate
+queries, and the mixed riding/pushing profile use one label per mode/state.
+
 End-to-end coordinate parity and search-kernel parity remain separate experiment
 suites, and every disagreement remains visible. The primary matched suite feeds
 equivalent native OSR attachments to both graph layouts and the comparator.
@@ -358,10 +409,12 @@ and distances are intended for minutes-long journeys, not multi-day routes.
 
 ## Format and extension points
 
-A `.aster` file contains a 256-byte versioned header followed by aligned
-sections: JSON provenance, nodes, directed arcs, outgoing offsets, incoming
-offsets/arc IDs, partition offsets, node-to-partition IDs, segments, points,
-endpoint connectors/offsets, packed spatial tree, and way-to-segment index.
+A shared v2 `.aster` file contains a dataset header, profile directory, shared
+segment geometry/points/spatial lookup, and profile-specific routing arrays.
+Segment costs use a small per-profile dictionary. Endpoint records contain a
+state and role/side bits; their segment is implicit in the offset index.
+The legacy v1 loader is retained, and standalone import still produces v1
+intermediates. See [FORMAT.md](FORMAT.md) for exact record sizes and accounting.
 All integer records are fixed-width little-endian. Pointers and Rust container
 layouts are never serialized. Unknown format versions are rejected.
 

@@ -111,6 +111,65 @@ def main() -> None:
         disconnected_meta = json.loads((disconnected_order / "metadata.json").read_text())
         assert disconnected_meta["ifc_cut_count"] >= 2, "IFC must cut both large components"
         assert (disconnected / "arcs.bin").read_bytes() == original_arcs
+
+        # Two profile state graphs share one physical network. Duplicate level
+        # states must not multiply IFC's input; a bike-only physical node must
+        # still be covered. Every directed input arc remains byte-for-byte intact.
+        bike = root / "bike"
+        bike.mkdir()
+        raw_nodes = list(struct.iter_unpack("<ddIIII", (source / "nodes.bin").read_bytes()))
+        with (bike / "nodes.bin").open("wb") as file:
+            for lat, lon, native, _, flags, reserved in raw_nodes:
+                for state in (0, 37):
+                    file.write(struct.pack("<ddIIII", lat, lon, native, state, flags, reserved))
+            file.write(struct.pack("<ddIIII", 50.5, 8.5, count + 10, 0, 0, 0))
+        with (bike / "arcs.bin").open("wb") as file:
+            for a, b in arcs:
+                for state in (0, 1):
+                    file.write(struct.pack("<IIIIIIII", 2*a + state, 2*b + state, 7, 7, 7000, 0, 0, 0))
+            file.write(struct.pack("<IIIIIIII", 0, 2*count, 7, 7, 7000, 0, 0, 0))
+        bike_before = (bike / "arcs.bin").read_bytes()
+        shared = root / "shared"
+        subprocess.run([str(exe), "--profile-input", f"foot={source}",
+                        "--profile-input", f"bike={bike}", "--output", str(shared),
+                        "--leaf-size", "32"], check=True)
+        physical_order = [x[0] for x in struct.iter_unpack("<I", (shared / "physical/order.u32").read_bytes())]
+        physical_bounds = [x[0] for x in struct.iter_unpack("<I", (shared / "physical/partitions.u32").read_bytes())]
+        assert sorted(physical_order) == list(range(count + 1))
+        physical_part = {}
+        for p, (a, b) in enumerate(zip(physical_bounds, physical_bounds[1:])):
+            for node in physical_order[a:b]:
+                physical_part[node] = p
+        for profile, expected in (("foot", count), ("bike", 2*count + 1)):
+            projected = shared / profile
+            projected_order = [x[0] for x in struct.iter_unpack("<I", (projected / "order.u32").read_bytes())]
+            projected_bounds = [x[0] for x in struct.iter_unpack("<I", (projected / "partitions.u32").read_bytes())]
+            assert sorted(projected_order) == list(range(expected)), "lost a projected routing state"
+            metadata_projected = json.loads((projected / "metadata.json").read_text())
+            assert metadata_projected["physical_node_count"] == count + 1
+            assert metadata_projected["projection"] == "shared-physical-native-node-union"
+            assert metadata_projected["node_count"] == expected
+            for a, b in zip(projected_bounds, projected_bounds[1:]):
+                assert len({physical_part[n if profile == 'foot' else n // 2]
+                            for n in projected_order[a:b]}) == 1
+            if profile == "bike":
+                state_partition = {}
+                for p, (a, b) in enumerate(zip(projected_bounds, projected_bounds[1:])):
+                    for node in projected_order[a:b]:
+                        state_partition[node] = p
+                for node in range(count):
+                    assert state_partition[2*node] == state_partition[2*node + 1]
+        assert (bike / "arcs.bin").read_bytes() == bike_before
+        assert hashlib.sha256((source / "arcs.bin").read_bytes()).digest() == before
+
+        conflicting = root / "conflicting"
+        conflicting.mkdir()
+        (conflicting / "nodes.bin").write_bytes(struct.pack("<ddIIII", 0, 0, raw_nodes[0][2], 0, 0, 0))
+        (conflicting / "arcs.bin").write_bytes(b"")
+        rejected = subprocess.run([str(exe), "--profile-input", f"foot={source}",
+                                   "--profile-input", f"bike={conflicting}", "--output", str(root / "conflicting-order")],
+                                  capture_output=True, text=True)
+        assert rejected.returncode != 0 and "profiles disagree on coordinates" in rejected.stderr
         bad = root / "bad"
         bad.mkdir()
         (bad / "nodes.bin").write_bytes((source / "nodes.bin").read_bytes())
@@ -121,7 +180,8 @@ def main() -> None:
         rejected = subprocess.run([str(exe), "--input", str(bad), "--output", str(root / "bad-order")], capture_output=True, text=True)
         assert rejected.returncode != 0
         print(f"IFC checks passed: {count} grid nodes, {metadata['ifc_cut_count']} cuts, {len(bounds)-1} leaves; "
-              f"crossing edges {shuffled_cut} -> {cut}; {total} disconnected states retained")
+              f"crossing edges {shuffled_cut} -> {cut}; {total} disconnected states retained; "
+              f"{3*count+1} profile states projected from {count+1} shared physical nodes")
 
 
 if __name__ == "__main__":

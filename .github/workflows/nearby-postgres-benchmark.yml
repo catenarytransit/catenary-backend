@@ -72,7 +72,7 @@ jobs:
 
     steps:
       - name: Checkout PR including baseline revision (without broken pfaedle submodule)
-        # The repository contains a temp/pfaedle gitlink without a .gitmodules
+        # Older baseline revisions contain a temp/pfaedle gitlink without a .gitmodules
         # URL. actions/checkout credential cleanup runs git submodule foreach,
         # which fails even with submodule initialization disabled. Ordinary Git
         # checkout does not initialize this unused submodule.
