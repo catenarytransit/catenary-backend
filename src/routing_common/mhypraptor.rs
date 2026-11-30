@@ -100,9 +100,12 @@ fn fingerprint(path: &Path) -> Result<String> {
 struct Hypergraph {
     node_weights: Vec<u64>,
     edges: Vec<(Vec<usize>, i64)>,
+    route_count: usize,
+    stop_routes: Vec<Vec<usize>>,
+    transfer_pairs: Vec<(usize,usize)>,
 }
 
-// One vertex per route and directed footpath; one hyperedge per stop.
+// One vertex per route and unordered usable transfer pair; one hyperedge per stop.
 // A footpath vertex is incident to both endpoint edges, not a merged
 // hyperedge containing all routes on both sides.
 fn hypergraph(tt: &ZeroCopyTimetable<'_>) -> Hypergraph {
@@ -112,25 +115,38 @@ fn hypergraph(tt: &ZeroCopyTimetable<'_>) -> Hypergraph {
         (tt.stops_on(RouteIdx(r as u32)).len() as u64 * instances[r]).max(1)
     }).collect();
     let n=tt.coordinates().len();
-    let mut pins:Vec<Vec<usize>>=(0..n).map(|s|tt.routes_at(LocationIdx(s as u32)).iter().map(|r|r.idx()).collect()).collect();
+    let stop_routes:Vec<Vec<usize>>=(0..n).map(|s|{
+        let mut routes:Vec<_>=tt.routes_at(LocationIdx(s as u32)).iter().map(|r|r.idx()).collect();
+        routes.sort_unstable();routes.dedup();routes
+    }).collect();
+    let mut pins=stop_routes.clone();
+    let mut pairs=BTreeSet::new();
     for loc in 0..n {
-        if pins[loc].is_empty() {continue;}
+        if stop_routes[loc].is_empty() {continue;}
         for fp in tt.footpaths_from(LocationIdx(loc as u32)) {
             let to=fp.target().idx();
             if to==loc || tt.routes_at(LocationIdx(to as u32)).is_empty()
                 || transfer_duration(tt,loc,to,fp.seconds()).is_none() {continue;}
-            let v=node_weights.len();
-            node_weights.push(1); // KaHyPar requires positive weights.
-            pins[loc].push(v);
-            pins[to].push(v);
+            pairs.insert((loc.min(to),loc.max(to)));
         }
     }
+    let transfer_pairs:Vec<_>=pairs.into_iter().collect();
+    for &(a,b) in &transfer_pairs{
+        // Identical route incidence sets already impose exactly the same
+        // route-cell cut. An additional degree-two auxiliary adds no signal.
+        if stop_routes[a]==stop_routes[b]{continue;}
+        let v=node_weights.len();
+        node_weights.push(1); // positive-weight KaHyPar approximation of zero
+        pins[a].push(v);
+        pins[b].push(v);
+    }
+    eprintln!("HypRAPTOR graph transit_routes={} undirected_transfer_pairs={} auxiliary_vertices={}",tt.route_transport_ranges().len(),transfer_pairs.len(),node_weights.len()-tt.route_transport_ranges().len());
     let mut edges=BTreeMap::<Vec<usize>,i64>::new();
     for (s,mut edge) in pins.into_iter().enumerate() {
         edge.sort_unstable();edge.dedup();
         if edge.len()>1 {*edges.entry(edge).or_default()+=weights[s];}
     }
-    Hypergraph{node_weights,edges:edges.into_iter().collect()}
+    Hypergraph{node_weights,edges:edges.into_iter().collect(),route_count:tt.route_transport_ranges().len(),stop_routes,transfer_pairs}
 }
 
 fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>, output:&Path)->Result<Vec<Vec<u8>>> {
@@ -929,6 +945,7 @@ pub(crate) struct SparseRoute {
     pub(crate) groups:Vec<SparseGroup>,
     groups_at:Vec<(u32,Vec<(usize,usize)>)>,
     transport_group:Vec<(u32,usize)>,
+    pub(crate) group_base:usize,
 }
 impl SparseRoute {
     fn group_for_transport(&self,t:TransportIdx)->Option<&SparseGroup>{
@@ -948,35 +965,19 @@ impl SparseRoute {
         let stops=&self.groups[g].stops;
         if reverse {pos>0 && stops[pos].inbound()}else{pos+1<stops.len() && stops[pos].outbound()}
     }
-    pub(crate) fn serves(&self,loc:usize,reverse:bool)->bool{
-        self.groups_at(loc).iter().any(|&(g,pos)|self.boardable(g,pos,reverse))
-    }
-    pub(crate) fn marked_groups(&self,original:&[super::timetable::PackedStop],reverse:bool,marked:impl Fn(usize)->bool)->Vec<(usize,usize)>{
-        let mut candidates=Vec::new();
-        if self.groups.len()==1{
-            let stops=&self.groups[0].stops;
-            for step in 0..stops.len(){
-                let pos=if reverse{stops.len()-step-1}else{step};
-                if self.boardable(0,pos,reverse) && marked(stops[pos].location().idx()){
-                    candidates.push((0,step));break;
-                }
-            }
-            return candidates;
+    // Mark the actual compressed routes incident to the improved stop.
+    // No original-route scan, allocation, sort or second membership lookup.
+    pub(crate) fn mark_groups_at(&self,loc:usize,reverse:bool,first:&mut [usize],touched:&mut Vec<usize>)->bool{
+        let mut any=false;
+        for &(g,pos) in self.groups_at(loc){
+            if !self.boardable(g,pos,reverse){continue;}
+            let id=self.group_base+g;
+            let step=if reverse{self.groups[g].stops.len()-pos-1}else{pos};
+            if first[id]==usize::MAX{touched.push(id);}
+            first[id]=first[id].min(step);
+            any=true;
         }
-        for stop in original{
-            let loc=stop.location().idx();
-            if !marked(loc){continue;}
-            for &(g,pos) in self.groups_at(loc){
-                if !self.boardable(g,pos,reverse){continue;}
-                let step=if reverse{self.groups[g].stops.len()-pos-1}else{pos};
-                candidates.push((g,step));
-            }
-        }
-        // First marked position in scan direction, once per group. Sort by
-        // group ID to keep deterministic route/timing ties.
-        candidates.sort_unstable();
-        candidates.dedup_by_key(|v|v.0);
-        candidates
+        any
     }
 }
 fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex)->Result<()> {
@@ -1074,13 +1075,16 @@ fn map_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>)->Resul
             }
             actual.sort_unstable();
             ensure!(actual==g.transports,"compressed transport list mismatch");
-            let entry=sparse[route as usize].get_or_insert_with(||SparseRoute{groups:Vec::new(),groups_at:Vec::new(),transport_group:Vec::new()});
+            let entry=sparse[route as usize].get_or_insert_with(||SparseRoute{groups:Vec::new(),groups_at:Vec::new(),transport_group:Vec::new(),group_base:0});
             let group_id=entry.groups.len();
             entry.transport_group.extend(actual.iter().map(|&t|(t,group_id)));
             entry.groups.push(SparseGroup{positions,stops,chains});
         }
     }
+    let mut next_group=0;
     for route in sparse.iter_mut().flatten(){
+        route.group_base=next_group;
+        next_group+=route.groups.len();
         let mut by_stop=BTreeMap::<u32,Vec<(usize,usize)>>::new();
         for (g,group) in route.groups.iter().enumerate(){
             for (pos,stop) in group.stops.iter().enumerate(){
@@ -1101,6 +1105,9 @@ pub(crate) struct QueryMask {
     pub(crate) active_cells:u64,
 }
 impl QueryMask {
+    pub(crate) fn group_count(&self)->usize{
+        self.sparse.iter().rev().flatten().next().map_or(0,|r|r.group_base+r.groups.len())
+    }
     pub(crate) fn restricted_routes(&self)->u64 {
         self.restricted.iter().filter(|&&v|v).count() as u64
     }
