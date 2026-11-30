@@ -3,7 +3,12 @@
 `street.osm` is synthetic data authored for Aster. It contains an east-only
 cycling street, two detours, a cycling-only way with OSR's walking cost penalty,
 stairs, an inaccessible barrier, a disconnected accessible block, and a
-separate walking component with explicit levels and an elevator. The seven
+separate walking component with explicit levels and an elevator. A second
+connected street has a closer disconnected walking-only loop beside it, so
+matching only the nearest way loses valid walking routes. Cycling endpoint
+preparation must discard the loop's profile-infeasible raw candidates and
+verify the actual way returned by native matching. An eight-junction cycleway also supplies a
+route over 50km without a large dataset. The seven
 outdoor landmarks in `cities.json` avoid ambiguous junction snaps and pairs
 closer than OSR's special short-distance shortcut.
 The west/east approaches are deliberate dead ends: their geometry has only
@@ -26,14 +31,28 @@ actual OSR extractor and profile exporter, runs the actual IFC adapter with
 four-state leaves, imports both IFC and identity layouts, and maps the result
 through the Rust CLI. It checks cycling direction, walking direction, partial
 coordinate routes, A*/Dijkstra equality, one-to-many reachability, inaccessible
-barriers, generalized costs, and the presence of non-ground walking states.
+barriers, generalized costs, and matching endpoints on non-ground walking
+states. Elevated origin endpoints must retain their native floor state.
 
 Finally it runs the experiment harness over every eligible ordered landmark
 pair and one-to-many group for both profiles. Identical native endpoint matches
-must agree with OSR. Separate coordinate-matching differences are retained in
-the reports because Aster and OSR have different candidate policies. Indoor
-route parity is not asserted: the level component exercises native state
-export, while the parity corpus contains outdoor endpoints only.
+must agree with OSR, as must the independent coordinate queries. Both disagreement
+counts are fatal in this fixture. `matching-cities.json` adds the disconnected
+nearest-loop case. `radius-cities.json` adds a coordinate more than 100m from
+every way. Its strict matched reference is prepared with a 160m radius; the
+public CLI must obtain the same native costs starting at 20m and retrying at the
+native doubled distances. Both profiles must find routes to the connected street
+in both directions. `levels-cities.json`
+adds elevated footways and a floor-zero approach with the request level left
+unspecified. These cases check native endpoint preparation and independent
+matching together; they do not claim general indoor routing parity.
+
+The cycling all-cities process also runs `long-distance-cycling.json`, two
+explicit directions along the synthetic 62km cycleway. It reuses the same
+opened graphs as the small queries, enforces cost and duration parity, and
+checks the actual routed length is 50–300km. Its tiny timings are useful only
+for exercising the benchmark and distance validation, not for performance
+claims about a real national graph.
 
 `summary.json` records source and executable hashes, IFC metadata, route
 outcomes, and comparison counts. Every subprocess has a corresponding log,

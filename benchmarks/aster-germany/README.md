@@ -19,8 +19,9 @@ git tag aster-germany-first-run
 git push origin aster-germany-first-run
 ```
 
-The `aster-germany-*` tag trigger uses all six cities, 25 repetitions, leaf size 4096,
-and strict matched parity. Other branches do not automatically run the Germany
+The `aster-germany-*` tag trigger uses all six cities, 25 local repetitions, three
+long-distance cycling repetitions, leaf size 4096, and strict matched and coordinate
+parity. Other branches do not automatically run the Germany
 experiment. Use a new tag name for a later opt-in run.
 
 Once the workflow exists on the default branch, run **Aster Germany routing
@@ -63,14 +64,18 @@ The `bbox` values in the query corpus are descriptive metadata and are never pas
 to an extractor or used to restrict a search.
 
 OSR and both Aster layouts use the **same country dataset and profile export**.
-All selected cities share those graphs. The benchmark opens the native dataset and
-both Aster files once per profile and reuses them for every selected city. Its local
-landmark queries measure local searches within a countrywide working set. They do
-not establish latency for long cross-country journeys.
+All selected cities and the additional long-distance cycling corpus share those
+graphs. The benchmark opens the native dataset and both Aster files once per profile
+and reuses them for every corpus. Local and long-distance measurements are reported
+separately rather than pooled into a single speed ratio.
 
 The full PBF is removed only after successful native extraction, a nonempty output
-check, and a saved source digest. Use `--keep-source` to retain it locally. Profiles
-are built serially. Temporary exports, orderings, and identity controls are removed
+check, and a saved source digest. Use `--keep-source` to retain it locally. In CI,
+one extraction job publishes the dataset and a manifest with each file's size and
+SHA-256. Independent walking and cycling jobs verify and reuse it; each receives its
+own six-hour job budget. This prevents walking preprocessing from consuming the
+cycling job's time. The local runner can still process both profiles sequentially.
+Temporary exports, orderings, and identity controls are removed
 after their metadata and results are saved. **The native country dataset and the
 final `foot.aster` / `bike.aster` files are retained**, even if a benchmark comparison
 fails. They can be used for coordinates anywhere covered by the input and supported
@@ -95,6 +100,50 @@ The local benchmark queries use a generalized-cost cutoff of 3600 for walking an
 public routing API, and do not promise a particular journey duration. Aster uses the equivalent
 inclusive bound one unit below OSR's strict bound. No elevation penalty, dynamic
 blocking, custom profile speed, or time-dependent access is enabled in this experiment.
+
+## Additional 50–300 km cycling benchmark
+
+`long-distance-cycling.json` defines twelve directed point-to-point queries on the
+same full-country cycling graph. Each pair runs in both directions:
+
+| Pair | Approximate straight-line separation |
+|---|---:|
+| Berlin – Dresden | 165 km |
+| Hamburg – Bremen | 95 km |
+| Munich – Augsburg | 56 km |
+| Cologne – Frankfurt | 153 km |
+| Leipzig – Dresden | 100 km |
+| Stuttgart – Freiburg | 131 km |
+
+The corpus checks the 50–300 km straight-line selection range before opening the
+graphs. After each query's timed samples, the benchmark reconstructs the native path
+once, checks that reconstruction preserves its cost/duration, and records the actual
+routed distance. Aster records distance from its search labels. **Every engine must
+find a route whose routed distance is between 50 and 300 km.** Unreachable routes,
+missing distances, changed native reconstruction outcomes, and out-of-range lengths
+are retained as explicit validation failures; they are never silently excluded to
+make the corpus pass. Distance is kept separate from cost/duration parity because
+equal-cost alternatives may have different lengths.
+
+The defaults are one warm-up and three timed repetitions per query/engine, for both
+matched and coordinate suites. `--long-distance-repetitions` and
+`--long-distance-warmups` control that budget independently of local queries. Native
+path reconstruction is outside the timed cost-only workload.
+
+`--long-distance-max-cost` defaults to 65535, the largest exclusive generalized-cost
+bound supported by the pinned native one-to-many API. Aster uses the equivalent
+inclusive bound 65534. This is separate from the local cycling cutoff of 1800. At
+the default 4.2 m/s, 65535 corresponds to about 275 km before other costs; the accepted
+50–300 km distance range does not imply that every 300 km trip fits the pinned FFI's
+bound. A bounded unreachable result is reported as a failure to validate
+that case, rather than proof of disconnection. Aster's public routing API still uses
+64-bit accumulated costs and has no default cost bound.
+
+The additional report is `germany-long-distance-bike.json`. Its `workload` is
+`long_distance`; local reports use `local`. Both include atomic checkpoints after
+each completed query, so interruption preserves finished observations. Raw JSON and
+CSV include straight-line and routed distances, cost bounds, parity, and distance
+validation. The summary keeps local and long-distance timing tables distinct.
 
 ## Comparisons
 
@@ -121,11 +170,14 @@ reconstruction, as does Aster in the benchmark. Native `one_to_one` reconstructs
 and would add work to only the native side. The pinned Rust FFI exposes an `AStar = 2`
 enum variant that its native adapter rejects; this experiment does not call it.
 
-The coordinate suite deliberately calls each engine's matching implementation.
-OSR's retry/candidate policy and Aster's nearest-usable-way policy can select different
-attachments, and Aster handles direct travel within one segment explicitly. Those
-differences are reported, rather than silently counted as a faster equivalent route.
-The matched suite isolates the search comparison from those policies.
+The coordinate suite calls each engine's own matching implementation. Aster retains
+profile-feasible candidate ways, supports native-style radius retries, and preserves
+candidate priority when selecting reachable attachments. Its exporter includes
+unspecified-level attachments on elevated ways, as permitted by the pinned native
+profile. The matched suite verifies the exact candidate identity and endpoints after
+native lookup; a fallback to a different way cannot be mistaken for a successful
+single-candidate match. The fixture suite covers an unusable nearest candidate,
+a disconnected nearby loop, elevated ways, and radius expansion.
 
 ## Timing, correctness, and output
 
@@ -134,6 +186,7 @@ by reachability, generalized cost, and elapsed duration. Aster's identity Dijkst
 IFC Dijkstra, and IFC A* must agree exactly or the benchmark fails. Each engine must
 also return a stable result on repeated execution. Each query is warmed three times
 and then timed 25 times by default; engine order rotates and reverses between rounds.
+Long-distance queries instead use one warm-up and three repetitions by default.
 One thread performs the queries. Each Aster engine retains its own workspace between
 queries, while native call-local search allocation remains part of `osr-ffi` latency.
 
@@ -142,13 +195,17 @@ OSR and at least one destination is reachable. A mismatch stays visible in the r
 observations and CSV. Ratios are geometric means of paired per-query medians, with
 coverage shown. P50/P95 columns pool warm samples for the indicated workload group;
 they are not tail-latency guarantees for a production service. The default workflow
-fails after saving results if any matched comparison differs from OSR. Turning off
-that input lets an exploratory run finish; it does not enable ratios for wrong results.
+fails after saving results if either matched or coordinate comparisons differ from
+OSR. The corresponding manual inputs can permit exploratory parity failures, but
+never enable ratios for incorrect results. Long-distance reachability and distance
+validation remain mandatory.
 
 The uploaded artifact includes:
 
 - Raw per-query samples, outputs, native matches, search counters, touched partitions,
   and active/retained label bytes in each `<city>-<profile>.json`.
+- `germany-long-distance-bike.json`, including untimed reconstructed native route
+  distances and the separate long-distance validation results.
 - `queries.csv` and `summary.md`, also rendered in the GitHub job summary.
 - `environment.json`, source/download metadata, country graph SHA-256 digests,
   pinned revisions, and native export/partition manifests.
@@ -158,12 +215,18 @@ The uploaded artifact includes:
   graph paths, and a checkpoint before each build or benchmark command.
 - Build and execution logs even if a stage fails.
 
-Two additional artifacts retain the reusable countrywide outputs:
+The final `aster-germany-<run>-<attempt>` artifact combines extraction and profile
+measurements while preserving their separate directories. The reusable outputs are:
 
 | Artifact | Contents | Use |
 |---|---|---|
-| `aster-germany-routing-<run>-<attempt>` | `foot.aster`, `bike.aster` | One mmap file per profile, each covering the full Germany input |
-| `aster-germany-osr-<run>-<attempt>` | Native OSR directory | The shared native dataset used by the comparator |
+| `aster-germany-routing-foot-<run>-<attempt>` | `foot.aster` | One countrywide walking mmap file |
+| `aster-germany-routing-bike-<run>-<attempt>` | `bike.aster` | One countrywide cycling mmap file |
+| `aster-germany-osr-<run>-<attempt>` | `osr/` and `native-osr-complete.json` | The verified shared native dataset used by both profile jobs |
+
+Only successfully imported and fingerprinted profile graphs are uploaded; an
+interrupted partial file is not advertised as complete. The summary lists actual
+completed outputs and unfinished query checkpoints.
 
 These large binary artifacts use no ZIP compression and are retained for seven days.
 Measurements and logs are retained for fourteen days. Download the routing artifact
@@ -221,9 +284,20 @@ python3 benchmarks/aster-germany/prepare.py --cities berlin --work-dir work
 python3 benchmarks/aster-germany/run.py --work-dir work --native-dir work/native/bin \
   --aster "$CARGO_TARGET_DIR/release/aster" \
   --bench "$CARGO_TARGET_DIR/release/catenary-aster-bench" \
-  --repetitions 25 --leaf-size 4096 --ifc-threads 1 --fail-on-matched-mismatch
+  --repetitions 25 --leaf-size 4096 --ifc-threads 1 \
+  --long-distance-cycling benchmarks/aster-germany/long-distance-cycling.json \
+  --long-distance-repetitions 3 --long-distance-warmups 1 \
+  --fail-on-matched-mismatch --fail-on-coordinate-mismatch
 python3 benchmarks/aster-germany/summarize.py work/results
 ```
+
+For separate machines or jobs, first run `run.py --extract-only` with the same
+required executable/work arguments. Copy its `work/germany/` directory to a fresh
+profile work directory, select the query corpus with `prepare.py`, then run
+`run.py --profiles bike --reuse-osr-manifest work/germany/native-osr-complete.json`
+with the executable and benchmark options above. `--profiles foot` selects walking.
+Reuse verifies every OSR file against the extraction manifest and rejects stale
+graph/result outputs. It never clips the country dataset.
 
 No speedup is asserted by adding this workflow. A run must produce comparable results
 before any performance conclusion can be drawn.

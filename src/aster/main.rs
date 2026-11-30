@@ -72,8 +72,15 @@ enum Command {
         max_cost: u64,
         #[arg(long)]
         max_duration: Option<u64>,
+        /// Initial matching radius, in metres.
         #[arg(long, default_value_t = 100.0)]
         match_radius: f64,
+        /// Retry missing endpoint matches at doubled radii; 0 enforces a strict radius.
+        #[arg(long, default_value_t = 4)]
+        match_radius_doublings: u8,
+        /// Limit nearest feasible ways per endpoint role; omitted considers every way.
+        #[arg(long)]
+        match_candidates: Option<usize>,
         #[arg(long)]
         predecessors: bool,
     },
@@ -130,6 +137,8 @@ fn main() -> Result<()> {
             max_cost,
             max_duration,
             match_radius,
+            match_radius_doublings,
+            match_candidates,
             predecessors,
         } => {
             ensure!(!to.is_empty(), "at least one --to is required");
@@ -153,7 +162,8 @@ fn main() -> Result<()> {
                 &to,
                 MatchOptions {
                     max_distance_m: match_radius,
-                    ..Default::default()
+                    max_candidates: match_candidates.unwrap_or(usize::MAX),
+                    radius_doublings: match_radius_doublings,
                 },
                 options,
             )?;

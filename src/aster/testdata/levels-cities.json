@@ -1,0 +1,17 @@
+{
+  "format_version": 1,
+  "minimum_pair_distance_m": 20,
+  "maximum_pair_distance_m": 2000,
+  "cities": [
+    {
+      "id": "levels",
+      "name": "Unspecified coordinate level accepts elevated footways",
+      "bbox": [12.995, 52.009, 13.01, 52.015],
+      "landmarks": [
+        {"name": "Elevated east footway", "lat": 52.0100, "lon": 13.0030},
+        {"name": "Elevated north footway", "lat": 52.0110, "lon": 13.0020},
+        {"name": "Floor zero approach", "lat": 52.0100, "lon": 13.0010}
+      ]
+    }
+  ]
+}

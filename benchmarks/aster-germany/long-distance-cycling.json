@@ -1,0 +1,39 @@
+{
+  "format_version": 1,
+  "profile": "bike",
+  "id": "germany-long-distance",
+  "name": "Germany long-distance cycling",
+  "bbox": [5.8, 47.2, 15.1, 55.1],
+  "distance_measure": "beeline",
+  "minimum_pair_distance_m": 50000.0,
+  "maximum_pair_distance_m": 300000.0,
+  "description": "Six explicit intercity pairs in both directions. Beeline distance selects pairs; every completed native and Aster route must also measure 50–300 km along the route. Bounding box is descriptive only. Native cost-only timings exclude a separate native path reconstruction used to verify routed distance.",
+  "native_cost_limit_note": "The pinned native one-to-many comparator supports an exclusive generalized-cost bound of at most 65535. Failure to find a route within that bound is retained as a validation failure, not silently treated as proof of disconnection or excluded from the report.",
+  "landmarks": [
+    {"name": "Berlin Brandenburg Gate", "lat": 52.516275, "lon": 13.377704},
+    {"name": "Dresden Frauenkirche", "lat": 51.051994, "lon": 13.741499},
+    {"name": "Hamburg Jungfernstieg", "lat": 53.552944, "lon": 9.99375},
+    {"name": "Bremen Marktplatz", "lat": 53.075878, "lon": 8.807311},
+    {"name": "Munich Marienplatz", "lat": 48.137154, "lon": 11.576124},
+    {"name": "Augsburg Rathaus", "lat": 48.368151, "lon": 10.898495},
+    {"name": "Cologne Cathedral", "lat": 50.941278, "lon": 6.958281},
+    {"name": "Frankfurt Hauptwache", "lat": 50.113616, "lon": 8.67983},
+    {"name": "Leipzig Augustusplatz", "lat": 51.339454, "lon": 12.381598},
+    {"name": "Stuttgart Schlossplatz", "lat": 48.778448, "lon": 9.180013},
+    {"name": "Freiburg Muensterplatz", "lat": 47.9958, "lon": 7.85225}
+  ],
+  "pairs": [
+    {"id": "berlin-dresden", "origin": 0, "destination": 1},
+    {"id": "dresden-berlin", "origin": 1, "destination": 0},
+    {"id": "hamburg-bremen", "origin": 2, "destination": 3},
+    {"id": "bremen-hamburg", "origin": 3, "destination": 2},
+    {"id": "munich-augsburg", "origin": 4, "destination": 5},
+    {"id": "augsburg-munich", "origin": 5, "destination": 4},
+    {"id": "cologne-frankfurt", "origin": 6, "destination": 7},
+    {"id": "frankfurt-cologne", "origin": 7, "destination": 6},
+    {"id": "leipzig-dresden", "origin": 8, "destination": 1},
+    {"id": "dresden-leipzig", "origin": 1, "destination": 8},
+    {"id": "stuttgart-freiburg", "origin": 9, "destination": 10},
+    {"id": "freiburg-stuttgart", "origin": 10, "destination": 9}
+  ]
+}

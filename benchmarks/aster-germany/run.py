@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import time
 
@@ -17,6 +19,26 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def bundle_files(directory):
+    """Fingerprint the completed OSR bundle before sharing it across profile jobs."""
+    files = []
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"OSR bundle contains a symlink: {path}")
+        if path.is_file():
+            files.append({"path": path.relative_to(directory).as_posix(),
+                          "bytes": path.stat().st_size, "sha256": sha256(path)})
+    if not files or not sum(item["bytes"] for item in files):
+        raise ValueError("OSR extraction produced an empty country bundle")
+    return files
+
+
+class RunInterrupted(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__(f"interrupted by signal {signum}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-dir", type=Path, required=True)
@@ -27,12 +49,29 @@ def main():
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--leaf-size", type=int, default=4096)
     parser.add_argument("--ifc-threads", type=int, default=1)
+    parser.add_argument("--profiles", default="foot,bike", help="foot, bike, or foot,bike; graphs always cover Germany")
+    parser.add_argument("--extract-only", action="store_true", help="produce a verified country OSR bundle for profile jobs")
+    parser.add_argument("--reuse-osr-manifest", type=Path,
+                        help="reuse work/germany/osr after verifying the completed extraction manifest")
+    parser.add_argument("--long-distance-cycling", type=Path, help="additional 50–300 km cycling query corpus")
+    parser.add_argument("--long-distance-repetitions", type=int, default=3)
+    parser.add_argument("--long-distance-warmups", type=int, default=1)
     parser.add_argument("--time-bin", default="/usr/bin/time", help="GNU time executable")
     parser.add_argument("--keep-source", action="store_true", help="keep the PBF after successful OSR extraction")
     parser.add_argument("--fail-on-matched-mismatch", action="store_true")
+    parser.add_argument("--fail-on-coordinate-mismatch", action="store_true")
     args = parser.parse_args()
     if args.repetitions < 3 or args.warmups < 0 or args.leaf_size < 16 or args.ifc_threads < 1:
         parser.error("invalid repetitions/warmups/leaf-size/ifc-threads")
+    profiles = args.profiles.split(",")
+    if not profiles or len(set(profiles)) != len(profiles) or set(profiles) - {"foot", "bike"}:
+        parser.error("--profiles must select foot, bike, or foot,bike without duplicates")
+    if args.extract_only and args.reuse_osr_manifest:
+        parser.error("--extract-only and --reuse-osr-manifest are mutually exclusive")
+    if args.long_distance_repetitions < 3 or args.long_distance_warmups < 0:
+        parser.error("long-distance repetitions must be at least 3 and warmups nonnegative")
+    if args.long_distance_cycling and not args.long_distance_cycling.is_file():
+        parser.error("--long-distance-cycling corpus does not exist")
     work = args.work_dir.resolve()
     native = args.native_dir.resolve()
     aster, bench = args.aster.resolve(), args.bench.resolve()
@@ -41,8 +80,13 @@ def main():
     results = work / "results"
     country = work / "germany"
     previous = []
-    if country.exists() and (not country.is_dir() or next(country.iterdir(), None) is not None):
-        previous.append(country)
+    if country.exists():
+        allowed = {country / "osr"}
+        if args.reuse_osr_manifest:
+            allowed.add(args.reuse_osr_manifest.resolve())
+        if not country.is_dir() or any(
+                not args.reuse_osr_manifest or item not in allowed for item in country.iterdir()):
+            previous.append(country)
     if (results / "run-manifest.json").exists():
         previous.append(results / "run-manifest.json")
     for pattern in ("*-foot.json", "*-bike.json", "*-benchmark-status.json"):
@@ -59,8 +103,10 @@ def main():
         parser.error("selected-cities.json contains no query cities")
     shutil.copyfile(corpus_path, results / corpus_path.name)
     manifest = {"graph_scope": "germany", "query_cities": cities, "status": "running",
+                "profiles": [] if args.extract_only else profiles,
                 "commands": [], "graphs": [], "failures": []}
     active_stage = "germany-source"
+    active_process = None
 
     def checkpoint():
         temporary = results / "run-manifest.json.tmp"
@@ -73,7 +119,7 @@ def main():
                 shutil.copyfile(meta, results / f"{name}-{kind}-{meta.name}")
 
     def run(name, command):
-        nonlocal active_stage
+        nonlocal active_stage, active_process
         active_stage = name
         print(f"[{name}] {' '.join(map(str, command))}", flush=True)
         started = time.monotonic()
@@ -87,7 +133,9 @@ def main():
         try:
             with (results / record["log"]).open("w") as output:
                 with subprocess.Popen(wrapped + record["command"], stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True, bufsize=1) as process:
+                                      stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                      start_new_session=True) as process:
+                    active_process = process
                     for line in process.stdout:
                         print(line, end="", flush=True)
                         output.write(line)
@@ -96,29 +144,75 @@ def main():
             if record["returncode"]:
                 raise RuntimeError(f"{name}: exit {record['returncode']}")
             record["status"] = "succeeded"
+        except RunInterrupted as error:
+            record.update(status="interrupted", error=str(error))
+            raise
         except Exception as error:
             record.update(status="failed", error=str(error))
             raise
         finally:
+            active_process = None
             record["wall_seconds"] = time.monotonic() - started
             checkpoint()
 
+    def interrupt(signum, _frame):
+        # Stop the active native process too, so cancellation can publish the
+        # checkpoint instead of waiting for a country-sized IFC computation.
+        if active_process is not None and active_process.poll() is None:
+            try:
+                os.killpg(active_process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                active_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(active_process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        manifest["status"] = "interrupted"
+        manifest["failures"].append({"stage": active_stage, "error": f"interrupted by signal {signum}"})
+        checkpoint()
+        raise RunInterrupted(signum)
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+
     checkpoint()
     try:
-        print(f"Fingerprinting country source: {pbf}", flush=True)
-        manifest["source"] = {"path": str(pbf), "bytes": pbf.stat().st_size, "sha256": sha256(pbf),
-                              "url": corpus["source_url"], "retained": True}
-        run("germany-extract", [native / "osr-extract", "-i", pbf, "-o", osr])
-        osr_bytes = sum(path.stat().st_size for path in osr.rglob("*") if path.is_file())
-        if not osr_bytes:
-            raise RuntimeError("OSR extraction produced an empty country bundle")
-        manifest["native_osr"] = {"path": str(osr), "bytes": osr_bytes, "retained": True}
+        if args.reuse_osr_manifest:
+            active_stage = "germany-verify-osr"
+            completed = json.loads(args.reuse_osr_manifest.read_text())
+            if completed.get("format_version") != 2 or completed.get("graph_scope") != "germany":
+                raise ValueError("reused extraction must have a version 2 countrywide OSR manifest")
+            source = completed["source"]
+            if (not isinstance(source.get("bytes"), int) or source["bytes"] <= 0
+                    or len(source.get("sha256", "")) != 64
+                    or any(c not in "0123456789abcdef" for c in source["sha256"])
+                    or source.get("url") != corpus["source_url"]):
+                raise ValueError("reused extraction source provenance does not match the country corpus")
+            print(f"Verifying shared Germany OSR bundle: {osr}", flush=True)
+            files = bundle_files(osr)
+            if files != completed["native_osr"].get("files"):
+                raise ValueError("reused OSR bundle differs from its completed extraction manifest")
+            manifest["source"] = dict(source, path=str(pbf), retained=False)
+            manifest["reused_osr_manifest"] = str(args.reuse_osr_manifest.resolve())
+        else:
+            print(f"Fingerprinting country source: {pbf}", flush=True)
+            manifest["source"] = {"path": str(pbf), "bytes": pbf.stat().st_size, "sha256": sha256(pbf),
+                                  "url": corpus["source_url"], "retained": True}
+            run("germany-extract", [native / "osr-extract", "-i", pbf, "-o", osr])
+            files = bundle_files(osr)
+        osr_bytes = sum(item["bytes"] for item in files)
+        manifest["native_osr"] = {"path": str(osr), "bytes": osr_bytes, "retained": True, "files": files}
         checkpoint()
-        (results / "native-osr-complete.json").write_text(json.dumps({
-            "graph_scope": "germany", "native_osr": manifest["native_osr"],
+        completed = {
+            "format_version": 2, "graph_scope": "germany", "native_osr": manifest["native_osr"],
             "source": {key: manifest["source"][key] for key in ("bytes", "sha256", "url")}
-        }, indent=2) + "\n")
-        if not args.keep_source:
+        }
+        for output in (results / "native-osr-complete.json", country / "native-osr-complete.json"):
+            output.write_text(json.dumps(completed, indent=2) + "\n")
+        if not args.keep_source and not args.reuse_osr_manifest:
             active_stage = "germany-source-cleanup"
             pbf.unlink()
             manifest["source"]["retained"] = False
@@ -129,7 +223,15 @@ def main():
         checkpoint()
         raise SystemExit(str(error)) from error
 
-    for profile in ("foot", "bike"):
+    if args.extract_only:
+        manifest["status"] = "succeeded"
+        checkpoint()
+        print("Completed verified countrywide OSR extraction; profile jobs can reuse the bundle", flush=True)
+        return
+
+    if args.long_distance_cycling:
+        shutil.copyfile(args.long_distance_cycling, results / "long-distance-cycling.json")
+    for profile in profiles:
         name = f"germany-{profile}"
         profile_work = country / f"build-{profile}"
         exported, order = profile_work / "export", profile_work / "order"
@@ -156,6 +258,10 @@ def main():
                     "profile": profile, "layout": kind, "path": str(graph), "retained": kind == "ifc",
                     "bytes": graph.stat().st_size, "sha256": sha256(graph), "native_osr_bytes": osr_bytes})
             checkpoint()
+            # Artifact upload must not mistake an interrupted import's partial
+            # file for a completed, fingerprinted routing graph.
+            (results / f"{name}-graph-complete.json").write_text(
+                json.dumps(manifest["graphs"][-1], indent=2) + "\n")
             active_stage = f"{name}-intermediate-cleanup"
             save_provenance(name, exported, order)
             # The imported layouts now contain everything needed for comparison.
@@ -167,6 +273,12 @@ def main():
                 "--output", results, "--repetitions", args.repetitions, "--warmups", args.warmups]
             if args.fail_on_matched_mismatch:
                 command.append("--fail-on-matched-mismatch")
+            if args.fail_on_coordinate_mismatch:
+                command.append("--fail-on-coordinate-mismatch")
+            if profile == "bike" and args.long_distance_cycling:
+                command += ["--long-distance-cycling", args.long_distance_cycling.resolve(),
+                            "--long-distance-repetitions", args.long_distance_repetitions,
+                            "--long-distance-warmups", args.long_distance_warmups]
             run(f"{name}-benchmark", command)
         except Exception as error:
             manifest["failures"].append({"stage": active_stage, "error": str(error)})
@@ -187,4 +299,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RunInterrupted as error:
+        raise SystemExit(128 + error.signum) from None

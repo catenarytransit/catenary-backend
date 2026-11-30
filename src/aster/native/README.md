@@ -56,7 +56,8 @@ is written last, so failed exports cannot look like complete graphs.
 Files contain headerless, little-endian fixed records. The exporter checks its
 host byte order and floating-point representation. IDs are zero-based.
 `u32::MAX` marks an absent native node on a dangling geometry segment; it is
-never an actual graph/segment/point ID. Padding and reserved fields are zero.
+never an actual graph/segment/point ID. Padding and reserved fields are zero,
+except the segment's final field when `native_way_components` is true.
 
 | File | Record fields, in order | Bytes |
 |---|---|---:|
@@ -74,7 +75,7 @@ whole metres to millimetres. Native duration is saturating u16 seconds, stored
 in a u32 field without changing its value. Costs are generalized costs, not
 necessarily elapsed seconds.
 
-Segment flags are forward allowed (1), backward allowed (2), and ground-level
+Segment flags are forward allowed (1), backward allowed (2), and unspecified-level
 coordinate matching eligible (4). Geometry is ordered by increasing native way
 position. Besides segments between routing nodes, leading/trailing way geometry
 is retained, including ways with just one routing node. An absent routing node
@@ -86,6 +87,11 @@ profile's distance truncation and positive-number rounding. Endpoint attachments
 do not add the entry node's full-arc cost. Endpoint roles are origin (1) and
 destination (2); side 0 is the segment's first point and side 1 its last point.
 Source and destination records are separate when both roles are possible.
+With metadata `native_way_components: true`, the segment's final `reserved`
+field carries OSR's native `way_component_` ID. Matching uses these IDs to
+apply native component filtering while trying candidates in distance order.
+The flag preserves compatibility with older files whose zero reserved field
+did not describe a component.
 
 The ordered output contains:
 
@@ -125,8 +131,10 @@ blocked nodes, no sharing, and no elevation. Walking, cycling, access,
 direction, barriers, stairs, and elevator expansion come from OSR itself.
 State discovery continues until all emitted neighboring states are present.
 
-Coordinate endpoints currently target ground-level ways. The graph may still
-traverse other levels. Raw foot level states remain distinct: native OSR's
+Coordinate endpoints use native `kNoLevel`, which means the caller did not
+specify a floor. Accessible elevated footways retain matching geometry and
+origin/destination endpoint records; the native profile selects the initial
+level from the matched way. Raw foot level states remain distinct: native OSR's
 hash key aliases unspecified and explicit floor zero, even though expansion
 can inspect the original code. This is an acknowledged difference for some
 indoor/level cases; the experiment must report mismatches rather than assuming

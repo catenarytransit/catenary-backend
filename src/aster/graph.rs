@@ -78,11 +78,13 @@ pub struct Segment {
     pub way: u32,
     pub from_osr_node: u32,
     pub to_osr_node: u32,
-    /// Bit 0: forward allowed; bit 1: backward allowed; bit 2: outdoor matching.
+    /// Bit 0: forward allowed; bit 1: backward allowed; bit 2: unspecified-level matching.
     pub flags: u32,
     pub cost_speed_mps: f64,
     pub duration_speed_mps: f64,
     pub fixed_cost: u32,
+    /// Native OSR way component when metadata `native_way_components` is true.
+    /// Older files retain an uninterpreted reserved field in the same layout.
     pub reserved: u32,
 }
 
@@ -116,7 +118,7 @@ impl Segment {
     }
 }
 
-/// Outdoor endpoint state emitted using OSR's resolve_start_node/resolve_all.
+/// Unspecified-level endpoint emitted using OSR's resolve_start_node/resolve_all.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Endpoint {
@@ -506,11 +508,23 @@ impl Graph {
         &self.endpoints()
             [self.first_endpoint()[id] as usize..self.first_endpoint()[id + 1] as usize]
     }
+
+    /// Native component IDs are optional provenance for coordinate-candidate
+    /// pruning. Files from before their export remain readable.
+    pub fn native_way_component(&self, segment: usize) -> Option<u32> {
+        (self
+            .metadata
+            .extra
+            .get("native_way_components")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true))
+        .then(|| self.segment(segment).reserved)
+    }
     pub(crate) fn spatial(&self) -> &[SpatialNode] {
         self.spatial_nodes()
     }
 
-    /// Mapping used by experiment/adapters for OSR's precomputed outdoor
+    /// Mapping used by adapters for OSR's precomputed unspecified-level
     /// matches. OSR IDs must come from this exact exported snapshot/profile.
     pub fn endpoints_for_osr_match(&self, way: u32, osr_node: u32, source: bool) -> Vec<NodeId> {
         let mut nodes = Vec::new();
@@ -770,14 +784,6 @@ pub(crate) fn valid_coordinate(lat: f64, lon: f64) -> bool {
         && (-180.0..=180.0).contains(&lon)
 }
 
-/// Great-circle lower bound consistent with the query heuristic.
-pub(crate) fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let a = lat1.to_radians();
-    let b = lat2.to_radians();
-    let h = ((b - a) / 2.0).sin().powi(2)
-        + a.cos() * b.cos() * ((lon2 - lon1).to_radians() / 2.0).sin().powi(2);
-    2.0 * 6_371_008.8 * h.clamp(0.0, 1.0).sqrt().asin()
-}
 fn conservative_heuristic(nodes: &[Node], arcs: &[Arc]) -> f64 {
     let mut bound = f64::INFINITY;
     for arc in arcs {

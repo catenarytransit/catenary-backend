@@ -135,10 +135,14 @@ def records(path: Path, layout: str) -> list[tuple]:
 
 
 def inspect_export(export: Path, profile: str) -> dict:
+    metadata = json.loads((export / "metadata.json").read_text())
+    if metadata.get("native_way_components") is not True:
+        raise RuntimeError("native way component metadata missing from export")
     nodes = records(export / "nodes.bin", "<ddIIII")
     arcs = records(export / "arcs.bin", "<IIIIIIII")
     segments = records(export / "segments.bin", "<IIIIIIddII")
     points = records(export / "points.bin", "<dd")
+    endpoints = records(export / "endpoints.bin", "<IIII")
     main_segments = set()
     for i, segment in enumerate(segments):
         first, last = points[segment[0]], points[segment[0] + segment[1] - 1]
@@ -147,6 +151,24 @@ def inspect_export(export: Path, profile: str) -> dict:
             main_segments.add(i)
     if not nodes or not arcs or not main_segments:
         raise RuntimeError(f"{profile}: fixture street missing from export")
+    components_by_way = {}
+    for segment in segments:
+        previous = components_by_way.setdefault(segment[2], segment[9])
+        if previous != segment[9]:
+            raise RuntimeError("segments of one native way have different components")
+    connected_components, loop_components = set(), set()
+    for segment in segments:
+        geometry = points[segment[0]:segment[0] + segment[1]]
+        if all(abs(p[0] - 52.02) < 1e-7 for p in geometry):
+            connected_components.add(segment[9])
+        if all(52.02004 < p[0] < 52.02016 and 13.00094 < p[1] < 13.00106 for p in geometry):
+            loop_components.add(segment[9])
+    if len(connected_components) != 1:
+        raise RuntimeError("connected matching fixture lost its native component")
+    if profile == "foot" and (len(loop_components) != 1 or connected_components == loop_components):
+        raise RuntimeError("native components failed to distinguish nearby disconnected ways")
+    if profile == "bike" and loop_components:
+        raise RuntimeError("cycling exporter retained a bicycle=no way")
     main_arcs = [arc for arc in arcs if arc[5] in main_segments]
     reverse = sum(bool(arc[6] & 1) for arc in main_arcs)
     if profile == "bike" and (reverse or not main_arcs):
@@ -158,12 +180,92 @@ def inspect_export(export: Path, profile: str) -> dict:
             raise RuntimeError("walking generalized cost penalties were lost")
         if not any(node[3] not in {0, 33} for node in nodes):
             raise RuntimeError("walking upper-floor/elevator states were not exported")
+        elevated = [i for i, segment in enumerate(segments)
+                    if (all(abs(a - b) < 1e-7 for a, b in
+                            zip(points[segment[0]], (52.01, 13.002))) and
+                        all(abs(a - b) < 1e-7 for a, b in
+                            zip(points[segment[0] + segment[1] - 1], (52.01, 13.004))))]
+        if not elevated:
+            raise RuntimeError("walking elevated matching fixture was not exported")
+        for segment_id in elevated:
+            if not segments[segment_id][5] & 4:
+                raise RuntimeError("unspecified coordinate level excluded an elevated footway")
+            for side in (0, 1):
+                attached = [e for e in endpoints if e[0] == segment_id and e[3] == side]
+                if not any(e[2] & 1 and nodes[e[1]][3] not in {0, 33} for e in attached):
+                    raise RuntimeError("elevated native origin endpoint was omitted or forced to floor zero")
+                if not any(e[2] & 2 for e in attached):
+                    raise RuntimeError("elevated native destination endpoint was omitted")
     return {"nodes": len(nodes), "arcs": len(arcs), "segments": len(segments),
             "main_street_reverse_arcs": reverse, "state_codes": sorted({n[3] for n in nodes})}
 
 
 def outcome(route: dict | None) -> tuple | None:
     return None if route is None else (route["cost"], route["duration_seconds"])
+
+
+def check_parity(report: dict, label: str) -> None:
+    for suite in ("matched", "coordinate"):
+        mismatches = report["metadata"][f"{suite}_mismatched_measurements"]
+        if mismatches:
+            raise RuntimeError(f"{label}: {mismatches} {suite} OSR parity disagreements")
+
+
+def check_matching_regressions(aster: Path, bench: Path, osr: Path, identity: Path,
+                              partitioned: Path, profile: str, results: Path) -> dict:
+    """Compare real OSR matching with Aster on the cases missed by street-only smoke.
+
+    The nearest loop has no path to the larger street, but the street remains
+    within the initial matching radius. The distant origin is more than 100m
+    from every way and requires the native repeated-radius search. Level tests
+    use no requested floor, which OSR explicitly resolves on nonzero levels.
+    """
+    regressions = {}
+    corpora = ("matching", "radius", "levels") if profile == "foot" else ("matching", "radius")
+    for corpus in corpora:
+        target = results / f"{profile}-{corpus}-benchmark.json"
+        # Matched preparation deliberately has a strict radius. Obtain its
+        # native reference at the radius which repeated 20m retries reach;
+        # below, compare the public CLI's 20m expanding search to that result.
+        radius = "160" if corpus == "radius" else "20"
+        run(f"{profile}-{corpus}-benchmark", [bench, "--osr-dir", osr,
+            "--ifc-graph", partitioned, "--identity-graph", identity,
+            "--cities", FIXTURE / f"{corpus}-cities.json", "--city", corpus,
+            "--profile", profile, "--output", target, "--repetitions", "3",
+            "--warmups", "0", "--max-match-distance-m", radius,
+            "--fail-on-matched-mismatch", "--fail-on-coordinate-mismatch"], results)
+        report = json.loads(target.read_text())
+        check_parity(report, f"{profile}/{corpus}")
+        required_pairs = [(0, 1), (1, 0)]
+        for origin, destination in required_pairs:
+            queries = [o for o in report["observations"]
+                       if o["suite"] == "coordinates" and
+                       o["query"]["shape"] == "point_to_point" and
+                       o["query"]["origin"] == origin and
+                       o["query"]["destinations"] == [destination]]
+            if len(queries) != 1 or not all(
+                    m["outcomes"][0]["found"] for m in queries[0]["measurements"]):
+                raise RuntimeError(f"{profile}/{corpus}: fallback route {origin}->{destination} missing")
+            if corpus == "radius":
+                landmarks = report["metadata"]["city"]["landmarks"]
+                start, finish = landmarks[origin], landmarks[destination]
+                routes = json.loads(run(f"{profile}-expanded-radius-{origin}-{destination}",
+                    [aster, "route", "--graph", partitioned,
+                     "--from", f"{start['lat']},{start['lon']}",
+                     "--to", f"{finish['lat']},{finish['lon']}",
+                     "--max-cost", "3599" if profile == "foot" else "1799",
+                     "--match-radius", "20"], results))["routes"]
+                expected = next(m["outcomes"][0] for m in queries[0]["measurements"]
+                                if m["engine"] == "osr_ffi")
+                if outcome(routes[0]) != (expected["cost"], expected["duration_seconds"]):
+                    raise RuntimeError(f"{profile}: expanded radius differs from native reference")
+        regressions[corpus] = {
+            "matched_mismatched_measurements": report["metadata"]["matched_mismatched_measurements"],
+            "coordinate_mismatched_measurements": report["metadata"]["coordinate_mismatched_measurements"],
+            "required_reachable_pairs": required_pairs,
+            "observations": len(report["observations"]),
+        }
+    return regressions
 
 
 def check_routes(aster: Path, graph: Path, profile: str, results: Path) -> dict:
@@ -218,6 +320,9 @@ def main() -> int:
     results.mkdir(parents=True, exist_ok=True)
     summary = {"status": "running", "fixture_sha256": sha256(FIXTURE / "street.osm"),
                "corpus_sha256": sha256(FIXTURE / "cities.json"),
+               "regression_corpus_sha256": {
+                   name: sha256(FIXTURE / f"{name}-cities.json") for name in ("matching", "radius", "levels")},
+               "long_distance_corpus_sha256": sha256(FIXTURE / "long-distance-cycling.json"),
                "executables": {name: {"path": str(path), "sha256": sha256(path)} for name, path in executables.items()},
                "profiles": {}}
     try:
@@ -256,15 +361,21 @@ def main() -> int:
             run(f"{profile}-benchmark", [bench, "--osr-dir", osr, "--ifc-graph", partitioned,
                 "--identity-graph", identity, "--cities", FIXTURE / "cities.json", "--city", "fixture",
                 "--profile", profile, "--output", benchmark, "--repetitions", "3", "--warmups", "0",
-                "--max-match-distance-m", "20", "--fail-on-matched-mismatch"], results)
+                "--max-match-distance-m", "20", "--fail-on-matched-mismatch",
+                "--fail-on-coordinate-mismatch"], results)
             report = json.loads(benchmark.read_text())
+            check_parity(report, f"{profile}/street")
             profile_result["matched_mismatched_measurements"] = report["metadata"]["matched_mismatched_measurements"]
             profile_result["coordinate_mismatched_measurements"] = report["metadata"]["coordinate_mismatched_measurements"]
             all_results = results / f"{profile}-all-cities"
+            long_arguments = [] if profile == "foot" else [
+                "--long-distance-cycling", FIXTURE / "long-distance-cycling.json",
+                "--long-distance-repetitions", "3", "--long-distance-warmups", "0"]
             run(f"{profile}-all-cities", [bench, "--osr-dir", osr, "--ifc-graph", partitioned,
                 "--identity-graph", identity, "--cities", multi_cities, "--city", "all",
                 "--profile", profile, "--output", all_results, "--repetitions", "3", "--warmups", "0",
-                "--max-match-distance-m", "20", "--fail-on-matched-mismatch"], results)
+                "--max-match-distance-m", "20", "--fail-on-matched-mismatch",
+                "--fail-on-coordinate-mismatch", *long_arguments], results)
             first = json.loads((all_results / f"fixture-{profile}.json").read_text())
             second = json.loads((all_results / f"fixture-second-{profile}.json").read_text())
             if first["metadata"]["graph_paths"] != second["metadata"]["graph_paths"]:
@@ -278,6 +389,19 @@ def main() -> int:
                         [m["outcomes"] for m in second_query["measurements"]]):
                     raise RuntimeError("descriptive city bounds changed routing outcomes")
             profile_result["shared_graph_query_corpora"] = 2
+            if profile == "bike":
+                long_report = json.loads((all_results / "fixture-long-distance-bike.json").read_text())
+                check_parity(long_report, "bike/long-distance")
+                if long_report["metadata"]["long_distance_validation_failures"]:
+                    raise RuntimeError("long cycling fixture did not validate its 50–300km routes")
+                if long_report["metadata"]["graph_paths"] != first["metadata"]["graph_paths"]:
+                    raise RuntimeError("long cycling benchmark did not reuse the country graph")
+                profile_result["long_distance"] = {
+                    "observations": len(long_report["observations"]),
+                    "validation_failures": [],
+                }
+            profile_result["matching_regressions"] = check_matching_regressions(
+                aster, bench, osr, identity, partitioned, profile, results)
         summary["status"] = "passed"
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         summary["status"] = "failed"

@@ -17,8 +17,8 @@ The initial implementation provides:
   using epochs, with a configurable retention budget.
 - One-to-many Dijkstra and point-to-point Dijkstra/A*, in either search
   direction, with optional predecessor arc IDs.
-- Outdoor coordinate matching to way geometry, partial-edge endpoint costs,
-  and direct paths between positions on the same segment.
+- Unspecified-level coordinate matching to way geometry, partial-edge endpoint costs,
+  and the pinned native closest-reachable candidate policy.
 - An experiment against the repository's pinned `osr-ffi`, including a control
   using the original node order to separate layout effects from other changes.
 
@@ -250,8 +250,10 @@ rejected explicitly.
 
 ## Search contract and limits
 
-The objective is lexicographic `(generalized cost, duration)`. The result
-includes `cost`, `duration` in seconds, `distance_mm`, and optionally original
+The low-level fixed-seed objective is lexicographic `(generalized cost, duration)`.
+Coordinate routing first selects the closest reachable candidate ways using the
+pinned native policy, then minimizes that pair within their endpoint connections.
+The result includes `cost`, `duration` in seconds, `distance_mm`, and optionally original
 directed `arcs` in forward travel order. `None` means no route within the
 matching/cost constraints. Arithmetic overflow cannot create a cheap path.
 
@@ -266,10 +268,15 @@ edge weights. For low-level searches, supply destination-side seeds and
 origin-side target connectors. For coordinate one-to-many backward queries,
 `from` is the common destination and the target list contains the origins.
 
-Predecessor storage is optional. A coordinate route entirely inside one
-segment has no full graph arc; its `arcs` vector is empty and its connector
-indices are `usize::MAX`. The current result is a routing-cost and graph-arc
-API, not a complete turn-by-turn or rendered-polyline API. `Graph::segment_points`
+Predecessor storage is optional. Coordinate pairs less than eight metres apart
+use native OSR's fixed 60-cost, 60-second proximity result when the query root
+has a usable match, even if the other endpoint has none. This native shortcut
+bypasses the graph cost bound; its
+`arcs` vector is empty and connector indices are `usize::MAX`. Other coordinate
+routes go through endpoint attachments, including two positions on the same
+segment. No additional same-segment shortcut is invented. The current result
+is a routing-cost and graph-arc API, not a complete turn-by-turn or
+rendered-polyline API. `Graph::segment_points`
 exposes the geometry for full graph arcs, respecting each arc's reverse flag.
 
 Each workspace retains up to 64 MiB of label arrays by default, trimming least
@@ -300,13 +307,43 @@ every indoor/ground-level interaction. The benchmark reports discrepancies and
 does not publish a speedup for a query whose reachability, cost, or duration
 differs.
 
-Coordinate matching is deliberately explicit: a fixed radius (100 m by
-default), nearest distinct usable outdoor way(s), polyline projection, and
-profile-aware endpoint connectors. OSR uses a different candidate retry and
-selection policy. Aster also supports direct same-segment paths. Therefore,
-end-to-end coordinate parity and search-kernel parity are separate experiment
-suites. The primary matched suite feeds equivalent native OSR attachments to
-both graph layouts and the comparator.
+Coordinate matching follows the pinned native candidate policy: consider every
+profile-feasible way within the initial radius (100 m by default). Match origins
+and destinations independently, and retry an unmatched role at doubled radii up
+to four times. A matchable but disconnected nearest way does not hide another
+feasible way in the same radius. The routing layer adds origin candidates in
+distance order, freezes each target
+at its first reachable stage, and selects its first reachable destination way.
+It does not substitute a farther road solely for a cheaper route. Failed routing
+does not cause the matching radius to expand.
+
+`MatchOptions::radius_doublings = 0` enforces a strict radius; a finite
+`max_candidates` explicitly caps the nearest usable ways per endpoint role.
+The CLI exposes these as `--match-radius-doublings 0` and `--match-candidates N`.
+An explicit limit of one is useful when the application requires nearest-way
+snapping, but can report no route from a small disconnected component despite
+nearby connected streets. Geometry projection and endpoint distances use the
+pinned OSR planar metric, then round endpoint distances through native `float`
+storage before whole-metre cost truncation.
+
+Coordinates carry no explicit indoor level, matching OSR's unspecified-level
+requests. Profile-feasible ways at non-ground levels can supply attachments;
+their exported routing states retain native level transitions. Explicit indoor
+level selection is still unsupported. Native component IDs are stored in the
+existing segment record only when the `native_way_components` metadata flag is
+set; older graph files remain readable without component pruning.
+
+Bounded coordinate stages reproduce native OSR's minimum search horizon and
+component retry rules. They scan the bounded frontier even when an individual
+target settles earlier, so A* does not prune that compatibility scan. Unbounded
+coordinate queries and fixed-seed A* can still use the admissible geographic
+heuristic. Candidate stages currently repeat searches over origin seed prefixes;
+query work counters aggregate all stages, touched partitions count their union,
+and active label bytes report the peak stage before cache trimming.
+
+End-to-end coordinate parity and search-kernel parity remain separate experiment
+suites, and every disagreement remains visible. The primary matched suite feeds
+equivalent native OSR attachments to both graph layouts and the comparator.
 
 Geometry includes dangling approaches beyond a way's first or last routing
 node. Such a terminal segment has only the endpoint connectors that actually
