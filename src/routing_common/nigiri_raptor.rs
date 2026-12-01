@@ -407,24 +407,15 @@ impl NigiriRaptor {
                     ) {
                         continue;
                     }
-                    // Pure fill-in routes have their own direct stop index.
-                    if self.route_mask.as_ref().and_then(|m|m.sparse_route(route)).is_some(){
-                        continue;
-                    }
                     any_marked = true;
                     self.route_mark_.set(route.idx());
                 }
                 if let Some(mask)=self.route_mask.as_ref(){
-                    for &route in mask.compressed_routes_at(stop){
-                        if !self.route_allowed(route)
-                            || !crate::routing_common::mode_filter::allows_route(
-                                tt,route,self.allowed_modes){continue;}
-                        let Some(s)=mask.sparse_route(route) else{continue;};
-                        if !s.mark_groups_at(stop,self.reverse,
-                            &mut self.compressed_first,&mut self.compressed_touched){continue;}
-                        any_marked=true;
-                        self.route_mark_.set(route.idx());
-                    }
+                    // Paper §4.3: pure fill-in routes have their OWN route IDs.
+                    // They never appear in the original timetable's route
+                    // adjacency and are never marked by original route ID.
+                    any_marked|=mask.mark_pure_at(stop,self.reverse,
+                        &mut self.compressed_first,&mut self.compressed_touched);
                 }
             }
             self.stats_.mhypraptor_route_mark_ms+=mark_started.elapsed().as_secs_f64()*1000.0;
@@ -564,8 +555,16 @@ impl NigiriRaptor {
             let tmp = &mut self.tmp_;
             let marks = &mut self.station_mark_;
             for route in routes {
-                scan.update_route(tt, RouteIdx(route as u32), &mut self.stats_, |loc, time| {
+                scan.update_full_route(tt, RouteIdx(route as u32), &mut self.stats_, |loc, time| {
                     tmp[loc] = best(time, tmp[loc], scan.reverse);
+                    marks.set(loc);
+                });
+            }
+            // Newly rebuilt pure fill-in routes have a separate scan loop,
+            // even when every original source/destination route was filtered.
+            for &pure_id in &self.compressed_touched{
+                scan.update_pure_route(tt,pure_id,&mut self.stats_,|loc,time|{
+                    tmp[loc]=best(time,tmp[loc],scan.reverse);
                     marks.set(loc);
                 });
             }
@@ -590,7 +589,7 @@ impl NigiriRaptor {
                     ..
                 } = buffer;
                 for &route in routes.iter().skip(worker).step_by(workers) {
-                    scan.update_route(tt, RouteIdx(route as u32), stats, |loc, time| {
+                    scan.update_full_route(tt, RouteIdx(route as u32), stats, |loc, time| {
                         if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
                             touched.push(loc);
                         }
@@ -607,6 +606,14 @@ impl NigiriRaptor {
             buffer.add_stats(&mut self.stats_);
         }
         self.stats_.route_scan_merge_ms += merge.elapsed().as_secs_f64() * 1000.0;
+        // Both scan kernels consume the immutable previous round. Pure routes
+        // can be merged after parallel full routes without losing labels.
+        for &pure_id in &self.compressed_touched{
+            scan.update_pure_route(tt,pure_id,&mut self.stats_,|loc,time|{
+                self.tmp_[loc]=best(time,self.tmp_[loc],scan.reverse);
+                self.station_mark_.set(loc);
+            });
+        }
     }
     fn transfer_duration(
         &self,
@@ -787,122 +794,94 @@ struct RouteScan<'a> {
     compressed_first:&'a [usize],
 }
 impl RouteScan<'_> {
-    fn update_route(
-        &self,
-        tt: &ZeroCopyTimetable<'_>,
-        route: RouteIdx,
-        stats: &mut RaptorStats,
-        mut emit: impl FnMut(usize, DeltaTime),
-    ) {
-        stats.routes_scanned += 1;
-        let Some(sparse)=self.route_mask.and_then(|m|m.sparse_route(route)) else{
-            // Keep the original scan kernel for full cells and unpartitioned
-            // routing. No compressed-state branch in the inner event loop.
-            stats.routes_scanned-=1;
-            self.update_full_route(tt,route,stats,emit);
-            return;
-        };
+    /// Run a globally regrouped pure fill-in route. Its stop sequence is
+    /// detached from every original route; each member retains the original
+    /// FIFO columns, service calendars and TransportIdx for realtime parity.
+    /// A pure route can merge trip groups from DIFFERENT original routes.
+    fn update_pure_route(
+        &self,tt:&ZeroCopyTimetable<'_>,id:usize,stats:&mut RaptorStats,
+        mut emit:impl FnMut(usize,DeltaTime),
+    ){
+        let Some(mask)=self.route_mask else{return;};
+        let pure=mask.pure_route(id);
+        let first_step=self.compressed_first[id];
+        if first_step==usize::MAX{return;}
+        stats.routes_scanned+=1;
+        stats.mhypraptor_groups_considered+=pure.members.len() as u64;
         let scanned_before=stats.stop_events_scanned;
-        stats.mhypraptor_groups_considered+=sparse.groups.len() as u64;
-        for (g,group) in sparse.groups.iter().enumerate(){
-            let first_step=self.compressed_first[sparse.group_base+g];
-            if first_step==usize::MAX{continue;}
+        let stops=&pure.stops[..];
+        let len=stops.len();
+        for member in &pure.members{
+            if mask.pure_enabled(id)&(1u64<<member.cell)==0{continue;}
+            let group=mask.pure_group(member);
             stats.mhypraptor_groups_scanned+=1;
-            let stops=&group.stops[..];
             for chain in &group.chains{
-            let len=stops.len();
-            let mut onboard: Option<(DeltaTime, usize)> = None;
-            for step in first_step..len {
-                let pos=if self.reverse {len-step-1}else{step};
-                let stop=stops[pos];
-                let loc = stop.location().idx();
-                stats.stop_events_scanned += 1;
-                let finish = if self.reverse {
-                    stop.outbound() && pos + 1 < stops.len()
-                } else {
-                    stop.inbound() && pos > 0
-                };
-                if finish && let Some((first, col)) = &onboard {
-                    let slot = if self.reverse { pos * 2 } else { pos * 2 - 1 };
-                    let by_transport = first + chain.event_offset(*col,slot) as DeltaTime;
-                    if self.lower_bounds[loc] != u32::MAX
-                        && !better(
-                            self.destination_bound,
-                            shift_delta(by_transport, self.lower_bounds[loc], self.reverse),
-                            self.reverse,
-                        )
-                        && self.ping_bounds.is_none_or(|row| {
-                            !better(
-                                shift_delta(
-                                    row[loc],
-                                    bound_transfer_seconds(tt, loc, self.transfer_sensitive[loc]),
-                                    self.reverse,
-                                ),
-                                by_transport,
-                                self.reverse,
-                            )
-                        })
-                    {
-                        emit(loc, by_transport);
-                        stats.labels_improved += 1;
+                let mut onboard:Option<(DeltaTime,usize)>=None;
+                for step in first_step..len{
+                    let pos=if self.reverse{len-step-1}else{step};
+                    let stop=stops[pos];
+                    let loc=stop.location().idx();
+                    stats.stop_events_scanned+=1;
+                    let finish=if self.reverse{
+                        stop.outbound() && pos+1<len
+                    }else{stop.inbound() && pos>0};
+                    if finish && let Some((first,col))=&onboard{
+                        let slot=if self.reverse{pos*2}else{pos*2-1};
+                        let by_transport=first+chain.event_offset(*col,slot) as DeltaTime;
+                        if self.lower_bounds[loc]!=u32::MAX
+                            && !better(self.destination_bound,
+                                shift_delta(by_transport,self.lower_bounds[loc],self.reverse),
+                                self.reverse)
+                            && self.ping_bounds.is_none_or(|row|{
+                                !better(shift_delta(row[loc],
+                                    bound_transfer_seconds(tt,loc,self.transfer_sensitive[loc]),
+                                    self.reverse),by_transport,self.reverse)
+                            }){
+                            emit(loc,by_transport);
+                            stats.labels_improved+=1;
+                        }
+                    }
+                    let start=if self.reverse{
+                        stop.inbound() && pos>0
+                    }else{stop.outbound() && pos+1<len};
+                    if !start || !self.marked.test(loc){continue;}
+                    if self.lower_bounds[loc]==u32::MAX{break;}
+                    let ready=self.previous[loc];
+                    let slot=if self.reverse{pos*2-1}else{pos*2};
+                    let onboard_time=onboard.as_ref()
+                        .map(|(first,col)|first+chain.event_offset(*col,slot) as DeltaTime);
+                    if ready==if self.reverse{NEG_INF}else{INF}
+                        || onboard_time.is_some_and(|t|better(t,ready,self.reverse)){
+                        stats.transport_lookup_skipped_onboard+=1;
+                        continue;
+                    }
+                    let Some(selected)=chain.select_filtered(
+                        tt,slot,self.base+i64::from(ready),self.reverse,
+                        self.base+i64::from(self.destination_bound),
+                        self.lower_bounds[loc],stats,
+                        |transport,day|{
+                            self.realtime.is_none_or(|rt|{
+                                u16::try_from(day).ok().is_some_and(|d|
+                                    !rt.is_static_suppressed(transport,DayIdx(d)))
+                            })
+                        },
+                    )else{continue;};
+                    if onboard_time.is_none_or(|old|{
+                        !better(old,(selected.event-self.base)
+                            .clamp(i64::from(i32::MIN),i64::from(i32::MAX))
+                            as DeltaTime,self.reverse)
+                    }){
+                        let first=selected.start_day as DeltaTime*86_400;
+                        let col=chain.transports.binary_search_by_key(
+                            &selected.transport.0,|t|t.0)
+                            .expect("selected pure fill-in transport");
+                        onboard=Some((first,col));
                     }
                 }
-                let start = if self.reverse {
-                    stop.inbound() && pos > 0
-                } else {
-                    stop.outbound() && pos + 1 < stops.len()
-                };
-                if !start || !self.marked.test(loc) {
-                    continue;
-                }
-                if self.lower_bounds[loc] == u32::MAX {
-                    break;
-                }
-                let ready = self.previous[loc];
-                let slot = if self.reverse { pos * 2 - 1 } else { pos * 2 };
-                let onboard_time = onboard
-                    .as_ref()
-                    .map(|(first,col)| first + chain.event_offset(*col,slot) as DeltaTime);
-                if ready == if self.reverse { NEG_INF } else { INF }
-                    || onboard_time.is_some_and(|t| better(t, ready, self.reverse))
-                {
-                    stats.transport_lookup_skipped_onboard += 1;
-                    continue;
-                }
-                let Some(selected) = chain.select_filtered(
-                    tt,
-                    slot,
-                    self.base + i64::from(ready),
-                    self.reverse,
-                    self.base + i64::from(self.destination_bound),
-                    self.lower_bounds[loc],
-                    stats,
-                    |transport, day| {
-                        self.realtime.is_none_or(|rt| {
-                            u16::try_from(day)
-                                .ok()
-                                .is_some_and(|d| !rt.is_static_suppressed(transport, DayIdx(d)))
-                        })
-                    },
-                ) else {
-                    continue;
-                };
-                if onboard_time.is_none_or(|old| {
-                    !better(
-                        old,
-                        (selected.event - self.base).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                            as DeltaTime,
-                        self.reverse,
-                    )
-                }) {
-                    let first=selected.start_day as DeltaTime*86_400;
-                    let col=chain.transports.binary_search_by_key(&selected.transport.0,|t|t.0).expect("selected compressed transport");
-                    onboard=Some((first,col));
-                }
-            }
             }
         }
-        stats.mhypraptor_compressed_stop_events+=stats.stop_events_scanned-scanned_before;
+        stats.mhypraptor_compressed_stop_events+=
+            stats.stop_events_scanned-scanned_before;
     }
 
     fn update_full_route(
