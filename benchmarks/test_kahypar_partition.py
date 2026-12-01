@@ -169,15 +169,15 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(metrics["cut_hyperedges"], 1)
         self.assertEqual(metrics["cut_stops"], 2)
 
-    def test_candidate_selection_uses_hyperedge_cut_not_incidence_proxy(self):
+    def test_candidate_selection_prefers_actual_boundary_burden(self):
         graph = {"node_weights": [10]*4, "route_count": 4,
                  "edges": [([0,1],7), ([2,3],11)],
                  "stop_routes": [[0,2], [1,3]], "transfer_pairs": []}
         low_cut, low_proxy = [[0,0,1,1]], [[0,1,0,1]]
-        self.assertGreater(partition_quality(graph, low_cut[-1])["score"],
-                           partition_quality(graph, low_proxy[-1])["score"])
+        self.assertGreater(partition_quality(graph, low_cut[-1])["boundary_memberships"],
+                           partition_quality(graph, low_proxy[-1])["boundary_memberships"])
         with patch("kahypar_partition.partition", side_effect=[low_proxy, low_cut, low_proxy]):
-            self.assertEqual(choose_partition(graph, (2,)), low_cut)
+            self.assertEqual(choose_partition(graph, (2,)), low_proxy)
 
     def test_rejects_invalid_candidate_and_keeps_valid_candidate(self):
         graph = {"node_weights": [100]*16 + [0], "route_count": 16,

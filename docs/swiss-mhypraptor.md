@@ -27,7 +27,7 @@ Mt-KaHyPar receives this weighted hypergraph directly through its native Python 
 
 ### Balance and preset settings
 
-`MHYPRAPTOR_PARTITION_EPSILON` limits maximum cell weight relative to average cell weight. Its default `0.03` means a 3% allowance. It is neither a largest/smallest ratio nor a translation of h-metis's recursive `UBfactor`. See the [Mt-KaHyPar balance documentation](https://github.com/kahypar/mt-kahypar) and the [h-metis manual](https://papers.karypis.org/glaros/files/sw/hmetis/manual.pdf).
+`MHYPRAPTOR_PARTITION_EPSILON` limits maximum cell weight relative to average cell weight. Its default `0.20` means a 20% allowance. It is neither a largest/smallest ratio nor a translation of h-metis's recursive `UBfactor`. See the [Mt-KaHyPar balance documentation](https://github.com/kahypar/mt-kahypar) and the [h-metis manual](https://papers.karypis.org/glaros/files/sw/hmetis/manual.pdf).
 
 This is a controlled starting point, not a tuned optimum: tighter balance may split metropolitan route groups and increase the cut or fill-in. Measure that trade-off before changing the allowance; the paper's reported Swiss eight-cell balance ratio of 3.6 does not correspond to this strict configuration.
 
@@ -41,7 +41,7 @@ The preset is `deterministic`, with two worker threads by default. Other presets
 | `MHYPRAPTOR_PARTITION_FACTORS` | `8` | One flat eight-cell partition. |
 | `MHYPRAPTOR_PARTITION_THREADS` | `2` | Mt-KaHyPar worker threads. |
 | `MHYPRAPTOR_PARTITION_PRESET` | `deterministic` | Preset without flow refinement. |
-| `MHYPRAPTOR_PARTITION_EPSILON` | `0.03` | Maximum cell-weight allowance above the average. |
+| `MHYPRAPTOR_PARTITION_EPSILON` | `0.20` | Maximum cell-weight allowance above the average. |
 | `MHYPRAPTOR_PARTITION_FOOTPATH_METERS` | `all` | Include the full usable transfer graph in partitioning. |
 | `MHYPRAPTOR_BACKBONE_KM` | `0` | Disable the separate always-full interregional backbone. |
 | `MHYPRAPTOR_FOOTPATH_POLICY` | `off` | Avoid diagnostic per-footpath mask checks during the timing baseline. |
@@ -112,3 +112,8 @@ Earlier revisions used sequential KaHyPar, positive auxiliary weights, reciproca
 Run `46375216092` predates that migration. It completed one temporal cell and used structural coverage for seven. Many queries activated six to eight of the eight cells; the same-executable control measured a 0.955 stop-event scan ratio and 0.943× speedup. These results motivated better partition and fill diagnostics; they do not predict the new implementation's performance.
 
 The subsequent failure in `choose_partition` passed a list of levels to a function expecting one assignment vector. It happened while formatting the selected candidate's diagnostic, before fill-in or query execution. Regression coverage now exercises selection and CLI output. The extreme-imbalance candidate printed immediately before that traceback was not the winning candidate in the complete log.
+
+
+### Follow-up after Swiss run 46453910464
+
+The 3% Mt-KaHyPar partition cut 9,413 full-transfer boundary memberships and preprocessing completed only one of eight temporal cells. The 35-day experiment scanned 99.5% of baseline events (0.979x against pinned main; 0.990x against the same executable). For a follow-up, default epsilon is relaxed to 20% and candidate selection prioritizes **full-transfer boundary memberships**, then uniform-stop expected active route-event mass, then weighted cut; a cell must have at least 25% of average transit mass. This is a targeted heuristic for the observed profile-source bottleneck, not a proof that the new candidate accelerates RAPTOR. The native Mt-KaHyPar cut is still validated and reported. Tight and loose balance require an explicit A/B comparison on the same input snapshot. Keep full Pareto and 5% scan-reduction gates; do not interpret a structurally covered cell as a completed temporal profile.
