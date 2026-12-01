@@ -200,10 +200,18 @@ class PartitionTests(unittest.TestCase):
 
     def test_infeasible_heavy_route_is_rejected_before_native_partitioning(self):
         graph = {"node_weights": [99,1,0], "edges": [([0,1,2],1)]}
-        with patch("kahypar_partition.native_hypergraph") as native:
-            with self.assertRaisesRegex(ValueError, "weight 99.*maximum cell weight 51"):
-                partition(graph, (2,))
-        native.assert_not_called()
+        # Pin the epsilon explicitly: this test checks the infeasible-heavy-
+        # vertex guard, not whichever balance allowance happens to be default.
+        # Both settings must reject the graph before invoking native code.
+        for epsilon, maximum in (("0.03", 51), ("0.20", 60)):
+            with self.subTest(epsilon=epsilon), patch.dict(
+                os.environ, {"MHYPRAPTOR_PARTITION_EPSILON": epsilon}
+            ), patch("kahypar_partition.native_hypergraph") as native:
+                with self.assertRaisesRegex(
+                    ValueError, rf"weight 99.*maximum cell weight {maximum}"
+                ):
+                    partition(graph, (2,))
+                native.assert_not_called()
 
     def test_overflow_and_positive_footpath_weights_are_not_silently_scaled(self):
         with self.assertRaisesRegex(ValueError, "not rescaled"):
