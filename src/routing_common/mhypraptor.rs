@@ -1329,6 +1329,100 @@ fn compute_fill(
     Fill { routes, events, complete, structural_coverage:!complete, cutstops:net.cut_count, sources_completed, witnessed_routes:count, anchors:anchor_count }
 }
 
+// Paper §4.2, first/evaluated variant: one rRAPTOR profile per cut stop,
+// restricted to the union of *all cells incident to that cut stop*.
+// Group sources by identical incident-cell masks to amortize the expensive
+// route/footpath adjacency and timetable-calendar preprocessing.
+//
+// This is deliberately distinct from the optional one-cell/arrival variant.
+// Each cut stop is processed in exactly one incident group, not once per cell.
+// A failed group conservatively leaves each affected cell fully available.
+fn compute_incident_fills(
+    tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,
+    cells:&[u8],groups:&[Vec<usize>],cuts:&CutStops,
+    horizon:i64,deadline:Instant,pool:&rayon::ThreadPool,
+    group_parallelism:usize,
+)->Vec<Fill>{
+    let n=groups.len();
+    let mut by_mask=BTreeMap::<u64,Vec<usize>>::new();
+    for stop in 0..tt.coordinates().len(){
+        let mut incident=cuts.entry[stop]|cuts.exit[stop];
+        if incident==0{continue;}
+        // Include every cell containing a route at this stop, as in §4.3.
+        // This also handles cut stops at interchanges/major hubs.
+        for &route in tt.routes_at(LocationIdx(stop as u32)){
+            incident|=1u64<<cells[route.idx()];
+        }
+        by_mask.entry(incident).or_default().push(stop);
+    }
+    let tasks=by_mask.into_iter().map(|(mask,sources)|{
+        let mut routes=Vec::new();
+        for (c,rs) in groups.iter().enumerate(){
+            if mask&(1u64<<c)!=0{routes.extend_from_slice(rs);}
+        }
+        routes.sort_unstable();
+        let mut entry=vec![0u64;tt.coordinates().len()];
+        for &stop in &sources{entry[stop]=1;}
+        let exit=(0..entry.len()).map(|stop|{
+            u64::from((cuts.entry[stop]|cuts.exit[stop])&mask!=0)
+        }).collect();
+        (mask,routes,CutStops{entry,exit,diagnostics:serde_json::Value::Null},sources.len())
+    }).collect::<Vec<_>>();
+    eprintln!("HypRAPTOR incident-cell rRAPTOR: cut_sources={} incident_groups={} parallel_groups={}",
+        tasks.iter().map(|t|t.3).sum::<usize>(),tasks.len(),group_parallelism);
+    let mut merged=(0..n).map(|_|Witnesses::new()).collect::<Vec<_>>();
+    let mut complete=vec![true;n];
+    let mut completed_sources=vec![0usize;n];
+    let mut anchors=vec![0u64;n];
+    for chunk in tasks.chunks(group_parallelism.max(1)){
+        let done=pool.install(||chunk.par_iter().map(|(mask,routes,local_cuts,expected)|{
+            let begin=Instant::now();
+            let f=compute_fill(tt,transports,routes.clone(),local_cuts,0,horizon,deadline,true);
+            (*mask,*expected,f,begin.elapsed().as_secs_f64())
+        }).collect::<Vec<_>>());
+        for (mask,expected,f,seconds) in done{
+            eprintln!("HypRAPTOR incident group mask={mask:#x} sources={}/{} complete={} witnesses={} routes={} seconds={seconds:.2}",
+                f.sources_completed,expected,f.complete,f.witnessed_routes,f.routes.len());
+            for c in 0..n{
+                if mask&(1u64<<c)==0{continue;}
+                complete[c]&=f.complete && f.sources_completed==expected;
+                completed_sources[c]+=f.sources_completed;
+                anchors[c]+=f.anchors;
+            }
+            // We keep witnesses only from fully computed groups. If any
+            // incident group failed, its cells retain every original route
+            // instead of publishing a speculative incomplete certificate.
+            if !f.complete{continue;}
+            for event in f.events{
+                let c=cells[event.route as usize] as usize;
+                let by_route=merged[c].entry(event.route as usize).or_default();
+                for g in event.groups{
+                    for t in g.transports{
+                        by_route.entry(t).or_default().extend(g.positions.iter().copied());
+                    }
+                }
+            }
+        }
+    }
+    (0..n).map(|c|{
+        let cutstops=cuts.entry.iter().zip(&cuts.exit).filter(|(a,b)|(**a|**b)&(1u64<<c)!=0).count();
+        if !complete[c]{
+            // Retain all original routes in the incomplete cell: the runtime
+            // selects a full scan and never trusts partial incident profiles.
+            let routes=groups[c].iter().map(|&r|r as u32).collect();
+            return Fill{routes,events:Vec::new(),complete:false,structural_coverage:false,
+                cutstops,sources_completed:completed_sources[c],
+                witnessed_routes:merged[c].len(),anchors:anchors[c]};
+        }
+        let events=std::mem::take(&mut merged[c]).into_iter()
+            .map(|(r,trips)|group_witnesses(r,trips)).collect::<Vec<_>>();
+        let routes=events.iter().map(|e|e.route).collect::<Vec<_>>();
+        Fill{witnessed_routes:routes.len(),routes,events,complete:true,
+            structural_coverage:false,cutstops,sources_completed:completed_sources[c],
+            anchors:anchors[c]}
+    }).collect()
+}
+
 pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let mapped = super::timetable_mmap::MappedTimetable::open(timetable)?;
     let tt = mapped.view()?;
@@ -1382,23 +1476,37 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         fills[c]=Some(Fill{routes:groups[c].iter().map(|&r|r as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0});
         eprintln!("HypRAPTOR intentional full backbone cell={c} routes={}",groups[c].len());
     }
-    let local_count=order.len();
-    // Bound concurrently live cell-local adjacency, label vectors and caches.
-    // Nested Rayon source profiles share this SAME worker pool, so parallel
-    // cells do not multiply the total number of CPU threads.
     let cell_parallelism=setting("MHYPRAPTOR_CELL_WORKERS",2)? as usize;
-    eprintln!("HypRAPTOR cell execution: cells={local_count} simultaneous_cells={cell_parallelism} fill_workers={workers} unlimited={unlimited}");
-    for chunk in order.chunks(cell_parallelism.max(1)) {
-        let completed=pool.install(||chunk.par_iter().map(|&c|{
-            let start=Instant::now();
-            let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline,false);
-            (c,f,start.elapsed().as_secs_f64())
-        }).collect::<Vec<_>>());
-        for (c,f,seconds) in completed {
-            eprintln!("HypRAPTOR cell={c} profile_complete={} structural_coverage={} boundaries={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
-                f.complete,f.structural_coverage,f.cutstops,f.sources_completed,f.anchors,f.witnessed_routes,f.routes.len(),groups[c].len(),seconds);
+    let fill_variant=std::env::var("MHYPRAPTOR_FILL_VARIANT")
+        .unwrap_or_else(|_|"incident".into());
+    eprintln!("HypRAPTOR fill variant={fill_variant} cell_workers={cell_parallelism} rayon_workers={workers} unlimited={unlimited}");
+    if fill_variant=="incident"{
+        let incident=compute_incident_fills(&tt,&transports,&cells,&groups,&cuts,
+            horizon,deadline,&pool,cell_parallelism);
+        for (c,f) in incident.into_iter().enumerate(){
+            if Some(c as u8)==core_cell{continue;}
+            eprintln!("HypRAPTOR cell={c} profile_complete={} structural_coverage={} boundaries={} sources={} anchors={} witnessed={} routes={}/{}",
+                f.complete,f.structural_coverage,f.cutstops,f.sources_completed,f.anchors,
+                f.witnessed_routes,f.routes.len(),groups[c].len());
             fills[c]=Some(f);
         }
+    }else if fill_variant=="one-cell"{
+        let local_count=order.len();
+        for chunk in order.chunks(cell_parallelism.max(1)){
+            let completed=pool.install(||chunk.par_iter().map(|&c|{
+                let start=Instant::now();
+                let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline,false);
+                (c,f,start.elapsed().as_secs_f64())
+            }).collect::<Vec<_>>());
+            for (c,f,seconds) in completed {
+                eprintln!("HypRAPTOR cell={c} profile_complete={} structural_coverage={} boundaries={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
+                    f.complete,f.structural_coverage,f.cutstops,f.sources_completed,f.anchors,
+                    f.witnessed_routes,f.routes.len(),groups[c].len(),seconds);
+                fills[c]=Some(f);
+            }
+        }
+    }else{
+        anyhow::bail!("MHYPRAPTOR_FILL_VARIANT must be incident or one-cell");
     }
     // Keep the old stats schema for comparison; no global profile is run.
     let root=Fill{routes:(0..route_count as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0};
