@@ -1355,8 +1355,14 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
             Err(e) => Err(e.into()),
         }
     };
-    let total_budget = setting("MHYPRAPTOR_FILL_BUDGET_SECONDS",1_800)?;
-    let deadline=Instant::now()+Duration::from_secs(total_budget);
+    // 0 disables the application-level deadline. GitHub Actions itself still
+    // enforces its maximum job execution time (six hours on hosted runners).
+    let total_budget=std::env::var("MHYPRAPTOR_FILL_BUDGET_SECONDS")
+        .ok().map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0);
+    let unlimited=total_budget==0;
+    let deadline=Instant::now()+Duration::from_secs(
+        if unlimited {100*365*24*60*60} else {total_budget}
+    );
     let workers=setting("MHYPRAPTOR_FILL_WORKERS",std::thread::available_parallelism().map_or(4,|n|n.get().min(8)) as u64)?;
     let pool=rayon::ThreadPoolBuilder::new().num_threads(usize::try_from(workers)?).build()?;
     let (cells,groups,cuts,core_cell)=partitions.pop().context("missing flat partition")?;
@@ -1369,15 +1375,22 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         eprintln!("HypRAPTOR intentional full backbone cell={c} routes={}",groups[c].len());
     }
     let local_count=order.len();
-    // Give each remaining cell a share of the remaining global refinement
-    // budget. A single hard cell must not starve the other seven.
-    for (i,c) in order.into_iter().enumerate() {
-        let start=Instant::now();
-        let cell_deadline=start+deadline.saturating_duration_since(start)/(local_count-i) as u32;
-        let f=pool.install(||compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,cell_deadline));
-        eprintln!("HypRAPTOR cell={c} profile_complete={} structural_coverage={} boundaries={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
-            f.complete,f.structural_coverage,f.cutstops,f.sources_completed,f.anchors,f.witnessed_routes,f.routes.len(),groups[c].len(),start.elapsed().as_secs_f64());
-        fills[c]=Some(f);
+    // Bound concurrently live cell-local adjacency, label vectors and caches.
+    // Nested Rayon source profiles share this SAME worker pool, so parallel
+    // cells do not multiply the total number of CPU threads.
+    let cell_parallelism=setting("MHYPRAPTOR_CELL_WORKERS",2)? as usize;
+    eprintln!("HypRAPTOR cell execution: cells={local_count} simultaneous_cells={cell_parallelism} fill_workers={workers} unlimited={unlimited}");
+    for chunk in order.chunks(cell_parallelism.max(1)) {
+        let completed=pool.install(||chunk.par_iter().map(|&c|{
+            let start=Instant::now();
+            let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline);
+            (c,f,start.elapsed().as_secs_f64())
+        }).collect::<Vec<_>>());
+        for (c,f,seconds) in completed {
+            eprintln!("HypRAPTOR cell={c} profile_complete={} structural_coverage={} boundaries={} sources={} anchors={} witnessed={} routes={}/{} seconds={:.2}",
+                f.complete,f.structural_coverage,f.cutstops,f.sources_completed,f.anchors,f.witnessed_routes,f.routes.len(),groups[c].len(),seconds);
+            fills[c]=Some(f);
+        }
     }
     // Keep the old stats schema for comparison; no global profile is run.
     let root=Fill{routes:(0..route_count as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0};

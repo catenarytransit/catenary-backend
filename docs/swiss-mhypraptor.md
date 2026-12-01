@@ -45,7 +45,8 @@ The preset is `deterministic`, with two worker threads by default. Other presets
 | `MHYPRAPTOR_PARTITION_FOOTPATH_METERS` | `all` | Include the full usable transfer graph in partitioning. |
 | `MHYPRAPTOR_BACKBONE_KM` | `0` | Disable the separate always-full interregional backbone. |
 | `MHYPRAPTOR_FOOTPATH_POLICY` | `off` | Avoid diagnostic per-footpath mask checks during the timing baseline. |
-| `MHYPRAPTOR_FILL_BUDGET_SECONDS` | `1800` | Shared wall-clock budget for temporal fill refinement. |
+| `MHYPRAPTOR_FILL_BUDGET_SECONDS` | `0` | 0 disables the application-level deadline; GitHub hosted job limit remains six hours. |
+| `MHYPRAPTOR_CELL_WORKERS` | `2` | Maximum concurrent cell preprocessors sharing the Rayon worker pool. |
 | `MHYPRAPTOR_REQUIRE_TEMPORAL_FILL` | `0` | Permit explicitly reported structural coverage for unfinished profiles. |
 
 The workflow exposes the partition thread count and epsilon, and fixes the verified `deterministic` preset. Effective partitioner version/settings, footprint controls and fill settings are recorded in `benchmark-results/inputs.json`. Reusing prepared inputs rejects a changed experiment configuration, alongside the existing input hashes, date and geometry checks. An unset fill-worker count is recorded as automatic selection rather than guessed from Python's CPU count.

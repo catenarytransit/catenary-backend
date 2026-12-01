@@ -268,12 +268,15 @@ def experiment_settings():
     policy = os.environ.get("MHYPRAPTOR_FOOTPATH_POLICY", "off")
     if policy not in ("off", "count", "prune"):
         raise ValueError("MHYPRAPTOR_FOOTPATH_POLICY must be off, count or prune")
+    if int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")) < 0:
+        raise ValueError("MHYPRAPTOR_FILL_BUDGET_SECONDS must be nonnegative (0 = unlimited)")
     return {
         "partition": partition_settings(),
         "partition_footpath_meters": footpath_limit,
         "backbone_km": nonnegative_number("MHYPRAPTOR_BACKBONE_KM", "0"),
         "footpath_policy": policy,
-        "fill_budget_seconds": positive_integer("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800"),
+        "fill_budget_seconds": int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")),
+        "cell_workers": positive_integer("MHYPRAPTOR_CELL_WORKERS", "2"),
         # Null records the automatic Rust worker selection, rather than
         # guessing available_parallelism from Python's different CPU API.
         "fill_workers": (positive_integer("MHYPRAPTOR_FILL_WORKERS", "1")
@@ -304,7 +307,8 @@ def preprocess_timetable(timetable, sidecar):
     try:
         run([BIN / "mhypraptor-index", timetable, sidecar],
             "mhypraptor-preprocess.log",
-            timeout=int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "1800")) + 600)
+            timeout=(None if int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")) == 0
+                     else int(os.environ["MHYPRAPTOR_FILL_BUDGET_SECONDS"]) + 600))
     finally:
         # The hypergraph and candidate diagnostics precede expensive fill-in.
         # Preserve everything this attempt produced, even on native failure,
