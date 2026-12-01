@@ -10,6 +10,7 @@
 //! A snapshot with missing chateaux is explicitly incomplete and MUST NOT
 //! be treated as complete realtime coverage.
 
+use crate::routing_common::profile_compact::{LowerBoundTopology, RealtimeLowerBoundGraph};
 use crate::routing_common::realtime_overlay::{
     RealtimeOverlay, RtPatternRef, RtRun, StaticInstance,
 };
@@ -18,11 +19,9 @@ use crate::routing_common::timetable::{
     DayIdx, LocationIdx, PackedStop, SourceIdx, TransportIdx, ZeroCopyTimetable,
 };
 
-/// Nigiri updates its per-profile lower-bound graph when a realtime segment
-/// becomes a shortcut. In this RAM-constrained adapter we conservatively
-/// invalidate static lower bounds only when some RT run may introduce a
-/// faster or newly boardable connection. Pure delays, skip-only changes and
-/// cancellations cannot shorten a path, so the original bounds remain valid.
+/// Detect whether the static optimistic graph may need realtime shortcuts.
+/// Pure delays, skip-only changes and cancellations cannot shorten a path;
+/// a new or faster connection is covered by the snapshot's sparse overlay.
 fn overlay_may_shortcut(tt: &ZeroCopyTimetable<'_>, overlay: &RealtimeOverlay) -> bool {
     overlay.runs.iter().any(|run| {
         let Some(original) = run.original else {
@@ -70,7 +69,7 @@ fn overlay_may_shortcut(tt: &ZeroCopyTimetable<'_>, overlay: &RealtimeOverlay) -
 }
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Identifies a realtime pattern within *one pinned region snapshot*.
 /// The slot is an index into RegionRealtimeSnapshot::chateaux.
@@ -109,6 +108,8 @@ pub struct RegionRealtimeSnapshot {
     /// True when a new or faster RT edge can invalidate static-only bounds.
     /// Computed once at publication, never by every PONG query.
     pub may_shortcut: bool,
+    // Built against the region's immutable topology before publication.
+    lower_bound_graph: OnceLock<RealtimeLowerBoundGraph>,
     location_patterns: BTreeMap<u32, Vec<RegionRtPattern>>,
     // Sorted compact union; a persistent BTreeSet would allocate a node
     // per canceled transport-day instance on every regional revision.
@@ -252,11 +253,23 @@ impl RegionRealtimeSnapshot {
             expected_chateaux: expected_chateaux.len(),
             missing_chateaux,
             may_shortcut,
+            lower_bound_graph: OnceLock::new(),
             location_patterns,
             suppressed_static: suppressed_static.into_iter().collect(),
             cancelled_static: cancelled_static.into_iter().collect(),
             original_instance_runs,
         })
+    }
+
+    /// Production prepares this before publishing. Lazy initialization also
+    /// supports isolated callers constructing snapshots directly in tests.
+    pub(crate) fn lower_bound_graph(
+        &self,
+        tt: &ZeroCopyTimetable<'_>,
+        topology: &LowerBoundTopology,
+    ) -> &RealtimeLowerBoundGraph {
+        self.lower_bound_graph
+            .get_or_init(|| topology.realtime_graph(tt, self))
     }
 
     /// A successfully composed publication is safe to query even when some

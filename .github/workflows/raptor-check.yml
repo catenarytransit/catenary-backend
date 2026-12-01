@@ -1,0 +1,22 @@
+name: RAPTOR kernel checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/routing_common/**'
+      - 'tools/raptor-check/**'
+      - '.github/workflows/raptor-check.yml'
+  workflow_dispatch:
+
+jobs:
+  raptor-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/raptor-check
+      - name: Routing kernel regression tests
+        run: cargo test --locked --manifest-path tools/raptor-check/Cargo.toml

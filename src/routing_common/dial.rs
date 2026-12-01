@@ -48,17 +48,18 @@ impl<T, F: Fn(&T) -> usize> Dial<T, F> {
 pub(crate) struct DijkstraStats {
     pub settled: u64,
     pub edges: u64,
+    pub realtime_edges: u64,
 }
 
-/// Nigiri routing/dijkstra.h's static graph traversal, translated in order.
-/// RTT edges are absent from Catenary's static query model. Duration arithmetic
-/// is widened before comparison, as C++ integer promotion does for u16 labels.
+/// Traverse the static CSR and optional sparse realtime shortcuts, as in Nigiri.
+/// Duration arithmetic is widened before comparison.
 pub(crate) fn dijkstra<F: Fn(&(u32, usize)) -> usize>(
     offsets: &[usize],
     edges: &[(u32, u32)],
     queue: &mut Dial<(u32, usize), F>,
     distances: &mut [u32],
     max_distance: u32,
+    realtime: Option<&std::collections::HashMap<usize, Vec<(u32, u32)>>>,
 ) -> DijkstraStats {
     let mut stats = DijkstraStats::default();
     while let Some((distance, stop)) = queue.pop() {
@@ -66,7 +67,11 @@ pub(crate) fn dijkstra<F: Fn(&(u32, usize)) -> usize>(
             continue;
         }
         stats.settled += 1;
-        for &(target, duration) in &edges[offsets[stop]..offsets[stop + 1]] {
+        let extra = realtime
+            .and_then(|graph| graph.get(&stop))
+            .map_or(&[][..], Vec::as_slice);
+        stats.realtime_edges += extra.len() as u64;
+        for &(target, duration) in edges[offsets[stop]..offsets[stop + 1]].iter().chain(extra) {
             stats.edges += 1;
             let target = target as usize;
             let new_distance = u64::from(distance) + u64::from(duration);
