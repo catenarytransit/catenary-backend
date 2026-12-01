@@ -520,10 +520,12 @@ impl NigiriRaptor {
         let routes = self.route_mark_.indices();
         // Limit memory and scheduling overhead. Each worker keeps one i32 per
         // stop, reset/merged only at touched stops, and shares all input labels.
+        let pure_routes = &self.compressed_touched;
+        let tasks = routes.len() + pure_routes.len();
         let workers = self
             .route_workers
             .min(rayon::current_num_threads())
-            .min(routes.len());
+            .min(tasks);
         let work: usize = routes
             .iter()
             .map(|&r| {
@@ -533,7 +535,16 @@ impl NigiriRaptor {
                     .saturating_mul(self.transports.chains(route).len())
             })
             .sum();
-        let parallel = workers > 1 && routes.len() >= workers * 8 && work >= 32_768;
+        let pure_work = self.route_mask.as_ref().map_or(0, |mask| {
+            pure_routes.iter().map(|&id| {
+                let pure=mask.pure_route(id);
+                let chains=pure.members.iter().filter(|m|mask.member_enabled(m))
+                    .map(|m|mask.pure_group(m).chains.len()).sum::<usize>();
+                (pure.stops.len()-self.compressed_first[id]).saturating_mul(chains)
+            }).sum::<usize>()
+        });
+        let parallel = workers > 1 && tasks >= workers * 8
+            && work.saturating_add(pure_work) >= 32_768;
         let scan = RouteScan {
             reverse: self.reverse,
             base: self.base_,
@@ -588,13 +599,19 @@ impl NigiriRaptor {
                     stats,
                     ..
                 } = buffer;
-                for &route in routes.iter().skip(worker).step_by(workers) {
-                    scan.update_full_route(tt, RouteIdx(route as u32), stats, |loc, time| {
+                // Distribute original and pure scans over the same snapshot.
+                for task in (worker..tasks).step_by(workers) {
+                    let emit = |loc: usize, time: DeltaTime| {
                         if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
                             touched.push(loc);
                         }
                         arrivals[loc] = best(time, arrivals[loc], scan.reverse);
-                    });
+                    };
+                    if task<routes.len(){
+                        scan.update_full_route(tt, RouteIdx(routes[task] as u32), stats, emit);
+                    }else{
+                        scan.update_pure_route(tt,pure_routes[task-routes.len()],stats,emit);
+                    }
                 }
             });
         let merge = Instant::now();
@@ -606,14 +623,7 @@ impl NigiriRaptor {
             buffer.add_stats(&mut self.stats_);
         }
         self.stats_.route_scan_merge_ms += merge.elapsed().as_secs_f64() * 1000.0;
-        // Both scan kernels consume the immutable previous round. Pure routes
-        // can be merged after parallel full routes without losing labels.
-        for &pure_id in &self.compressed_touched{
-            scan.update_pure_route(tt,pure_id,&mut self.stats_,|loc,time|{
-                self.tmp_[loc]=best(time,self.tmp_[loc],scan.reverse);
-                self.station_mark_.set(loc);
-            });
-        }
+
     }
     fn transfer_duration(
         &self,
@@ -818,7 +828,7 @@ impl RouteScan<'_> {
         let stops=&pure.stops[..];
         let len=stops.len();
         for member in &pure.members{
-            if mask.pure_enabled(id)&(1u64<<member.cell)==0{continue;}
+            if !mask.member_enabled(member){continue;}
             let group=mask.pure_group(member);
             stats.mhypraptor_groups_scanned+=1;
             for chain in &group.chains{
@@ -1237,6 +1247,11 @@ mod parallel_tests {
             assert_eq!(normal.best_,pure.best_);
             assert_eq!(normal.round_times_,pure.round_times_);
             assert!(pure.stats_.mhypraptor_groups_scanned>0);
+            assert!(!b.is_empty());
+            for point in b{
+                super::super::nigiri_reconstruct::reconstruct(&pure,&tt,&q,point)
+                    .expect("pure fill-in witnesses must reconstruct using original IDs");
+            }
         }
     }
 
