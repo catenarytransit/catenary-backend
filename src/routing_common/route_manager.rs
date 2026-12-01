@@ -600,6 +600,9 @@ impl Router {
             next.event_epoch == i64::from(tt.header().first_utc_day) * 86_400,
             "realtime snapshot epoch does not match region {name}"
         );
+        // Build the sparse graph outside the publication lock so existing
+        // readers can continue pinning the previous immutable snapshot.
+        next.lower_bound_graph(&tt, &region.lower_bound_topology);
         let mut current = region.realtime.write().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = current.as_ref() {
             ensure!(
