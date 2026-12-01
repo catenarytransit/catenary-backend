@@ -105,8 +105,7 @@ pub(crate) struct NigiriRaptor {
     route_buffers: Vec<RouteBuffer>,
     /// Footpath early pruning (see `update_footpaths`); only disabled by tests/benchmarks.
     early_prune: bool,
-    /// Set only in opt-in tests until realtime journey reconstruction carries
-    /// shard-qualified RegionRtRun predecessor identities end-to-end.
+    /// Pinned for the whole PING/PONG sweep, including lower bounds.
     pub(crate) realtime: Option<Arc<RegionRealtimeSnapshot>>,
 }
 
@@ -117,6 +116,23 @@ impl NigiriRaptor {
         reverse: bool,
         topology: Option<&LowerBoundTopology>,
     ) -> Result<Self> {
+        Self::new_with_realtime(tt, q, reverse, topology, None)
+    }
+
+    pub(crate) fn new_with_realtime(
+        tt: &ZeroCopyTimetable<'_>,
+        q: &Query,
+        reverse: bool,
+        topology: Option<&LowerBoundTopology>,
+        realtime: Option<Arc<RegionRealtimeSnapshot>>,
+    ) -> Result<Self> {
+        if let Some(region) = &realtime {
+            ensure!(region.is_published(), "realtime region has not been published");
+            ensure!(
+                region.event_epoch == i64::from(tt.header().first_utc_day) * 86_400,
+                "realtime timetable epoch mismatch"
+            );
+        }
         ensure!(
             q.max_boardings <= 15,
             "max boardings exceeds Nigiri's limit"
@@ -145,7 +161,8 @@ impl NigiriRaptor {
         let start = Instant::now();
         let owned = topology.is_none().then(|| LowerBoundTopology::build(tt));
         let topology = topology.or(owned.as_ref()).unwrap();
-        let lb = point_lower_bounds(tt, q, reverse, topology, &mut stats);
+        // Compute admissible bounds with the same pinned snapshot as RAPTOR.
+        let lb = point_lower_bounds(tt, q, reverse, topology, realtime.as_deref(), &mut stats);
         stats.profile_lower_bounds_ms = start.elapsed().as_secs_f64() * 1000.0;
         let n = target + 1; // Nigiri's special intermodal destination.
         let offsets = |endpoints: &[WalkingEndpoint]| {
@@ -185,33 +202,8 @@ impl NigiriRaptor {
             route_workers,
             early_prune: true,
             route_buffers: Vec::new(),
-            realtime: None,
+            realtime,
         })
-    }
-    /// Enable forward and reverse RT scans on a published pinned snapshot.
-    /// Incomplete chateau coverage is safe: only static transport/day keys
-    /// actually present in a published shard can be suppressed; every missing
-    /// source continues to use its regular static timetable services.
-    pub(crate) fn enable_realtime(&mut self, region: Arc<RegionRealtimeSnapshot>) -> Result<()> {
-        ensure!(
-            region.is_published(),
-            "realtime region has not been published"
-        );
-        ensure!(
-            region.event_epoch == self.base_,
-            "realtime timetable epoch mismatch"
-        );
-        // Nigiri rt_timetable::update_lbs updates the shortest-path graph
-        // for new/faster RT edges. Until that compact overlay is implemented,
-        // zero static bounds ONLY if the source snapshot can add a shortcut.
-        // Pure delays/cancellations cannot shorten a path and keep the
-        // existing destination-directed lower bounds admissible.
-        if region.may_shortcut {
-            self.lb_.fill(0);
-        }
-        self.bounds_ = None;
-        self.realtime = Some(region);
-        Ok(())
     }
 
     pub(crate) fn invalid(&self) -> DeltaTime {
@@ -438,7 +430,15 @@ impl NigiriRaptor {
         let tmp = &mut self.tmp_;
         let station_mark = &mut self.station_mark_;
         let stats = &mut self.stats_;
-        crate::routing_common::realtime_scan::scan_realtime_round_filtered(
+        let lower_bounds = &self.lb_;
+        let destination_bound = self.time_at_dest_[k];
+        let ping_bounds = self.bounds_.as_ref().map(|b| &b.rows[self.bounds_last_k_ - k][..]);
+        let transfer_sensitive = &self.transfer_sensitive;
+        let reachable = |loc: usize, time: DeltaTime| {
+            lower_bounds[loc] != u32::MAX
+                && !better(destination_bound, shift_delta(time, lower_bounds[loc], reverse), reverse)
+        };
+        crate::routing_common::realtime_scan::scan_realtime_round_bounded(
             tt,
             snapshot,
             &marked,
@@ -446,7 +446,11 @@ impl NigiriRaptor {
             self.allowed_modes,
             |loc| {
                 let t = *previous.get(loc)?;
-                (t != if reverse { NEG_INF } else { INF }).then_some(base + i64::from(t))
+                (t != (if reverse { NEG_INF } else { INF }) && reachable(loc, t))
+                    .then_some(base + i64::from(t))
+            },
+            |loc, event| {
+                i32::try_from(event - base).is_ok_and(|time| reachable(loc, time))
             },
             |candidate| {
                 stats.realtime_ride_candidates += 1;
@@ -461,13 +465,31 @@ impl NigiriRaptor {
                 let Ok(time) = i32::try_from(event - base) else {
                     return;
                 };
+                // Match static route scanning: prune before marking the stop
+                // and expanding any of its transfer edges.
+                stats.stop_events_scanned += 1;
+                if !reachable(loc, time)
+                    || ping_bounds.is_some_and(|row| {
+                        better(
+                            shift_delta(
+                                row[loc],
+                                bound_transfer_seconds(tt, loc, transfer_sensitive[loc]),
+                                reverse,
+                            ),
+                            time,
+                            reverse,
+                        )
+                    })
+                {
+                    stats.realtime_candidates_pruned_by_bounds += 1;
+                    return;
+                }
                 if better(time, tmp[loc], reverse) {
                     tmp[loc] = time;
                     station_mark.set(loc);
                     stats.labels_improved += 1;
                     stats.realtime_label_improvements += 1;
                 }
-                stats.stop_events_scanned += 1;
             },
         );
     }
