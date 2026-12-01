@@ -33,7 +33,38 @@ pub(crate) struct TransportChain {
 }
 
 impl TransportChain {
-    fn event_offset(&self, column: usize, slot: usize) -> i64 {
+    // Compact the selected transport columns once, not on every lookup.
+    pub(crate) fn retained_columns(&self, positions:&[u32], keep: impl Fn(TransportIdx)->bool) -> Option<Self> {
+        let columns:Vec<_>=(0..self.transports.len()).filter(|&i|keep(self.transports[i])).collect();
+        if columns.is_empty() { return None; }
+        let mut used=Vec::new();
+        let mut remap=vec![usize::MAX;self.n_patterns];
+        for &i in &columns {
+            let p=self.patterns[i];
+            if remap[p]==usize::MAX { remap[p]=used.len(); used.push(p); }
+        }
+        // Dense event-major columns, no unused original stop slots.
+        let mut offsets=Vec::with_capacity((positions.len()*2-2)*used.len());
+        let mut copy_slot=|slot:usize| {
+            offsets.extend(used.iter().map(|&p|self.offsets[slot*self.n_patterns+p]));
+        };
+        for (i,&pos) in positions.iter().enumerate() {
+            if i>0 {copy_slot(pos as usize*2-1);}
+            if i+1<positions.len() {copy_slot(pos as usize*2);}
+        }
+        Some(Self {
+            transports:IndexArray::owned(columns.iter().map(|&i|self.transports[i]).collect()),
+            first_departures:IndexArray::owned(columns.iter().map(|&i|self.first_departures[i]).collect()),
+            patterns:IndexArray::owned(columns.iter().map(|&i|remap[self.patterns[i]]).collect()),
+            calendars:IndexArray::owned(columns.iter().map(|&i|self.calendars[i]).collect()),
+            offsets:IndexArray::owned(offsets),
+            n_patterns:used.len(),
+            // Superset of active days; individual calendars remain authoritative.
+            event_days:IndexArray::owned(self.event_days.to_vec()),
+        })
+    }
+
+    pub(crate) fn event_offset(&self, column: usize, slot: usize) -> i64 {
         i64::from(self.first_departures[column])
             + i64::from(self.offsets[slot * self.n_patterns + self.patterns[column]])
     }
@@ -363,6 +394,40 @@ mod tests {
             .push(BitfieldIdx(tt.bitfields.len() as u32));
         tt.bitfields.push(union);
         tt
+    }
+
+    #[test]
+    fn compact_columns_preserve_original_times_and_calendar_both_directions() {
+        // Four original stops; remove stop 1 and the middle vehicle.
+        let profiles=vec![
+            vec![86_100,86_200,86_210,86_420,86_430,86_600],
+            vec![86_110,86_220,86_230,86_440,86_450,86_620],
+            vec![86_120,86_240,86_250,86_460,86_470,86_640],
+        ];
+        let days=vec![vec![0,2],vec![1],vec![0,1,2]];
+        let bytes=fixture(&profiles,&days,3).encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let index=TransportIndex::build(&tt);
+        let original=&index.chains(RouteIdx(0))[0];
+        let compact=original.retained_columns(&[0,2,3],|t|t.0!=1).unwrap();
+        assert_eq!(compact.transports.iter().map(|t|t.0).collect::<Vec<_>>(),vec![0,2]);
+        for (col,t) in compact.transports.iter().enumerate() {
+            for (slot,orig) in [0,3,4,5].into_iter().enumerate() {
+                assert_eq!(compact.event_offset(col,slot),i64::from(profiles[t.idx()][orig]));
+            }
+        }
+        let base=20_000*DAY;
+        for reverse in [false,true] {
+            for (slot,orig) in [0,3,4,5].into_iter().enumerate() {
+                for delta in [0,86_115,86_435,DAY+300,2*DAY+86_200,3*DAY+300] {
+                    let ready=base+delta;
+                    let bound=ready+if reverse {-3*DAY}else{3*DAY};
+                    let a=compact.select(&tt,slot,ready,reverse,bound,0,&mut RaptorStats::default());
+                    let b=original.select_filtered(&tt,orig,ready,reverse,bound,0,&mut RaptorStats::default(),|t,_|t.0!=1);
+                    assert_eq!(a,b);
+                }
+            }
+        }
     }
 
     #[test]

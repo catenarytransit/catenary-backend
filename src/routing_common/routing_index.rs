@@ -85,7 +85,7 @@ impl<T: Pod> IndexArray<T> {
         Self::Owned(data)
     }
 
-    fn mapped(bytes: Arc<Mmap>, section: Section) -> Result<Self> {
+    pub(crate) fn mapped(bytes: Arc<Mmap>, section: Section) -> Result<Self> {
         read_slice::<T>(&bytes, section)?;
         Ok(Self::Mapped {
             bytes,
@@ -113,7 +113,7 @@ impl<'a, T: Pod> IntoIterator for &'a IndexArray<T> {
     }
 }
 
-fn read_slice<T: Pod>(bytes: &[u8], sec: Section) -> Result<&[T]> {
+pub(crate) fn read_slice<T: Pod>(bytes: &[u8], sec: Section) -> Result<&[T]> {
     let start = usize::try_from(sec.offset)?;
     let count = usize::try_from(sec.count)?;
     let size = count
@@ -133,7 +133,7 @@ fn read_slice<T: Pod>(bytes: &[u8], sec: Section) -> Result<&[T]> {
         .map_err(|_| anyhow::anyhow!("invalid routing index section alignment"))
 }
 
-fn write_slice<T: Pod>(out: &mut BufWriter<File>, values: &[T]) -> Result<Section> {
+pub(crate) fn write_slice<T: Pod>(out: &mut BufWriter<File>, values: &[T]) -> Result<Section> {
     let position = out.stream_position()?;
     let padding = (8 - position % 8) % 8;
     if padding != 0 {
@@ -504,6 +504,7 @@ pub(crate) fn load(
         maximum: h.importance_maximum,
     };
     Ok(LowerBoundTopology {
+        mhypraptor: None,
         transports: Arc::new(TransportIndex { routes }),
         forward: read_graph(&bytes, h.forward_offsets, h.forward_edges, n)?,
         reverse: read_graph(&bytes, h.reverse_offsets, h.reverse_edges, n)?,

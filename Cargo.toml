@@ -349,3 +349,7 @@ path = "src/osm_station_rank_and_clean/main.rs"
 [[bin]]
 name = "journey-notifier"
 path = "src/journey_notifier/main.rs"
+
+[[bin]]
+name = "mhypraptor-index"
+path = "src/mhypraptor_index/main.rs"

@@ -423,7 +423,7 @@ impl Router {
             // The immutable, verified companion carries the precomputed FIFO
             // transport index, directed lower-bound graphs and station metadata.
             // Explicit fallback allows old deployments to migrate region-by-region.
-            let lower_bound_topology = match crate::routing_common::routing_index::load(
+            let mut lower_bound_topology = match crate::routing_common::routing_index::load(
                 &path,
                 &timetable.view()?,
             ) {
@@ -455,6 +455,7 @@ impl Router {
                     }
                 }
             };
+            lower_bound_topology.mhypraptor = crate::routing_common::mhypraptor::load_for_timetable(&path, &timetable.view()?, &lower_bound_topology.transports)?;
             phase = Instant::now();
             let sidecar = path.with_extension("platforms.json");
             eprintln!(

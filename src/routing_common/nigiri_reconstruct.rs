@@ -190,6 +190,8 @@ fn visit_static_transports(
     let reverse = state.reverse;
     let base = i64::from(tt.header().first_utc_day) * DAY;
     for &route in tt.routes_at(LocationIdx(location as u32)) {
+        if !state.route_allowed(route) { continue; }
+        let sparse=state.sparse_route(route);
         if !crate::routing_common::mode_filter::allows_route(tt, route, state.allowed_modes) {
             continue;
         }
@@ -208,6 +210,7 @@ fn visit_static_transports(
             let range = tt.route_transport_ranges()[route.idx()];
             for transport_number in range.from..range.to {
                 let transport = TransportIdx(transport_number);
+                if sparse.is_some_and(|s|!s.transport_allowed(transport)){continue;}
                 let Some(events) = tt.events_for_transport(transport) else {
                     continue;
                 };
@@ -266,6 +269,7 @@ fn visit_static_transports(
                         } else {
                             finish - distance
                         };
+                        if sparse.is_some_and(|s|!s.ride_allowed(transport,start,finish)){continue;}
                         let entry = stops[start];
                         if !(if reverse {
                             entry.inbound()
