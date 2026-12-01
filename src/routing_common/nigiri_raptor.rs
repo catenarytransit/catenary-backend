@@ -1208,9 +1208,11 @@ mod parallel_tests {
 
     #[test]
     fn independent_pure_routes_match_all_original_routes_in_both_directions(){
-        let bytes=network(2,16).encode().unwrap();
+        // network() also includes GTFS transfer rules at stops 40 and 90.
+        // The fixture must contain those locations or encode() rejects it.
+        let bytes=network(2,128).encode().unwrap();
         let tt=ZeroCopyTimetable::new(&bytes).unwrap();
-        let q=query(16);
+        let q=query(128);
         for reverse in [false,true]{
             let mut normal=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
             let mut pure=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
