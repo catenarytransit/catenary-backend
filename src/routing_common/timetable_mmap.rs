@@ -64,7 +64,7 @@ pub fn publish(
     publish_with_external_sections(tt, output, &[])
 }
 
-/// Atomically publish a timetable whose large packed-footpath payloads are
+/// Atomically publish a timetable whose selected POD columns are backed by
 /// immutable disk files. The existing reader and wire schema are unchanged.
 pub fn publish_with_external_sections(
     tt: &crate::routing_common::timetable::TimetableOwned,
