@@ -992,15 +992,23 @@ impl ProfileWorkspace {
 fn profile_source(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, net: &CellNetwork,
     source: usize, days: &[usize], horizon: i64, deadline: Instant,
-    cache:Option<&ExternalArrivalIndex>,workspace:&mut ProfileWorkspace,
+    cache:Option<&ExternalArrivalIndex>,incident:bool,workspace:&mut ProfileWorkspace,
     retained: &mut [bool], retained_count: &mut usize, anchor_count: &mut u64, witnesses:&mut Witnesses,
 ) -> bool {
     workspace.reset();
     if Instant::now() >= deadline {return false;}
-    let Some(times) = external_arrival_anchors(tt,net,source,days,cache,deadline) else{return false;};
+    // Paper §4.2: the evaluated incident-cell variant initializes regular
+    // rRAPTOR at the source's internal departure events. Arrival-based
+    // initialization applies to the separate one-cell variant.
+    let Some(mut times)= (if incident {
+        internal_departure_times(tt,net,source,days,deadline)
+    }else{
+        external_arrival_anchors(tt,net,source,days,cache,deadline)
+    }) else{return false;};
+    if incident {times.sort_unstable_by(|a,b|b.cmp(a));times.dedup();}
     workspace.raw_anchors=times.len() as u64;
     if times.is_empty(){return true;}
-    let times=if times.len()>=64{
+    let times=if !incident && times.len()>=64{
         let Some(boardings)=internal_departure_times(tt,net,source,days,deadline) else{return false;};
         let reduced=first_boarding_breakpoints(&times,&boardings);
         workspace.skipped_anchors=(times.len()-reduced.len()) as u64;
@@ -1205,10 +1213,10 @@ fn retained_routes(routes: &[usize], retained: &[bool], complete: bool) -> Vec<u
 
 fn compute_fill(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, routes: Vec<usize>,
-    cuts: &CutStops, cell: usize, horizon: i64, deadline: Instant,
+    cuts: &CutStops, cell: usize, horizon: i64, deadline: Instant, incident:bool,
 ) -> Fill {
     let net = CellNetwork::new(tt,routes,cuts,cell);
-    let envelope=structural_fill(tt,&net,&net.entry_ready);
+    let envelope=if incident{Vec::new()}else{structural_fill(tt,&net,&net.entry_ready)};
     let envelope_routes=envelope.len();
     let envelope_events:u64=envelope.iter().flat_map(|e|&e.groups).map(|g|g.positions.len() as u64*g.transports.len() as u64).sum();
     eprintln!("HypRAPTOR structural cell={cell} routes={envelope_routes}/{} retained_trip_events={envelope_events} entries={} exits={}",net.routes.len(),net.sources.len(),net.boundary.iter().filter(|&&x|x).count());
@@ -1240,7 +1248,7 @@ fn compute_fill(
     });
     // Even a single shared entry/exit can require a ride: preserve physical
     // arrivals separately from entry readiness (directed transfer context).
-    if !net.sources.is_empty() && net.boundary.iter().any(|&v|v) && !envelope.is_empty() {
+    if !net.sources.is_empty() && net.boundary.iter().any(|&v|v) && (incident || !envelope.is_empty()) {
         let days=representative_days(tt,&net);
         eprintln!("mhypraptor external-arrival profiles: representative_days={}/{} routes={}",days.iter().enumerate().filter(|(i,x)|*i==**x).count(),days.len(),net.routes.len());
         let arrival_cache=ExternalArrivalIndex::build(tt,&net,deadline);
@@ -1256,7 +1264,7 @@ fn compute_fill(
                 let mut anchors=0;
                 let mut events=Witnesses::new();
                 let done=profile_source(tt,transports,&net,source,&days,horizon,
-                    deadline,Some(&arrival_cache),workspace,&mut mask,&mut found,&mut anchors,&mut events);
+                    deadline,Some(&arrival_cache),incident,workspace,&mut mask,&mut found,&mut anchors,&mut events);
                 let mut acc=accumulator.lock().expect("HypRAPTOR fill accumulator poisoned");
                 acc.attempted+=1;
                 acc.anchors+=anchors;
@@ -1383,7 +1391,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     for chunk in order.chunks(cell_parallelism.max(1)) {
         let completed=pool.install(||chunk.par_iter().map(|&c|{
             let start=Instant::now();
-            let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline);
+            let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline,false);
             (c,f,start.elapsed().as_secs_f64())
         }).collect::<Vec<_>>());
         for (c,f,seconds) in completed {
@@ -2066,7 +2074,7 @@ mod tests {
         let mut witnesses=Witnesses::new();
         let mut workspace=ProfileWorkspace::new(net.stops.len(),net.allowed.len());
         assert!(profile_source(&tt,&index,&net,2,&days,base+DAY,deadline,
-            None,&mut workspace,&mut retained,&mut count,&mut anchor_count,&mut witnesses));
+            None,false,&mut workspace,&mut retained,&mut count,&mut anchor_count,&mut witnesses));
         assert_eq!(anchor_count,1);
         assert_eq!(retained,vec![false,true]);
         assert_eq!(witnesses[&1][&1].iter().copied().collect::<Vec<_>>(),vec![0,1]);
@@ -2095,7 +2103,7 @@ mod tests {
         let mut anchors=0;
         let mut witnesses=Witnesses::new();
         assert!(profile_source(&tt,&index,&net,2,&days,base+DAY,deadline,
-            Some(&cache),&mut workspace,&mut retained,&mut found,&mut anchors,
+            Some(&cache),false,&mut workspace,&mut retained,&mut found,&mut anchors,
             &mut witnesses));
         assert_eq!(anchors,2);
         assert_eq!(workspace.first_round_scans,1);
