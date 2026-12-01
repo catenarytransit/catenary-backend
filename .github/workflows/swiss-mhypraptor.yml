@@ -45,7 +45,7 @@ on:
           - 'off'
           - count
           - prune
-        default: 'off'
+        default: prune
       backbone_km:
         description: "Always-full interregional route span threshold in km (0 disables)"
         type: string
@@ -99,7 +99,7 @@ jobs:
       # The pinned flow refinement assumes positive node weights. Keep the
       # verified preset without flow for zero-weight footpath vertices.
       MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
-      MHYPRAPTOR_FOOTPATH_POLICY: ${{ inputs.footpath_policy || 'off' }}
+      MHYPRAPTOR_FOOTPATH_POLICY: ${{ inputs.footpath_policy || 'prune' }}
       PYTHONUNBUFFERED: '1'
       BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}

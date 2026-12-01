@@ -1880,11 +1880,19 @@ impl Index {
 
     pub(crate) fn mask(&self,tt:&ZeroCopyTimetable<'_>,q:&Query)->Option<QueryMask> {
         let n=tt.route_transport_ranges().len();
-        if q.allowed_modes!=u16::MAX || q.max_boardings>BOARDINGS || i64::from(q.max_duration_seconds)>MAX_PROFILE_DURATION {return None;}
+        if q.allowed_modes!=u16::MAX || q.max_boardings>BOARDINGS || i64::from(q.max_duration_seconds)>MAX_PROFILE_DURATION {
+            eprintln!("HypRAPTOR query-mask fallback: unsupported query modes={} boardings={} duration={}",
+                q.allowed_modes,q.max_boardings,q.max_duration_seconds);
+            return None;
+        }
         let level=self.levels.last().expect("validated partition");
         let src=q.access.iter().fold(0u64,|m,e|m|self.endpoint_masks[e.stop.idx()].0);
         let dst=q.egress.iter().fold(0u64,|m,e|m|self.endpoint_masks[e.stop.idx()].1);
-        if src==0 || dst==0 {return None;}
+        if src==0 || dst==0 {
+            eprintln!("HypRAPTOR query-mask fallback: no source/destination route cell src={src:#x} dst={dst:#x} access={} egress={}",
+                q.access.len(),q.egress.len());
+            return None;
+        }
         let active=src|dst|level.core_cell.map_or(0,|c|1u64<<c);
         let mut routes=vec![false;n];
         let mut restricted=vec![false;n];
@@ -1907,7 +1915,19 @@ impl Index {
                 if !restricted[r]{expanded_routes+=1;}
             }
         }
-        if routes.iter().all(|&v|v) && restricted.iter().all(|&v|!v) {return None;}
+        if routes.iter().all(|&v|v) && restricted.iter().all(|&v|!v) {
+            // An unrestricted scan is faster without the mask branch. This is
+            // a safety fallback, not proof that all eight cells must be active.
+            // Separate saturated hub memberships from incomplete cells so the
+            // next benchmark can identify the actual cause.
+            let incomplete=level.fill.iter().enumerate()
+                .filter(|(c,f)|active&(1u64<<c)==0 && !f.complete && !f.structural_coverage)
+                .count();
+            eprintln!("HypRAPTOR query-mask fallback: all_routes_unrestricted src={src:#x} dst={dst:#x} active={active:#x} active_cells={} incomplete_cells={} compressed_enabled={} access={} egress={}",
+                active.count_ones(),incomplete,restricted.iter().filter(|&&v|v).count(),
+                q.access.len(),q.egress.len());
+            return None;
+        }
         Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),sparse_at:Arc::clone(&self.sparse_at),active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
     }
 }

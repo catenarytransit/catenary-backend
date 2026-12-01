@@ -147,3 +147,12 @@ The incident variant's independent groups can be scheduled concurrently using `M
 ### Direct pure-fill-in adjacency and compression cost gate
 
 At index load, construct a dedicated stop-to-pure-fill-in route adjacency for compressed-profitable routes. RAPTOR marking handles full routes from normal adjacency and compressed route groups directly, avoiding per-original-route compressed membership scans. A compressed group scan is enabled only if the estimated cost, including marking/iteration overhead, is at least 20% below the original full scan. Measure group scans, marking time and stop-event scans separately. This guard is a runtime heuristic, not a proof of optimal packing.
+
+
+### Mask fallback and major hubs
+
+The mask now prints the precise failure category and actual source/destination cell bitsets. A large interchange can legitimately have many adjacent route cells; **never arbitrarily choose one** to make metrics look better. A source/target cut stop can safely omit its active cells in §4.3 only when its boundary-to-boundary journeys are globally covered by an unrestricted fill-in, not merely by an incident-cell search. The incident-cell variant therefore continues to include all directly incident route cells. The fallback diagnostics distinguish unsupported queries, absent route endpoint cells and saturated masks (including incomplete cells).
+
+### Paper §4.3 restricted walking
+
+The online Nigiri-derived RAPTOR implementation already propagates walking in an intermediate step from an immutable post-ride `tmp_` round to transfer-ready labels, without cascading a footpath's result into another footpath scan of the same round. The Swiss benchmark now explicitly exercises the conservative `prune` mode: in non-PING rounds without realtime, it skips only a directed footpath ending at a stop that has neither a possible forward nor reverse boarding route in the current mask and is neither an OSR access nor egress endpoint. Exact GTFS directional minima and prohibitions are still applied to every surviving transfer. The existing Pareto comparison must pass; if it fails, revert to `off` and investigate instead of weakening the oracle.
