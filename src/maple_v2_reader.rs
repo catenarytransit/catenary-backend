@@ -246,7 +246,7 @@ CROSS JOIN LATERAL (
             AND r.attempt_id = im.attempt_id
             AND r.route_id = im.route_id
             AND r.chateau = $4 AND r.route_type <> 200
-            AND (r.route_type <> ALL(ARRAY[0,1,3]::smallint[]) OR r.route_id <> ALL($7))
+            AND (r.route_type <> ALL(ARRAY[0,1,3,5,7,11,12]::smallint[]) OR r.route_id <> ALL($7))
       ))
     OFFSET 0
 ) m
@@ -272,7 +272,7 @@ WHERE im.chateau = $1
       SELECT r.onestop_feed_id, r.attempt_id, r.route_id
       FROM gtfs.routes r
       WHERE r.chateau = $1 AND r.route_type <> 200
-        AND (r.route_type <> ALL(ARRAY[0,1,3]::smallint[]) OR r.route_id <> ALL($4::text[]))
+        AND (r.route_type <> ALL(ARRAY[0,1,3,5,7,11,12]::smallint[]) OR r.route_id <> ALL($4::text[]))
   )) IS TRUE
 "#;
 
