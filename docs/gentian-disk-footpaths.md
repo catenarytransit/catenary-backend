@@ -13,7 +13,9 @@
 
 Peak **intermediate graph storage** is no longer proportional to every raw or closed directed edge. The CSR offset table remains an O(number of stops) heap allocation, and the current-origin native OSR routing search and closure frontier remain heap resident.
 
-This patch deliberately retains **final \`TimetableOwned.footpaths_in/out\` arrays**, complete region-wide native OSR match stores and the assembled schedule columns in memory. It therefore **does not establish a hard process-wide RSS limit**. Next stages should introduce external final-column publication and bounded native match caching.
+The final incoming/outgoing edge payloads and assembled schedule columns are now external files. Gentian spills the schedule columns before opening OSR, keeping only coordinates, stop string references, and transfer-stage columns. The string pool is mapped during matching and unmapped before transfers. The router and both native match stores are dropped before closure and final publication. The final writer streams the original POD columns directly from scratch and validates the unchanged timetable schema before atomic publication.
+
+This does not establish a hard process-wide RSS limit: the region-wide native match stores, raw OSR way candidates, platform metadata, realtime identity builder and other working data remain in RAM. File-backed page cache is reclaimable but can still count against cgroup memory. Scratch space must accommodate the spilled schedule columns in addition to footpath files and the final output. Scratch cleanup is automatic on normal exit/error; SIGKILL may leave a uniquely named directory.
 
 The scratch files consume disk space and mmap pages may contribute to RSS/cgroup usage. Use a disk-backed scratch path, not a tmpfs mount.
 
