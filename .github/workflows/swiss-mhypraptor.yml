@@ -82,9 +82,12 @@ jobs:
       EDELWEISS_ENABLE_REALTIME_SOURCE_SYNC: '0'
       EDELWEISS_ALLOW_ROUTING_INDEX_REBUILD: '0'
       BENCH_OSM_SOURCE: ${{ inputs.osm_source || 'auto' }}
-      # The previous 30-minute global cap timed out every cell. Keep the
-      # entire benchmark within the six-hour Actions job limit.
-      MHYPRAPTOR_FILL_BUDGET_SECONDS: '1800'
+      # No application-level fill deadline. Hosted GitHub Actions still has
+      # a maximum six-hour per-job limit: an unfinished job cannot continue.
+      MHYPRAPTOR_FILL_BUDGET_SECONDS: '0'
+      MHYPRAPTOR_REQUIRE_TEMPORAL_FILL: '1'
+      MHYPRAPTOR_FILL_WORKERS: '8'
+      MHYPRAPTOR_CELL_WORKERS: '2'
       MHYPRAPTOR_PARTITION_FACTORS: '8'
       MHYPRAPTOR_BACKBONE_KM: ${{ inputs.backbone_km || '0' }}
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
