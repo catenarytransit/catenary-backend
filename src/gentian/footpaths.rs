@@ -24,6 +24,7 @@ fn meters(a: Coordinate, b: Coordinate) -> f64 {
 pub fn compute(
     osr_dir: &Path,
     tt: &mut catenary::routing_common::timetable::TimetableOwned,
+    string_pool_path: &Path,
     metadata: &[catenary::routing_common::route_manager::PlatformStopMeta],
     max_seconds: u32,
     candidate_meters: f64,
@@ -107,17 +108,33 @@ pub fn compute(
         reverse: true,
         ..match_origin.clone()
     };
+    // The original string refs remain valid against the spilled pool.
+    // It is immutable and owned by the caller's SpilledTimetable.
+    let pool_file = std::fs::File::open(string_pool_path)?;
+    let pool_map = if pool_file.metadata()?.len() == 0 {
+        None
+    } else {
+        // SAFETY: the unique scratch file is never modified or removed
+        // while this read-only map is alive.
+        Some(unsafe { memmap2::MmapOptions::new().map(&pool_file)? })
+    };
+    let pool: &[u8] = pool_map.as_deref().unwrap_or(&[]);
+    let lookup_string = |r: catenary::routing_common::timetable::StringRef| {
+        let start = r.offset as usize;
+        let end = start.checked_add(r.len as usize)?;
+        std::str::from_utf8(pool.get(start..end)?).ok()
+    };
     for (i, stop) in stops.iter().enumerate() {
         let mut coordinate = ffi::Coordinate::outdoor(f64::from(stop.lat), f64::from(stop.lon));
         let stop_id = tt
             .location_id
             .get(i)
-            .and_then(|v| tt.string(*v))
+            .and_then(|v| lookup_string(*v))
             .unwrap_or("");
         let name = tt
             .location_name
             .get(i)
-            .and_then(|v| tt.string(*v))
+            .and_then(|v| lookup_string(*v))
             .unwrap_or("");
         let hint = &metadata[i];
         let routes = hint.route_names.join("\u{1f}");
@@ -170,6 +187,10 @@ pub fn compute(
             eprintln!("Gentian OSR matching: {}/{} locations", i, stops.len());
         }
     }
+    // Transfers need only coordinates and the native match stores; do not
+    // retain resident timetable string pages during the full routing pass.
+    drop(pool_map);
+    drop(pool_file);
     let origins = origins.as_ref().context("OSR origin match store missing")?;
     let destinations = destinations
         .as_ref()

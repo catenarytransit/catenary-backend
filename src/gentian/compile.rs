@@ -1183,14 +1183,22 @@ pub fn build(
     }
     let identities = assemble_routes(&mut tt, schedules)?;
     let platform_metadata = load_platform_metadata(client, sources, &tt)?;
+    // Finish the schedule-only rules before releasing their backing columns.
+    transfer_rules.finish(&mut tt);
+    let spilled = tt.spill_for_osr(scratch_root)?;
+    eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
     let raw_transfers = super::footpaths::compute(
         osr_dir,
         &mut tt,
+        spilled.string_pool_path(),
         &platform_metadata,
         max_seconds,
         candidate_meters,
         scratch_root,
     )?;
+    // compute() owns the router and both native match stores. All have
+    // been dropped before closure and before schedule publication.
+    eprintln!("Gentian: OSR graph and native match stores released");
     // Every edge must be routed through the OSM pedestrian network. Avoid
     // parent/child beelines that can jump over tracks or between OSR levels.
     // Preserve exact directed closure while spilling each completed source row.
@@ -1203,8 +1211,8 @@ pub fn build(
     );
     drop(raw_transfers);
     let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
-    transfer_rules.finish(&mut tt);
-    let footpath_columns = [
+    let mut footpath_columns = spilled.sections();
+    footpath_columns.extend([
         catenary::routing_common::timetable::ExternalTimetableSection {
             name: "footpaths_out",
             path: closed_transfers.scratch_path(),
@@ -1215,17 +1223,27 @@ pub fn build(
             path: incoming.path(),
             count: u64::from(incoming.count()),
         },
-    ];
+    ]);
     let bytes = catenary::routing_common::timetable_mmap::publish_with_external_sections(
         &tt, output, &footpath_columns,
     )?;
     drop(footpath_columns);
     drop(incoming);
     drop(closed_transfers);
+    drop(spilled);
+    drop(tt);
     // Static-build-only sidecar. Realtime updates never write it; Edelweiss
     // validates the timetable fingerprint before using it to resolve trips.
     let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(output)?;
-    let catalog = identities.finish(&mapped.view()?)?;
+    let view = mapped.view()?;
+    let stats = (
+        view.coordinates().len(),
+        view.route_transport_ranges().len(),
+        view.trip_public_route_ids().len(),
+        view.footpaths_out_offsets().last().copied().unwrap_or(0),
+    );
+    let catalog = identities.finish(&view)?;
+    drop(mapped);
     let identity_path = output.with_extension("rt-identities.bin");
     let identity_staging = output.with_extension("rt-identities.bin.tmp");
     std::fs::write(&identity_staging, catenary::bincode_serialize(&catalog)?)?;
@@ -1239,10 +1257,7 @@ pub fn build(
     println!(
         "Wrote {} bytes; {} stops, {} RAPTOR routes, {} trips, {} footpaths",
         bytes,
-        tt.coordinates.len(),
-        tt.route_transport_ranges.len(),
-        tt.trip_public_route_ids.len(),
-        tt.footpaths_out_offsets.last().copied().unwrap_or(0)
+        stats.0, stats.1, stats.2, stats.3
     );
     Ok(())
 }
