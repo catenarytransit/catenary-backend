@@ -42,7 +42,7 @@ def partition_settings():
     requested = int(os.environ.get("MHYPRAPTOR_PARTITION_THREADS", "2"))
     if not 1 <= requested <= 64:
         raise ValueError("MHYPRAPTOR_PARTITION_THREADS must be between 1 and 64")
-    epsilon = float(os.environ.get("MHYPRAPTOR_PARTITION_EPSILON", "0.03"))
+    epsilon = float(os.environ.get("MHYPRAPTOR_PARTITION_EPSILON", "0.20"))
     if not math.isfinite(epsilon) or not 0 <= epsilon < 1:
         raise ValueError("MHYPRAPTOR_PARTITION_EPSILON must be finite and in [0, 1)")
     factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "8").split(",")))
@@ -267,6 +267,14 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
     if len(factors) != 1:
         raise ValueError("HypRAPTOR requires one flat partition level")
     best = None
+    # High balance pressure splits urban interchange communities and explodes
+    # the temporal source count. Evaluate the *full* walking graph, not only
+    # KaHyPar's surrogate cut, and reject transit-mass degeneracy.
+    min_fraction = float(os.environ.get("MHYPRAPTOR_MIN_CELL_FRACTION", "0.25"))
+    if not math.isfinite(min_fraction) or not 0 < min_fraction <= 1:
+        raise ValueError("MHYPRAPTOR_MIN_CELL_FRACTION must be in (0, 1]")
+    report["minimum_cell_fraction_of_average"] = min_fraction
+    best_cut = None
     for seed in settings["seeds"]:
         candidate = {"seed": seed}
         report["candidates"].append(candidate)
@@ -274,6 +282,8 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
             levels = partition(graph, factors, seed=seed, settings=settings)
             metrics = partition_metrics(graph, levels[-1], factors[0], settings["epsilon"])
             actual = partition_quality(graph, levels[-1]) if "route_count" in graph else None
+            if min(metrics["cell_weights"]) < min_fraction * sum(graph["node_weights"]) / factors[0]:
+                raise ValueError("transit cell mass below configured minimum fraction of average")
             candidate.update(valid=True, **metrics, full_transfer_quality=actual)
         except ValueError as error:
             candidate.update(valid=False, error=str(error))
@@ -282,11 +292,20 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
         print(f"Mt-KaHyPar candidate seed={seed} epsilon={settings['epsilon']} "
               f"weighted_cut={metrics['weighted_cut']} "
               f"full_transfer_quality={actual}", flush=True)
-        key = (metrics["weighted_cut"], seed)
+        # The native weighted cut is a partitioning objective, not a proxy
+        # for how many one-to-many profiles Rust must finish. Full-transfer
+        # boundary membership is a closer proxy for profile source count.
+        # Compare candidates under the *same* epsilon and positive-mass bound.
+        key = ((actual["boundary_memberships"], actual["expected_active_mass"],
+                metrics["weighted_cut"], seed) if actual is not None
+               else (metrics["weighted_cut"], 0, 0, seed))
         if best is None or key < best[0]:
             best = (key, levels, candidate)
+        if best_cut is None or (metrics["weighted_cut"],seed)<best_cut:
+            best_cut=(metrics["weighted_cut"],seed)
     if best is None:
         raise ValueError("no valid balanced transit partition candidate")
+    report["selection_objective"] = "minimum_full_transfer_boundary_memberships_then_activation_then_cut"
     report["selected_seed"] = best[2]["seed"]
     report["selected"] = best[2]
     print(f"Mt-KaHyPar selected seed={best[2]['seed']} "

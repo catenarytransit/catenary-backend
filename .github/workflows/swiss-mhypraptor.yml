@@ -35,9 +35,9 @@ on:
         type: string
         default: '2'
       partition_epsilon:
-        description: "Mt-KaHyPar maximum cell weight above the average (0.03 = 3%)"
+        description: "Mt-KaHyPar maximum cell weight above average (0.20 = 20%)"
         type: string
-        default: '0.03'
+        default: '0.20'
       footpath_policy:
         description: "Runtime no-boarding footpath diagnostics; prune is experimental PONG-only"
         type: choice
@@ -90,7 +90,8 @@ jobs:
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
       MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
       MHYPRAPTOR_PARTITION_THREADS: ${{ inputs.partition_threads || '2' }}
-      MHYPRAPTOR_PARTITION_EPSILON: ${{ inputs.partition_epsilon || '0.03' }}
+      MHYPRAPTOR_PARTITION_EPSILON: ${{ inputs.partition_epsilon || '0.20' }}
+      MHYPRAPTOR_MIN_CELL_FRACTION: '0.25'
       # The pinned flow refinement assumes positive node weights. Keep the
       # verified preset without flow for zero-weight footpath vertices.
       MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
