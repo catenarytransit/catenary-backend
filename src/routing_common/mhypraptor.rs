@@ -1035,7 +1035,7 @@ fn profile_source(
             debug_assert!(touched.is_empty());
                 changed.retain(|&loc|ready[k-1][loc].time<=bound);
                 if changed.is_empty(){break;}
-                for &loc in &changed {
+                for &loc in changed.iter() {
                     if net.exit_ready[loc]>left+1{continue;}
                     marked[loc]=true;
                     for &(r,pos) in &net.board_routes[loc]{
