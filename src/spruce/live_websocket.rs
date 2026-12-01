@@ -242,6 +242,7 @@ impl LiveLocationsWebSocket {
                 "metro" => Some(CategoryOfRealtimeVehicleData::Metro),
                 "bus" => Some(CategoryOfRealtimeVehicleData::Bus),
                 "rail" => Some(CategoryOfRealtimeVehicleData::Rail),
+                "coach" => Some(CategoryOfRealtimeVehicleData::Coach),
                 "other" => Some(CategoryOfRealtimeVehicleData::Other),
                 _ => None,
             })
@@ -264,6 +265,7 @@ impl LiveLocationsWebSocket {
                 CategoryOfRealtimeVehicleData::Metro => "metro",
                 CategoryOfRealtimeVehicleData::Bus => "bus",
                 CategoryOfRealtimeVehicleData::Rail => "rail",
+                CategoryOfRealtimeVehicleData::Coach => "coach",
                 CategoryOfRealtimeVehicleData::Other => "other",
             };
 
@@ -272,21 +274,21 @@ impl LiveLocationsWebSocket {
                 .map_or(true, |c| !c.contains(category_str));
 
             let zoom = match category {
-                CategoryOfRealtimeVehicleData::Metro => 8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
                 CategoryOfRealtimeVehicleData::Rail => 7,
                 CategoryOfRealtimeVehicleData::Bus => 12,
                 CategoryOfRealtimeVehicleData::Other => 5,
             };
 
             let bounds = match category {
-                CategoryOfRealtimeVehicleData::Metro => &params.bounds_input.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &params.bounds_input.level8,
                 CategoryOfRealtimeVehicleData::Rail => &params.bounds_input.level7,
                 CategoryOfRealtimeVehicleData::Bus => &params.bounds_input.level12,
                 CategoryOfRealtimeVehicleData::Other => &params.bounds_input.level5,
             };
 
             let prev_bounds_for_level = last_sent_bounds.as_ref().map(|b| match category {
-                CategoryOfRealtimeVehicleData::Metro => &b.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &b.level8,
                 CategoryOfRealtimeVehicleData::Rail => &b.level7,
                 CategoryOfRealtimeVehicleData::Bus => &b.level12,
                 CategoryOfRealtimeVehicleData::Other => &b.level5,
@@ -313,6 +315,7 @@ impl LiveLocationsWebSocket {
                 CategoryOfRealtimeVehicleData::Metro => &response.metro,
                 CategoryOfRealtimeVehicleData::Bus => &response.bus,
                 CategoryOfRealtimeVehicleData::Rail => &response.rail,
+                CategoryOfRealtimeVehicleData::Coach => &response.coach,
                 CategoryOfRealtimeVehicleData::Other => &response.other,
             };
 
@@ -380,6 +383,9 @@ impl LiveLocationsWebSocket {
                 }
                 CategoryOfRealtimeVehicleData::Bus => {
                     each_chateau_response.categories.as_mut().unwrap().bus = Some(payload);
+                }
+                CategoryOfRealtimeVehicleData::Coach => {
+                    each_chateau_response.categories.as_mut().unwrap().coach = Some(payload);
                 }
             }
         }
@@ -447,6 +453,7 @@ impl LiveLocationsWebSocket {
                 "metro" => Some(CategoryOfRealtimeVehicleData::Metro),
                 "bus" => Some(CategoryOfRealtimeVehicleData::Bus),
                 "rail" => Some(CategoryOfRealtimeVehicleData::Rail),
+                "coach" => Some(CategoryOfRealtimeVehicleData::Coach),
                 "other" => Some(CategoryOfRealtimeVehicleData::Other),
                 _ => None,
             })
@@ -457,6 +464,7 @@ impl LiveLocationsWebSocket {
                 CategoryOfRealtimeVehicleData::Metro => "metro",
                 CategoryOfRealtimeVehicleData::Bus => "bus",
                 CategoryOfRealtimeVehicleData::Rail => "rail",
+                CategoryOfRealtimeVehicleData::Coach => "coach",
                 CategoryOfRealtimeVehicleData::Other => "other",
             };
 
@@ -465,21 +473,21 @@ impl LiveLocationsWebSocket {
                 .map_or(true, |c| !c.contains(category_str));
 
             let zoom = match category {
-                CategoryOfRealtimeVehicleData::Metro => 8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
                 CategoryOfRealtimeVehicleData::Rail => 7,
                 CategoryOfRealtimeVehicleData::Bus => 12,
                 CategoryOfRealtimeVehicleData::Other => 5,
             };
 
             let bounds = match category {
-                CategoryOfRealtimeVehicleData::Metro => &params.bounds_input.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &params.bounds_input.level8,
                 CategoryOfRealtimeVehicleData::Rail => &params.bounds_input.level7,
                 CategoryOfRealtimeVehicleData::Bus => &params.bounds_input.level12,
                 CategoryOfRealtimeVehicleData::Other => &params.bounds_input.level5,
             };
 
             let prev_bounds_for_level = last_sent_bounds.as_ref().map(|b| match category {
-                CategoryOfRealtimeVehicleData::Metro => &b.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &b.level8,
                 CategoryOfRealtimeVehicleData::Rail => &b.level7,
                 CategoryOfRealtimeVehicleData::Bus => &b.level12,
                 CategoryOfRealtimeVehicleData::Other => &b.level5,
@@ -506,6 +514,7 @@ impl LiveLocationsWebSocket {
                 CategoryOfRealtimeVehicleData::Metro => &response.metro,
                 CategoryOfRealtimeVehicleData::Bus => &response.bus,
                 CategoryOfRealtimeVehicleData::Rail => &response.rail,
+                CategoryOfRealtimeVehicleData::Coach => &response.coach,
                 CategoryOfRealtimeVehicleData::Other => &response.other,
             };
 
@@ -573,6 +582,9 @@ impl LiveLocationsWebSocket {
                 }
                 CategoryOfRealtimeVehicleData::Bus => {
                     each_chateau_response.categories.as_mut().unwrap().bus = Some(payload);
+                }
+                CategoryOfRealtimeVehicleData::Coach => {
+                    each_chateau_response.categories.as_mut().unwrap().coach = Some(payload);
                 }
             }
         }
@@ -859,13 +871,24 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for LiveLocationsWebS
                         } else {
                             None
                         };
+                        let bounds_coach = if params.categories.contains(&"coach".to_string()) {
+                            get_bounds(&params.bounds_input.level8, 8)
+                        } else {
+                            None
+                        };
                         let bounds_other = if params.categories.contains(&"other".to_string()) {
                             get_bounds(&params.bounds_input.level5, 5)
                         } else {
                             None
                         };
 
-                        for bounds in [bounds_bus, bounds_metro, bounds_rail, bounds_other]
+                        for bounds in [
+                            bounds_bus,
+                            bounds_metro,
+                            bounds_rail,
+                            bounds_coach,
+                            bounds_other,
+                        ]
                             .into_iter()
                             .flatten()
                         {

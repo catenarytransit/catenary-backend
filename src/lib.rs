@@ -50,6 +50,7 @@ pub mod aspen;
 pub mod cholla;
 pub mod custom_pg_types;
 pub mod enum_to_int;
+pub mod map_layer_category;
 pub mod gtfs_rt_handlers;
 pub mod gtfs_rt_rough_hash;
 pub mod id_cleanup;

@@ -4,6 +4,7 @@ use actix_web::{HttpResponse, web};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::f64::consts::PI;
+use catenary::map_layer_category::MapLayerCategory;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -15,6 +16,9 @@ pub struct RouteHitQuery {
     local_rail: bool,
     intercity_rail: bool,
     other: bool,
+    /// Optional so older clients that do not know about the coach layer keep working.
+    #[serde(default)]
+    coach: bool,
 }
 
 #[derive(Serialize)]
@@ -49,7 +53,7 @@ pub async fn routes_at_point(
     {
         return HttpResponse::BadRequest().body("Invalid map coordinates or zoom");
     }
-    if !(q.bus || q.local_rail || q.intercity_rail || q.other) {
+    if !(q.bus || q.local_rail || q.intercity_rail || q.other || q.coach) {
         return HttpResponse::Ok().json(Vec::<RouteHit>::new());
     }
 
@@ -61,7 +65,8 @@ pub async fn routes_at_point(
     // partial GiST indexes on gtfs.shapes. A bounded KNN candidate set prevents
     // work from growing with the number of shapes crossing a dense map tap.
     // Geography is only evaluated AFTER this cheap indexed candidate search.
-    const SQL: &str = r#"
+    // Route types come from MapLayerCategory so taps match the layers that are drawn.
+    let sql = format!(r#"
         WITH candidates AS MATERIALIZED (
             SELECT s.chateau, s.onestop_feed_id, s.attempt_id,
                    s.routes, s.route_type, s.route_label, s.color, s.linestring
@@ -70,11 +75,11 @@ pub async fn routes_at_point(
                AND s.routes IS NOT NULL
                AND s.linestring && ST_MakeEnvelope($3, $4, $5, $6, 4326)
                AND (
-                 ($8::boolean AND s.route_type IN (3, 11, 200)
-                   AND s.chateau NOT IN ('flixbus~europe','flixbus~america','ouibus'))
-                 OR ($9::boolean AND s.route_type IN (0, 1, 5, 7, 11, 12))
-                 OR ($10::boolean AND s.route_type = 2)
-                 OR ($11::boolean AND s.route_type = 4)
+                 ($8::boolean AND {bus})
+                 OR ($9::boolean AND {metro})
+                 OR ($10::boolean AND {rail})
+                 OR ($11::boolean AND {other})
+                 OR ($12::boolean AND {coach})
                )
              ORDER BY s.linestring <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)
              LIMIT 256
@@ -110,7 +115,13 @@ pub async fn routes_at_point(
           FROM unique_routes
          ORDER BY distance_m, chateau, route_id
          LIMIT 32
-    "#;
+    "#,
+        bus = MapLayerCategory::Bus.sql_predicate("s.route_type"),
+        metro = MapLayerCategory::Metro.sql_predicate("s.route_type"),
+        rail = MapLayerCategory::Rail.sql_predicate("s.route_type"),
+        other = MapLayerCategory::Other.sql_predicate("s.route_type"),
+        coach = MapLayerCategory::Coach.sql_predicate("s.route_type"),
+    );
 
     let mut transaction = match pool.begin().await {
         Ok(tx) => tx,
@@ -128,7 +139,7 @@ pub async fn routes_at_point(
         return HttpResponse::ServiceUnavailable().finish();
     }
 
-    let result = sqlx::query(SQL)
+    let result = sqlx::query(&sql)
         .bind(q.longitude)
         .bind(q.latitude)
         .bind(q.longitude - lon_delta)
@@ -140,6 +151,7 @@ pub async fn routes_at_point(
         .bind(q.local_rail)
         .bind(q.intercity_rail)
         .bind(q.other)
+        .bind(q.coach)
         .fetch_all(&mut *transaction)
         .await;
 
