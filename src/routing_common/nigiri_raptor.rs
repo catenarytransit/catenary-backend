@@ -616,7 +616,7 @@ impl NigiriRaptor {
         }
     }
     fn update_footpaths(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
-        let prune = self.early_prune && self.bounds_last_k_ != 0;
+        let prune = self.early_prune;
         for from in self.prev_station_mark_.indices() {
             let tmp = self.tmp_[from];
             if tmp == self.invalid() {
@@ -634,9 +634,15 @@ impl NigiriRaptor {
                 // cannot beat the destination bound for this round, neither
                 // this edge nor any later (longer) one can pass `reachable()`
                 // in `update_ready`, so the rest of the list is skipped.
-                // Not applied while ping round labels are being retained
-                // (`bounds_last_k_ == 0`): `update_ready` stores those labels
-                // before destination pruning, so skipping would change them.
+                //
+                // Also applied in the PING pass. There `update_ready` retains
+                // round labels before destination pruning (for the pong
+                // bounds), so skipping only drops labels strictly worse than
+                // `time_at_dest_[k]`. Those feed bound rows >= k, used only by
+                // pongs with >= k boardings whose anchor (a ping destination
+                // time) is no worse than that bound; every pong label is no
+                // worse than its anchor, so it is rejected at such a stop with
+                // or without the dropped label. Pong results are unchanged.
                 if prune
                     && better(
                         self.time_at_dest_[k],
@@ -1214,37 +1220,65 @@ mod parallel_tests {
             let anchor = q.departure_unix_seconds + if reverse { 4 * 3600 } else { 0 };
             pruned.reset_point_arrivals();
             full.reset_point_arrivals();
-            // Ping pass (no bounds): retained round labels must be untouched.
+            // Ping pass (no bounds): pruning is active. Search state and
+            // results are identical; retained round labels may only differ
+            // where both are strictly worse than the destination bound.
+            let ping_examined = (
+                pruned.stats_.footpath_edges_examined,
+                full.stats_.footpath_edges_examined,
+            );
             let limit = step_limit(anchor, reverse);
-            let a = pruned
+            let ping = pruned
                 .execute_point(&tt, &q, anchor, q.max_boardings, limit)
                 .unwrap();
             let b = full
                 .execute_point(&tt, &q, anchor, q.max_boardings, limit)
                 .unwrap();
-            assert!(!a.is_empty());
-            assert_eq!(frontier(&a), frontier(&b));
-            assert_eq!(pruned.round_times_, full.round_times_);
-            // Pong pass (with ping bounds): pruning is active.
-            let bounds_a = pruned.fill_ping_bounds(3);
-            let bounds_b = full.fill_ping_bounds(3);
+            assert!(!ping.is_empty());
+            assert_eq!(frontier(&ping), frontier(&b));
+            assert_eq!(pruned.best_, full.best_);
+            assert_eq!(pruned.time_at_dest_, full.time_at_dest_);
+            for k in 0..pruned.round_times_.len() {
+                let bound = pruned.time_at_dest_[k];
+                for (&x, &y) in pruned.round_times_[k].iter().zip(&full.round_times_[k]) {
+                    assert!(
+                        x == y || (better(bound, x, reverse) && better(bound, y, reverse)),
+                        "ping label within the destination bound changed: reverse={reverse} k={k}"
+                    );
+                }
+            }
+            assert!(
+                pruned.stats_.footpath_edges_examined - ping_examined.0
+                    < full.stats_.footpath_edges_examined - ping_examined.1,
+                "ping pass did not prune any footpath: reverse={reverse}"
+            );
+            // Pong passes exactly as pong.rs drives them: one per ping result,
+            // most boardings first, retaining arrivals between pongs.
+            let mut ping = ping;
+            ping.sort_by_key(|j| std::cmp::Reverse(j.boardings));
+            let bounds_a = pruned.fill_ping_bounds(ping[0].boardings);
+            let bounds_b = full.fill_ping_bounds(ping[0].boardings);
             pruned.flip_point_direction(&mut pruned_lb);
             full.flip_point_direction(&mut full_lb);
             pruned.set_ping_bounds(bounds_a);
             full.set_ping_bounds(bounds_b);
-            let anchor = anchor + if reverse { -1800 } else { 3 * 3600 };
-            let direction = pruned.reverse;
-            let limit = step_limit(anchor, direction);
-            let a = pruned.execute_point(&tt, &q, anchor, 3, limit).unwrap();
-            let b = full.execute_point(&tt, &q, anchor, 3, limit).unwrap();
-            assert_eq!(frontier(&a), frontier(&b));
-            assert_eq!(pruned.best_, full.best_);
-            assert_eq!(pruned.round_times_, full.round_times_);
-            assert_eq!(pruned.time_at_dest_, full.time_at_dest_);
+            for j in &ping {
+                let a = pruned
+                    .execute_point(&tt, &q, j.dest_time, j.boardings, j.start_time)
+                    .unwrap();
+                let b = full
+                    .execute_point(&tt, &q, j.dest_time, j.boardings, j.start_time)
+                    .unwrap();
+                assert!(!a.is_empty(), "pong lost ping result: reverse={reverse}");
+                assert_eq!(frontier(&a), frontier(&b));
+                assert_eq!(pruned.best_, full.best_);
+                assert_eq!(pruned.round_times_, full.round_times_);
+                assert_eq!(pruned.time_at_dest_, full.time_at_dest_);
+            }
             pruned.flip_point_direction(&mut pruned_lb);
             full.flip_point_direction(&mut full_lb);
         }
-        assert!(pruned.stats_.footpath_edges_examined <= full.stats_.footpath_edges_examined);
+        assert!(pruned.stats_.footpath_edges_examined < full.stats_.footpath_edges_examined);
     }
 
     #[test]
