@@ -921,9 +921,16 @@ fn possible_targets(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize)->Ve
 // Scratch capacity is reused by Rayon workers across many independent
 // cut-stop sources. Only labels within the SAME source persist across the
 // descending rRAPTOR anchors. Cross-source labels are explicitly reset.
+// Prefix minimum arrival time by number of boardings, persisted across
+// descending anchor times. This avoids an O(boardings) reduction per target
+// on every RAPTOR round.
+fn record_profile_arrival(prefix:&mut [Vec<i64>],round:usize,stop:usize,time:i64){
+    for row in prefix.iter_mut().skip(round){row[stop]=row[stop].min(time);}
+}
 struct ProfileWorkspace {
     ready:Vec<Vec<Label>>,
     arrival:Vec<Vec<i64>>,
+    best_prefix:Vec<Vec<i64>>,
     marked:Vec<bool>,
     scan_routes:Vec<usize>,
     first_mark:Vec<usize>,
@@ -940,6 +947,7 @@ impl ProfileWorkspace {
         Self{
             ready:vec![vec![Label::default();stops];FILL_BOARDINGS+1],
             arrival:vec![vec![NEVER;stops];FILL_BOARDINGS+1],
+            best_prefix:vec![vec![NEVER;stops];FILL_BOARDINGS+1],
             marked:vec![false;stops],
             scan_routes:Vec::new(),
             first_mark:vec![UNREACHABLE;routes],
@@ -955,6 +963,7 @@ impl ProfileWorkspace {
     fn reset(&mut self){
         for row in &mut self.ready{row.fill(Label::default());}
         for row in &mut self.arrival{row.fill(NEVER);}
+        for row in &mut self.best_prefix{row.fill(NEVER);}
         self.marked.fill(false);
         self.scan_routes.clear();
         self.first_mark.fill(UNREACHABLE);
@@ -987,7 +996,7 @@ fn profile_source(
     if times.is_empty(){return true;}
     let targets=possible_targets(tt,net,source);
     if targets.is_empty(){return true;}
-    let ProfileWorkspace {ready,arrival,marked,scan_routes,first_mark,stats,
+    let ProfileWorkspace {ready,arrival,best_prefix,marked,scan_routes,first_mark,stats,
         improved,touched,remaining,changed,..}=workspace;
     remaining.reserve(targets.len());
     // rRAPTOR processes externally reachable ready times latest first and
@@ -1014,9 +1023,9 @@ fn profile_source(
                 anchor_horizon
             } else {
                 let earliest=changed.iter().map(|&loc|ready[k-1][loc].time).min().unwrap_or(NEVER);
-                remaining.retain(|&loc|(0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER)>earliest);
+                remaining.retain(|&loc|best_prefix[k-1][loc]>earliest);
                 if remaining.is_empty(){break;}
-                remaining.iter().map(|&loc|(0..k).map(|j|arrival[j][loc]).min().unwrap_or(NEVER))
+                remaining.iter().map(|&loc|best_prefix[k-1][loc])
                     .max().unwrap_or(NEVER).min(anchor_horizon)
             };
             let left=FILL_BOARDINGS-k;
@@ -1082,6 +1091,7 @@ fn profile_source(
             for loc in touched.drain(..) {
                 let label=std::mem::take(&mut improved[loc]);
                 arrival[k][loc] = label.time;
+                record_profile_arrival(best_prefix,k,loc,label.time);
                 let path = &label.path;
                 if net.boundary[loc] {
                     retain_path(path,retained,retained_count,witnesses);
@@ -2031,6 +2041,21 @@ mod tests {
         }
     }
     #[test]
+    fn persistent_prefix_bounds_match_all_prior_round_arrivals(){
+        let mut prefix=vec![vec![NEVER;3];FILL_BOARDINGS+1];
+        let mut arrivals=vec![vec![NEVER;3];FILL_BOARDINGS+1];
+        for (round,stop,time) in [(3usize,2usize,90i64),(1,2,140),(2,2,110),
+            (1,0,50),(3,2,80),(2,0,120),(2,1,75)]{
+            arrivals[round][stop]=arrivals[round][stop].min(time);
+            record_profile_arrival(&mut prefix,round,stop,time);
+            for k in 0..=FILL_BOARDINGS{
+                for loc in 0..3{
+                    assert_eq!(prefix[k][loc],(0..=k).map(|r|arrivals[r][loc]).min().unwrap());
+                }
+            }
+        }
+    }
+    #[test]
     fn external_arrival_cache_preserves_fixture_anchors(){
         let bytes=graph_test_timetable().encode().unwrap();
         let tt=ZeroCopyTimetable::new(&bytes).unwrap();
@@ -2048,12 +2073,14 @@ mod tests {
         let mut workspace=ProfileWorkspace::new(4,3);
         workspace.ready[1][2].time=123;
         workspace.arrival[2][3]=456;
+        record_profile_arrival(&mut workspace.best_prefix,2,3,456);
         workspace.improved[1].time=789;
         workspace.first_mark[1]=2;
         workspace.raw_anchors=10;
         workspace.reset();
         assert_eq!(workspace.ready[1][2].time,NEVER);
         assert_eq!(workspace.arrival[2][3],NEVER);
+        assert_eq!(workspace.best_prefix[2][3],NEVER);
         assert_eq!(workspace.improved[1].time,NEVER);
         assert_eq!(workspace.first_mark[1],UNREACHABLE);
         assert_eq!(workspace.raw_anchors,0);
