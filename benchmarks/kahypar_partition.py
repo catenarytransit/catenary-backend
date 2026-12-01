@@ -45,12 +45,16 @@ def partition_settings():
     epsilon = float(os.environ.get("MHYPRAPTOR_PARTITION_EPSILON", "0.20"))
     if not math.isfinite(epsilon) or not 0 <= epsilon < 1:
         raise ValueError("MHYPRAPTOR_PARTITION_EPSILON must be finite and in [0, 1)")
+    min_fraction = float(os.environ.get("MHYPRAPTOR_MIN_CELL_FRACTION", "0.25"))
+    if not math.isfinite(min_fraction) or not 0 < min_fraction <= 1:
+        raise ValueError("MHYPRAPTOR_MIN_CELL_FRACTION must be in (0, 1]")
     factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "8").split(",")))
     validate_factors(factors)
     return {"engine": "Mt-KaHyPar", "version": installed, "preset": preset,
             "objective": "CUT", "threads": min(requested, available),
             "requested_threads": requested, "epsilon": epsilon,
-            "seeds": list(SEEDS), "factors": list(factors)}
+            "seeds": list(SEEDS), "factors": list(factors),
+            "minimum_cell_fraction_of_average": min_fraction}
 
 
 def validate_factors(factors):
@@ -270,9 +274,7 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
     # High balance pressure splits urban interchange communities and explodes
     # the temporal source count. Evaluate the *full* walking graph, not only
     # KaHyPar's surrogate cut, and reject transit-mass degeneracy.
-    min_fraction = float(os.environ.get("MHYPRAPTOR_MIN_CELL_FRACTION", "0.25"))
-    if not math.isfinite(min_fraction) or not 0 < min_fraction <= 1:
-        raise ValueError("MHYPRAPTOR_MIN_CELL_FRACTION must be in (0, 1]")
+    min_fraction = settings["minimum_cell_fraction_of_average"]
     report["minimum_cell_fraction_of_average"] = min_fraction
     best_cut = None
     for seed in settings["seeds"]:

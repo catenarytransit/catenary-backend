@@ -230,3 +230,16 @@ class PartitionTests(unittest.TestCase):
         first = partition(graph, (2,), seed=42, settings=settings)
         second = partition(graph, (2,), seed=42, settings=settings)
         self.assertEqual(first, second)
+
+
+class PartitionSelectionSettingsTests(unittest.TestCase):
+    def test_rejects_invalid_minimum_transit_cell_fraction(self):
+        for value in ("0", "-1", "nan", "1.1"):
+            with self.subTest(value=value), patch.dict(os.environ,
+                {"MHYPRAPTOR_MIN_CELL_FRACTION": value}):
+                with self.assertRaisesRegex(ValueError, "MIN_CELL_FRACTION"):
+                    partition_settings()
+
+    def test_minimum_fraction_is_recorded_in_settings(self):
+        with patch.dict(os.environ, {"MHYPRAPTOR_MIN_CELL_FRACTION":"0.35"}):
+            self.assertEqual(partition_settings()["minimum_cell_fraction_of_average"],0.35)
