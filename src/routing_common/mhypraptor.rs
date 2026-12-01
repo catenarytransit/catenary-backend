@@ -1776,8 +1776,13 @@ mod tests {
         owned.station_transfer_rules.push(StationTransferRule{
             from:LocationIdx(1),to:LocationIdx(2),min_seconds:0,flags:1
         });
+        // Timetable::validate requires transfer rules in strict (from, to)
+        // order. The fixture already contains (3, 0).
+        owned.station_transfer_rules.sort_unstable_by_key(|rule|(rule.from.0,rule.to.0));
         let bytes=owned.encode().unwrap();
         let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        assert!(tt.station_transfer_rule(LocationIdx(1),LocationIdx(2))
+            .is_some_and(|rule|rule.prohibited()));
         let cuts=cutstops(&tt,&[0,1]);
         let net=CellNetwork::new(&tt,vec![1],&cuts,1);
         let days=representative_days(&tt,&net);
