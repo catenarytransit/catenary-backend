@@ -939,6 +939,13 @@ struct ProfileWorkspace {
     touched:Vec<usize>,
     remaining:Vec<usize>,
     changed:Vec<usize>,
+    // Incremental first-ride selection, isolated to one source profile.
+    // k=1 uses only the source's ready label, hence the selected trip for
+    // (route, FIFO chain, boarding position) changes monotonically as
+    // external arrivals are swept latest first.
+    first_selected:HashMap<(usize,usize,usize),(u32,usize)>,
+    first_round_scans:u64,
+    first_round_reused:u64,
     raw_anchors:u64,
     skipped_anchors:u64,
 }
@@ -956,6 +963,9 @@ impl ProfileWorkspace {
             touched:Vec::new(),
             remaining:Vec::new(),
             changed:Vec::new(),
+            first_selected:HashMap::new(),
+            first_round_scans:0,
+            first_round_reused:0,
             raw_anchors:0,
             skipped_anchors:0,
         }
@@ -972,6 +982,9 @@ impl ProfileWorkspace {
         self.touched.clear();
         self.remaining.clear();
         self.changed.clear();
+        self.first_selected.clear();
+        self.first_round_scans=0;
+        self.first_round_reused=0;
         self.raw_anchors=0;
         self.skipped_anchors=0;
     }
@@ -997,7 +1010,7 @@ fn profile_source(
     let targets=possible_targets(tt,net,source);
     if targets.is_empty(){return true;}
     let ProfileWorkspace {ready,arrival,best_prefix,marked,scan_routes,first_mark,stats,
-        improved,touched,remaining,changed,..}=workspace;
+        improved,touched,remaining,changed,first_selected,first_round_scans,first_round_reused,..}=workspace;
     remaining.reserve(targets.len());
     // rRAPTOR processes externally reachable ready times latest first and
     // reuses all previous-round labels across anchors. Waiting is permitted.
@@ -1033,6 +1046,65 @@ fn profile_source(
             // scanner. At k=1 the only ready label is the external-arrival
             // source; at later rounds the marked labels come from transfers.
             debug_assert!(touched.is_empty());
+            if k==1 {
+                // rRAPTOR latest-first sweep: only newly enabled first rides
+                // can improve a one-boarding profile. An unchanged selected
+                // trip has already propagated every downstream arrival in
+                // a later (more restrictive) source profile, so rescan only
+                // its newly selected predecessor when the anchor decreases.
+                //
+                // Use the same calendar-aware FIFO selector as the ordinary
+                // scanner. The source is the sole marked stop in round one;
+                // later rounds keep the original route scanner and transfers.
+                for &(r,pos) in &net.board_routes[src] {
+                    let Some(last)=net.last_alight[r][left] else{continue;};
+                    if last<=pos{continue;}
+                    let route=RouteIdx(r as u32);
+                    let stops=tt.stops_on(route);
+                    for (chain_id,chain) in transports.chains(route).iter().enumerate() {
+                        if Instant::now()>=deadline{return false;}
+                        let Some(selected)=chain.select(
+                            tt,pos*2,anchor,false,bound,0,stats
+                        ) else {continue;};
+                        let key=(r,chain_id,pos);
+                        let identity=(selected.transport.0,selected.start_day);
+                        if first_selected.get(&key)==Some(&identity){
+                            *first_round_reused+=1;
+                            continue;
+                        }
+                        first_selected.insert(key,identity);
+                        *first_round_scans+=1;
+                        stats.routes_scanned+=1;
+                        let midnight=(i64::from(tt.header().first_utc_day)
+                            +selected.start_day as i64)*DAY;
+                        for (alight,stop) in stops.iter().enumerate()
+                            .take(last+1).skip(pos+1) {
+                            stats.stop_events_scanned+=1;
+                            if !stop.inbound(){continue;}
+                            let loc=net.local[stop.location().idx()];
+                            if net.exit_arrival[loc]>left{continue;}
+                            let Some(time)=transport_event_second(
+                                tt,route,selected.transport,alight,true,midnight
+                            ) else{return false;};
+                            if time>bound || time>=arrival[0][loc]
+                                || time>=arrival[1][loc]
+                                || time>=improved[loc].time {continue;}
+                            if improved[loc].time==NEVER{touched.push(loc);}
+                            improved[loc]=Label{
+                                time,
+                                path:PathWitness::default().append(Ride{
+                                    route:r as u32,
+                                    transport:selected.transport.0,
+                                    board:pos as u32,
+                                    alight:alight as u32,
+                                }),
+                            };
+                            stats.labels_improved+=1;
+                        }
+                    }
+                }
+                changed.clear();
+            } else {
                 changed.retain(|&loc|ready[k-1][loc].time<=bound);
                 if changed.is_empty(){break;}
                 for &loc in changed.iter() {
@@ -1084,6 +1156,7 @@ fn profile_source(
                 }
                 for loc in changed.drain(..){marked[loc]=false;}
                 scan_routes.clear();
+            }
             // All arrivals were computed from the immutable previous round.
             // Relax directed footpaths with the exact online transfer rules.
             // Stable tie handling, sparse reset of just the improved stops.
@@ -1154,13 +1227,16 @@ fn compute_fill(
         walks:u64,
         raw_anchors:u64,
         skipped_anchors:u64,
+        first_round_scans:u64,
+        first_round_reused:u64,
         last_log:Instant,
     }
     let accumulator=Mutex::new(Accumulator{
         retained:vec![false;net.allowed.len()],count:0,completed:HashSet::new(),
         attempted:0,anchors:0,witnesses:Witnesses::new(),
         scans:0,events:0,lookups:0,probes:0,labels:0,walks:0,
-        raw_anchors:0,skipped_anchors:0,last_log:Instant::now(),
+        raw_anchors:0,skipped_anchors:0,
+        first_round_scans:0,first_round_reused:0,last_log:Instant::now(),
     });
     // Even a single shared entry/exit can require a ride: preserve physical
     // arrivals separately from entry readiness (directed transfer context).
@@ -1186,6 +1262,8 @@ fn compute_fill(
                 acc.anchors+=anchors;
                 acc.raw_anchors+=workspace.raw_anchors;
                 acc.skipped_anchors+=workspace.skipped_anchors;
+                acc.first_round_scans+=workspace.first_round_scans;
+                acc.first_round_reused+=workspace.first_round_reused;
                 acc.scans+=workspace.stats.routes_scanned;
                 acc.events+=workspace.stats.stop_events_scanned;
                 acc.lookups+=workspace.stats.transport_lookup_calls;
@@ -1210,9 +1288,10 @@ fn compute_fill(
                 if acc.last_log.elapsed()>=Duration::from_secs(10)
                     || acc.attempted==net.sources.len(){
                     acc.last_log=Instant::now();
-                    eprintln!("HypRAPTOR fill progress: attempted={}/{} completed={} anchors={} raw_anchors={} skipped_first_boarding={} routes={}/{} scans={} stop_events={} lookups={} probes={} improved_labels={} transfers={}",
+                    eprintln!("HypRAPTOR fill progress: attempted={}/{} completed={} anchors={} raw_anchors={} skipped_first_boarding={} first_round_new={} first_round_reused={} routes={}/{} scans={} stop_events={} lookups={} probes={} improved_labels={} transfers={}",
                         acc.attempted,net.sources.len(),acc.completed.len(),acc.anchors,
-                        acc.raw_anchors,acc.skipped_anchors,acc.count,net.routes.len(),
+                        acc.raw_anchors,acc.skipped_anchors,acc.first_round_scans,
+                        acc.first_round_reused,acc.count,net.routes.len(),
                         acc.scans,acc.events,acc.lookups,acc.probes,acc.labels,acc.walks);
                 }
             }
@@ -2077,6 +2156,8 @@ mod tests {
         workspace.improved[1].time=789;
         workspace.first_mark[1]=2;
         workspace.raw_anchors=10;
+        workspace.first_selected.insert((1,0,2),(7,3));
+        workspace.first_round_reused=5;
         workspace.reset();
         assert_eq!(workspace.ready[1][2].time,NEVER);
         assert_eq!(workspace.arrival[2][3],NEVER);
@@ -2084,6 +2165,8 @@ mod tests {
         assert_eq!(workspace.improved[1].time,NEVER);
         assert_eq!(workspace.first_mark[1],UNREACHABLE);
         assert_eq!(workspace.raw_anchors,0);
+        assert!(workspace.first_selected.is_empty());
+        assert_eq!(workspace.first_round_reused,0);
     }
     #[test]
     fn external_arrival_profile_accepts_duplicate_times_once(){
