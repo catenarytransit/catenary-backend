@@ -190,8 +190,10 @@ fn visit_static_transports(
     let reverse = state.reverse;
     let base = i64::from(tt.header().first_utc_day) * DAY;
     for &route in tt.routes_at(LocationIdx(location as u32)) {
-        if !state.route_allowed(route) { continue; }
+        // Pure scan IDs differ from the original IDs used in journey legs.
+        // The original full scan mask is NOT a reconstruction eligibility mask.
         let sparse=state.sparse_route(route);
+        if !state.route_allowed(route) && sparse.is_none() { continue; }
         if !crate::routing_common::mode_filter::allows_route(tt, route, state.allowed_modes) {
             continue;
         }
