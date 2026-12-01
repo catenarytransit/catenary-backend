@@ -1,2 +1,0 @@
-# Each CONCURRENTLY statement must execute outside a transaction block.
-run_in_transaction = false
