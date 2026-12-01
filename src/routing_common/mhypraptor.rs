@@ -83,6 +83,8 @@ pub(crate) struct Index {
     #[serde(skip)]
     sparse: Arc<Vec<Option<SparseRoute>>>,
     #[serde(skip)]
+    sparse_at:Arc<Vec<Vec<RouteIdx>>>,
+    #[serde(skip)]
     endpoint_masks: Arc<Vec<(u64,u64)>>,
     #[serde(skip)]
     retained_masks:Arc<Vec<(u64,u64)>>,
@@ -1511,7 +1513,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     // Keep the old stats schema for comparison; no global profile is run.
     let root=Fill{routes:(0..route_count as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0};
     let levels=vec![Level{cells,cell_count:groups.len(),core_cell,fill:fills.into_iter().map(Option::unwrap).collect()}];
-    let idx=Index{version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root,sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new()};
+    let idx=Index{version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root,sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new()};
     // Reject invalid producer output here, before publishing a sidecar or starting queries.
     idx.validate(route_count).context("validating generated MhypRAPTOR fill-in")?;
     let tmp=output.with_extension("building");
@@ -1796,6 +1798,7 @@ pub(crate) struct QueryMask {
     pub(crate) routes:Vec<bool>,
     restricted:Vec<bool>,
     sparse:Arc<Vec<Option<SparseRoute>>>,
+    sparse_at:Arc<Vec<Vec<RouteIdx>>>,
     pub(crate) active_cells:u64,
     pub(crate) source_cells:u64,
     pub(crate) target_cells:u64,
@@ -1806,6 +1809,9 @@ pub(crate) struct QueryMask {
     pub(crate) footpath_policy:FootpathPolicy,
 }
 impl QueryMask {
+    pub(crate) fn compressed_routes_at(&self,stop:usize)->&[RouteIdx]{
+        &self.sparse_at[stop]
+    }
     pub(crate) fn can_board_at(&self,loc:usize,reverse:bool)->bool{
         eligible_at(self.full_masks[loc],self.retained_masks[loc],self.full_cells,reverse)
     }
@@ -1902,7 +1908,7 @@ impl Index {
             }
         }
         if routes.iter().all(|&v|v) && restricted.iter().all(|&v|!v) {return None;}
-        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
+        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),sparse_at:Arc::clone(&self.sparse_at),active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
     }
 }
 
@@ -1927,8 +1933,31 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     idx.compressed_scan_profitable=idx.sparse.iter().enumerate().map(|(r,s)|{
         let route=RouteIdx(r as u32);
         let full=tt.stops_on(route).len().saturating_mul(transports.chains(route).len());
-        s.as_ref().is_some_and(|s|s.groups.iter().map(|g|g.stops.len().saturating_mul(g.chains.len())).sum::<usize>()<full)
+        s.as_ref().is_some_and(|s|{
+            let cost=s.groups.iter().map(|g|
+                g.stops.len().saturating_mul(g.chains.len())
+                    .saturating_add(g.chains.len().saturating_mul(4))
+            ).sum::<usize>();
+            // Demand >=20% savings including group marking/iteration overhead.
+            cost.saturating_mul(5)<full.saturating_mul(4)
+        })
     }).collect();
+    let mut sparse_at=vec![Vec::new();tt.coordinates().len()];
+    for (r,original) in idx.sparse.iter().enumerate(){
+        if !idx.compressed_scan_profitable[r]{continue;}
+        if let Some(s)=original{
+            for group in &s.groups{
+                for stop in group.stops.iter(){
+                    sparse_at[stop.location().idx()].push(RouteIdx(r as u32));
+                }
+            }
+        }
+    }
+    for incident in &mut sparse_at{
+        incident.sort_unstable_by_key(|r|r.0);
+        incident.dedup();
+    }
+    idx.sparse_at=Arc::new(sparse_at);
     eprintln!("HypRAPTOR CR scan-slot guard: profitable={} expanded={}",idx.compressed_scan_profitable.iter().filter(|&&p|p).count(),idx.sparse.iter().zip(&idx.compressed_scan_profitable).filter(|(r,p)|r.is_some()&&!**p).count());
     let level=&idx.levels[0];
     // OSR access/egress are already explicit walking endpoints. execute_point
@@ -2400,7 +2429,7 @@ mod tests {
         assert_eq!(retained_routes(&cell,&seen,false),vec![1,3,4]);
         assert_eq!(retained_routes(&cell,&seen,true),vec![1,4]);
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),
+        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),
             root:f((0..5).collect(),false),
             levels:vec![Level{cells:vec![0,1,0,1,1],cell_count:2,core_cell:None,
                 fill:vec![f(vec![0,2],false),f(retained_routes(&cell,&seen,false),false)]}]};
@@ -2411,14 +2440,14 @@ mod tests {
     #[test]
     fn incomplete_root_cannot_drop_routes() {
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0],false),
+        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0],false),
             levels:vec![Level{cells:vec![0,0],cell_count:1,core_cell:None,fill:vec![f(vec![0,1],false)]}]};
         assert!(idx.validate(2).is_err());
     }
     #[test]
     fn incomplete_cell_cannot_drop_routes() {
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let mut idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0,1,2],false),
+        let mut idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0,1,2],false),
             levels:vec![Level{cells:vec![0,1,1],cell_count:2,core_cell:None,fill:vec![f(vec![0],true),f(vec![1],false)]}]};
         assert!(idx.validate(3).is_err());
         idx.levels[0].fill[1].routes.push(2);

@@ -407,11 +407,24 @@ impl NigiriRaptor {
                     ) {
                         continue;
                     }
-                    if let Some(s)=self.route_mask.as_ref().and_then(|m|m.sparse_route(route)){
-                        if !s.mark_groups_at(stop,self.reverse,&mut self.compressed_first,&mut self.compressed_touched){continue;}
+                    // Pure fill-in routes have their own direct stop index.
+                    if self.route_mask.as_ref().and_then(|m|m.sparse_route(route)).is_some(){
+                        continue;
                     }
                     any_marked = true;
                     self.route_mark_.set(route.idx());
+                }
+                if let Some(mask)=self.route_mask.as_ref(){
+                    for &route in mask.compressed_routes_at(stop){
+                        if !self.route_allowed(route)
+                            || !crate::routing_common::mode_filter::allows_route(
+                                tt,route,self.allowed_modes){continue;}
+                        let Some(s)=mask.sparse_route(route) else{continue;};
+                        if !s.mark_groups_at(stop,self.reverse,
+                            &mut self.compressed_first,&mut self.compressed_touched){continue;}
+                        any_marked=true;
+                        self.route_mark_.set(route.idx());
+                    }
                 }
             }
             self.stats_.mhypraptor_route_mark_ms+=mark_started.elapsed().as_secs_f64()*1000.0;
