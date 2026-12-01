@@ -988,7 +988,7 @@ fn profile_source(
     let targets=possible_targets(tt,net,source);
     if targets.is_empty(){return true;}
     let ProfileWorkspace {ready,arrival,marked,scan_routes,first_mark,stats,
-        improved,touched,remaining,changed}=workspace;
+        improved,touched,remaining,changed,..}=workspace;
     remaining.reserve(targets.len());
     // rRAPTOR processes externally reachable ready times latest first and
     // reuses all previous-round labels across anchors. Waiting is permitted.
@@ -2011,6 +2011,37 @@ mod tests {
         assert_eq!(first_boarding_breakpoints(&external,&departures),vec![100,95,70]);
         assert_eq!(first_boarding_breakpoints(&[110,100,90],&[100]),vec![100]);
         assert!(first_boarding_breakpoints(&[110,100,90],&[]).is_empty());
+    }
+    #[test]
+    fn first_boarding_filter_preserves_each_distinct_first_boarding_choice(){
+        // Independent brute-force equivalence on small timetables with
+        // duplicate/overnight events. A discarded anchor must not expose a
+        // first boardable service that no retained anchor exposes.
+        for mask in 0u16..128 {
+            let mut departures=Vec::new();
+            for i in 0..7{if mask&(1<<i)!=0{departures.push(i as i64*10+5);}}
+            let external=vec![72,65,59,50,46,30,29,10,0,-10];
+            let kept=first_boarding_breakpoints(&external,&departures);
+            let next=|a:i64|departures.iter().copied().find(|&t|t>=a);
+            let mut earlier=std::collections::BTreeSet::new();
+            let mut later=std::collections::BTreeSet::new();
+            for &a in &external{if let Some(t)=next(a){earlier.insert(t);}}
+            for &a in &kept{if let Some(t)=next(a){later.insert(t);}}
+            assert_eq!(earlier,later,"mask={mask}");
+        }
+    }
+    #[test]
+    fn external_arrival_cache_preserves_fixture_anchors(){
+        let bytes=graph_test_timetable().encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let cuts=cutstops(&tt,&[0,1]);
+        let net=CellNetwork::new(&tt,vec![1],&cuts,1);
+        let days=representative_days(&tt,&net);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let uncached=external_arrival_anchors(&tt,&net,2,&days,None,deadline).unwrap();
+        let cache=ExternalArrivalIndex::build(&tt,&net,deadline);
+        let cached=external_arrival_anchors(&tt,&net,2,&days,Some(&cache),deadline).unwrap();
+        assert_eq!(cached,uncached);
     }
     #[test]
     fn profile_workspace_is_cleared_between_sources(){
