@@ -23,6 +23,12 @@ pub struct RaptorStats {
     pub realtime_ride_candidates: u64,
     /// RT ride endpoint relaxations improving a previous-round label.
     pub realtime_label_improvements: u64,
+    /// RT ride endpoints rejected before transfer relaxation.
+    pub realtime_candidates_pruned_by_bounds: u64,
+    /// Unique directed shortcuts in the pinned lower-bound graph.
+    pub realtime_lower_bound_edges: u64,
+    /// RT shortcut edges examined during lower-bound Dijkstra.
+    pub realtime_lower_bound_edges_examined: u64,
     pub footpath_edges_examined: u64,
     pub walking_heap_pushes: u64,
     pub labels_improved: u64,

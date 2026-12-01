@@ -65,6 +65,23 @@ pub fn scan_realtime_round_filtered(
     reverse: bool,
     allowed_modes: u16,
     ready_at: impl Fn(usize) -> Option<i64>,
+    emit: impl FnMut(RtScanCandidate),
+) {
+    scan_realtime_round_bounded(
+        tt, snapshot, marked, reverse, allowed_modes, ready_at, |_, _| true, emit,
+    );
+}
+
+/// Check actual boarding events before carrying runs. PING-derived bounds
+/// are applied to ride endpoints by the caller, not to departure times.
+pub(crate) fn scan_realtime_round_bounded(
+    tt: &ZeroCopyTimetable<'_>,
+    snapshot: &RegionRealtimeSnapshot,
+    marked: &[usize],
+    reverse: bool,
+    allowed_modes: u16,
+    ready_at: impl Fn(usize) -> Option<i64>,
+    can_board: impl Fn(usize, i64) -> bool,
     mut emit: impl FnMut(RtScanCandidate),
 ) {
     if marked.is_empty() || !snapshot.is_published() {
@@ -132,6 +149,7 @@ pub fn scan_realtime_round_filtered(
                         && ready != i64::MIN
                         && let Some(arrival) = snapshot.run_event_time(handle, pos * 2 - 1)
                         && arrival <= ready
+                        && can_board(loc, arrival)
                         && carried.is_none_or(|(_, _, current)| arrival > current)
                     {
                         carried = Some((pos, loc as u32, arrival));
@@ -166,6 +184,7 @@ pub fn scan_realtime_round_filtered(
                         && ready != i64::MAX
                         && let Some(departure) = snapshot.run_event_time(handle, pos * 2)
                         && departure >= ready
+                        && can_board(loc, departure)
                     {
                         carried = Some((pos, loc as u32, departure));
                     }
