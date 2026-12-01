@@ -2067,6 +2067,45 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
 mod tests {
     use super::*;
     #[test]
+    fn pure_cr_routes_regroup_identical_stop_sequences_across_origins(){
+        use super::super::timetable::*;
+        let a=PackedStop::new(LocationIdx(0),true,true,true,true).unwrap();
+        let b=PackedStop::new(LocationIdx(1),true,true,true,true).unwrap();
+        let build=||SparseRoute{
+            groups:vec![SparseGroup{
+                positions:IndexArray::owned(vec![0,1]),
+                stops:IndexArray::owned(vec![a,b]),
+                chains:Vec::new(),
+            }],
+            groups_at:Vec::new(),transport_group:Vec::new(),group_base:0,
+        };
+        let sparse=vec![Some(build()),Some(build())];
+        let (routes,at)=regroup_pure_routes(&sparse,&[0,1],2);
+        assert_eq!(routes.len(),1,"equal stop sequences form one pure route");
+        assert_eq!(routes[0].members.len(),2,"all original trip groups retained");
+        assert_eq!(routes[0].cells,0b11);
+        assert_eq!(at[0],vec![(0,0)]);
+        assert_eq!(at[1],vec![(0,1)]);
+    }
+    #[test]
+    fn pure_cr_does_not_group_differing_boarding_permissions(){
+        use super::super::timetable::*;
+        let a=PackedStop::new(LocationIdx(0),true,true,true,true).unwrap();
+        let b=PackedStop::new(LocationIdx(0),true,false,true,true).unwrap();
+        let last=PackedStop::new(LocationIdx(1),true,true,true,true).unwrap();
+        let build=|first|SparseRoute{
+            groups:vec![SparseGroup{
+                positions:IndexArray::owned(vec![0,1]),
+                stops:IndexArray::owned(vec![first,last]),
+                chains:Vec::new(),
+            }],
+            groups_at:Vec::new(),transport_group:Vec::new(),group_base:0,
+        };
+        let sparse=vec![Some(build(a)),Some(build(b))];
+        let (routes,_)=regroup_pure_routes(&sparse,&[0,1],2);
+        assert_eq!(routes.len(),2,"different permissions require distinct routes");
+    }
+    #[test]
     fn footpath_is_a_zero_weight_vertex_in_both_stop_hyperedges() {
         let graph=assemble_hypergraph(vec![100,100],vec![vec![0],vec![1]],
             vec![(0,1)],vec![5,7]);
