@@ -1739,6 +1739,53 @@ mod tests {
         assert_eq!(envelope_positions(&[1,inf],&[inf,1]),vec![0,1]);
     }
     #[test]
+    fn external_arrival_initialization_uses_actual_incoming_trip_and_minimum_walk(){
+        use super::super::timetable::*;
+        let mut owned=graph_test_timetable();
+        // Route 0: stop 0 departing at 1000, arriving at stop 1 at 1100.
+        // An incoming 1 -> 2 footpath costs 100 seconds.
+        // Route 1: stop 2 at 1300, arriving at stop 3 at 1400.
+        owned.transport_first_dep_offset[1]=Delta::from_seconds(1300).unwrap();
+        owned.station_transfer_rules.clear();
+        let bytes=owned.encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let cuts=cutstops(&tt,&[0,1]);
+        assert_ne!(cuts.entry[2] & (1<<1),0);
+        assert_ne!(cuts.exit[3] & (1<<1),0);
+        let net=CellNetwork::new(&tt,vec![1],&cuts,1);
+        let days=representative_days(&tt,&net);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let base=20_000*DAY;
+        let times=external_arrival_anchors(&tt,&net,2,&days,deadline).unwrap();
+        assert_eq!(times,vec![base+1200]);
+        let index=TransportIndex::build(&tt);
+        let mut retained=vec![false;2];
+        let mut count=0;
+        let mut anchor_count=0;
+        let mut witnesses=Witnesses::new();
+        assert!(profile_source(&tt,&index,&net,2,&days,base+DAY,deadline,
+            &mut retained,&mut count,&mut anchor_count,&mut witnesses));
+        assert_eq!(anchor_count,1);
+        assert_eq!(retained,vec![false,true]);
+        assert_eq!(witnesses[&1][&1].iter().copied().collect::<Vec<_>>(),vec![0,1]);
+    }
+    #[test]
+    fn external_arrival_initializer_rejects_prohibited_incoming_footpaths(){
+        use super::super::timetable::*;
+        let mut owned=graph_test_timetable();
+        owned.station_transfer_rules.push(StationTransferRule{
+            from:LocationIdx(1),to:LocationIdx(2),min_seconds:0,flags:1
+        });
+        let bytes=owned.encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let cuts=cutstops(&tt,&[0,1]);
+        let net=CellNetwork::new(&tt,vec![1],&cuts,1);
+        let days=representative_days(&tt,&net);
+        let times=external_arrival_anchors(&tt,&net,2,&days,
+            Instant::now()+Duration::from_secs(10)).unwrap();
+        assert!(times.is_empty());
+    }
+    #[test]
     fn external_arrivals_preserve_time_of_day_and_rollover(){
         let base=20_000*DAY;
         let mut representative=(0..6).collect::<Vec<_>>();
