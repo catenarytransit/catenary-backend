@@ -1872,6 +1872,27 @@ impl QueryMask {
             .expect("validated pure-route provenance").groups[member.group]
     }
     pub(crate) fn pure_enabled(&self,id:usize)->u64{self.pure_enabled[id]}
+    // Mark a pure route exactly once even if several of its stops were reached.
+    // The dedicated pure stop adjacency contains (new route ID, reduced
+    // position), never an original timetable route or stop position.
+    pub(crate) fn mark_pure_at(&self,stop:usize,reverse:bool,
+        first:&mut [usize],touched:&mut Vec<usize>)->bool{
+        let mut any=false;
+        for &(id,pos) in self.pure_routes_at(stop){
+            let id=id as usize;
+            if self.pure_enabled[id]==0{continue;}
+            let stops=&self.pure_routes[id].stops;
+            let pos=pos as usize;
+            let board=if reverse{pos>0 && stops[pos].inbound()}
+                else{pos+1<stops.len() && stops[pos].outbound()};
+            if !board{continue;}
+            let step=if reverse{stops.len()-pos-1}else{pos};
+            if first[id]==usize::MAX{touched.push(id);}
+            first[id]=first[id].min(step);
+            any=true;
+        }
+        any
+    }
     pub(crate) fn can_board_at(&self,loc:usize,reverse:bool)->bool{
         eligible_at(self.full_masks[loc],self.retained_masks[loc],self.full_cells,reverse)
     }
