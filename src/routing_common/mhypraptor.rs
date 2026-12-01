@@ -2156,6 +2156,28 @@ mod tests {
         assert_eq!(envelope_positions(&[1,inf],&[inf,1]),vec![0,1]);
     }
     #[test]
+    fn incident_cell_fill_preserves_cut_stop_journey_and_original_cell_ids(){
+        use super::super::timetable::*;
+        let mut owned=graph_test_timetable();
+        owned.transport_first_dep_offset[1]=Delta::from_seconds(1300).unwrap();
+        owned.station_transfer_rules.clear();
+        let bytes=owned.encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let cells=[0u8,1u8];
+        let cuts=cutstops(&tt,&cells);
+        let index=TransportIndex::build(&tt);
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let base=20_000*DAY;
+        let fills=compute_incident_fills(&tt,&index,&cells,
+            &[vec![0],vec![1]],&cuts,base+DAY,
+            Instant::now()+Duration::from_secs(20),&pool,2);
+        assert_eq!(fills.len(),2);
+        assert!(fills.iter().all(|f|f.complete),"incident profiles must finish");
+        assert!(fills[1].routes.contains(&1),"route serving exit must be in fill-in");
+        assert!(fills[1].events.iter().all(|e|e.route==1));
+        assert!(fills[0].events.iter().all(|e|e.route==0));
+    }
+    #[test]
     fn external_arrival_initialization_uses_actual_incoming_trip_and_minimum_walk(){
         use super::super::timetable::*;
         let mut owned=graph_test_timetable();
