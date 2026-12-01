@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VERSION: u32 = 11;
@@ -811,28 +811,63 @@ fn possible_targets(tt:&ZeroCopyTimetable<'_>,net:&CellNetwork,source:usize)->Ve
     net.boundary.iter().enumerate().filter_map(|(loc,&exit)|(exit && arrived[loc]).then_some(loc)).collect()
 }
 
+// Scratch capacity is reused by Rayon workers across many independent
+// cut-stop sources. Only labels within the SAME source persist across the
+// descending rRAPTOR anchors. Cross-source labels are explicitly reset.
+struct ProfileWorkspace {
+    ready:Vec<Vec<Label>>,
+    arrival:Vec<Vec<i64>>,
+    marked:Vec<bool>,
+    scan_routes:Vec<usize>,
+    first_mark:Vec<usize>,
+    stats:RaptorStats,
+    improved:Vec<Label>,
+    touched:Vec<usize>,
+    remaining:Vec<usize>,
+    changed:Vec<usize>,
+}
+impl ProfileWorkspace {
+    fn new(stops:usize,routes:usize)->Self{
+        Self{
+            ready:vec![vec![Label::default();stops];FILL_BOARDINGS+1],
+            arrival:vec![vec![NEVER;stops];FILL_BOARDINGS+1],
+            marked:vec![false;stops],
+            scan_routes:Vec::new(),
+            first_mark:vec![UNREACHABLE;routes],
+            stats:RaptorStats::default(),
+            improved:vec![Label::default();stops],
+            touched:Vec::new(),
+            remaining:Vec::new(),
+            changed:Vec::new(),
+        }
+    }
+    fn reset(&mut self){
+        for row in &mut self.ready{row.fill(Label::default());}
+        for row in &mut self.arrival{row.fill(NEVER);}
+        self.marked.fill(false);
+        self.scan_routes.clear();
+        self.first_mark.fill(UNREACHABLE);
+        self.stats=RaptorStats::default();
+        self.improved.fill(Label::default());
+        self.touched.clear();
+        self.remaining.clear();
+        self.changed.clear();
+    }
+}
 fn profile_source(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, net: &CellNetwork,
-    source: usize, days: &[usize], horizon: i64, deadline: Instant, retained: &mut [bool],
-    retained_count: &mut usize, anchor_count: &mut u64, witnesses:&mut Witnesses,
+    source: usize, days: &[usize], horizon: i64, deadline: Instant, workspace:&mut ProfileWorkspace,
+    retained: &mut [bool], retained_count: &mut usize, anchor_count: &mut u64, witnesses:&mut Witnesses,
 ) -> bool {
+    workspace.reset();
     if Instant::now() >= deadline {return false;}
     let Some(times) = external_arrival_anchors(tt,net,source,days,deadline) else{return false;};
     if times.is_empty(){return true;}
     let targets=possible_targets(tt,net,source);
     if targets.is_empty(){return true;}
-    let n = net.stops.len();
-    let mut ready = vec![vec![Label::default(); n]; FILL_BOARDINGS+1];
-    let mut arrival = vec![vec![NEVER; n]; FILL_BOARDINGS+1];
-    let mut marked = vec![false; n];
-    let mut scan_routes = Vec::new();
-    let mut first_mark=vec![UNREACHABLE;net.allowed.len()];
-    let mut stats = RaptorStats::default();
-    // Reuse dense arrival scratch space; do not allocate a hash table per round.
-    let mut improved=vec![Label::default();n];
-    let mut touched=Vec::new();
-    let mut remaining=Vec::with_capacity(targets.len());
-    let mut changed=Vec::new();
+    let ProfileWorkspace {ready,arrival,marked,scan_routes,first_mark,stats,
+        improved,touched,remaining,changed}=workspace;
+    remaining.reserve(targets.len());
     // rRAPTOR processes externally reachable ready times latest first and
     // reuses all previous-round labels across anchors. Waiting is permitted.
     for &anchor in &times {
@@ -882,6 +917,7 @@ fn profile_source(
                 scan_routes.sort_unstable();
                 for (i,&r) in scan_routes.iter().enumerate() {
                     if i%128==0 && Instant::now()>=deadline{return false;}
+                    stats.routes_scanned+=1;
                     let route=RouteIdx(r as u32);
                     let stops=tt.stops_on(route);
                     let first=std::mem::replace(&mut first_mark[r],UNREACHABLE);
@@ -889,6 +925,7 @@ fn profile_source(
                     for chain in transports.chains(route) {
                         let mut onboard:Option<(SelectedTransport,u32,PathWitness)>=None;
                         for (pos,stop) in stops.iter().enumerate().take(last+1).skip(first) {
+                            stats.stop_events_scanned+=1;
                             let loc=net.local[stop.location().idx()];
                             if pos>0 && stop.inbound() && net.exit_arrival[loc]<=left {
                                 if let Some((selected,board,previous))=&onboard {
@@ -897,6 +934,7 @@ fn profile_source(
                                     if time<=bound && (0..=k).all(|j|time<arrival[j][loc]) && time<improved[loc].time {
                                         if improved[loc].time==NEVER{touched.push(loc);}
                                         improved[loc]=Label{time,path:(*previous).append(Ride{route:r as u32,transport:selected.transport.0,board:*board,alight:pos as u32})};
+                                        stats.labels_improved+=1;
                                     }
                                 }
                             }
@@ -908,7 +946,7 @@ fn profile_source(
                                 let Some(dep)=transport_event_second(tt,route,on.transport,pos,false,midnight) else{return false;};
                                 if dep<=previous.time{continue;}
                             }
-                            let Some(selected)=chain.select(tt,pos*2,previous.time,false,bound,0,&mut stats) else{continue;};
+                            let Some(selected)=chain.select(tt,pos*2,previous.time,false,bound,0,stats) else{continue;};
                             onboard=Some((selected,pos as u32,previous.path));
                         }
                     }
@@ -929,11 +967,13 @@ fn profile_source(
                 // No transfer expansion after the last allowed ride.
                 if left==0{continue;}
                 for &(local,duration) in &net.transfers[loc] {
+                    stats.footpath_edges_examined+=1;
                     if net.exit_ready[local]>left{continue;}
                     let time=label.time.saturating_add(i64::from(duration));
                     if (0..=k).all(|j|time<ready[j][local].time) {
                         ready[k][local]=Label{time,path:*path};
                         changed.push(local);
+                        stats.labels_improved+=1;
                     }
                 }
             }
@@ -967,55 +1007,86 @@ fn compute_fill(
     let envelope_routes=envelope.len();
     let envelope_events:u64=envelope.iter().flat_map(|e|&e.groups).map(|g|g.positions.len() as u64*g.transports.len() as u64).sum();
     eprintln!("HypRAPTOR structural cell={cell} routes={envelope_routes}/{} retained_trip_events={envelope_events} entries={} exits={}",net.routes.len(),net.sources.len(),net.boundary.iter().filter(|&&x|x).count());
-    let mut retained = vec![false; net.allowed.len()];
-    let mut count = 0;
-    let mut sources_completed = 0;
-    let mut completed_sources=HashSet::new();
-    let mut anchor_count = 0;
-    let mut complete = true;
-    let mut witnesses=Witnesses::new();
+    struct Accumulator {
+        retained:Vec<bool>,
+        count:usize,
+        completed:HashSet<usize>,
+        attempted:usize,
+        anchors:u64,
+        witnesses:Witnesses,
+        scans:u64,
+        events:u64,
+        lookups:u64,
+        probes:u64,
+        labels:u64,
+        walks:u64,
+        last_log:Instant,
+    }
+    let accumulator=Mutex::new(Accumulator{
+        retained:vec![false;net.allowed.len()],count:0,completed:HashSet::new(),
+        attempted:0,anchors:0,witnesses:Witnesses::new(),
+        scans:0,events:0,lookups:0,probes:0,labels:0,walks:0,last_log:Instant::now(),
+    });
     // Even a single shared entry/exit can require a ride: preserve physical
     // arrivals separately from entry readiness (directed transfer context).
     if !net.sources.is_empty() && net.boundary.iter().any(|&v|v) && !envelope.is_empty() {
         let days=representative_days(tt,&net);
         eprintln!("mhypraptor external-arrival profiles: representative_days={}/{} routes={}",days.iter().enumerate().filter(|(i,x)|*i==**x).count(),days.len(),net.routes.len());
-        // Independent source profiles can be distributed across the same
-        // Rayon pool, including the previously single-threaded global fill.
-        // Batch to bound memory and stop early on a saturated union.
-        let batch_size=rayon::current_num_threads().max(1)*2;
-        let mut last_log=Instant::now();
-        for batch in net.sources.chunks(batch_size) {
-            if Instant::now()>=deadline {complete=false;break;}
-            let results:Vec<_>=batch.par_iter().map(|&source| {
+        // Source profiles are independent. Rayon dynamically schedules the
+        // entire source iterator rather than waiting for a fixed-size batch's
+        // slowest source. for_each_init amortizes workspace allocations across
+        // tasks; only completed per-source witnesses are published.
+        net.sources.par_iter().for_each_init(
+            ||ProfileWorkspace::new(net.stops.len(),net.allowed.len()),
+            |workspace,&source|{
                 let mut mask=vec![false;net.allowed.len()];
                 let mut found=0;
                 let mut anchors=0;
                 let mut events=Witnesses::new();
-                let done=profile_source(tt,transports,&net,source,&days,horizon,deadline,&mut mask,&mut found,&mut anchors,&mut events);
-                (source,done,retained_routes(&net.routes,&mask,true),anchors,events)
-            }).collect();
-            for (source,done,routes,anchors,events) in results {
-                anchor_count+=anchors;
-                complete &= done;
-                if !done{continue;}
-                completed_sources.insert(source);
-                sources_completed+=1;
-                for (r,trips) in events {
-                    let dst=witnesses.entry(r).or_default();
-                    for (t,positions) in trips { dst.entry(t).or_default().extend(positions); }
+                let done=profile_source(tt,transports,&net,source,&days,horizon,
+                    deadline,workspace,&mut mask,&mut found,&mut anchors,&mut events);
+                let mut acc=accumulator.lock().expect("HypRAPTOR fill accumulator poisoned");
+                acc.attempted+=1;
+                acc.anchors+=anchors;
+                acc.scans+=workspace.stats.routes_scanned;
+                acc.events+=workspace.stats.stop_events_scanned;
+                acc.lookups+=workspace.stats.transport_lookup_calls;
+                acc.probes+=workspace.stats.transport_lookup_probes;
+                acc.labels+=workspace.stats.labels_improved;
+                acc.walks+=workspace.stats.footpath_edges_examined;
+                if done{
+                    acc.completed.insert(source);
+                    for (r,trips) in events{
+                        let dst=acc.witnesses.entry(r).or_default();
+                        for (t,positions) in trips{
+                            dst.entry(t).or_default().extend(positions);
+                        }
+                    }
+                    for &r in &net.routes{
+                        if mask[r] && !acc.retained[r]{
+                            acc.retained[r]=true;
+                            acc.count+=1;
+                        }
+                    }
                 }
-                for r in routes {
-                    let r=r as usize;
-                    if !retained[r]{retained[r]=true;count+=1;}
+                if acc.last_log.elapsed()>=Duration::from_secs(10)
+                    || acc.attempted==net.sources.len(){
+                    acc.last_log=Instant::now();
+                    eprintln!("HypRAPTOR fill progress: attempted={}/{} completed={} anchors={} routes={}/{} scans={} stop_events={} lookups={} probes={} improved_labels={} transfers={}",
+                        acc.attempted,net.sources.len(),acc.completed.len(),acc.anchors,
+                        acc.count,net.routes.len(),acc.scans,acc.events,acc.lookups,
+                        acc.probes,acc.labels,acc.walks);
                 }
             }
-            if last_log.elapsed() >= Duration::from_secs(10) || !complete || sources_completed == net.sources.len() {
-                last_log=Instant::now();
-                eprintln!("HypRAPTOR fill progress: {sources_completed}/{} sources, {anchor_count} anchors, {count}/{} witnessed routes",net.sources.len(),net.routes.len());
-            }
-            if !complete{break;}
-        }
+        );
     }
+    let acc=accumulator.into_inner().expect("HypRAPTOR fill accumulator poisoned");
+    let sources_completed=acc.completed.len();
+    let anchor_count=acc.anchors;
+    let count=acc.count;
+    let complete=sources_completed==net.sources.len();
+    let completed_sources=acc.completed;
+    let witnesses=acc.witnesses;
     let events=if complete {
         witnesses.into_iter().map(|(route,trips)|group_witnesses(route,trips)).collect::<Vec<_>>()
     }else{
