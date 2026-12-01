@@ -88,6 +88,7 @@ jobs:
       MHYPRAPTOR_REQUIRE_TEMPORAL_FILL: '1'
       MHYPRAPTOR_FILL_WORKERS: '8'
       MHYPRAPTOR_CELL_WORKERS: '2'
+      MHYPRAPTOR_FILL_VARIANT: 'incident'
       MHYPRAPTOR_PARTITION_FACTORS: '8'
       MHYPRAPTOR_BACKBONE_KM: ${{ inputs.backbone_km || '0' }}
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}

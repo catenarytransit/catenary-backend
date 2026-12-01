@@ -1250,8 +1250,8 @@ fn compute_fill(
     // arrivals separately from entry readiness (directed transfer context).
     if !net.sources.is_empty() && net.boundary.iter().any(|&v|v) && (incident || !envelope.is_empty()) {
         let days=representative_days(tt,&net);
-        eprintln!("mhypraptor external-arrival profiles: representative_days={}/{} routes={}",days.iter().enumerate().filter(|(i,x)|*i==**x).count(),days.len(),net.routes.len());
-        let arrival_cache=ExternalArrivalIndex::build(tt,&net,deadline);
+        eprintln!("mhypraptor {} profiles: representative_days={}/{} routes={}",if incident{"incident-departure"}else{"external-arrival"},days.iter().enumerate().filter(|(i,x)|*i==**x).count(),days.len(),net.routes.len());
+        let arrival_cache=(!incident).then(||ExternalArrivalIndex::build(tt,&net,deadline));
         // Source profiles are independent. Rayon dynamically schedules the
         // entire source iterator rather than waiting for a fixed-size batch's
         // slowest source. for_each_init amortizes workspace allocations across
@@ -1264,7 +1264,7 @@ fn compute_fill(
                 let mut anchors=0;
                 let mut events=Witnesses::new();
                 let done=profile_source(tt,transports,&net,source,&days,horizon,
-                    deadline,Some(&arrival_cache),incident,workspace,&mut mask,&mut found,&mut anchors,&mut events);
+                    deadline,arrival_cache.as_ref(),incident,workspace,&mut mask,&mut found,&mut anchors,&mut events);
                 let mut acc=accumulator.lock().expect("HypRAPTOR fill accumulator poisoned");
                 acc.attempted+=1;
                 acc.anchors+=anchors;
