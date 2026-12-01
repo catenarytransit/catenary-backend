@@ -2063,6 +2063,45 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     Ok(Some(Arc::new(idx)))
 }
 
+// A strict test-only reference: replace ALL original full routes with ONE
+// globally regrouped pure route when their stop sequences agree. Retain every
+// original stop, transport, timing column and calendar. Its RAPTOR labels must
+// exactly match unpartitioned RAPTOR in both directions.
+#[cfg(test)]
+pub(crate) fn all_pure_routes_for_test(
+    tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,
+)->QueryMask{
+    let n=tt.route_transport_ranges().len();
+    let mut sparse=Vec::with_capacity(n);
+    for r in 0..n{
+        let route=RouteIdx(r as u32);
+        let stops=tt.stops_on(route);
+        let positions=(0..stops.len() as u32).collect::<Vec<_>>();
+        let chains=transports.chains(route).iter()
+            .filter_map(|chain|chain.retained_columns(&positions,|_|true))
+            .collect::<Vec<_>>();
+        sparse.push(Some(SparseRoute{
+            groups:vec![SparseGroup{
+                positions:IndexArray::owned(positions),
+                stops:IndexArray::owned(stops.to_vec()),
+                chains,
+            }],
+            groups_at:Vec::new(),transport_group:Vec::new(),group_base:0
+        }));
+    }
+    let (pure_routes,pure_at)=regroup_pure_routes(&sparse,&vec![0;n],tt.coordinates().len());
+    let count=pure_routes.len();
+    QueryMask{
+        routes:vec![false;n],restricted:vec![true;n],
+        sparse:Arc::new(sparse),pure_routes:Arc::new(pure_routes),
+        pure_at:Arc::new(pure_at),pure_enabled:vec![1;count],
+        active_cells:0,source_cells:0,target_cells:0,expanded_routes:0,
+        full_cells:0,
+        full_masks:Arc::new(vec![(0,0);tt.coordinates().len()]),
+        retained_masks:Arc::new(vec![(0,0);tt.coordinates().len()]),
+        footpath_policy:FootpathPolicy::Off,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
