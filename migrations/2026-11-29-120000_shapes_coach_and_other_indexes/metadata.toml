@@ -1,0 +1,3 @@
+# CREATE/DROP INDEX CONCURRENTLY cannot run inside a transaction. gtfs.shapes is
+# written by Maple imports, so avoid taking a write lock while the indexes build.
+run_in_transaction = false

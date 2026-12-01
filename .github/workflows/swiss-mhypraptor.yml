@@ -159,7 +159,7 @@ jobs:
           fi
       - name: Build unmodified main baseline at the pinned revision
         env:
-          MAIN_BASELINE_SHA: 'ac989e41c7f625d95234af175559f6cacabd18b9'
+          MAIN_BASELINE_SHA: 'c616af840852d4e753126e8ead96e9bf4e0e67be'
         run: |
           set -euo pipefail
           mkdir -p benchmark-results benchmark-bin/main

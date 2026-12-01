@@ -61,6 +61,16 @@ pub fn publish(
     tt: &crate::routing_common::timetable::TimetableOwned,
     output: &Path,
 ) -> Result<u64> {
+    publish_with_external_sections(tt, output, &[])
+}
+
+/// Atomically publish a timetable whose large packed-footpath payloads are
+/// immutable disk files. The existing reader and wire schema are unchanged.
+pub fn publish_with_external_sections(
+    tt: &crate::routing_common::timetable::TimetableOwned,
+    output: &Path,
+    external: &[crate::routing_common::timetable::ExternalTimetableSection<'_>],
+) -> Result<u64> {
     use std::fs::{self, OpenOptions};
     use std::io::BufWriter;
 
@@ -103,7 +113,7 @@ pub fn publish(
 
         let mut writer = BufWriter::new(file);
         let bytes = tt
-            .write_to(&mut writer)
+            .write_to_with_external_sections(&mut writer, external)
             .with_context(|| format!("serializing {}", temporary.display()))?;
         let file = writer
             .into_inner()
