@@ -2059,6 +2059,38 @@ mod tests {
         assert_eq!(witnesses[&1][&1].iter().copied().collect::<Vec<_>>(),vec![0,1]);
     }
     #[test]
+    fn unchanged_first_boarding_selection_reuses_prior_profile_labels(){
+        use super::super::timetable::*;
+        // Two external arrival times enable the same internal trip.
+        // rRAPTOR must retain its witness without redundant downstream scans.
+        let mut owned=graph_test_timetable();
+        owned.transport_first_dep_offset[1]=Delta::from_seconds(1300).unwrap();
+        owned.station_transfer_rules.clear();
+        let bytes=owned.encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let cuts=cutstops(&tt,&[0,1]);
+        let net=CellNetwork::new(&tt,vec![1],&cuts,1);
+        let days=representative_days(&tt,&net);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let base=20_000*DAY;
+        let mut cache=ExternalArrivalIndex::build(&tt,&net,deadline);
+        cache.cached.insert(1,vec![base+1000,base+1100]);
+        let mut workspace=ProfileWorkspace::new(net.stops.len(),net.allowed.len());
+        let index=TransportIndex::build(&tt);
+        let mut retained=vec![false;2];
+        let mut found=0;
+        let mut anchors=0;
+        let mut witnesses=Witnesses::new();
+        assert!(profile_source(&tt,&index,&net,2,&days,base+DAY,deadline,
+            Some(&cache),&mut workspace,&mut retained,&mut found,&mut anchors,
+            &mut witnesses));
+        assert_eq!(anchors,2);
+        assert_eq!(workspace.first_round_scans,1);
+        assert_eq!(workspace.first_round_reused,1);
+        assert_eq!(retained,vec![false,true]);
+        assert_eq!(witnesses[&1][&1].iter().copied().collect::<Vec<_>>(),vec![0,1]);
+    }
+    #[test]
     fn external_arrival_initializer_rejects_prohibited_incoming_footpaths(){
         use super::super::timetable::*;
         let mut owned=graph_test_timetable();
