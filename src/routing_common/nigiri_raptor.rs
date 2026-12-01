@@ -1207,6 +1207,32 @@ mod parallel_tests {
     }
 
     #[test]
+    fn independent_pure_routes_match_all_original_routes_in_both_directions(){
+        let bytes=network(2,16).encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let q=query(16);
+        for reverse in [false,true]{
+            let mut normal=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
+            let mut pure=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
+            let mask=super::super::mhypraptor::all_pure_routes_for_test(
+                &tt,&pure.transports);
+            assert_eq!(mask.group_count(),1,
+                "different original routes with equal stop patterns must regroup");
+            pure.compressed_first=vec![usize::MAX;mask.group_count()];
+            pure.route_mask=Some(mask);
+            let anchor=q.departure_unix_seconds+
+                if reverse{5*3600}else{0};
+            let limit=step_limit(anchor,reverse);
+            let a=normal.execute_point(&tt,&q,anchor,3,limit).unwrap();
+            let b=pure.execute_point(&tt,&q,anchor,3,limit).unwrap();
+            assert_eq!(frontier(&a),frontier(&b));
+            assert_eq!(normal.best_,pure.best_);
+            assert_eq!(normal.round_times_,pure.round_times_);
+            assert!(pure.stats_.mhypraptor_groups_scanned>0);
+        }
+    }
+
+    #[test]
     fn static_transfer_rules_keep_finite_folded_ping_bounds() {
         let mut owned = network(2, 4);
         owned.station_transfer_rules.clear();
