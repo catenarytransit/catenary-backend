@@ -1,6 +1,7 @@
 //! Flat cell-local HypRAPTOR fill-in (Delling et al., ATMOS 2017, section 4).
-//! Preserve original route/trip IDs; group individual witnessed trips by
-//! retained stop sequence and map dense event-major columns for inactive cells.
+//! Rebuild independent pure fill-in routes across original route boundaries.
+//! Preserve original transport IDs for calendar checks, realtime, and reconstruction;
+//! scan only compact stop events in inactive cells.
 //! One-to-many latest-first profiles are bounded in wall time; unfinished
 //! sources retain structural coverage. Mt-KaHyPar runs only during preprocessing.
 use super::nigiri_raptor::transfer_duration;
@@ -20,7 +21,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const DAY: i64 = 86_400;
 const MAX_PROFILE_DURATION: i64 = 5 * DAY;
 // The benchmark CLI RouterSettings already limits queries to five boardings.
@@ -82,17 +83,19 @@ pub(crate) struct Index {
     root: Fill,
     #[serde(skip)]
     sparse: Arc<Vec<Option<SparseRoute>>>,
+    // Completely separate, globally regrouped pure fill-in route IDs.
+    // Each pure route groups reduced trip patterns across original routes.
     #[serde(skip)]
-    sparse_at:Arc<Vec<Vec<RouteIdx>>>,
+    pure_routes:Arc<Vec<PureRoute>>,
+    #[serde(skip)]
+    pure_at:Arc<Vec<Vec<(u32,u32)>>>,
     #[serde(skip)]
     endpoint_masks: Arc<Vec<(u64,u64)>>,
     #[serde(skip)]
     retained_masks:Arc<Vec<(u64,u64)>>,
     #[serde(skip)]
     footpath_policy:FootpathPolicy,
-    #[serde(skip)]
-    compressed_scan_profitable:Vec<bool>,
-}
+ }
 
 fn fingerprint(path: &Path) -> Result<String> {
     let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
@@ -1513,7 +1516,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     // Keep the old stats schema for comparison; no global profile is run.
     let root=Fill{routes:(0..route_count as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0};
     let levels=vec![Level{cells,cell_count:groups.len(),core_cell,fill:fills.into_iter().map(Option::unwrap).collect()}];
-    let idx=Index{version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root,sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new()};
+    let idx=Index{version:VERSION,timetable_digest:fingerprint(timetable)?,levels,root,sparse:Default::default(),pure_routes:Default::default(),pure_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default() };
     // Reject invalid producer output here, before publishing a sidecar or starting queries.
     idx.validate(route_count).context("validating generated MhypRAPTOR fill-in")?;
     let tmp=output.with_extension("building");
@@ -1657,6 +1660,53 @@ impl SparseRoute {
         any
     }
 }
+/// A pure fill-in route is independent of the source timetable route ID.
+/// Retained transport columns stay in the memory-mapped CR groups and retain
+/// global TransportIdx values (calendars, realtime cancellation and witnesses).
+pub(crate) struct PureMember {
+    pub(crate) route:RouteIdx,
+    pub(crate) group:usize,
+    pub(crate) cell:u8,
+}
+pub(crate) struct PureRoute {
+    pub(crate) stops:Vec<super::timetable::PackedStop>,
+    pub(crate) members:Vec<PureMember>,
+    cells:u64,
+}
+/// HypRAPTOR-cr: globally regroup trips by their *resulting* stop sequence,
+/// not their original route. The packed key deliberately includes boarding,
+/// alighting and wheelchair permissions so no accessibility semantics change.
+fn regroup_pure_routes(
+    sparse:&[Option<SparseRoute>],cells:&[u8],n_stops:usize,
+)->(Vec<PureRoute>,Vec<Vec<(u32,u32)>>){
+    let mut by_pattern=BTreeMap::<Vec<u32>,usize>::new();
+    let mut pure=Vec::<PureRoute>::new();
+    for (r,original) in sparse.iter().enumerate(){
+        let Some(original)=original else{continue;};
+        for (g,group) in original.groups.iter().enumerate(){
+            let key=group.stops.iter().map(|stop|stop.0).collect::<Vec<_>>();
+            let id=if let Some(&id)=by_pattern.get(&key){id}else{
+                let id=pure.len();
+                pure.push(PureRoute{
+                    stops:group.stops.to_vec(),members:Vec::new(),cells:0
+                });
+                by_pattern.insert(key,id);
+                id
+            };
+            pure[id].cells|=1u64<<cells[r];
+            pure[id].members.push(PureMember{
+                route:RouteIdx(r as u32),group:g,cell:cells[r]
+            });
+        }
+    }
+    let mut at=vec![Vec::<(u32,u32)>::new();n_stops];
+    for (id,route) in pure.iter().enumerate(){
+        for (pos,stop) in route.stops.iter().enumerate(){
+            at[stop.location().idx()].push((id as u32,pos as u32));
+        }
+    }
+    (pure,at)
+}
 fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex)->Result<()> {
     ensure!(cfg!(target_endian="little") && std::mem::size_of::<usize>()==8,"HypRAPTOR-cr requires 64-bit little-endian");
     let path=cr_path(path);
@@ -1798,7 +1848,9 @@ pub(crate) struct QueryMask {
     pub(crate) routes:Vec<bool>,
     restricted:Vec<bool>,
     sparse:Arc<Vec<Option<SparseRoute>>>,
-    sparse_at:Arc<Vec<Vec<RouteIdx>>>,
+    pure_routes:Arc<Vec<PureRoute>>,
+    pure_at:Arc<Vec<Vec<(u32,u32)>>>,
+    pure_enabled:Vec<u64>,
     pub(crate) active_cells:u64,
     pub(crate) source_cells:u64,
     pub(crate) target_cells:u64,
@@ -1809,15 +1861,21 @@ pub(crate) struct QueryMask {
     pub(crate) footpath_policy:FootpathPolicy,
 }
 impl QueryMask {
-    pub(crate) fn compressed_routes_at(&self,stop:usize)->&[RouteIdx]{
-        &self.sparse_at[stop]
+    pub(crate) fn pure_routes_at(&self,stop:usize)->&[(u32,u32)]{
+        &self.pure_at[stop]
     }
+    pub(crate) fn pure_route(&self,id:usize)->&PureRoute{
+        &self.pure_routes[id]
+    }
+    pub(crate) fn pure_group(&self,member:&PureMember)->&SparseGroup{
+        &self.sparse[member.route.idx()].as_ref()
+            .expect("validated pure-route provenance").groups[member.group]
+    }
+    pub(crate) fn pure_enabled(&self,id:usize)->u64{self.pure_enabled[id]}
     pub(crate) fn can_board_at(&self,loc:usize,reverse:bool)->bool{
         eligible_at(self.full_masks[loc],self.retained_masks[loc],self.full_cells,reverse)
     }
-    pub(crate) fn group_count(&self)->usize{
-        self.sparse.iter().rev().flatten().next().map_or(0,|r|r.group_base+r.groups.len())
-    }
+    pub(crate) fn group_count(&self)->usize{self.pure_routes.len()}
     pub(crate) fn restricted_routes(&self)->u64 {
         self.restricted.iter().filter(|&&v|v).count() as u64
     }
@@ -1903,19 +1961,22 @@ impl Index {
         for (c,f) in level.fill.iter().enumerate(){
             if !(f.complete||f.structural_coverage){full_cells|=1u64<<c;}
         }
-        let mut expanded_routes=0;
-        for (c,f) in level.fill.iter().enumerate() {
-            if active&(1u64<<c)!=0 || !(f.complete || f.structural_coverage) {continue;}
-            for e in &f.events {
-                let r=e.route as usize;
-                routes[r]=true;
-                // A full original route is a safe superset of the witnessed
-                // trips. Avoid CR when fragmentation increases scan work.
-                restricted[r]=self.compressed_scan_profitable[r];
-                if !restricted[r]{expanded_routes+=1;}
+        // Pure routes replace (rather than accompany) original routes in
+        // inactive, certified cells. One pure route can contain trips from
+        // multiple original routes and from multiple partition cells.
+        // The enabled cell mask selects ONLY inactive-cell member chains.
+        let mut pure_enabled=vec![0u64;self.pure_routes.len()];
+        for (id,pure) in self.pure_routes.iter().enumerate(){
+            pure_enabled[id]=pure.cells & !full_cells;
+        }
+        for (c,f) in level.fill.iter().enumerate(){
+            if full_cells&(1u64<<c)!=0 {continue;}
+            for e in &f.events{
+                restricted[e.route as usize]=true;
             }
         }
-        if routes.iter().all(|&v|v) && restricted.iter().all(|&v|!v) {
+        let expanded_routes=0;
+        if routes.iter().all(|&v|v) && pure_enabled.iter().all(|&m|m==0) {
             // An unrestricted scan is faster without the mask branch. This is
             // a safety fallback, not proof that all eight cells must be active.
             // Separate saturated hub memberships from incomplete cells so the
@@ -1924,11 +1985,13 @@ impl Index {
                 .filter(|(c,f)|active&(1u64<<c)==0 && !f.complete && !f.structural_coverage)
                 .count();
             eprintln!("HypRAPTOR query-mask fallback: all_routes_unrestricted src={src:#x} dst={dst:#x} active={active:#x} active_cells={} incomplete_cells={} compressed_enabled={} access={} egress={}",
-                active.count_ones(),incomplete,restricted.iter().filter(|&&v|v).count(),
+                active.count_ones(),incomplete,pure_enabled.iter().filter(|&&m|m!=0).count(),
                 q.access.len(),q.egress.len());
             return None;
         }
-        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),sparse_at:Arc::clone(&self.sparse_at),active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
+        Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),
+            pure_routes:Arc::clone(&self.pure_routes),pure_at:Arc::clone(&self.pure_at),
+            pure_enabled,active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
     }
 }
 
@@ -1950,35 +2013,12 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     ensure!(idx.timetable_digest==fingerprint(timetable)?,"stale timetable-dependent HypRAPTOR sidecar");
     idx.validate(tt.route_transport_ranges().len())?;
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
-    idx.compressed_scan_profitable=idx.sparse.iter().enumerate().map(|(r,s)|{
-        let route=RouteIdx(r as u32);
-        let full=tt.stops_on(route).len().saturating_mul(transports.chains(route).len());
-        s.as_ref().is_some_and(|s|{
-            let cost=s.groups.iter().map(|g|
-                g.stops.len().saturating_mul(g.chains.len())
-                    .saturating_add(g.chains.len().saturating_mul(4))
-            ).sum::<usize>();
-            // Demand >=20% savings including group marking/iteration overhead.
-            cost.saturating_mul(5)<full.saturating_mul(4)
-        })
-    }).collect();
-    let mut sparse_at=vec![Vec::new();tt.coordinates().len()];
-    for (r,original) in idx.sparse.iter().enumerate(){
-        if !idx.compressed_scan_profitable[r]{continue;}
-        if let Some(s)=original{
-            for group in &s.groups{
-                for stop in group.stops.iter(){
-                    sparse_at[stop.location().idx()].push(RouteIdx(r as u32));
-                }
-            }
-        }
-    }
-    for incident in &mut sparse_at{
-        incident.sort_unstable_by_key(|r|r.0);
-        incident.dedup();
-    }
-    idx.sparse_at=Arc::new(sparse_at);
-    eprintln!("HypRAPTOR CR scan-slot guard: profitable={} expanded={}",idx.compressed_scan_profitable.iter().filter(|&&p|p).count(),idx.sparse.iter().zip(&idx.compressed_scan_profitable).filter(|(r,p)|r.is_some()&&!**p).count());
+    let (pure_routes,pure_at)=regroup_pure_routes(
+        &idx.sparse,&idx.levels[0].cells,tt.coordinates().len());
+    eprintln!("HypRAPTOR-cr rebuilt pure routes={} source_groups={} (independent route IDs)",
+        pure_routes.len(),idx.sparse.iter().flatten().map(|r|r.groups.len()).sum::<usize>());
+    idx.pure_routes=Arc::new(pure_routes);
+    idx.pure_at=Arc::new(pure_at);
     let level=&idx.levels[0];
     // OSR access/egress are already explicit walking endpoints. execute_point
     // initializes round zero at those locations, and applies transit footpaths
@@ -1991,10 +2031,8 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
         let stops=tt.stops_on(RouteIdx(r as u32));
         add_endpoint_route(&mut full_masks,stops,cell);
         if let Some(s)=&idx.sparse[r]{
-            if idx.compressed_scan_profitable[r]{
-                for group in &s.groups{add_endpoint_route(&mut retained_masks,&group.stops,cell);}
-            }else{
-                add_endpoint_route(&mut retained_masks,stops,cell);
+            for group in &s.groups{
+                add_endpoint_route(&mut retained_masks,&group.stops,cell);
             }
         }
     }
@@ -2449,7 +2487,7 @@ mod tests {
         assert_eq!(retained_routes(&cell,&seen,false),vec![1,3,4]);
         assert_eq!(retained_routes(&cell,&seen,true),vec![1,4]);
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),
+        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),pure_routes:Default::default(),pure_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default() ,
             root:f((0..5).collect(),false),
             levels:vec![Level{cells:vec![0,1,0,1,1],cell_count:2,core_cell:None,
                 fill:vec![f(vec![0,2],false),f(retained_routes(&cell,&seen,false),false)]}]};
@@ -2460,14 +2498,14 @@ mod tests {
     #[test]
     fn incomplete_root_cannot_drop_routes() {
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0],false),
+        let idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),pure_routes:Default::default(),pure_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default() ,root:f(vec![0],false),
             levels:vec![Level{cells:vec![0,0],cell_count:1,core_cell:None,fill:vec![f(vec![0,1],false)]}]};
         assert!(idx.validate(2).is_err());
     }
     #[test]
     fn incomplete_cell_cannot_drop_routes() {
         let f=|routes:Vec<u32>,complete| Fill{events:if complete {routes.iter().map(|&route|RouteEvents{route,groups:vec![TripGroup{positions:vec![0,1],transports:vec![0]}]}).collect()}else{Vec::new()},routes,complete,structural_coverage:false,cutstops:2,sources_completed:0,witnessed_routes:0,anchors:0};
-        let mut idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),sparse_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default(),compressed_scan_profitable:Vec::new(),root:f(vec![0,1,2],false),
+        let mut idx=Index{version:VERSION,timetable_digest:String::new(),sparse:Default::default(),pure_routes:Default::default(),pure_at:Default::default(),endpoint_masks:Default::default(),retained_masks:Default::default(),footpath_policy:Default::default() ,root:f(vec![0,1,2],false),
             levels:vec![Level{cells:vec![0,1,1],cell_count:2,core_cell:None,fill:vec![f(vec![0],true),f(vec![1],false)]}]};
         assert!(idx.validate(3).is_err());
         idx.levels[0].fill[1].routes.push(2);
