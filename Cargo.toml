@@ -312,6 +312,10 @@ name = "gentian"
 path = "src/gentian/main.rs"
 
 [[bin]]
+name = "filtra"
+path = "src/filtra/main.rs"
+
+[[bin]]
 name = "osr_worker"
 path = "src/gentian/osr_worker.rs"
 

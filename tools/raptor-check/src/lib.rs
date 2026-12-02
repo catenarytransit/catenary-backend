@@ -45,6 +45,8 @@ pub mod transport_index;
 pub mod mode_filter;
 #[path = "../../../src/routing_common/routing_index.rs"]
 pub mod routing_index;
+#[path = "../../../src/routing_common/filtra.rs"]
+pub mod filtra;
 
 pub mod routing_common {
     pub use crate::mmap_residency;
@@ -68,4 +70,5 @@ pub mod routing_common {
     pub use crate::transport_index;
     pub use crate::mode_filter;
     pub use crate::routing_index;
+    pub use crate::filtra;
 }
