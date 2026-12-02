@@ -168,7 +168,41 @@ struct StationWithTier<'a> {
     tier: i16,
 }
 
+// London has a dense rail and Underground network. Keep the highest rail
+// tiers intact, but defer more mid-ranked stations to higher zoom levels.
+fn london_rail_tier(percentile: f64) -> i16 {
+    if percentile > 0.998 {
+        1
+    } else if percentile > 0.997 {
+        2
+    } else if percentile > 0.990 {
+        3
+    } else if percentile > 0.985 {
+        4
+    } else if percentile > 0.980 {
+        5
+    } else {
+        6
+    }
+}
+
+fn non_rail_tier(percentile: f64, region: RankingRegion) -> i16 {
+    let (tier_7, tier_8) = if region == RankingRegion::GreaterLondon {
+        (0.95, 0.75)
+    } else {
+        (0.90, 0.50)
+    };
+    if percentile > tier_7 {
+        7
+    } else if percentile > tier_8 {
+        8
+    } else {
+        9
+    }
+}
+
 fn score_and_tier_stations<'a>(
+    region: RankingRegion,
     stations: &[&'a OsmStation],
     platform_counts: &HashMap<i64, i32>,
     stops_counts: &HashMap<i64, i32>,
@@ -266,7 +300,9 @@ fn score_and_tier_stations<'a>(
             .map(|c| c == "CH" || c == "BE" || c == "SE" || c == "NO")
             .unwrap_or(false);
 
-        let tier = if is_country_to_rank_stricter {
+        let tier = if region == RankingRegion::GreaterLondon {
+            london_rail_tier(percentile)
+        } else if is_country_to_rank_stricter {
             if percentile > 0.999 {
                 1
             } else if percentile > 0.997 {
@@ -301,13 +337,7 @@ fn score_and_tier_stations<'a>(
     let num_non_rail = non_rail_stations.len();
     for (idx, item) in non_rail_stations.into_iter().enumerate() {
         let percentile = (idx + 1) as f64 / num_non_rail as f64;
-        let tier = if percentile > 0.90 {
-            7
-        } else if percentile > 0.50 {
-            8
-        } else {
-            9
-        };
+        let tier = non_rail_tier(percentile, region);
         stations_with_tiers.push(StationWithTier { scored: item, tier });
     }
 
@@ -858,13 +888,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
         // Standardise features and assign percentile tiers independently per cohort.
         let mut stations_with_tiers = Vec::new();
-        for cohort in [
-            &london_stations,
-            &rest_of_uk_stations,
-            &target_country_stations,
-            &other_stations,
+        for (region, cohort) in [
+            (RankingRegion::GreaterLondon, &london_stations),
+            (RankingRegion::RestOfUk, &rest_of_uk_stations),
+            (RankingRegion::TargetCountries, &target_country_stations),
+            (RankingRegion::Other, &other_stations),
         ] {
             stations_with_tiers.extend(score_and_tier_stations(
+                region,
                 cohort,
                 &platform_counts,
                 &stops_counts,
@@ -1134,4 +1165,48 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         duration.num_seconds()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tier_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn london_rail_mid_tiers_require_higher_percentiles() {
+        for (percentile, tier) in [
+            (1.0, 1),
+            (0.998, 2),
+            (0.995, 3),
+            (0.990, 4),
+            (0.985, 5),
+            (0.980, 6),
+            (0.970, 6),
+        ] {
+            assert_eq!(london_rail_tier(percentile), tier);
+        }
+    }
+
+    #[test]
+    fn london_non_rail_stations_appear_later_than_other_cohorts() {
+        for (percentile, london, default) in [
+            (1.0, 7, 7),
+            (0.95, 8, 7),
+            (0.90, 8, 8),
+            (0.75, 9, 8),
+            (0.60, 9, 8),
+            (0.50, 9, 9),
+        ] {
+            assert_eq!(
+                non_rail_tier(percentile, RankingRegion::GreaterLondon),
+                london
+            );
+            for region in [
+                RankingRegion::RestOfUk,
+                RankingRegion::TargetCountries,
+                RankingRegion::Other,
+            ] {
+                assert_eq!(non_rail_tier(percentile, region), default);
+            }
+        }
+    }
 }
