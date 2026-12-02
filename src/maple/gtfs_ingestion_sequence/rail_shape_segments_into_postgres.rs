@@ -3,9 +3,9 @@ use super::rail_graph::{self, Edge, Station};
 use crate::gtfs_handlers::{colour_correction, rename_route_labels::rename_route_string};
 use crate::shapes_reader::MmapShapeReader;
 use catenary::maple_syrup::DirectionPattern;
-use catenary::models::RailShapeSegment;
+use catenary::models::RailMapCorridor;
 use catenary::postgres_tools::CatenaryPostgresPool;
-use catenary::schema::gtfs::rail_shape_segments::dsl::rail_shape_segments;
+use catenary::schema::gtfs::rail_map_corridors::dsl::rail_map_corridors;
 use diesel_async::RunQueryDsl;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -170,7 +170,12 @@ impl Writer<'_> {
         agency: Option<&str>,
         route_id: Option<&str>,
         operator_display: bool,
-    ) -> Vec<RailShapeSegment> {
+    ) -> Vec<RailMapCorridor> {
+        let before = edges.len();
+        let edges = rail_graph::compact_map_corridors(edges, route_type);
+        if edges.len() < before {
+            println!("Rail corridors {}: {} -> {} edges", self.feed, before, edges.len());
+        }
         let mut rows = Vec::new();
         for edge in edges {
             if edge.generated {
@@ -206,7 +211,7 @@ impl Writer<'_> {
             if !length_m.is_finite() || length_m <= 0.0 {
                 continue;
             }
-            rows.push(RailShapeSegment {
+            rows.push(RailMapCorridor {
                 onestop_feed_id: self.feed.to_owned(),
                 attempt_id: self.attempt.to_owned(),
                 chateau: self.chateau.to_owned(),
@@ -249,10 +254,10 @@ impl Writer<'_> {
 
 async fn insert_rows(
     conn: &mut diesel_async::AsyncPgConnection,
-    rows: &[RailShapeSegment],
+    rows: &[RailMapCorridor],
 ) -> Result<()> {
     for batch in rows.chunks(250) {
-        diesel::insert_into(rail_shape_segments)
+        diesel::insert_into(rail_map_corridors)
             .values(batch)
             .on_conflict_do_nothing()
             .execute(conn)
@@ -399,7 +404,7 @@ pub async fn write_rail_shape_segments(
             if !rows.is_empty() {
                 count += rows.len();
                 insert_rows(&mut conn, &rows).await?;
-                diesel::sql_query("UPDATE gtfs.rail_shape_segments SET use_for_map = false WHERE onestop_feed_id = $1 AND attempt_id = $2 AND scope = 'route' AND route_id = ANY($3)")
+                diesel::sql_query("UPDATE gtfs.rail_map_corridors SET use_for_map = false WHERE onestop_feed_id = $1 AND attempt_id = $2 AND scope = 'route' AND route_id = ANY($3)")
                     .bind::<diesel::sql_types::Text,_>(feed_id)
                     .bind::<diesel::sql_types::Text,_>(attempt_id)
                     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>,_>(&display_route_ids)
