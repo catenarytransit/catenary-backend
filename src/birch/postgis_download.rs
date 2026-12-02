@@ -1221,13 +1221,6 @@ fn unified_rail_meta(name: &str) -> HttpResponse {
     )],Some(0),Some(15),300)
 }
 
-#[actix_web::get("/rail_shapes_v2/{z}/{x}/{y}")]
-pub async fn rail_shapes_v2_tile(pool: web::Data<Arc<sqlx::PgPool>>, path: web::Path<(u8,u32,u32)>) -> HttpResponse {
-    unified_rail_tile(pool.as_ref().as_ref(),path,super::rail_mvt::Mode::All).await
-}
-#[actix_web::get("/rail_shapes_v2")]
-pub async fn rail_shapes_v2_meta() -> HttpResponse { unified_rail_meta("rail_shapes_v2") }
-
 #[actix_web::get("/shapes_intercity_rail_v2/{z}/{x}/{y}")]
 pub async fn shapes_intercity_rail_v2_tile(pool: web::Data<Arc<sqlx::PgPool>>, path: web::Path<(u8,u32,u32)>) -> HttpResponse {
     unified_rail_tile(pool.as_ref().as_ref(),path,super::rail_mvt::Mode::Rail).await
