@@ -52,8 +52,12 @@ fn stations(gtfs: &gtfs_structures::Gtfs, pattern: &DirectionPattern) -> Option<
 /// nationalrail-gtfs emits ATOC_origin for ordinary, generated routes.
 /// Explicit named IDs (LO-*, ME-*, XR-ELIZABETH, GX-GATWICK, HX-HEATHROW)
 /// are deliberately excluded. New explicit IDs are excluded automatically.
+fn consolidate_operator(feed_id: &str) -> bool {
+    feed_id == "f-networkrail"
+}
+
 fn combine_national_rail_route(feed_id: &str, agency_id: &str, route_id: &str) -> bool {
-    feed_id == "f-networkrail" && !agency_id.is_empty()
+    consolidate_operator(feed_id) && !agency_id.is_empty()
         && route_id.strip_prefix(agency_id).is_some_and(|rest| rest.starts_with('_'))
 }
 
@@ -247,6 +251,7 @@ pub async fn write_rail_shape_segments(
     println!("Rail segments {feed_id}: route workers={workers}");
     let mut count = 0usize;
     let mut skipped = 0usize;
+    let build_operator = consolidate_operator(feed_id);
     for (group, mut routes) in grouped {
         routes.sort_by(|a,b| a.id.cmp(&b.id));
         println!("Rail segments {feed_id}: operator={} mode={} routes={}", group.agency, group.route_type, routes.len());
@@ -264,7 +269,11 @@ pub async fn write_rail_shape_segments(
                 continue;
             };
             let combine = combine_national_rail_route(feed_id, &group.agency, &route.id);
-            let mut rows = writer.rows(edges.clone(), group.route_type, Some(&group.agency), Some(&route.id), false);
+            let display_geometry = if combine { Some(edges.clone()) } else { None };
+            if build_operator {
+                operator_edges.extend(edges.iter().cloned());
+            }
+            let rows = writer.rows(edges, group.route_type, Some(&group.agency), Some(&route.id), false);
             // Only replace the entire original route when every pattern was
             // successfully represented. For operator-rendered routes this
             // flag is disabled after the operator graph is written.
@@ -272,13 +281,13 @@ pub async fn write_rail_shape_segments(
             insert_rows(&mut conn, &rows).await?;
             if combine && !rows.is_empty() {
                 display_route_ids.push(route.id.clone());
-                display_edges.extend(edges.iter().cloned());
+                if let Some(geometry) = display_geometry {
+                    display_edges.extend(geometry);
+                }
             }
-            rows.clear();
-            operator_edges.extend(edges);
             }
         }
-        if !operator_edges.is_empty() {
+        if build_operator && !operator_edges.is_empty() {
             println!("Rail segments {feed_id}: consolidating operator={} edges={}", group.agency, operator_edges.len());
             let edges = rail_graph::consolidate_routes(operator_edges, rail_graph::corridor_tolerance(group.route_type));
             let rows = writer.rows(edges, group.route_type, Some(&group.agency), None, false);
@@ -324,7 +333,14 @@ pub async fn write_rail_shape_segments(
 
 #[cfg(test)]
 mod tests {
-    use super::combine_national_rail_route;
+    use super::{combine_national_rail_route, consolidate_operator};
+    #[test]
+    fn operator_graph_is_network_rail_only() {
+        assert!(consolidate_operator("f-networkrail"));
+        for feed in ["f-sncf~fr", "f-u0-switzerland", "f-networkrail~rt", "nationalrailuk", "f-9q5-metro~losangeles~rail"] {
+            assert!(!consolidate_operator(feed));
+        }
+    }
     #[test]
     fn national_rail_named_lines_remain_distinct() {
         for (agency, route) in [("LO","LO-LIONESS"),("LO","LO-WINDRUSH"),
