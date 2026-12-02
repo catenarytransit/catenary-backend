@@ -727,7 +727,8 @@ async fn fetch_mvt(
     query_str: String,
     max_age: u32,
 ) -> HttpResponse {
-    match sqlx::query(query_str.as_str()).fetch_one(sqlx_pool).await {
+    // Callers construct SQL from numeric tile coordinates and internal predicates.
+    match sqlx::query(sqlx::AssertSqlSafe(query_str)).fetch_one(sqlx_pool).await {
         Ok(mvt_result) => {
             let mvt_bytes: Vec<u8> = mvt_result.get(0);
 
