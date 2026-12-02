@@ -2580,7 +2580,7 @@ pub async fn gtfs_process_feed(
         raw_shape_started.elapsed().as_secs_f64()
     );
     let rail_started = std::time::Instant::now();
-    crate::gtfs_ingestion_sequence::rail_shape_segments_into_postgres::write_rail_shape_segments(
+    crate::gtfs_ingestion_sequence::rail_map_corridors_into_postgres::write_rail_map_corridors(
         &gtfs,
         &route_to_direction_patterns,
         gtfs_shapes_minimised.as_ref(),
