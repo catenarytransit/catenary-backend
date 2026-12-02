@@ -241,6 +241,10 @@ name = "birch"
 path = "src/birch/server.rs"
 
 [[bin]]
+name = "directory"
+path = "src/directory/server.rs"
+
+[[bin]]
 name = "aspen"
 path = "src/aspen/main.rs"
 
