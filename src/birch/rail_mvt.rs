@@ -134,7 +134,7 @@ SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea) FROM (
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.segment_id, s.route_id, s.agency_id, s.scope, s.group_id,
        s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
-       s.source_shape_id, s.length_m, array_to_json(array_remove(s.routes,NULL))::text AS routes, s.route_type, s.color,
+       s.source_shape_id, s.length_m, COALESCE(array_to_json(array_remove(s.routes,NULL))::text, '[]') AS routes, s.route_type, s.color,
        s.text_color, s.route_label, s.stop_to_stop_generated,
        'segment'::text AS geometry_type,
        ST_CollectionExtract(ST_AsMVTGeom(
@@ -143,7 +143,7 @@ SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
 FROM gtfs.rail_shape_segments s
 WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
-) q WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+) q
 "#
     )
 }
@@ -171,7 +171,7 @@ SELECT s.onestop_feed_id, s.chateau, s.shape_id,
 FROM gtfs.shapes s
 WHERE s.allowed_spatial_query AND ({predicate}) {coverage}
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
-) q WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+) q
 "#
     )
 }
