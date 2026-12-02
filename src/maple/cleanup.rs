@@ -230,7 +230,7 @@ pub async fn delete_stale_attempts_for_feed(
         .execute(&mut conn)
         .await?;
         println!("Deleted {} shapes", count);
-        diesel::sql_query("DELETE FROM gtfs.rail_shape_segments WHERE onestop_feed_id = $1 AND NOT (attempt_id = ANY($2))")
+        diesel::sql_query("DELETE FROM gtfs.rail_map_corridors WHERE onestop_feed_id = $1 AND NOT (attempt_id = ANY($2))")
             .bind::<diesel::sql_types::Text, _>(feed_id)
             .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(valid_attempt_ids)
             .execute(&mut conn).await?;
@@ -414,7 +414,7 @@ pub(crate) async fn delete_attempt_objects_on_connection(
         ("calendar", "onestop_feed_id"),
         ("stopsforroute", "onestop_feed_id"),
         ("transfers", "onestop_feed_id"),
-        ("rail_shape_segments", "onestop_feed_id"),
+        ("rail_map_corridors", "onestop_feed_id"),
         ("shapes", "onestop_feed_id"),
         ("stops", "onestop_feed_id"),
         ("routes", "onestop_feed_id"),
@@ -508,7 +508,7 @@ pub async fn wipe_whole_feed(
         let _ = diesel::delete(shapes_table.filter(shapes::dsl::onestop_feed_id.eq(&feed_id)))
             .execute(&mut conn)
             .await?;
-        diesel::sql_query("DELETE FROM gtfs.rail_shape_segments WHERE onestop_feed_id = $1")
+        diesel::sql_query("DELETE FROM gtfs.rail_map_corridors WHERE onestop_feed_id = $1")
             .bind::<diesel::sql_types::Text, _>(feed_id)
             .execute(&mut conn)
             .await?;
