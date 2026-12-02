@@ -220,7 +220,7 @@ fn original_sql(mode: Mode, overview: bool) -> String {
     } else { "" };
     let routes = if overview { "remaining.routes" } else { "s.routes" };
     let coverage = if overview {
-        "AND (coalesce(cardinality(s.routes),0)=0 OR cardinality(remaining.routes)>0)"
+        "AND NOT s.rail_segmented AND (coalesce(cardinality(s.routes),0)=0 OR cardinality(remaining.routes)>0)"
     } else { "" };
     format!(r#"
 SELECT s.onestop_feed_id, s.chateau, s.shape_id,
@@ -333,6 +333,9 @@ mod tests {
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
         assert!(original_sql(Mode::Rail,true).contains("NOT EXISTS"));
+        assert!(original_sql(Mode::Rail,true).contains("NOT s.rail_segmented"));
+        assert!(original_sql(Mode::Local,true).contains("NOT s.rail_segmented"));
+        assert!(!original_sql(Mode::Rail,false).contains("rail_segmented"));
         assert!(!original_sql(Mode::Local,false).contains("rail_shape_segments"));
         assert!(segment_sql(Mode::Local).contains("IN (0,1,5,7,12)"));
         assert!(segment_sql(Mode::Rail).contains("s.route_type = 2"));
