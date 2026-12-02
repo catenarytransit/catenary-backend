@@ -32,7 +32,25 @@ pub(crate) struct TransportChain {
     pub(crate) event_days: IndexArray<u64>,
 }
 
+/// Inclusive UTC event-day range intersection. Bits are relative to the
+/// timetable epoch, NOT to a trip's service day. The chain compiler shifts
+/// original/retained service masks to cover overnight events.
+pub(crate) fn event_days_intersect(words:&[u64],lo:i64,hi:i64)->bool{
+    if words.is_empty() || hi<0 || lo>hi{return false;}
+    let lo=lo.max(0) as usize;
+    let hi=(hi as u64).min((words.len()*64-1) as u64) as usize;
+    if lo>hi{return false;}
+    let (a,b)=(lo/64,hi/64);
+    let first=u64::MAX<<(lo%64);
+    let last=u64::MAX>>(63-hi%64);
+    if a==b{return words[a]&first&last!=0;}
+    words[a]&first!=0 || words[b]&last!=0 || words[a+1..b].iter().any(|&w|w!=0)
+}
+
 impl TransportChain {
+    pub(crate) fn has_event_days(&self,lo:i64,hi:i64)->bool{
+        event_days_intersect(&self.event_days,lo,hi)
+    }
     // Compact the selected transport columns once, not on every lookup.
     pub(crate) fn retained_columns(&self, positions:&[u32], keep: impl Fn(TransportIdx)->bool) -> Option<Self> {
         let columns:Vec<_>=(0..self.transports.len()).filter(|&i|keep(self.transports[i])).collect();
@@ -520,6 +538,21 @@ mod tests {
             .push(BitfieldIdx(tt.bitfields.len() as u32));
         tt.bitfields.push(union);
         tt
+    }
+
+    #[test]
+    fn event_day_intersection_handles_empty_and_word_boundaries(){
+        let words=[1u64<<63,1u64<<1];
+        assert!(!event_days_intersect(&words,-4,-1));
+        assert!(!event_days_intersect(&words,0,62));
+        assert!(event_days_intersect(&words,63,63));
+        assert!(!event_days_intersect(&words,64,64));
+        assert!(event_days_intersect(&words,64,65));
+        assert!(event_days_intersect(&words,63,65));
+        assert!(!event_days_intersect(&words,66,i64::MAX));
+        assert!(!event_days_intersect(&words,1000,1001));
+        assert!(!event_days_intersect(&words,65,63));
+        assert!(!event_days_intersect(&[],0,100));
     }
 
     #[test]

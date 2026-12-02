@@ -393,6 +393,22 @@ impl NigiriRaptor {
             self.route_mark_.clear();
             for id in self.compressed_touched.drain(..){self.compressed_first[id]=usize::MAX;}
             let marked = self.station_mark_.indices();
+            // Every pure boarding event must lie between an actually
+            // marked previous-round ready time and the destination bound.
+            // Derive this per round (including retained profile labels),
+            // not from the requested date or the initial PING anchor:
+            // PONG reverses direction and can cross midnight.
+            let pure_window=self.route_mask.as_ref().and_then(|_|{
+                let ready=marked.iter().copied().filter(|&stop|stop!=self.target)
+                    .map(|stop|self.round_times_[k-1][stop])
+                    .filter(|&time|time!=self.invalid())
+                    .reduce(|a,b|best(a,b,self.reverse))?;
+                let bound=self.time_at_dest_[k];
+                if better(bound,ready,self.reverse){return None;}
+                let a=i64::from(ready).div_euclid(86_400);
+                let b=i64::from(bound).div_euclid(86_400);
+                Some((a.min(b),a.max(b)))
+            });
             let mut any_marked = false;
             for &stop in &marked {
                 if stop == self.target {
@@ -410,11 +426,11 @@ impl NigiriRaptor {
                     any_marked = true;
                     self.route_mark_.set(route.idx());
                 }
-                if let Some(mask)=self.route_mask.as_ref(){
-                    // Paper §4.3: pure fill-in routes have their OWN route IDs.
-                    // They never appear in the original timetable's route
-                    // adjacency and are never marked by original route ID.
-                    any_marked|=mask.mark_pure_at(stop,self.reverse,
+                if let (Some(mask),Some(window))=(self.route_mask.as_ref(),pure_window){
+                    // Paper §4.3: pure fill-in routes have independent IDs.
+                    // Skip date variants with no event in this round's
+                    // feasible boarding window before touching their scans.
+                    any_marked|=mask.mark_pure_at(stop,self.reverse,window,
                         &mut self.compressed_first,&mut self.compressed_touched);
                 }
             }
@@ -436,7 +452,7 @@ impl NigiriRaptor {
             // Scan live run instances before static transport chains, as in Nigiri.
             // Suppressed transport-days are excluded by the static scanner.
             self.scan_realtime(tt, k);
-            self.scan_routes(tt, k);
+            self.scan_routes(tt, k,pure_window);
             self.stats_.route_scan_ms += scan.elapsed().as_secs_f64() * 1000.0;
             self.route_mark_.clear();
             std::mem::swap(&mut self.prev_station_mark_, &mut self.station_mark_);
@@ -516,7 +532,8 @@ impl NigiriRaptor {
         );
     }
 
-    fn scan_routes(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
+    fn scan_routes(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize,
+        pure_window:Option<(i64,i64)>) {
         let routes = self.route_mark_.indices();
         // Limit memory and scheduling overhead. Each worker keeps one i32 per
         // stop, reset/merged only at touched stops, and shares all input labels.
@@ -538,7 +555,8 @@ impl NigiriRaptor {
         let pure_work = self.route_mask.as_ref().map_or(0, |mask| {
             pure_routes.iter().map(|&id| {
                 let pure=mask.pure_route(id);
-                let chains=pure.chains.iter().filter(|c|mask.chain_enabled(id,c)).count();
+                let chains=pure.chains.iter().filter(|c|mask.chain_enabled(id,c)
+                    && pure_window.is_some_and(|(lo,hi)|c.transport.has_event_days(lo,hi))).count();
                 (pure.stops.len()-self.compressed_first[id]).saturating_mul(chains)
             }).sum::<usize>()
         });
@@ -560,6 +578,7 @@ impl NigiriRaptor {
             realtime: self.realtime.as_deref(),
             route_mask:self.route_mask.as_ref(),
             compressed_first:&self.compressed_first,
+            pure_window,
         };
         if !parallel {
             let tmp = &mut self.tmp_;
@@ -807,6 +826,7 @@ struct RouteScan<'a> {
     realtime: Option<&'a RegionRealtimeSnapshot>,
     route_mask:Option<&'a super::mhypraptor::QueryMask>,
     compressed_first:&'a [usize],
+    pure_window:Option<(i64,i64)>,
 }
 impl RouteScan<'_> {
     /// Run a globally regrouped pure fill-in route. Its stop sequence is
@@ -818,6 +838,7 @@ impl RouteScan<'_> {
         mut emit:impl FnMut(usize,DeltaTime),
     ){
         let Some(mask)=self.route_mask else{return;};
+        let Some((lo,hi))=self.pure_window else{return;};
         let pure=mask.pure_route(id);
         let first_step=self.compressed_first[id];
         if first_step==usize::MAX{return;}
@@ -829,6 +850,7 @@ impl RouteScan<'_> {
         for pure_chain in &pure.chains{
             if !mask.chain_enabled(id,pure_chain){continue;}
             let chain=&pure_chain.transport;
+            if !chain.has_event_days(lo,hi){continue;}
             stats.mhypraptor_groups_scanned+=1;
             let mut onboard:Option<(DeltaTime,usize)>=None;
                 for step in first_step..len{

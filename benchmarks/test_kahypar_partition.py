@@ -55,6 +55,20 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(local["boundary_memberships"],0)
         self.assertEqual(scattered["boundary_memberships"],4)
 
+    def test_station_and_walk_catchments_reveal_endpoint_saturation(self):
+        graph = {"node_weights": [10]*4, "route_count": 4,
+                 "stop_routes": [[0], [1], [2], [3]],
+                 "station_groups": [[0,1], [2,3]],
+                 "transfer_pairs": []}
+        local = partition_quality(graph, [0,0,1,1])
+        scattered = partition_quality(graph, [0,1,0,1])
+        self.assertEqual(local["expected_active_mass"], scattered["expected_active_mass"])
+        self.assertLess(local["expected_access_active_mass"], scattered["expected_access_active_mass"])
+        self.assertEqual(scattered["saturated_access_stops"], 4)
+        graph["transfer_pairs"] = [(0,2)]
+        walking = partition_quality(graph, [0,0,1,1])
+        self.assertGreater(walking["expected_access_active_mass"], local["expected_access_active_mass"])
+
     def test_ignored_partition_footpaths_still_report_full_boundary(self):
         graph = {"node_weights":[10,10], "route_count":2,
                  "stop_routes":[[0],[1]], "transfer_pairs":[(0,1)],
