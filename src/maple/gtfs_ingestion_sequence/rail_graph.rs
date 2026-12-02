@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Point = [f64; 2];
 const METRES_PER_DEGREE: f64 = 111_195.0;
 const CUT_EPSILON: f64 = 0.5;
-const MAX_COMPARISONS: usize = 500_000;
+// Bound expensive geometric work, rather than merely counting path pairs.
+const MAX_SAMPLE_WORK: usize = 5_000_000;
+const SECTION_LENGTH_M: f64 = 2_000.0;
+const MAX_CANDIDATES_PER_PATH: usize = 4096;
 
 #[derive(Clone)]
 struct IndexedBox {
@@ -132,7 +135,12 @@ impl Path {
     }
 
     fn projections(&self, point: Point, radius: f64, lo: f64, hi: f64, tangent: Option<Point>) -> Vec<Projection> {
-        let mut out = Vec::new();
+        let mut out: Vec<_> = { let mut v = Vec::new(); self.visit_projections(point, radius, lo, hi, tangent, |p| v.push(p)); v };
+        out.sort_by(|a, b| a.measure.total_cmp(&b.measure).then(a.error.total_cmp(&b.error)));
+        out
+    }
+
+    fn visit_projections(&self, point: Point, radius: f64, lo: f64, hi: f64, tangent: Option<Point>, mut visit: impl FnMut(Projection)) {
         for entry in self.index.locate_in_envelope_intersecting(&query_bounds(point, radius)) {
             let i = entry.index;
             let start = self.measures[i];
@@ -159,17 +167,18 @@ impl Path {
             let max_t = ((hi - start) / (end - start)).clamp(0.0, 1.0);
             let t = ((w[0] * v[0] + w[1] * v[1]) / len_sq).clamp(min_t, max_t);
             let error = distance(point, interpolate(a, b, t));
-            if error <= radius {
-                out.push(Projection { measure: start + t * (end - start), error });
-            }
+            if error <= radius { visit(Projection { measure: start + t * (end - start), error }); }
         }
-        out.sort_by(|a, b| a.measure.total_cmp(&b.measure).then(a.error.total_cmp(&b.error)));
-        out
     }
 
     fn nearest(&self, point: Point, radius: f64, lo: f64, hi: f64, tangent: Option<Point>) -> Option<Projection> {
-        self.projections(point, radius, lo, hi, tangent).into_iter()
-            .min_by(|a, b| a.error.total_cmp(&b.error).then(a.measure.total_cmp(&b.measure)))
+        let mut best: Option<Projection> = None;
+        self.visit_projections(point, radius, lo, hi, tangent, |p| {
+            if best.is_none_or(|b| p.error.total_cmp(&b.error).then(p.measure.total_cmp(&b.measure)).is_lt()) {
+                best = Some(p);
+            }
+        });
+        best
     }
 }
 
@@ -455,14 +464,16 @@ struct Cut {
 }
 
 fn add_cut(cuts: &mut Vec<Cut>, measure: f64, endpoint: Endpoint) -> bool {
-    if let Some(c) = cuts.iter_mut().find(|c| (c.measure - measure).abs() <= CUT_EPSILON) {
+    let i = cuts.partition_point(|c| c.measure < measure - CUT_EPSILON);
+    if let Some(c) = cuts.get_mut(i).filter(|c| (c.measure - measure).abs() <= CUT_EPSILON) {
         if c.endpoint.station.is_none() && endpoint.station.is_some() {
             c.endpoint = endpoint;
             return true;
         }
         return false;
     }
-    cuts.push(Cut { measure, endpoint });
+    let i = cuts.partition_point(|c| c.measure < measure);
+    cuts.insert(i, Cut { measure, endpoint });
     true
 }
 
@@ -471,10 +482,9 @@ fn propagate(
     f0: f64, f1: f64, t0: f64, t1: f64, tolerance: f64,
 ) -> bool {
     let mut changed = false;
-    for cut in source {
-        if cut.measure < f0.min(f1) - CUT_EPSILON || cut.measure > f0.max(f1) + CUT_EPSILON {
-            continue;
-        }
+    let start = source.partition_point(|c| c.measure < f0.min(f1) - CUT_EPSILON);
+    let end = source.partition_point(|c| c.measure <= f0.max(f1) + CUT_EPSILON);
+    for cut in &source[start..end] {
         // The endpoints of an overlap are exact correspondence anchors.
         let m = if (cut.measure - f0).abs() <= CUT_EPSILON { Some(t0) }
             else if (cut.measure - f1).abs() <= CUT_EPSILON { Some(t1) }
@@ -525,11 +535,52 @@ impl Nodes {
     }
 }
 
-fn preference(a: &Edge, b: &Edge) -> std::cmp::Ordering {
-    a.generated.cmp(&b.generated)
-        .then(b.pattern_length_m.total_cmp(&a.pattern_length_m))
-        .then(a.source_shape_id.cmp(&b.source_shape_id))
-        .then_with(|| a.id().cmp(&b.id()))
+#[derive(Clone, Copy)]
+struct OrderedLength(f64);
+impl PartialEq for OrderedLength {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
+}
+impl Eq for OrderedLength {}
+impl PartialOrd for OrderedLength {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for OrderedLength {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.total_cmp(&other.0) }
+}
+
+// Index bounded arclength sections, not entire diagonal country-scale envelopes.
+// The original path remains intact for overlap verification and station cuts.
+fn section_boxes(path: &Path, index: usize, radius: f64) -> Vec<IndexedBox> {
+    let count = (path.length() / SECTION_LENGTH_M).ceil().max(1.0) as usize;
+    (0..count).map(|i| {
+        let from = i as f64 * SECTION_LENGTH_M;
+        let to = ((i + 1) as f64 * SECTION_LENGTH_M).min(path.length());
+        let points = path.slice(from, to);
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for p in points {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let dy = radius / METRES_PER_DEGREE;
+        let dx = dy / (lo[1].abs().max(hi[1].abs()) + dy).min(90.0).to_radians().cos().max(1e-8);
+        IndexedBox { bounds: AABB::from_corners([lo[0]-dx,lo[1]-dy],[hi[0]+dx,hi[1]+dy]), index }
+    }).collect()
+}
+
+fn local_candidates(path: &Path, i: usize, index: &RTree<IndexedBox>, tolerance: f64) -> BTreeSet<usize> {
+    let mut candidates = BTreeSet::new();
+    for section in section_boxes(path, i, tolerance) {
+        for hit in index.locate_in_envelope_intersecting(&section.bounds) {
+            if hit.index > i {
+                candidates.insert(hit.index);
+                if candidates.len() >= MAX_CANDIDATES_PER_PATH { return candidates; }
+            }
+        }
+    }
+    candidates
 }
 
 /// Consolidate a route or an operator's routes. The same algorithm is used for
@@ -538,7 +589,7 @@ pub fn consolidate(mut input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
     for e in &mut input {
         e.normalize();
     }
-    input.sort_by(preference);
+    input.sort_by_cached_key(|e| (e.generated, std::cmp::Reverse(OrderedLength(e.pattern_length_m)), e.source_shape_id.clone(), e.id()));
     let mut exact: BTreeMap<String, Edge> = BTreeMap::new();
     for e in input {
         let key = e.id();
@@ -561,24 +612,35 @@ pub fn consolidate(mut input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
             opaque.push(e);
         }
     }
-    let index = RTree::bulk_load(paths.iter().enumerate().map(|(i, p)| IndexedBox {
-        bounds: p.bounds(0.0), index: i,
-    }).collect());
+    let started = std::time::Instant::now();
+    let index = RTree::bulk_load(paths.iter().enumerate()
+        .flat_map(|(i, p)| section_boxes(p, i, 0.0)).collect());
     let mut common = Vec::new();
-    let mut comparisons = 0;
+    let mut comparisons = 0usize;
+    let mut work = 0usize;
+    let mut limited = false;
     'pairs: for (i, a) in paths.iter().enumerate() {
-        let mut nearby: Vec<usize> = index.locate_in_envelope_intersecting(&a.bounds(tolerance))
-            .map(|b| b.index).filter(|&j| j > i).collect();
-        nearby.sort_unstable();
+        let nearby = local_candidates(a, i, &index, tolerance);
+        limited |= nearby.len() >= MAX_CANDIDATES_PER_PATH;
         for j in nearby {
-            comparisons += 1;
-            if comparisons > MAX_COMPARISONS {
-                eprintln!("Rail graph comparison budget exceeded; retaining unmerged corridors");
+            // Charge for the maximum traversal length of each verification,
+            // including forward/reverse equivalence and overlap sampling.
+            let estimate = (a.length().max(paths[j].length()) / (tolerance * 0.35).max(5.0)).ceil() as usize;
+            let charge = estimate.saturating_add(1).saturating_mul(4);
+            if charge > MAX_SAMPLE_WORK.saturating_sub(work) {
+                limited = true;
                 break 'pairs;
             }
+            work += charge;
+            comparisons += 1;
             common.extend(overlaps(a, &paths[j], i, j, tolerance));
         }
     }
+    if limited {
+        eprintln!("Rail graph work budget reached; retaining unmerged corridors");
+    }
+    eprintln!("Rail graph: paths={} comparisons={} estimated_samples={} overlaps={} elapsed={:.2}s",
+        paths.len(), comparisons, work, common.len(), started.elapsed().as_secs_f64());
     let mut cuts: Vec<Vec<Cut>> = edges.iter().zip(&paths).map(|(e, p)| vec![
         Cut { measure: 0.0, endpoint: e.from.clone() },
         Cut { measure: p.length(), endpoint: e.to.clone() },
@@ -629,7 +691,8 @@ pub fn consolidate(mut input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
                 else if (c.measure - o.a1).abs() <= CUT_EPSILON { Some(o.b1) }
                 else { paths[o.b].nearest(paths[o.a].point(c.measure), tolerance, o.b0.min(o.b1), o.b0.max(o.b1), None).map(|p| p.measure) };
             if let Some(m) = m {
-                if let Some(j) = cuts[o.b].iter().position(|c| (c.measure - m).abs() <= CUT_EPSILON) {
+                let j = cuts[o.b].partition_point(|c| c.measure < m - CUT_EPSILON);
+                if cuts[o.b].get(j).is_some_and(|c| (c.measure - m).abs() <= CUT_EPSILON) {
                     nodes.join(offsets[o.a] + i, offsets[o.b] + j);
                 }
             }
@@ -652,7 +715,7 @@ pub fn consolidate(mut input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
             pieces.push(piece);
         }
     }
-    pieces.sort_by(preference);
+    pieces.sort_by_cached_key(|e| (e.generated, std::cmp::Reverse(OrderedLength(e.pattern_length_m)), e.source_shape_id.clone(), e.id()));
     let mut groups: BTreeMap<(Endpoint, Endpoint), Vec<(Edge, Path)>> = BTreeMap::new();
     for piece in pieces {
         let Some(path) = Path::new(piece.points.clone()) else {
@@ -693,6 +756,20 @@ mod tests {
         Edge { from: Endpoint::station(from), to: Endpoint::station(to),
             pattern_length_m: 100_000.0, points, routes: BTreeSet::from([route.into()]),
             source_shape_id: Some(route.into()), generated: false, opaque: false }
+    }
+    #[test]
+    fn section_index_rejects_disjoint_diagonal_corridors() {
+        let a = Path::new(vec![[0.0,45.0],[1.0,46.0]]).unwrap();
+        let b = Path::new(vec![[0.0,45.2],[0.8,46.0]]).unwrap();
+        let index = RTree::bulk_load(section_boxes(&b, 1, 0.0));
+        assert!(local_candidates(&a, 0, &index, 100.0).is_empty());
+    }
+    #[test]
+    fn section_index_detects_overlap_across_section_boundary() {
+        let a = Path::new(vec![[0.0,45.0],[0.1,45.0]]).unwrap();
+        let b = Path::new(vec![[0.025,45.0],[0.075,45.0]]).unwrap();
+        let index = RTree::bulk_load(section_boxes(&b, 1, 0.0));
+        assert_eq!(local_candidates(&a, 0, &index, 100.0), BTreeSet::from([1]));
     }
     #[test]
     fn opposite_directions_and_short_turns() {
