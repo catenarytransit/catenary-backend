@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare unmodified main against experimental flat HypRAPTOR.
+"""Compare the unmodified main routing executable against flat HypRAPTOR.
 Both use one Swiss GTFS snapshot, one OSR graph, and one runner.
+The shared timetable is produced by the corrected experimental Gentian.
 """
 import argparse
 import csv
@@ -321,7 +322,12 @@ def preprocess_timetable(timetable, sidecar):
                 shutil.copyfile(source, target)
 
 
-def compile_mode(mode, first_day):
+def compile_mode(mode, first_day, *, gentian_mode=None):
+    # Keep the Maple ingestion and database selection independent from the
+    # compiler revision. Both routing executables must read the same correctly
+    # encoded v6 event sequence; the pinned main Gentian inverted dwell slots.
+    gentian_mode = gentian_mode or mode
+    gentian = binaries(gentian_mode) / "gentian"
     url = database(mode)
     env = env_for(mode)
     cfg = config(url)
@@ -332,24 +338,27 @@ def compile_mode(mode, first_day):
     ingestion = time.perf_counter() - started
     counts = table_counts(mode)
     run(["psql", url, "-v", "ON_ERROR_STOP=1", "-c", "ANALYZE"], f"{mode}-analyze.log")
-    raw = subprocess.check_output([binaries(mode) / "gentian", "--region", "switzerland",
+    raw = subprocess.check_output([gentian, "--region", "switzerland",
                                    "--regions-config", rc, "--list-chateaux"], env=env, text=True)
     selection = json.loads(raw)
     dump(OUT / f"{mode}-selection.json", selection)
     assert {s["onestop_feed_id"] for s in selection["sources"]} == {FEED}, selection
     started = time.perf_counter()
     geometry=benchmark_geometry()
-    run([binaries(mode) / "gentian", "--region", "switzerland", "--regions-config", rc,
+    run([gentian, "--region", "switzerland", "--regions-config", rc,
          "--first-utc-day", first_day, "--day-count", str(geometry["days"]),
          "--osr-dir", OSR, "--max-seconds", str(geometry["max_seconds"]), "--candidate-meters", str(geometry["candidate_meters"]),
          "--schedule-memory-mib", "128", "--scratch-dir", WORK / "scratch",
          "--build", "--output", dest], f"{mode}-gentian.log", env=env, timeout=7200)
     compile_seconds = time.perf_counter() - started
-    info = json.loads(subprocess.check_output([binaries(mode) / "gentian", "--inspect-timetable", dest], text=True))
+    info = json.loads(subprocess.check_output([gentian, "--inspect-timetable", dest], text=True))
     assert info["route_count"] > 0 and {x["feed_id"] for x in info["sources"]} == {FEED}
     dump(OUT / f"{mode}-timetable.json", info)
+    revision_file = OUT / ("main-revision.txt" if gentian_mode == "main" else "experimental-revision.txt")
     result = {"ingest_seconds": ingestion, "compile_seconds": compile_seconds,
-              "database_bytes": counts["database_bytes"]}
+              "database_bytes": counts["database_bytes"],
+              "gentian_variant": gentian_mode,
+              "gentian_revision": revision_file.read_text().strip() if revision_file.exists() else None}
     return result
 
 def sizes(mode):
@@ -866,9 +875,11 @@ def main():
             raise RuntimeError("local snapshot HTTP server did not start")
         patch_atlas("http://127.0.0.1:8765/switzerland.zip")
         builds = {}
-        # Compile once: both query variants use the exact same timetable and
-        # routing-index files, DB and OSR data. Hard links avoid a second import.
-        builds["main"] = compile_mode("main", first_day)
+        # Compile once with the corrected Gentian (the pinned main compiler
+        # reverses intermediate arrival/departure slots). The pinned main
+        # Edelweiss executable is unchanged and reads the same corrected
+        # timetable and routing-index files as HypRAPTOR.
+        builds["main"] = compile_mode("main", first_day, gentian_mode="mhypraptor")
         builds["main"]["sizes"] = sizes("main")
         region_config("mhypraptor")
         for path in (WORK / "main").glob("switzerland.*"):

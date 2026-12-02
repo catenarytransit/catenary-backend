@@ -577,7 +577,17 @@ fn assemble_batch(
             let mut profiles = Vec::with_capacity(chain.len());
             for schedule in &chain {
                 let mut encoded = Vec::with_capacity(schedule.events.len() * 2 - 2);
+                // The v6 timetable reader uses arrival(i) at 2*i-1
+                // and departure(i) at 2*i. Arrival MUST precede departure
+                // at every intermediate stop, including nonzero dwell.
                 for (i, event) in schedule.events.iter().enumerate() {
+                    if i > 0 {
+                        ensure!(
+                            event.arrival >= 0 && event.arrival <= i64::from(Delta::MAX_SECONDS),
+                            "arrival offset outside Delta representation"
+                        );
+                        encoded.push(Delta::from_seconds(u32::try_from(event.arrival)?)?.0);
+                    }
                     if i + 1 < schedule.events.len() {
                         ensure!(
                             event.departure >= 0
@@ -586,16 +596,16 @@ fn assemble_batch(
                         );
                         encoded.push(Delta::from_seconds(u32::try_from(event.departure)?)?.0);
                     }
-                    if i > 0 {
-                        ensure!(
-                            event.arrival >= 0 && event.arrival <= i64::from(Delta::MAX_SECONDS),
-                            "arrival offset outside Delta representation"
-                        );
-                        encoded.push(Delta::from_seconds(u32::try_from(event.arrival)?)?.0);
-                    }
                 }
                 // Interleaved event order: departure(0), arrival(1),
                 // departure(1), ..., arrival(last).
+                // Delta's packed u32 is not numerically chronological
+                // across midnight: compare decoded seconds.
+                ensure!(
+                    encoded.windows(2).all(|pair|
+                        Delta(pair[0]).seconds() <= Delta(pair[1]).seconds()),
+                    "nonchronological timing profile for trip {}", schedule.trip_id
+                );
                 let profile = if let Some(&existing) = profile_index.get(&encoded) {
                     existing
                 } else {
@@ -1741,7 +1751,7 @@ mod tests {
                 Event {
                     stop: LocationIdx(1),
                     arrival: middle,
-                    departure: middle,
+                    departure: middle + 10,
                 },
                 Event {
                     stop: LocationIdx(0),
@@ -1770,6 +1780,23 @@ mod tests {
         let view = ZeroCopyTimetable::new(&bytes).unwrap();
         for trip in ["a", "b", "c"] {
             assert!(view.trip_by_source_id(SourceIdx(0), trip).is_some());
+        }
+        // Nonzero dwell must survive external assembly AND the public
+        // timetable reader. The previous encoder swapped these two slots.
+        for (i, &route) in view.transport_route().iter().enumerate() {
+            let transport = TransportIdx(i as u32);
+            let events = view.events_for_transport(transport).unwrap();
+            let (arrival, departure) = (
+                view.event_time(route, transport, 1, true).unwrap().seconds(),
+                view.event_time(route, transport, 1, false).unwrap().seconds(),
+            );
+            assert_eq!(departure - arrival, 10);
+            let expected = match view.transport_first_dep_offset()[i].seconds() {
+                130 => [0, 20, 30, 450],
+                100 | 800 => [0, 200, 210, 400],
+                other => panic!("unexpected first departure {other}"),
+            };
+            assert_eq!(events.iter().map(|e| e.seconds()).collect::<Vec<_>>(), expected);
         }
         // A circular route visits stop a twice, but must appear only once in
         // stop a's route index, which is sorted by internal route index.
