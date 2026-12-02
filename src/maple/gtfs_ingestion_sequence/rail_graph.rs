@@ -334,13 +334,14 @@ pub fn pattern_edges(
     stations: &[Station],
     radius: f64,
 ) -> Option<Vec<Edge>> {
-    let generated = source_shape_id.is_none();
+    // Never build graph edges from synthetic straight lines between stops.
+    let source_shape_id = source_shape_id?;
     let path = Path::new(points)?;
     let route_ids = BTreeSet::from([route.to_owned()]);
     let make = |from, to, points, opaque| Edge {
         from, to, points, routes: route_ids.clone(),
-        source_shape_id: source_shape_id.map(str::to_owned),
-        pattern_length_m: path.length(), generated, opaque,
+        source_shape_id: Some(source_shape_id.to_owned()),
+        pattern_length_m: path.length(), generated: false, opaque,
     };
     let Some(measures) = locate_stations(&path, stations, radius) else {
         return Some(vec![make(Endpoint::virtual_at(path.points[0]),
@@ -788,6 +789,15 @@ mod tests {
         let b = Path::new(vec![[0.025,45.0],[0.075,45.0]]).unwrap();
         let index = RTree::bulk_load(section_boxes(&b, 1, 0.0));
         assert_eq!(local_candidates(&a, 0, &index, 100.0), BTreeSet::from([1]));
+    }
+    #[test]
+    fn generated_stop_to_stop_patterns_do_not_enter_graph() {
+        let a = station("A",0.0,45.0);
+        let b = station("B",0.02,45.0);
+        let points = vec![a.point,b.point];
+        assert!(pattern_edges("R",None,points.clone(),&[a.clone(),b.clone()],100.0).is_none());
+        let edges = pattern_edges("R",Some("real"),points,&[a,b],100.0).unwrap();
+        assert!(edges.iter().all(|edge| !edge.generated));
     }
     #[test]
     fn opposite_directions_and_short_turns() {

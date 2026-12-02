@@ -1107,7 +1107,7 @@ FROM (
     CROSS JOIN LATERAL (
         SELECT ARRAY(
             SELECT r.route_id FROM unnest(raw.routes) AS r(route_id)
-            WHERE NOT EXISTS (
+            WHERE coalesce(raw.stop_to_stop_generated,false) OR NOT EXISTS (
                 SELECT 1 FROM gtfs.rail_shape_segments s
                 WHERE s.onestop_feed_id = raw.onestop_feed_id
                   AND s.attempt_id = raw.attempt_id
@@ -1188,7 +1188,7 @@ mod rail_segment_api_tests {
     fn fallback_checks_feed_attempt_and_route_membership() {
         let sql = unprocessed_rail_shapes_query(11,0,0,"route_type = 2");
         for predicate in ["s.onestop_feed_id = raw.onestop_feed_id", "s.attempt_id = raw.attempt_id",
-            "s.route_id = r.route_id", "s.allowed_spatial_query", "NOT EXISTS", "NOT raw.rail_segmented"] {
+            "s.route_id = r.route_id", "s.allowed_spatial_query", "NOT EXISTS", "NOT raw.rail_segmented", "WHERE coalesce(raw.stop_to_stop_generated,false) OR NOT EXISTS"] {
             assert!(sql.contains(predicate));
         }
     }
