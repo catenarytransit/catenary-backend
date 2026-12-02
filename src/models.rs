@@ -134,6 +134,34 @@ pub struct RailShapeSegment {
 }
 
 #[derive(Queryable, Selectable, Insertable, Clone)]
+#[diesel(table_name = crate::schema::gtfs::rail_map_corridors)]
+pub struct RailMapCorridor {
+    pub onestop_feed_id: String,
+    pub attempt_id: String,
+    pub chateau: String,
+    pub scope: String,
+    pub group_id: String,
+    pub segment_id: String,
+    pub route_id: Option<String>,
+    pub agency_id: Option<String>,
+    pub route_type: i16,
+    pub routes: Vec<Option<String>>,
+    pub route_label: Option<String>,
+    pub color: Option<String>,
+    pub text_color: Option<String>,
+    pub from_station_id: Option<String>,
+    pub to_station_id: Option<String>,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub source_shape_id: Option<String>,
+    pub length_m: f64,
+    pub linestring: postgis_diesel::types::LineString<postgis_diesel::types::Point>,
+    pub stop_to_stop_generated: bool,
+    pub allowed_spatial_query: bool,
+    pub use_for_map: bool,
+}
+
+#[derive(Queryable, Selectable, Insertable, Clone)]
 #[diesel(table_name = crate::schema::gtfs::shapes)]
 pub struct Shape {
     pub onestop_feed_id: String,
