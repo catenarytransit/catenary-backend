@@ -11,7 +11,7 @@ use super::routing_index::{IndexArray, Section, read_slice, write_slice};
 use bytemuck::{Pod, Zeroable};
 use memmap2::{Mmap, MmapOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use super::transport_index::{SelectedTransport, TransportChain, TransportIndex};
+use super::transport_index::{SelectedTransport, TransportChain, TransportIndex, consolidate_retained_trips};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 const DAY: i64 = 86_400;
 const MAX_PROFILE_DURATION: i64 = 5 * DAY;
 // The benchmark CLI RouterSettings already limits queries to five boardings.
@@ -1526,6 +1526,17 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let metadata=serde_json::to_vec(&idx)?;
     write_cr(output,&metadata,&idx,&tt,&transports)?;
     let verified=map_cr(output,&metadata,&idx,&tt).context("validate compressed fill-in")?;
+    let (consolidated,_)=map_pure_cr(output,&metadata,&idx,&tt,&verified,true)
+        .context("validate consolidated FIFO chains")?;
+    let original_group_chains=verified.iter().flatten().flat_map(|r|&r.groups)
+        .map(|g|g.chains.len()).sum::<usize>();
+    let consolidated_chains=consolidated.iter().map(|r|r.chains.len()).sum::<usize>();
+    let consolidated_slots=consolidated.iter().map(|r|r.stops.len()*r.chains.len()).sum::<usize>();
+    let original_group_slots=verified.iter().flatten().flat_map(|r|&r.groups)
+        .map(|g|g.stops.len()*g.chains.len()).sum::<usize>();
+    let (shared_routes,consolidated_costs)=consolidation_costs(&consolidated,route_count);
+    eprintln!("HypRAPTOR FIFO consolidation: chains={original_group_chains}->{consolidated_chains} chain_stop_slots={original_group_slots}->{consolidated_slots} shared_origins={}",
+        shared_routes.iter().filter(|&&v|v).count());
     for route in verified.iter().flatten() {
         for g in &route.groups {
             for chain in &g.chains {
@@ -1563,7 +1574,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
             if let Some(s)=&verified[r]{
                 let compact=s.groups.iter().map(|g|g.stops.len() as u64*g.chains.len() as u64).sum::<u64>();
                 compressed_slots+=compact;
-                if compact>=slots{expanded+=1;}
+                if !shared_routes[r] && prefer_full_scan(slots as usize,consolidated_costs[r]){expanded+=1;}
                 for g in &s.groups{
                     for chain in &g.chains{
                         for &cal in chain.calendars.iter(){
@@ -1582,7 +1593,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
             histogram[bucket]+=1;
         }
     }
-    let diagnostics=serde_json::json!({"day_count":tt.header().day_count,"locations":tt.coordinates().len(),"directed_footpaths_by_seconds":histogram,"footpath_bucket_upper_seconds":[120,200,300,600,900,u32::MAX],"cells":diagnostics});
+    let diagnostics=serde_json::json!({"day_count":tt.header().day_count,"locations":tt.coordinates().len(),"directed_footpaths_by_seconds":histogram,"footpath_bucket_upper_seconds":[120,200,300,600,900,u32::MAX],"original_group_fifo_chains":original_group_chains,"consolidated_fifo_chains":consolidated_chains,"original_group_chain_stop_slots":original_group_slots,"consolidated_chain_stop_slots":consolidated_slots,"shared_original_routes":shared_routes.iter().filter(|&&v|v).count(),"cells":diagnostics});
     eprintln!("HypRAPTOR layout diagnostics: {diagnostics}");
     std::fs::write(output.with_extension("diagnostics.json"),serde_json::to_vec_pretty(&diagnostics)?)?;
     drop(verified);
@@ -1602,8 +1613,11 @@ fn useful_mask(mask:Vec<bool>)->Option<Vec<bool>> {
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct CrHeader {
     magic:u32, version:u32, metadata_digest:[u8;32],
-    file_size:u64, cells:Section,
+    file_size:u64, cells:Section, pure_routes:Section,
 }
+#[repr(C)]
+#[derive(Clone,Copy,Pod,Zeroable)]
+struct CrPureRoute { stops:Section, chains:Section }
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct CrCell { full_routes:Section, groups:Section }
@@ -1671,9 +1685,14 @@ pub(crate) struct PureMember {
     pub(crate) group:usize,
     pub(crate) cell:u8,
 }
+pub(crate) struct PureChain {
+    pub(crate) transport:TransportChain,
+    cells:u64,
+}
 pub(crate) struct PureRoute {
     pub(crate) stops:Vec<super::timetable::PackedStop>,
     pub(crate) members:Vec<PureMember>,
+    pub(crate) chains:Vec<PureChain>,
     cells:u64,
 }
 /// HypRAPTOR-cr: globally regroup trips by their *resulting* stop sequence,
@@ -1691,7 +1710,7 @@ fn regroup_pure_routes(
             let id=if let Some(&id)=by_pattern.get(&key){id}else{
                 let id=pure.len();
                 pure.push(PureRoute{
-                    stops:group.stops.to_vec(),members:Vec::new(),cells:0
+                    stops:group.stops.to_vec(),members:Vec::new(),chains:Vec::new(),cells:0
                 });
                 by_pattern.insert(key,id);
                 id
@@ -1710,6 +1729,29 @@ fn regroup_pure_routes(
     }
     (pure,at)
 }
+fn reduced_events(tt:&ZeroCopyTimetable<'_>,t:TransportIdx,positions:&[u32])->Vec<u32>{
+    let events=tt.events_for_transport(t).expect("validated source timing profile");
+    let first=tt.transport_first_dep_offset()[t.idx()].seconds();
+    let mut result=Vec::with_capacity(positions.len()*2-2);
+    for (i,&p) in positions.iter().enumerate(){
+        if i>0{result.push(first.checked_add(events[p as usize*2-1].seconds()).expect("arrival offset"));}
+        if i+1<positions.len(){result.push(first.checked_add(events[p as usize*2].seconds()).expect("departure offset"));}
+    }
+    result
+}
+
+fn write_chain(out:&mut (impl Write+Seek),c:&TransportChain)->Result<CrChain>{
+    Ok(CrChain{
+        transports:write_slice(out,&c.transports)?,
+        first_departures:write_slice(out,&c.first_departures)?,
+        patterns:write_slice(out,&c.patterns)?,
+        offsets:write_slice(out,&c.offsets)?,
+        calendars:write_slice(out,&c.calendars)?,
+        event_days:write_slice(out,&c.event_days)?,
+        n_patterns:c.n_patterns as u64,
+    })
+}
+
 fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex)->Result<()> {
     ensure!(cfg!(target_endian="little") && std::mem::size_of::<usize>()==8,"HypRAPTOR-cr requires 64-bit little-endian");
     let path=cr_path(path);
@@ -1750,7 +1792,32 @@ fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,trans
         cells.push(CrCell{full_routes,groups:write_slice(&mut out,&groups)?});
     }
     let cells=write_slice(&mut out,&cells)?;
-    let h=CrHeader{magic:CR_MAGIC,version:VERSION,metadata_digest:*blake3::hash(metadata).as_bytes(),file_size:out.stream_position()?,cells};
+    // Compile all reduced trips into shared FIFO chains at preprocessing time,
+    // irrespective of their original route or cell. Keep the original group
+    // sections as provenance and a reference for the experimental cost guard.
+    // Only one reduced pattern's event rows need to be materialized at once.
+    let mut by_pattern=BTreeMap::<Vec<u32>,Vec<(TransportIdx,&[u32])>>::new();
+    for fill in &level.fill{
+        for e in &fill.events{
+            let original=tt.stops_on(RouteIdx(e.route));
+            for g in &e.groups{
+                let key=g.positions.iter().map(|&p|original[p as usize].0).collect::<Vec<_>>();
+                by_pattern.entry(key).or_default().extend(g.transports.iter()
+                    .map(|&t|(TransportIdx(t),g.positions.as_slice())));
+            }
+        }
+    }
+    let mut pure=Vec::with_capacity(by_pattern.len());
+    for (key,trips) in by_pattern{
+        let stops=key.into_iter().map(super::timetable::PackedStop).collect::<Vec<_>>();
+        let rows=trips.into_iter().map(|(t,p)|(t,reduced_events(tt,t,p))).collect();
+        let chains=consolidate_retained_trips(tt,rows);
+        ensure!(!chains.is_empty(),"empty consolidated pure route");
+        let chain_desc=chains.iter().map(|chain|write_chain(&mut out,chain)).collect::<Result<Vec<_>>>()?;
+        pure.push(CrPureRoute{stops:write_slice(&mut out,&stops)?,chains:write_slice(&mut out,&chain_desc)?});
+    }
+    let pure_routes=write_slice(&mut out,&pure)?;
+    let h=CrHeader{magic:CR_MAGIC,version:VERSION,metadata_digest:*blake3::hash(metadata).as_bytes(),file_size:out.stream_position()?,cells,pure_routes};
     out.seek(SeekFrom::Start(0))?;out.write_all(bytemuck::bytes_of(&h))?;
     let file=out.into_inner().map_err(|e|e.into_error())?;file.sync_all()?;
     std::fs::rename(tmp,path)?;
@@ -1828,6 +1895,95 @@ fn map_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>)->Resul
     Ok(sparse)
 }
 
+// Load already-consolidated event-major arrays directly from the CR mmap.
+// The original group sections supply reconstruction provenance, not runtime
+// scan chains. Validate the exact transport partition and (at build time)
+// every retained event against the original timetable.
+fn map_pure_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,
+    sparse:&[Option<SparseRoute>],verify_times:bool)
+    ->Result<(Vec<PureRoute>,Vec<Vec<(u32,u32)>>)>{
+    let file=std::fs::File::open(cr_path(path))?;
+    let bytes:Arc<Mmap>=Arc::new(unsafe{MmapOptions::new().map(&file)?});
+    let h:CrHeader=bytemuck::pod_read_unaligned(bytes.get(..std::mem::size_of::<CrHeader>()).context("truncated pure-route header")?);
+    ensure!(h.magic==CR_MAGIC && h.version==VERSION && h.file_size==bytes.len() as u64
+        && h.metadata_digest==*blake3::hash(metadata).as_bytes(),"stale pure-route binary");
+    let cells=&idx.levels[0].cells;
+    let (mut routes,at)=regroup_pure_routes(sparse,cells,tt.coordinates().len());
+    let mut ids=routes.iter().enumerate().map(|(i,r)|
+        (r.stops.iter().map(|s|s.0).collect::<Vec<_>>(),i)).collect::<BTreeMap<_,_>>();
+    let descs=read_slice::<CrPureRoute>(&bytes,h.pure_routes)?;
+    ensure!(descs.len()==routes.len(),"consolidated route count mismatch");
+    for desc in descs{
+        let stops=read_slice::<super::timetable::PackedStop>(&bytes,desc.stops)?;
+        let key=stops.iter().map(|s|s.0).collect::<Vec<_>>();
+        let id=ids.remove(&key).context("unexpected or duplicate pure route")?;
+        let route=&mut routes[id];
+        let mut expected=BTreeMap::<u32,&[u32]>::new();
+        for member in &route.members{
+            let group=&sparse[member.route.idx()].as_ref().unwrap().groups[member.group];
+            for chain in &group.chains{
+                for &transport in chain.transports.iter(){
+                    ensure!(expected.insert(transport.0,&group.positions[..]).is_none(),"duplicate pure transport provenance");
+                }
+            }
+        }
+        for c in read_slice::<CrChain>(&bytes,desc.chains)?{
+            let chain=TransportChain{
+                transports:IndexArray::mapped(Arc::clone(&bytes),c.transports)?,
+                first_departures:IndexArray::mapped(Arc::clone(&bytes),c.first_departures)?,
+                patterns:IndexArray::mapped(Arc::clone(&bytes),c.patterns)?,
+                offsets:IndexArray::mapped(Arc::clone(&bytes),c.offsets)?,
+                calendars:IndexArray::mapped(Arc::clone(&bytes),c.calendars)?,
+                event_days:IndexArray::mapped(Arc::clone(&bytes),c.event_days)?,
+                n_patterns:usize::try_from(c.n_patterns)?,
+            };
+            let n=chain.transports.len();
+            let slots=stops.len()*2-2;
+            ensure!(n>0 && chain.n_patterns>0 && chain.first_departures.len()==n
+                && chain.calendars.len()==n && chain.patterns.len()==n
+                && chain.offsets.len()==slots.checked_mul(chain.n_patterns).context("pure event count overflow")?
+                && chain.patterns.iter().all(|&p|p<chain.n_patterns),"invalid consolidated chain dimensions");
+            let mut chain_cells=0u64;
+            for (col,&transport) in chain.transports.iter().enumerate(){
+                let positions=expected.remove(&transport.0).context("unexpected or duplicate consolidated transport")?;
+                ensure!(chain.calendars[col]==tt.transport_traffic_days()[transport.idx()],"consolidated calendar changed");
+                chain_cells|=1u64<<cells[tt.transport_route()[transport.idx()].idx()];
+                if verify_times{
+                    let events=reduced_events(tt,transport,positions);
+                    for (slot,&event) in events.iter().enumerate(){
+                        ensure!(chain.event_offset(col,slot)==i64::from(event),"consolidated event changed");
+                        if col>0{
+                            let prev=chain.event_offset(col-1,slot);
+                            ensure!(prev<=i64::from(event) && prev/DAY==i64::from(event)/DAY,
+                                "consolidated chain violates FIFO/day offsets");
+                        }
+                    }
+                }
+            }
+            route.chains.push(PureChain{transport:chain,cells:chain_cells});
+        }
+        ensure!(expected.is_empty() && !route.chains.is_empty(),"missing consolidated transports");
+    }
+    ensure!(ids.is_empty(),"missing consolidated routes");
+    Ok((routes,at))
+}
+
+fn consolidation_costs(routes:&[PureRoute],n:usize)->(Vec<bool>,Vec<usize>){
+    let mut shared=vec![false;n];
+    let mut costs=vec![0usize;n];
+    for pure in routes{
+        let Some(first)=pure.members.first() else{continue;};
+        if pure.members.iter().any(|m|m.route!=first.route){
+            // The cost of a shared chain cannot be charged independently
+            // to each original route. Do not undo cross-route consolidation.
+            for m in &pure.members{shared[m.route.idx()]=true;}
+        }else{
+            costs[first.route.idx()]+=pure.stops.len()*pure.chains.len();
+        }
+    }
+    (shared,costs)
+}
+
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub(crate) enum FootpathPolicy{
     #[default]
@@ -1874,12 +2030,12 @@ impl QueryMask {
     pub(crate) fn pure_route(&self,id:usize)->&PureRoute{
         &self.pure_routes[id]
     }
-    pub(crate) fn pure_group(&self,member:&PureMember)->&SparseGroup{
-        &self.sparse[member.route.idx()].as_ref()
-            .expect("validated pure-route provenance").groups[member.group]
+    pub(crate) fn chain_enabled(&self,id:usize,chain:&PureChain)->bool{
+        self.pure_enabled[id]&chain.cells!=0
     }
-    pub(crate) fn pure_enabled(&self,id:usize)->u64{self.pure_enabled[id]}
-    pub(crate) fn member_enabled(&self,member:&PureMember)->bool{self.restricted[member.route.idx()]}
+    pub(crate) fn transport_enabled(&self,tt:&ZeroCopyTimetable<'_>,transport:TransportIdx)->bool{
+        self.restricted[tt.transport_route()[transport.idx()].idx()]
+    }
     // Mark a pure route exactly once even if several of its stops were reached.
     // The dedicated pure stop adjacency contains (new route ID, reduced
     // position), never an original timetable route or stop position.
@@ -2054,19 +2210,17 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     ensure!(idx.timetable_digest==fingerprint(timetable)?,"stale timetable-dependent HypRAPTOR sidecar");
     idx.validate(tt.route_transport_ranges().len())?;
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
+    let (pure_routes,pure_at)=map_pure_cr(path,&metadata,&idx,tt,&idx.sparse,false)?;
+    let (shared,costs)=consolidation_costs(&pure_routes,tt.route_transport_ranges().len());
     let cost_guard=std::env::var("MHYPRAPTOR_CR_COST_GUARD").as_deref()!=Ok("0");
     idx.prefer_full=idx.sparse.iter().enumerate().map(|(r,s)|{
-        let Some(s)=s else{return false;};
+        if s.is_none() || shared[r]{return false;}
         let route=RouteIdx(r as u32);
         let full=tt.stops_on(route).len().saturating_mul(transports.chains(route).len());
-        let compact=s.groups.iter().map(|g|g.stops.len().saturating_mul(g.chains.len()))
-            .sum::<usize>();
-        cost_guard && prefer_full_scan(full,compact)
+        cost_guard && prefer_full_scan(full,costs[r])
     }).collect();
-    eprintln!("HypRAPTOR-cr cost guard={} expanded_candidates={}",cost_guard,
-        idx.prefer_full.iter().filter(|&&x|x).count());
-    let (pure_routes,pure_at)=regroup_pure_routes(
-        &idx.sparse,&idx.levels[0].cells,tt.coordinates().len());
+    eprintln!("HypRAPTOR-cr consolidated cost guard={} expanded_candidates={} shared_origins={}",cost_guard,
+        idx.prefer_full.iter().filter(|&&x|x).count(),shared.iter().filter(|&&x|x).count());
     eprintln!("HypRAPTOR-cr rebuilt pure routes={} source_groups={} (independent route IDs)",
         pure_routes.len(),idx.sparse.iter().flatten().map(|r|r.groups.len()).sum::<usize>());
     idx.pure_routes=Arc::new(pure_routes);
@@ -2120,7 +2274,20 @@ pub(crate) fn all_pure_routes_for_test(
             groups_at:Vec::new(),transport_group:(tt.route_transport_ranges()[r].from..tt.route_transport_ranges()[r].to).map(|t|(t,0)).collect(),group_base:0
         }));
     }
-    let (pure_routes,pure_at)=regroup_pure_routes(&sparse,&vec![0;n],tt.coordinates().len());
+    let (mut pure_routes,pure_at)=regroup_pure_routes(&sparse,&vec![0;n],tt.coordinates().len());
+    for pure in &mut pure_routes{
+        let mut rows=Vec::new();
+        for member in &pure.members{
+            let group=&sparse[member.route.idx()].as_ref().unwrap().groups[member.group];
+            for chain in &group.chains{
+                for &transport in chain.transports.iter(){
+                    rows.push((transport,reduced_events(tt,transport,&group.positions)));
+                }
+            }
+        }
+        pure.chains=consolidate_retained_trips(tt,rows).into_iter()
+            .map(|transport|PureChain{transport,cells:1}).collect();
+    }
     let count=pure_routes.len();
     QueryMask{
         routes:vec![false;n],restricted:vec![true;n],
