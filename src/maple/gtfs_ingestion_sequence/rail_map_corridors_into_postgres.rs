@@ -266,7 +266,7 @@ async fn insert_rows(
     Ok(())
 }
 
-pub async fn write_rail_shape_segments(
+pub async fn write_rail_map_corridors(
     gtfs: &gtfs_structures::Gtfs,
     patterns: &HashMap<String, Vec<&DirectionPattern>>,
     reader: Option<&MmapShapeReader>,
@@ -317,14 +317,14 @@ pub async fn write_rail_shape_segments(
     let compute = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()?;
-    println!("Rail segments {feed_id}: route workers={workers}");
+    println!("Rail corridors {feed_id}: route workers={workers}");
     let mut count = 0usize;
     let mut skipped = 0usize;
     let build_operator = consolidate_operator(feed_id);
     for (group, mut routes) in grouped {
         routes.sort_by(|a, b| a.id.cmp(&b.id));
         println!(
-            "Rail segments {feed_id}: operator={} mode={} routes={}",
+            "Rail corridors {feed_id}: operator={} mode={} routes={}",
             group.agency,
             group.route_type,
             routes.len()
@@ -378,7 +378,7 @@ pub async fn write_rail_shape_segments(
         }
         if build_operator && !operator_edges.is_empty() {
             println!(
-                "Rail segments {feed_id}: consolidating operator={} edges={}",
+                "Rail corridors {feed_id}: consolidating operator={} edges={}",
                 group.agency,
                 operator_edges.len()
             );
@@ -441,7 +441,7 @@ pub async fn write_rail_shape_segments(
             insert_rows(&mut conn, &rows).await?;
         }
     }
-    println!("Rail segments {feed_id}: {count} rows, {skipped} routes retained as raw shapes");
+    println!("Rail corridors {feed_id}: {count} rows, {skipped} routes retained as raw shapes");
     Ok(())
 }
 
