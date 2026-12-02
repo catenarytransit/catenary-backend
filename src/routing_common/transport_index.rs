@@ -5,7 +5,7 @@
 //! timetable load, not once per query/day. Original transport IDs are retained.
 use crate::routing_common::raptor_query::RaptorStats;
 use crate::routing_common::routing_index::IndexArray;
-use crate::routing_common::timetable::{BitfieldIdx, RouteIdx, TransportIdx, ZeroCopyTimetable};
+use crate::routing_common::timetable::{BitfieldIdx, RouteIdx, TransportIdx, TrafficDays, ZeroCopyTimetable};
 use std::collections::HashMap;
 
 const DAY: i64 = 86_400;
@@ -126,6 +126,18 @@ impl TransportChain {
         stats: &mut RaptorStats,
         allow: impl Fn(TransportIdx, usize) -> bool,
     ) -> Option<(SelectedTransport,usize)> {
+        self.select_filtered_column_with_index(tt,slot,ready,reverse,destination_bound,
+            lower_bound,stats,|transport,day,_|allow(transport,day))
+    }
+
+    // Day-specific reduced patterns may have the same TransportIdx in
+    // different columns. Test the retained calendar of the selected column,
+    // rather than assuming transport ID uniquely identifies its pattern.
+    pub(crate) fn select_filtered_column_with_index(
+        &self,tt:&ZeroCopyTimetable<'_>,slot:usize,ready:i64,reverse:bool,
+        destination_bound:i64,lower_bound:u32,stats:&mut RaptorStats,
+        allow:impl Fn(TransportIdx,usize,usize)->bool,
+    )->Option<(SelectedTransport,usize)>{
         stats.transport_lookup_calls += 1;
         let base = i64::from(tt.header().first_utc_day) * DAY;
         let first_day = (ready - base).div_euclid(DAY);
@@ -196,7 +208,7 @@ impl TransportChain {
                         continue;
                     }
                     if !tt.bitfields()[self.calendars[col].idx()].test(start_day as usize)
-                        || !allow(self.transports[col], start_day as usize)
+                        || !allow(self.transports[col], start_day as usize,col)
                     {
                         continue;
                     }
@@ -219,39 +231,50 @@ impl TransportChain {
 /// is insufficient for a trip crossing midnight or running for several days.
 /// Sort lexicographically by all retained events (stable ID tie-break), then
 /// greedily place each row in a compatible non-overtaking chain.
+#[cfg(test)]
 pub(crate) fn consolidate_retained_trips(
-    tt: &ZeroCopyTimetable<'_>,
-    mut rows: Vec<(TransportIdx,Vec<u32>)>,
-) -> Vec<TransportChain> {
+    tt:&ZeroCopyTimetable<'_>,rows:Vec<(TransportIdx,Vec<u32>)>,
+)->Vec<TransportChain>{
+    let rows=rows.into_iter().map(|(t,events)|(t,events,tt.transport_traffic_days()[t.idx()].0)).collect();
+    consolidate_retained_trips_with_days(tt,rows,tt.bitfields())
+        .into_iter().map(|(chain,_)|chain).collect()
+}
+
+pub(crate) fn consolidate_retained_trips_with_days(
+    tt:&ZeroCopyTimetable<'_>,
+    mut rows:Vec<(TransportIdx,Vec<u32>,u32)>,
+    day_masks:&[TrafficDays],
+)->Vec<(TransportChain,Vec<u32>)>{
     if rows.is_empty(){return Vec::new();}
     let slots=rows[0].1.len();
-    assert!(slots>0 && rows.iter().all(|(_,events)|events.len()==slots
-        && events.windows(2).all(|w|w[0]<=w[1])));
-    rows.sort_unstable_by(|a,b|a.1.cmp(&b.1).then_with(||a.0.0.cmp(&b.0.0)));
-    let mut groups=Vec::<Vec<(TransportIdx,Vec<u32>)>>::new();
+    assert!(slots>0 && rows.iter().all(|(_,events,mask)|events.len()==slots
+        && events.windows(2).all(|w|w[0]<=w[1]) && (*mask as usize)<day_masks.len()));
+    rows.sort_unstable_by(|a,b|a.1.cmp(&b.1).then_with(||a.0.0.cmp(&b.0.0)).then_with(||a.2.cmp(&b.2)));
+    let mut groups=Vec::<Vec<(TransportIdx,Vec<u32>,u32)>>::new();
     let mut by_days=HashMap::<Vec<u32>,Vec<usize>>::new();
-    for (transport,events) in rows{
+    for (transport,events,mask) in rows{
         let days=events.iter().map(|&event|event/(DAY as u32)).collect::<Vec<_>>();
         let candidates=by_days.entry(days).or_default();
         if let Some(i)=candidates.iter().copied().find(|&i|{
             groups[i].last().unwrap().1.iter().zip(&events).all(|(a,b)|a<=b)
         }){
-            groups[i].push((transport,events));
+            groups[i].push((transport,events,mask));
         }else{
             candidates.push(groups.len());
-            groups.push(vec![(transport,events)]);
+            groups.push(vec![(transport,events,mask)]);
         }
     }
     groups.into_iter().map(|group|{
         let mut transports=Vec::with_capacity(group.len());
         let mut first_departures=Vec::with_capacity(group.len());
         let mut calendars=Vec::with_capacity(group.len());
+        let mut mask_ids=Vec::with_capacity(group.len());
         let mut patterns=Vec::with_capacity(group.len());
         let mut ids=HashMap::<Vec<u32>,usize>::new();
         let mut profiles=Vec::<Vec<u32>>::new();
         let max_day=group[0].1[slots-1] as usize/(DAY as usize);
         let mut event_days=vec![0u64;(tt.header().day_count as usize+max_day).div_ceil(64)];
-        for (transport,events) in group{
+        for (transport,events,mask) in group{
             let first=events[0];
             let relative=events.iter().map(|&event|event-first).collect::<Vec<_>>();
             let pattern=*ids.entry(relative.clone()).or_insert_with(||{
@@ -261,11 +284,12 @@ pub(crate) fn consolidate_retained_trips(
             transports.push(transport);
             first_departures.push(first);
             calendars.push(calendar);
+            mask_ids.push(mask);
             patterns.push(pattern);
-            // Keep the original service-day calendar; event-day coverage is
-            // shifted by each possible offset, including overnight arrivals.
+            // Skip event days that contain no retained transport instances.
+            // The actual trip start calendar remains an additional check.
             for shift in 0..=max_day{
-                for (wi,&word) in tt.bitfields()[calendar.idx()].words.iter().enumerate(){
+                for (wi,&word) in day_masks[mask as usize].words.iter().enumerate(){
                     let out=wi+shift/64;
                     let bits=shift%64;
                     if out<event_days.len(){event_days[out]|=word<<bits;}
@@ -278,7 +302,7 @@ pub(crate) fn consolidate_retained_trips(
         for slot in 0..slots{
             for profile in &profiles{offsets.push(profile[slot]);}
         }
-        TransportChain{
+        (TransportChain{
             transports:IndexArray::owned(transports),
             first_departures:IndexArray::owned(first_departures),
             calendars:IndexArray::owned(calendars),
@@ -286,7 +310,7 @@ pub(crate) fn consolidate_retained_trips(
             offsets:IndexArray::owned(offsets),
             n_patterns,
             event_days:IndexArray::owned(event_days),
-        }
+        },mask_ids)
     }).collect()
 }
 
@@ -488,6 +512,36 @@ mod tests {
             .push(BitfieldIdx(tt.bitfields.len() as u32));
         tt.bitfields.push(union);
         tt
+    }
+
+    #[test]
+    fn retained_service_days_filter_columns_and_overnight_events(){
+        let bytes=fixture(&[vec![86_300,86_500,86_510,86_700]],&[vec![0,1,2]],3)
+            .encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        // Two variants of the same original transport. Both board before
+        // midnight, arrive the next UTC day, but have disjoint start days.
+        let masks=[TrafficDays{words:[1,0,0,0,0,0,0,0]},
+            TrafficDays{words:[4,0,0,0,0,0,0,0]}];
+        let chains=consolidate_retained_trips_with_days(&tt,vec![
+            (TransportIdx(0),vec![86_300,86_500],0),
+            (TransportIdx(0),vec![86_300,86_700],1)],&masks);
+        assert_eq!(chains.len(),1);
+        let (chain,ids)=&chains[0];
+        assert_eq!(ids,&vec![0,1]);
+        let base=20_000*DAY;
+        let select=|slot,ready,reverse,bound|{
+            chain.select_filtered_column_with_index(&tt,slot,ready,reverse,bound,0,
+                &mut RaptorStats::default(),|_,day,col|masks[ids[col] as usize].test(day))
+        };
+        let (first,col)=select(0,base,false,base+4*DAY).unwrap();
+        assert_eq!((first.start_day,col),(0,0));
+        let (next,col)=select(0,base+DAY,false,base+4*DAY).unwrap();
+        assert_eq!((next.start_day,col),(2,1));
+        let (last,col)=select(1,base+4*DAY,true,base).unwrap();
+        assert_eq!((last.start_day,col,last.event),(2,1,base+2*DAY+86_700));
+        let (previous,col)=select(1,base+2*DAY+600,true,base).unwrap();
+        assert_eq!((previous.start_day,col,previous.event),(0,0,base+86_500));
     }
 
     #[test]
