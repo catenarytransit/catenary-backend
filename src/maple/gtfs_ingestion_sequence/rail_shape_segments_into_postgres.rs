@@ -263,7 +263,7 @@ pub async fn write_rail_shape_segments(
         }
         if !operator_edges.is_empty() {
             println!("Rail segments {feed_id}: consolidating operator={} edges={}", group.agency, operator_edges.len());
-            let edges = rail_graph::consolidate(operator_edges, rail_graph::corridor_tolerance(group.route_type));
+            let edges = rail_graph::consolidate_routes(operator_edges, rail_graph::corridor_tolerance(group.route_type));
             let rows = writer.rows(edges, group.route_type, Some(&group.agency), None, false);
             count += rows.len();
             insert_rows(&mut conn, &rows).await?;
@@ -271,7 +271,7 @@ pub async fn write_rail_shape_segments(
         if !display_edges.is_empty() {
             // Separate scope for the subset of anonymous national-rail routes.
             // Explicit named lines retain independent route colors and labels.
-            let edges = rail_graph::consolidate(display_edges, rail_graph::corridor_tolerance(group.route_type));
+            let edges = rail_graph::consolidate_routes(display_edges, rail_graph::corridor_tolerance(group.route_type));
             let mut rows = writer.rows(edges, group.route_type, Some(&group.agency), None, true);
             for row in &mut rows { row.scope = "operator_map".to_owned(); }
             if !rows.is_empty() {
