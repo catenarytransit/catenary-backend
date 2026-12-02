@@ -27,7 +27,10 @@ impl RTreeObject for IndexedBox {
 
 fn delta(a: Point, b: Point) -> Point {
     let scale = ((a[1] + b[1]) * 0.5).to_radians().cos().abs();
-    [(b[0] - a[0]) * METRES_PER_DEGREE * scale, (b[1] - a[1]) * METRES_PER_DEGREE]
+    [
+        (b[0] - a[0]) * METRES_PER_DEGREE * scale,
+        (b[1] - a[1]) * METRES_PER_DEGREE,
+    ]
 }
 
 fn distance(a: Point, b: Point) -> f64 {
@@ -83,7 +86,11 @@ impl Path {
                 index: i,
             });
         }
-        Some(Self { points, measures, index: RTree::bulk_load(boxes) })
+        Some(Self {
+            points,
+            measures,
+            index: RTree::bulk_load(boxes),
+        })
     }
 
     fn length(&self) -> f64 {
@@ -100,7 +107,12 @@ impl Path {
             }
         }
         let dy = radius / METRES_PER_DEGREE;
-        let dx = dy / (lo[1].abs().max(hi[1].abs()) + dy).min(90.0).to_radians().cos().max(1e-8);
+        let dx = dy
+            / (lo[1].abs().max(hi[1].abs()) + dy)
+                .min(90.0)
+                .to_radians()
+                .cos()
+                .max(1e-8);
         AABB::from_corners([lo[0] - dx, lo[1] - dy], [hi[0] + dx, hi[1] + dy])
     }
 
@@ -110,8 +122,11 @@ impl Path {
         if i + 1 == self.points.len() {
             return self.points[i];
         }
-        interpolate(self.points[i], self.points[i + 1],
-            (m - self.measures[i]) / (self.measures[i + 1] - self.measures[i]))
+        interpolate(
+            self.points[i],
+            self.points[i + 1],
+            (m - self.measures[i]) / (self.measures[i + 1] - self.measures[i]),
+        )
     }
 
     fn slice(&self, from: f64, to: f64) -> Vec<Point> {
@@ -131,17 +146,46 @@ impl Path {
     }
 
     fn tangent(&self, m: f64) -> Point {
-        delta(self.point((m - 5.0).max(0.0)), self.point((m + 5.0).min(self.length())))
+        delta(
+            self.point((m - 5.0).max(0.0)),
+            self.point((m + 5.0).min(self.length())),
+        )
     }
 
-    fn projections(&self, point: Point, radius: f64, lo: f64, hi: f64, tangent: Option<Point>) -> Vec<Projection> {
-        let mut out: Vec<_> = { let mut v = Vec::new(); self.visit_projections(point, radius, lo, hi, tangent, |p| v.push(p)); v };
-        out.sort_by(|a, b| a.measure.total_cmp(&b.measure).then(a.error.total_cmp(&b.error)));
+    fn projections(
+        &self,
+        point: Point,
+        radius: f64,
+        lo: f64,
+        hi: f64,
+        tangent: Option<Point>,
+    ) -> Vec<Projection> {
+        let mut out: Vec<_> = {
+            let mut v = Vec::new();
+            self.visit_projections(point, radius, lo, hi, tangent, |p| v.push(p));
+            v
+        };
+        out.sort_by(|a, b| {
+            a.measure
+                .total_cmp(&b.measure)
+                .then(a.error.total_cmp(&b.error))
+        });
         out
     }
 
-    fn visit_projections(&self, point: Point, radius: f64, lo: f64, hi: f64, tangent: Option<Point>, mut visit: impl FnMut(Projection)) {
-        for entry in self.index.locate_in_envelope_intersecting(&query_bounds(point, radius)) {
+    fn visit_projections(
+        &self,
+        point: Point,
+        radius: f64,
+        lo: f64,
+        hi: f64,
+        tangent: Option<Point>,
+        mut visit: impl FnMut(Projection),
+    ) {
+        for entry in self
+            .index
+            .locate_in_envelope_intersecting(&query_bounds(point, radius))
+        {
             let i = entry.index;
             let start = self.measures[i];
             let end = self.measures[i + 1];
@@ -167,14 +211,31 @@ impl Path {
             let max_t = ((hi - start) / (end - start)).clamp(0.0, 1.0);
             let t = ((w[0] * v[0] + w[1] * v[1]) / len_sq).clamp(min_t, max_t);
             let error = distance(point, interpolate(a, b, t));
-            if error <= radius { visit(Projection { measure: start + t * (end - start), error }); }
+            if error <= radius {
+                visit(Projection {
+                    measure: start + t * (end - start),
+                    error,
+                });
+            }
         }
     }
 
-    fn nearest(&self, point: Point, radius: f64, lo: f64, hi: f64, tangent: Option<Point>) -> Option<Projection> {
+    fn nearest(
+        &self,
+        point: Point,
+        radius: f64,
+        lo: f64,
+        hi: f64,
+        tangent: Option<Point>,
+    ) -> Option<Projection> {
         let mut best: Option<Projection> = None;
         self.visit_projections(point, radius, lo, hi, tangent, |p| {
-            if best.is_none_or(|b| p.error.total_cmp(&b.error).then(p.measure.total_cmp(&b.measure)).is_lt()) {
+            if best.is_none_or(|b| {
+                p.error
+                    .total_cmp(&b.error)
+                    .then(p.measure.total_cmp(&b.measure))
+                    .is_lt()
+            }) {
                 best = Some(p);
             }
         });
@@ -192,36 +253,51 @@ pub struct Station {
 /// Searching all nearby occurrences (rather than independent nearest points)
 /// handles repeated stations, loops and self-intersections.
 fn locate_stations(path: &Path, stations: &[Station], radius: f64) -> Option<Vec<f64>> {
-    let candidates: Vec<Vec<Projection>> = stations.iter().map(|s| {
-        let mut v = path.projections(s.point, radius, 0.0, path.length(), None);
-        // Collapse projections onto adjacent vertices without dropping a distant
-        // occurrence of the same station on a loop.
-        let mut distinct: Vec<Projection> = Vec::new();
-        for p in v.drain(..) {
-            if let Some(last) = distinct.last_mut() {
-                if (p.measure - last.measure).abs() < CUT_EPSILON {
-                    if p.error < last.error {
-                        *last = p;
+    let candidates: Vec<Vec<Projection>> = stations
+        .iter()
+        .map(|s| {
+            let mut v = path.projections(s.point, radius, 0.0, path.length(), None);
+            // Collapse projections onto adjacent vertices without dropping a distant
+            // occurrence of the same station on a loop.
+            let mut distinct: Vec<Projection> = Vec::new();
+            for p in v.drain(..) {
+                if let Some(last) = distinct.last_mut() {
+                    if (p.measure - last.measure).abs() < CUT_EPSILON {
+                        if p.error < last.error {
+                            *last = p;
+                        }
+                        continue;
                     }
-                    continue;
                 }
+                distinct.push(p);
             }
-            distinct.push(p);
-        }
-        distinct
-    }).collect();
+            distinct
+        })
+        .collect();
     if candidates.iter().any(Vec::is_empty) || candidates.len() < 2 {
         return None;
     }
     let solve = |reverse: bool| -> Option<(f64, Vec<f64>)> {
-        let ordered: Vec<Vec<Projection>> = candidates.iter().map(|v| {
-            if reverse {
-                v.iter().rev().map(|p| Projection { measure: path.length() - p.measure, error: p.error }).collect()
-            } else {
-                v.clone()
-            }
-        }).collect();
-        let mut costs: Vec<f64> = ordered[0].iter().map(|p| p.error * p.error + p.measure * 0.001).collect();
+        let ordered: Vec<Vec<Projection>> = candidates
+            .iter()
+            .map(|v| {
+                if reverse {
+                    v.iter()
+                        .rev()
+                        .map(|p| Projection {
+                            measure: path.length() - p.measure,
+                            error: p.error,
+                        })
+                        .collect()
+                } else {
+                    v.clone()
+                }
+            })
+            .collect();
+        let mut costs: Vec<f64> = ordered[0]
+            .iter()
+            .map(|p| p.error * p.error + p.measure * 0.001)
+            .collect();
         let mut parents = Vec::new();
         for i in 1..ordered.len() {
             let mut best = None;
@@ -242,21 +318,29 @@ fn locate_stations(path: &Path, stations: &[Station], radius: f64) -> Option<Vec
             costs = next;
         }
         let last = ordered.len() - 1;
-        let mut k = (0..costs.len()).filter(|&k| costs[k].is_finite()).min_by(|&a, &b| {
-            (costs[a] + (path.length() - ordered[last][a].measure) * 0.001)
-                .total_cmp(&(costs[b] + (path.length() - ordered[last][b].measure) * 0.001))
-        })?;
+        let mut k = (0..costs.len())
+            .filter(|&k| costs[k].is_finite())
+            .min_by(|&a, &b| {
+                (costs[a] + (path.length() - ordered[last][a].measure) * 0.001)
+                    .total_cmp(&(costs[b] + (path.length() - ordered[last][b].measure) * 0.001))
+            })?;
         let score = costs[k] + (path.length() - ordered[last][k].measure) * 0.001;
         let mut result = vec![0.0; ordered.len()];
         for i in (0..ordered.len()).rev() {
-            result[i] = if reverse { path.length() - ordered[i][k].measure } else { ordered[i][k].measure };
+            result[i] = if reverse {
+                path.length() - ordered[i][k].measure
+            } else {
+                ordered[i][k].measure
+            };
             if i > 0 {
                 k = parents[i - 1][k]?;
             }
         }
         Some((score, result))
     };
-    let (_, result) = [solve(false), solve(true)].into_iter().flatten()
+    let (_, result) = [solve(false), solve(true)]
+        .into_iter()
+        .flatten()
         .min_by(|a, b| a.0.total_cmp(&b.0))?;
     // A single-station loop with ambiguous projections must not be truncated.
     if stations.first()?.id == stations.last()?.id
@@ -276,12 +360,18 @@ pub struct Endpoint {
 
 impl Endpoint {
     fn station(id: &str) -> Self {
-        Self { station: Some(id.to_owned()), node: format!("station:{id}") }
+        Self {
+            station: Some(id.to_owned()),
+            node: format!("station:{id}"),
+        }
     }
 
     fn virtual_at(p: Point) -> Self {
         // This is a graph identity, not a coordinate adjustment.
-        Self { station: None, node: format!("junction:{:.7}:{:.7}", p[0], p[1]) }
+        Self {
+            station: None,
+            node: format!("junction:{:.7}:{:.7}", p[0], p[1]),
+        }
     }
 }
 
@@ -304,8 +394,11 @@ impl Edge {
     }
 
     fn normalize(&mut self) {
-        if self.from > self.to || (self.from == self.to &&
-            self.points.first().partial_cmp(&self.points.last()) == Some(std::cmp::Ordering::Greater)) {
+        if self.from > self.to
+            || (self.from == self.to
+                && self.points.first().partial_cmp(&self.points.last())
+                    == Some(std::cmp::Ordering::Greater))
+        {
             std::mem::swap(&mut self.from, &mut self.to);
             self.points.reverse();
         }
@@ -339,25 +432,42 @@ pub fn pattern_edges(
     let path = Path::new(points)?;
     let route_ids = BTreeSet::from([route.to_owned()]);
     let make = |from, to, points, opaque| Edge {
-        from, to, points, routes: route_ids.clone(),
+        from,
+        to,
+        points,
+        routes: route_ids.clone(),
         source_shape_id: Some(source_shape_id.to_owned()),
-        pattern_length_m: path.length(), generated: false, opaque,
+        pattern_length_m: path.length(),
+        generated: false,
+        opaque,
     };
     let Some(measures) = locate_stations(&path, stations, radius) else {
-        return Some(vec![make(Endpoint::virtual_at(path.points[0]),
-            Endpoint::virtual_at(*path.points.last().unwrap()), path.points.clone(), true)]);
+        return Some(vec![make(
+            Endpoint::virtual_at(path.points[0]),
+            Endpoint::virtual_at(*path.points.last().unwrap()),
+            path.points.clone(),
+            true,
+        )]);
     };
     let mut out = Vec::new();
     for (i, pair) in measures.windows(2).enumerate() {
         if (pair[1] - pair[0]).abs() < 0.001 {
             continue;
         }
-        out.push(make(Endpoint::station(&stations[i].id), Endpoint::station(&stations[i + 1].id),
-            path.slice(pair[0], pair[1]), false));
+        out.push(make(
+            Endpoint::station(&stations[i].id),
+            Endpoint::station(&stations[i + 1].id),
+            path.slice(pair[0], pair[1]),
+            false,
+        ));
     }
     if out.is_empty() {
-        out.push(make(Endpoint::virtual_at(path.points[0]),
-            Endpoint::virtual_at(*path.points.last().unwrap()), path.points.clone(), true));
+        out.push(make(
+            Endpoint::virtual_at(path.points[0]),
+            Endpoint::virtual_at(*path.points.last().unwrap()),
+            path.points.clone(),
+            true,
+        ));
     }
     Some(out)
 }
@@ -401,14 +511,23 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
     let bl = b.length();
     for (b0, b1) in [(0.0, bl), (bl, 0.0)] {
         if equivalent(a, 0.0, al, b, b0, b1, tolerance) {
-            return vec![Overlap { a: ai, b: bi, a0: 0.0, a1: al, b0, b1 }];
+            return vec![Overlap {
+                a: ai,
+                b: bi,
+                a0: 0.0,
+                a1: al,
+                b0,
+                b1,
+            }];
         }
     }
     let n = (al / (tolerance * 0.35).max(5.0)).ceil() as usize;
     if n > 100_000 {
         return Vec::new();
     }
-    let mut samples: Vec<f64> = (0..=n.max(1)).map(|i| al * i as f64 / n.max(1) as f64).collect();
+    let mut samples: Vec<f64> = (0..=n.max(1))
+        .map(|i| al * i as f64 / n.max(1) as f64)
+        .collect();
     let anchors = [b.point(0.0), b.point(bl)].map(|p| a.nearest(p, tolerance, 0.0, al, None));
     for p in anchors.iter().flatten() {
         samples.push(p.measure);
@@ -424,7 +543,14 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
             if (a1 - a0 >= tolerance * 2.0 || full_short)
                 && equivalent(a, a0, a1, b, b0, b1, tolerance)
             {
-                out.push(Overlap { a: ai, b: bi, a0, a1, b0, b1 });
+                out.push(Overlap {
+                    a: ai,
+                    b: bi,
+                    a0,
+                    a1,
+                    b0,
+                    b1,
+                });
             }
         }
         run.clear();
@@ -437,16 +563,21 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
         };
         // Do not extend the overlap beyond an endpoint merely because the
         // closest point is clamped there.
-        if (p.measure < CUT_EPSILON && anchors[0].is_some_and(|q| (q.measure - m).abs() > CUT_EPSILON))
-            || (bl - p.measure < CUT_EPSILON && anchors[1].is_some_and(|q| (q.measure - m).abs() > CUT_EPSILON))
+        if (p.measure < CUT_EPSILON
+            && anchors[0].is_some_and(|q| (q.measure - m).abs() > CUT_EPSILON))
+            || (bl - p.measure < CUT_EPSILON
+                && anchors[1].is_some_and(|q| (q.measure - m).abs() > CUT_EPSILON))
         {
             flush(&mut run, &mut result);
             continue;
         }
         if let Some(&(previous_a, previous_b)) = run.last() {
             let step = p.measure - previous_b;
-            let forward = run.first().map_or(0.0, |&(_, start_b)| previous_b - start_b);
-            if step.abs() < 0.001 || step.abs() > (m - previous_a) * 3.0 + tolerance
+            let forward = run
+                .first()
+                .map_or(0.0, |&(_, start_b)| previous_b - start_b);
+            if step.abs() < 0.001
+                || step.abs() > (m - previous_a) * 3.0 + tolerance
                 || (forward.abs() > 0.001 && step.signum() != forward.signum())
             {
                 flush(&mut run, &mut result);
@@ -466,7 +597,10 @@ struct Cut {
 
 fn add_cut(cuts: &mut Vec<Cut>, measure: f64, endpoint: Endpoint) -> bool {
     let i = cuts.partition_point(|c| c.measure < measure - CUT_EPSILON);
-    if let Some(c) = cuts.get_mut(i).filter(|c| (c.measure - measure).abs() <= CUT_EPSILON) {
+    if let Some(c) = cuts
+        .get_mut(i)
+        .filter(|c| (c.measure - measure).abs() <= CUT_EPSILON)
+    {
         if c.endpoint.station.is_none() && endpoint.station.is_some() {
             c.endpoint = endpoint;
             return true;
@@ -479,17 +613,35 @@ fn add_cut(cuts: &mut Vec<Cut>, measure: f64, endpoint: Endpoint) -> bool {
 }
 
 fn propagate(
-    source: &[Cut], dest: &mut Vec<Cut>, from: &Path, to: &Path,
-    f0: f64, f1: f64, t0: f64, t1: f64, tolerance: f64,
+    source: &[Cut],
+    dest: &mut Vec<Cut>,
+    from: &Path,
+    to: &Path,
+    f0: f64,
+    f1: f64,
+    t0: f64,
+    t1: f64,
+    tolerance: f64,
 ) -> bool {
     let mut changed = false;
     let start = source.partition_point(|c| c.measure < f0.min(f1) - CUT_EPSILON);
     let end = source.partition_point(|c| c.measure <= f0.max(f1) + CUT_EPSILON);
     for cut in &source[start..end] {
         // The endpoints of an overlap are exact correspondence anchors.
-        let m = if (cut.measure - f0).abs() <= CUT_EPSILON { Some(t0) }
-            else if (cut.measure - f1).abs() <= CUT_EPSILON { Some(t1) }
-            else { to.nearest(from.point(cut.measure), tolerance, t0.min(t1), t0.max(t1), None).map(|p| p.measure) };
+        let m = if (cut.measure - f0).abs() <= CUT_EPSILON {
+            Some(t0)
+        } else if (cut.measure - f1).abs() <= CUT_EPSILON {
+            Some(t1)
+        } else {
+            to.nearest(
+                from.point(cut.measure),
+                tolerance,
+                t0.min(t1),
+                t0.max(t1),
+                None,
+            )
+            .map(|p| p.measure)
+        };
         if let Some(m) = m {
             changed |= add_cut(dest, m, cut.endpoint.clone());
         }
@@ -517,16 +669,22 @@ impl Nodes {
         if a == b {
             return;
         }
-        if self.endpoints[a].station.is_some() && self.endpoints[b].station.is_some()
+        if self.endpoints[a].station.is_some()
+            && self.endpoints[b].station.is_some()
             && self.endpoints[a].station != self.endpoints[b].station
         {
             return;
         }
-        let (keep, drop) = if self.endpoints[a].station.is_some() && self.endpoints[b].station.is_none() {
-            (a, b)
-        } else if self.endpoints[b].station.is_some() && self.endpoints[a].station.is_none() {
-            (b, a)
-        } else if self.endpoints[a] <= self.endpoints[b] { (a, b) } else { (b, a) };
+        let (keep, drop) =
+            if self.endpoints[a].station.is_some() && self.endpoints[b].station.is_none() {
+                (a, b)
+            } else if self.endpoints[b].station.is_some() && self.endpoints[a].station.is_none() {
+                (b, a)
+            } else if self.endpoints[a] <= self.endpoints[b] {
+                (a, b)
+            } else {
+                (b, a)
+            };
         self.parents[drop] = keep;
     }
 
@@ -539,50 +697,79 @@ impl Nodes {
 #[derive(Clone, Copy)]
 struct OrderedLength(f64);
 impl PartialEq for OrderedLength {
-    fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
 }
 impl Eq for OrderedLength {}
 impl PartialOrd for OrderedLength {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 impl Ord for OrderedLength {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.total_cmp(&other.0) }
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
 }
 
 // Index bounded arclength sections, not entire diagonal country-scale envelopes.
 // The original path remains intact for overlap verification and station cuts.
 fn section_boxes(path: &Path, index: usize, radius: f64) -> Vec<IndexedBox> {
     let count = (path.length() / SECTION_LENGTH_M).ceil().max(1.0) as usize;
-    (0..count).map(|i| {
-        let from = i as f64 * SECTION_LENGTH_M;
-        let to = ((i + 1) as f64 * SECTION_LENGTH_M).min(path.length());
-        let points = path.slice(from, to);
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        for p in points {
-            for axis in 0..2 {
-                lo[axis] = lo[axis].min(p[axis]);
-                hi[axis] = hi[axis].max(p[axis]);
+    (0..count)
+        .map(|i| {
+            let from = i as f64 * SECTION_LENGTH_M;
+            let to = ((i + 1) as f64 * SECTION_LENGTH_M).min(path.length());
+            let points = path.slice(from, to);
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for p in points {
+                for axis in 0..2 {
+                    lo[axis] = lo[axis].min(p[axis]);
+                    hi[axis] = hi[axis].max(p[axis]);
+                }
             }
-        }
-        let dy = radius / METRES_PER_DEGREE;
-        let dx = dy / (lo[1].abs().max(hi[1].abs()) + dy).min(90.0).to_radians().cos().max(1e-8);
-        IndexedBox { bounds: AABB::from_corners([lo[0]-dx,lo[1]-dy],[hi[0]+dx,hi[1]+dy]), index }
-    }).collect()
+            let dy = radius / METRES_PER_DEGREE;
+            let dx = dy
+                / (lo[1].abs().max(hi[1].abs()) + dy)
+                    .min(90.0)
+                    .to_radians()
+                    .cos()
+                    .max(1e-8);
+            IndexedBox {
+                bounds: AABB::from_corners([lo[0] - dx, lo[1] - dy], [hi[0] + dx, hi[1] + dy]),
+                index,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
-fn local_candidates(path: &Path, i: usize, index: &RTree<IndexedBox>, tolerance: f64) -> BTreeSet<usize> {
+fn local_candidates(
+    path: &Path,
+    i: usize,
+    index: &RTree<IndexedBox>,
+    tolerance: f64,
+) -> BTreeSet<usize> {
     filtered_candidates(path, i, index, tolerance, |_| true)
 }
 
-fn filtered_candidates(path: &Path, i: usize, index: &RTree<IndexedBox>, tolerance: f64, include: impl Fn(usize) -> bool) -> BTreeSet<usize> {
+fn filtered_candidates(
+    path: &Path,
+    i: usize,
+    index: &RTree<IndexedBox>,
+    tolerance: f64,
+    include: impl Fn(usize) -> bool,
+) -> BTreeSet<usize> {
     let mut candidates = BTreeSet::new();
     for section in section_boxes(path, i, tolerance) {
         for hit in index.locate_in_envelope_intersecting(&section.bounds) {
             if hit.index > i && include(hit.index) {
                 candidates.insert(hit.index);
-                if candidates.len() >= MAX_CANDIDATES_PER_PATH { return candidates; }
+                if candidates.len() >= MAX_CANDIDATES_PER_PATH {
+                    return candidates;
+                }
             }
         }
     }
@@ -606,7 +793,14 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
     for e in &mut input {
         e.normalize();
     }
-    input.sort_by_cached_key(|e| (e.generated, std::cmp::Reverse(OrderedLength(e.pattern_length_m)), e.source_shape_id.clone(), e.id()));
+    input.sort_by_cached_key(|e| {
+        (
+            e.generated,
+            std::cmp::Reverse(OrderedLength(e.pattern_length_m)),
+            e.source_shape_id.clone(),
+            e.id(),
+        )
+    });
     let mut exact: BTreeMap<String, Edge> = BTreeMap::new();
     for e in input {
         let key = e.id();
@@ -630,8 +824,13 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         }
     }
     let started = std::time::Instant::now();
-    let index = RTree::bulk_load(paths.iter().enumerate()
-        .flat_map(|(i, p)| section_boxes(p, i, 0.0)).collect());
+    let index = RTree::bulk_load(
+        paths
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| section_boxes(p, i, 0.0))
+            .collect(),
+    );
     let mut common = Vec::new();
     let mut comparisons = 0usize;
     let mut work = 0usize;
@@ -644,7 +843,8 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         for j in nearby {
             // Charge for the maximum traversal length of each verification,
             // including forward/reverse equivalence and overlap sampling.
-            let estimate = (a.length().max(paths[j].length()) / (tolerance * 0.35).max(5.0)).ceil() as usize;
+            let estimate =
+                (a.length().max(paths[j].length()) / (tolerance * 0.35).max(5.0)).ceil() as usize;
             let charge = estimate.saturating_add(1).saturating_mul(4);
             if charge > MAX_SAMPLE_WORK.saturating_sub(work) {
                 limited = true;
@@ -658,12 +858,30 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
     if limited {
         eprintln!("Rail graph work budget reached; retaining unmerged corridors");
     }
-    eprintln!("Rail graph: paths={} comparisons={} estimated_samples={} overlaps={} elapsed={:.2}s",
-        paths.len(), comparisons, work, common.len(), started.elapsed().as_secs_f64());
-    let mut cuts: Vec<Vec<Cut>> = edges.iter().zip(&paths).map(|(e, p)| vec![
-        Cut { measure: 0.0, endpoint: e.from.clone() },
-        Cut { measure: p.length(), endpoint: e.to.clone() },
-    ]).collect();
+    eprintln!(
+        "Rail graph: paths={} comparisons={} estimated_samples={} overlaps={} elapsed={:.2}s",
+        paths.len(),
+        comparisons,
+        work,
+        common.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let mut cuts: Vec<Vec<Cut>> = edges
+        .iter()
+        .zip(&paths)
+        .map(|(e, p)| {
+            vec![
+                Cut {
+                    measure: 0.0,
+                    endpoint: e.from.clone(),
+                },
+                Cut {
+                    measure: p.length(),
+                    endpoint: e.to.clone(),
+                },
+            ]
+        })
+        .collect();
     for o in &common {
         for (i, m) in [(o.a, o.a0), (o.a, o.a1), (o.b, o.b0), (o.b, o.b1)] {
             add_cut(&mut cuts[i], m, Endpoint::virtual_at(paths[i].point(m)));
@@ -676,12 +894,32 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         for o in &common {
             let a = cuts[o.a].clone();
             let b = cuts[o.b].clone();
-            changed |= propagate(&a, &mut cuts[o.b], &paths[o.a], &paths[o.b],
-                o.a0, o.a1, o.b0, o.b1, tolerance);
-            changed |= propagate(&b, &mut cuts[o.a], &paths[o.b], &paths[o.a],
-                o.b0, o.b1, o.a0, o.a1, tolerance);
+            changed |= propagate(
+                &a,
+                &mut cuts[o.b],
+                &paths[o.a],
+                &paths[o.b],
+                o.a0,
+                o.a1,
+                o.b0,
+                o.b1,
+                tolerance,
+            );
+            changed |= propagate(
+                &b,
+                &mut cuts[o.a],
+                &paths[o.b],
+                &paths[o.a],
+                o.b0,
+                o.b1,
+                o.a0,
+                o.a1,
+                tolerance,
+            );
         }
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
     for c in &mut cuts {
         c.sort_by(|a, b| a.measure.total_cmp(&b.measure));
@@ -692,7 +930,10 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         offsets.push(endpoints.len());
         endpoints.extend(c.iter().map(|c| c.endpoint.clone()));
     }
-    let mut nodes = Nodes { parents: (0..endpoints.len()).collect(), endpoints };
+    let mut nodes = Nodes {
+        parents: (0..endpoints.len()).collect(),
+        endpoints,
+    };
     let mut by_node = BTreeMap::new();
     for i in 0..nodes.endpoints.len() {
         // Station identity is feed-scoped. Virtual endpoints are only joined
@@ -706,12 +947,27 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
             if c.measure < o.a0 - CUT_EPSILON || c.measure > o.a1 + CUT_EPSILON {
                 continue;
             }
-            let m = if (c.measure - o.a0).abs() <= CUT_EPSILON { Some(o.b0) }
-                else if (c.measure - o.a1).abs() <= CUT_EPSILON { Some(o.b1) }
-                else { paths[o.b].nearest(paths[o.a].point(c.measure), tolerance, o.b0.min(o.b1), o.b0.max(o.b1), None).map(|p| p.measure) };
+            let m = if (c.measure - o.a0).abs() <= CUT_EPSILON {
+                Some(o.b0)
+            } else if (c.measure - o.a1).abs() <= CUT_EPSILON {
+                Some(o.b1)
+            } else {
+                paths[o.b]
+                    .nearest(
+                        paths[o.a].point(c.measure),
+                        tolerance,
+                        o.b0.min(o.b1),
+                        o.b0.max(o.b1),
+                        None,
+                    )
+                    .map(|p| p.measure)
+            };
             if let Some(m) = m {
                 let j = cuts[o.b].partition_point(|c| c.measure < m - CUT_EPSILON);
-                if cuts[o.b].get(j).is_some_and(|c| (c.measure - m).abs() <= CUT_EPSILON) {
+                if cuts[o.b]
+                    .get(j)
+                    .is_some_and(|c| (c.measure - m).abs() <= CUT_EPSILON)
+                {
                     nodes.join(offsets[o.a] + i, offsets[o.b] + j);
                 }
             }
@@ -727,24 +983,37 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
                 from: nodes.endpoint(offsets[i] + j),
                 to: nodes.endpoint(offsets[i] + j + 1),
                 points: paths[i].slice(pair[0].measure, pair[1].measure),
-                routes: e.routes.clone(), source_shape_id: e.source_shape_id.clone(),
-                pattern_length_m: e.pattern_length_m, generated: e.generated, opaque: false,
+                routes: e.routes.clone(),
+                source_shape_id: e.source_shape_id.clone(),
+                pattern_length_m: e.pattern_length_m,
+                generated: e.generated,
+                opaque: false,
             };
             piece.normalize();
             pieces.push(piece);
         }
     }
-    pieces.sort_by_cached_key(|e| (e.generated, std::cmp::Reverse(OrderedLength(e.pattern_length_m)), e.source_shape_id.clone(), e.id()));
+    pieces.sort_by_cached_key(|e| {
+        (
+            e.generated,
+            std::cmp::Reverse(OrderedLength(e.pattern_length_m)),
+            e.source_shape_id.clone(),
+            e.id(),
+        )
+    });
     let mut groups: BTreeMap<(Endpoint, Endpoint), Vec<(Edge, Path)>> = BTreeMap::new();
     for piece in pieces {
         let Some(path) = Path::new(piece.points.clone()) else {
             opaque.push(piece);
             continue;
         };
-        let group = groups.entry((piece.from.clone(), piece.to.clone())).or_default();
+        let group = groups
+            .entry((piece.from.clone(), piece.to.clone()))
+            .or_default();
         let matched = group.iter_mut().find(|(e, p)| {
             equivalent(&path, 0.0, path.length(), p, 0.0, p.length(), tolerance)
-                || (e.from == e.to && equivalent(&path, 0.0, path.length(), p, p.length(), 0.0, tolerance))
+                || (e.from == e.to
+                    && equivalent(&path, 0.0, path.length(), p, p.length(), 0.0, tolerance))
         });
         if let Some((e, _)) = matched {
             e.routes.extend(piece.routes);
@@ -758,45 +1027,63 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
 }
 
 pub fn projection_radius(route_type: i16) -> f64 {
-    match route_type { 0 | 5 => 150.0, 2 => 500.0, _ => 250.0 }
+    match route_type {
+        0 | 5 => 150.0,
+        2 => 500.0,
+        _ => 250.0,
+    }
 }
 
 pub fn corridor_tolerance(route_type: i16) -> f64 {
-    match route_type { 0 | 5 => 40.0, 2 => 100.0, _ => 60.0 }
+    match route_type {
+        0 | 5 => 40.0,
+        2 => 100.0,
+        _ => 60.0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn station(id: &str, x: f64, y: f64) -> Station {
-        Station { id: id.into(), point: [x, y] }
+        Station {
+            id: id.into(),
+            point: [x, y],
+        }
     }
     fn edge(route: &str, from: &str, to: &str, points: Vec<Point>) -> Edge {
-        Edge { from: Endpoint::station(from), to: Endpoint::station(to),
-            pattern_length_m: 100_000.0, points, routes: BTreeSet::from([route.into()]),
-            source_shape_id: Some(route.into()), generated: false, opaque: false }
+        Edge {
+            from: Endpoint::station(from),
+            to: Endpoint::station(to),
+            pattern_length_m: 100_000.0,
+            points,
+            routes: BTreeSet::from([route.into()]),
+            source_shape_id: Some(route.into()),
+            generated: false,
+            opaque: false,
+        }
     }
     #[test]
     fn section_index_rejects_disjoint_diagonal_corridors() {
-        let a = Path::new(vec![[0.0,45.0],[1.0,46.0]]).unwrap();
-        let b = Path::new(vec![[0.0,45.2],[0.8,46.0]]).unwrap();
+        let a = Path::new(vec![[0.0, 45.0], [1.0, 46.0]]).unwrap();
+        let b = Path::new(vec![[0.0, 45.2], [0.8, 46.0]]).unwrap();
         let index = RTree::bulk_load(section_boxes(&b, 1, 0.0));
         assert!(local_candidates(&a, 0, &index, 100.0).is_empty());
     }
     #[test]
     fn section_index_detects_overlap_across_section_boundary() {
-        let a = Path::new(vec![[0.0,45.0],[0.1,45.0]]).unwrap();
-        let b = Path::new(vec![[0.025,45.0],[0.075,45.0]]).unwrap();
+        let a = Path::new(vec![[0.0, 45.0], [0.1, 45.0]]).unwrap();
+        let b = Path::new(vec![[0.025, 45.0], [0.075, 45.0]]).unwrap();
         let index = RTree::bulk_load(section_boxes(&b, 1, 0.0));
         assert_eq!(local_candidates(&a, 0, &index, 100.0), BTreeSet::from([1]));
     }
     #[test]
     fn generated_stop_to_stop_patterns_do_not_enter_graph() {
-        let a = station("A",0.0,45.0);
-        let b = station("B",0.02,45.0);
-        let points = vec![a.point,b.point];
-        assert!(pattern_edges("R",None,points.clone(),&[a.clone(),b.clone()],100.0).is_none());
-        let edges = pattern_edges("R",Some("real"),points,&[a,b],100.0).unwrap();
+        let a = station("A", 0.0, 45.0);
+        let b = station("B", 0.02, 45.0);
+        let points = vec![a.point, b.point];
+        assert!(pattern_edges("R", None, points.clone(), &[a.clone(), b.clone()], 100.0).is_none());
+        let edges = pattern_edges("R", Some("real"), points, &[a, b], 100.0).unwrap();
         assert!(edges.iter().all(|edge| !edge.generated));
     }
     #[test]
@@ -804,10 +1091,20 @@ mod tests {
         let a = [0.0, 45.0];
         let b = [0.02, 45.0];
         let c = [0.04, 45.0];
-        let local = pattern_edges("R", Some("long"), vec![a,b,c],
-            &[station("A", a[0], a[1]), station("B",b[0],b[1]), station("C",c[0],c[1])], 100.0).unwrap();
+        let local = pattern_edges(
+            "R",
+            Some("long"),
+            vec![a, b, c],
+            &[
+                station("A", a[0], a[1]),
+                station("B", b[0], b[1]),
+                station("C", c[0], c[1]),
+            ],
+            100.0,
+        )
+        .unwrap();
         let mut input = local;
-        input.push(edge("R", "C", "B", vec![c,b]));
+        input.push(edge("R", "C", "B", vec![c, b]));
         let result = consolidate(input, 40.0);
         assert_eq!(result.len(), 2);
     }
@@ -816,56 +1113,103 @@ mod tests {
         let a = [0.0, 45.0];
         let b = [0.02, 45.0];
         let c = [0.04, 45.0];
-        let out = consolidate(vec![edge("express","A","C",vec![a,b,c]),
-            edge("local","A","B",vec![a,b]), edge("local","B","C",vec![b,c])], 40.0);
+        let out = consolidate(
+            vec![
+                edge("express", "A", "C", vec![a, b, c]),
+                edge("local", "A", "B", vec![a, b]),
+                edge("local", "B", "C", vec![b, c]),
+            ],
+            40.0,
+        );
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out.iter().all(|e| e.routes.len() == 2));
-        assert!(out.iter().all(|e| e.from.station.as_deref() == Some("B") || e.to.station.as_deref() == Some("B")));
+        assert!(out.iter().all(
+            |e| e.from.station.as_deref() == Some("B") || e.to.station.as_deref() == Some("B")
+        ));
     }
     #[test]
     fn route_first_operator_merge_preserves_cross_route_membership() {
-        let a = [0.0,45.0];
-        let b = [0.02,45.0];
-        let c = [0.04,45.0];
-        let mut input = consolidate(vec![edge("local","A","B",vec![a,b]),
-            edge("local","B","C",vec![b,c])],40.0);
-        input.extend(consolidate(vec![edge("express","A","C",vec![a,b,c])],40.0));
-        let out = consolidate_routes(input,40.0);
-        assert_eq!(out.len(),2);
+        let a = [0.0, 45.0];
+        let b = [0.02, 45.0];
+        let c = [0.04, 45.0];
+        let mut input = consolidate(
+            vec![
+                edge("local", "A", "B", vec![a, b]),
+                edge("local", "B", "C", vec![b, c]),
+            ],
+            40.0,
+        );
+        input.extend(consolidate(
+            vec![edge("express", "A", "C", vec![a, b, c])],
+            40.0,
+        ));
+        let out = consolidate_routes(input, 40.0);
+        assert_eq!(out.len(), 2);
         assert!(out.iter().all(|e| e.routes.len() == 2));
     }
     #[test]
     fn distinct_paths_between_same_stations_survive() {
-        let out = consolidate(vec![
-            edge("R","A","B",vec![[0.0,45.0],[0.02,45.02],[0.04,45.0]]),
-            edge("R","A","B",vec![[0.0,45.0],[0.02,44.98],[0.04,45.0]])],40.0);
+        let out = consolidate(
+            vec![
+                edge(
+                    "R",
+                    "A",
+                    "B",
+                    vec![[0.0, 45.0], [0.02, 45.02], [0.04, 45.0]],
+                ),
+                edge(
+                    "R",
+                    "A",
+                    "B",
+                    vec![[0.0, 45.0], [0.02, 44.98], [0.04, 45.0]],
+                ),
+            ],
+            40.0,
+        );
         assert!(out.iter().map(Edge::length).sum::<f64>() > 7_000.0);
     }
     #[test]
     fn branching_trunk_is_shared() {
-        let a = [0.0,45.0];
-        let j = [0.03,45.0];
-        let out = consolidate(vec![
-            edge("R","A","B",vec![a,j,[0.06,45.02]]),
-            edge("R","A","C",vec![a,j,[0.06,44.98]])],40.0);
-        assert!(out.iter().any(|e| e.from.station.is_none() || e.to.station.is_none()));
+        let a = [0.0, 45.0];
+        let j = [0.03, 45.0];
+        let out = consolidate(
+            vec![
+                edge("R", "A", "B", vec![a, j, [0.06, 45.02]]),
+                edge("R", "A", "C", vec![a, j, [0.06, 44.98]]),
+            ],
+            40.0,
+        );
+        assert!(
+            out.iter()
+                .any(|e| e.from.station.is_none() || e.to.station.is_none())
+        );
         assert!(out.iter().map(Edge::length).sum::<f64>() < 10_000.0);
     }
     #[test]
     fn repeated_station_is_not_shortcut() {
-        let a = station("A",0.0,45.0);
-        let b = station("B",0.02,45.0);
-        let c = station("C",0.02,45.02);
-        let out = pattern_edges("R",Some("loop"),vec![a.point,b.point,c.point,a.point],
-            &[a.clone(),b,c,a],100.0).unwrap();
-        assert_eq!(out.len(),3);
+        let a = station("A", 0.0, 45.0);
+        let b = station("B", 0.02, 45.0);
+        let c = station("C", 0.02, 45.02);
+        let out = pattern_edges(
+            "R",
+            Some("loop"),
+            vec![a.point, b.point, c.point, a.point],
+            &[a.clone(), b, c, a],
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 3);
         assert!(out.iter().all(|e| !e.opaque));
     }
     #[test]
     fn crossing_is_not_a_shared_edge() {
-        let out = consolidate(vec![
-            edge("R","A","B",vec![[0.0,45.0],[0.04,45.0]]),
-            edge("R","C","D",vec![[0.02,44.98],[0.02,45.02]])],40.0);
-        assert_eq!(out.len(),2);
+        let out = consolidate(
+            vec![
+                edge("R", "A", "B", vec![[0.0, 45.0], [0.04, 45.0]]),
+                edge("R", "C", "D", vec![[0.02, 44.98], [0.02, 45.02]]),
+            ],
+            40.0,
+        );
+        assert_eq!(out.len(), 2);
     }
 }

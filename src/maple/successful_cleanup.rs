@@ -112,8 +112,12 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
             catenary::schema::gtfs::rail_shape_segments::table
                 .filter(catenary::schema::gtfs::rail_shape_segments::onestop_feed_id.eq(feed_id))
                 .filter(catenary::schema::gtfs::rail_shape_segments::attempt_id.eq(obsolete))
-                .filter(catenary::schema::gtfs::rail_shape_segments::allowed_spatial_query.eq(true)),
-        )).get_result::<bool>(&mut conn).await?
+                .filter(
+                    catenary::schema::gtfs::rail_shape_segments::allowed_spatial_query.eq(true),
+                ),
+        ))
+        .get_result::<bool>(&mut conn)
+        .await?
             || has_active_stops(&mut conn, feed_id, obsolete).await?
             || diesel::select(exists(
                 shapes::table

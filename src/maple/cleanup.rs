@@ -510,7 +510,8 @@ pub async fn wipe_whole_feed(
             .await?;
         diesel::sql_query("DELETE FROM gtfs.rail_shape_segments WHERE onestop_feed_id = $1")
             .bind::<diesel::sql_types::Text, _>(feed_id)
-            .execute(&mut conn).await?;
+            .execute(&mut conn)
+            .await?;
     }
 
     use catenary::schema::gtfs::stops;

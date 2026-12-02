@@ -79,8 +79,20 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
             crate::schema::gtfs::tile_storage::dsl::x
                 .ge(left_x as i32)
                 .and(crate::schema::gtfs::tile_storage::dsl::x.le(right_x as i32))
-                .or(crate::schema::gtfs::tile_storage::dsl::x.eq(if buffered && nw_corner_tile.x() == 0 { last as i32 } else { -1 }))
-                .or(crate::schema::gtfs::tile_storage::dsl::x.eq(if buffered && se_corner_tile.x() == last { 0 } else { -1 }))
+                .or(crate::schema::gtfs::tile_storage::dsl::x.eq(
+                    if buffered && nw_corner_tile.x() == 0 {
+                        last as i32
+                    } else {
+                        -1
+                    },
+                ))
+                .or(crate::schema::gtfs::tile_storage::dsl::x.eq(
+                    if buffered && se_corner_tile.x() == last {
+                        0
+                    } else {
+                        -1
+                    },
+                ))
                 .and(crate::schema::gtfs::tile_storage::dsl::y.le(bottom_y as i32))
                 .and(crate::schema::gtfs::tile_storage::dsl::y.ge(top_y as i32))
                 .and(crate::schema::gtfs::tile_storage::dsl::z.eq(zoom as i16))
@@ -106,7 +118,9 @@ pub async fn wipe_all_relevant_tiles_for_bbox(
         for category in [Category::IntercityRailV2, Category::LocalRailV2] {
             delete_tile_storage_for_bbox_and_category_zoom(conn, bbox, &category, z).await?;
         }
-        if z < 4 { continue; }
+        if z < 4 {
+            continue;
+        }
         delete_tile_storage_for_bbox_and_category_zoom(
             conn,
             bbox,

@@ -78,7 +78,9 @@ struct Encoder {
 }
 impl Encoder {
     fn add(&mut self, geometry: Vec<u32>, properties: Vec<(&str, Property)>) {
-        if geometry.is_empty() { return; }
+        if geometry.is_empty() {
+            return;
+        }
         let mut tags = Vec::with_capacity(properties.len() * 2);
         for (key, value) in properties {
             let key_id = *self.key_ids.entry(key.to_owned()).or_insert_with(|| {
@@ -93,19 +95,33 @@ impl Encoder {
             });
             tags.extend([key_id, value_id]);
         }
-        self.features.push(Feature { tags, geometry_type: Some(2), geometry });
+        self.features.push(Feature {
+            tags,
+            geometry_type: Some(2),
+            geometry,
+        });
     }
     fn finish(self) -> Vec<u8> {
-        Tile { layers: vec![Layer {
-            name: "data".into(), version: 2, extent: Some(EXTENT),
-            features: self.features, keys: self.keys, values: self.values,
-        }] }.encode_to_vec()
+        Tile {
+            layers: vec![Layer {
+                name: "data".into(),
+                version: 2,
+                extent: Some(EXTENT),
+                features: self.features,
+                keys: self.keys,
+                values: self.values,
+            }],
+        }
+        .encode_to_vec()
     }
 }
 
 // Standard 2D little/big endian WKB, emitted by ST_AsBinary after clipping.
 // The MVT coordinate cursor is shared across all parts of a feature.
-struct Wkb<'a> { bytes: &'a [u8], offset: usize }
+struct Wkb<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
 impl Wkb<'_> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
         let end = self.offset.checked_add(N)?;
@@ -114,35 +130,60 @@ impl Wkb<'_> {
         Some(out)
     }
     fn header(&mut self) -> Option<(bool, u32)> {
-        let le = match self.take::<1>()?[0] { 0 => false, 1 => true, _ => return None };
+        let le = match self.take::<1>()?[0] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         Some((le, self.u32(le)?))
     }
     fn u32(&mut self, le: bool) -> Option<u32> {
         let bytes = self.take::<4>()?;
-        Some(if le { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+        Some(if le {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
     }
     fn f64(&mut self, le: bool) -> Option<f64> {
         let bytes = self.take::<8>()?;
-        Some(if le { f64::from_le_bytes(bytes) } else { f64::from_be_bytes(bytes) })
+        Some(if le {
+            f64::from_le_bytes(bytes)
+        } else {
+            f64::from_be_bytes(bytes)
+        })
     }
     fn line(&mut self, le: bool, cursor: &mut [i32; 2], out: &mut Vec<u32>) -> Option<()> {
         let count = self.u32(le)? as usize;
-        if count > self.bytes.len().saturating_sub(self.offset) / 16 { return None; }
+        if count > self.bytes.len().saturating_sub(self.offset) / 16 {
+            return None;
+        }
         let mut points = Vec::with_capacity(count);
         for _ in 0..count {
             let x = self.f64(le)?;
             let y = self.f64(le)?;
             // Clipped MVT coordinates have a 64-unit buffer.
-            if !x.is_finite() || !y.is_finite() || !(-64.0..=4160.0).contains(&x)
-                || !(-64.0..=4160.0).contains(&y) { return None; }
+            if !x.is_finite()
+                || !y.is_finite()
+                || !(-64.0..=4160.0).contains(&x)
+                || !(-64.0..=4160.0).contains(&y)
+            {
+                return None;
+            }
             let p = [x.round() as i32, y.round() as i32];
-            if points.last() != Some(&p) { points.push(p); }
+            if points.last() != Some(&p) {
+                points.push(p);
+            }
         }
-        if points.len() < 2 { return Some(()); }
+        if points.len() < 2 {
+            return Some(());
+        }
         out.push(9); // MoveTo, count 1
         encode_point(points[0], cursor, out);
         out.push((((points.len() - 1) as u32) << 3) | 2); // LineTo
-        for &p in &points[1..] { encode_point(p, cursor, out); }
+        for &p in &points[1..] {
+            encode_point(p, cursor, out);
+        }
         Some(())
     }
 }
@@ -162,10 +203,14 @@ fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
         2 => w.line(le, &mut cursor, &mut out)?,
         5 => {
             let n = w.u32(le)? as usize;
-            if n > bytes.len().saturating_sub(w.offset) / 9 { return None; }
+            if n > bytes.len().saturating_sub(w.offset) / 9 {
+                return None;
+            }
             for _ in 0..n {
                 let (le, kind) = w.header()?;
-                if kind != 2 { return None; }
+                if kind != 2 {
+                    return None;
+                }
                 w.line(le, &mut cursor, &mut out)?;
             }
         }
@@ -175,7 +220,10 @@ fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode { Rail, Local }
+pub(super) enum Mode {
+    Rail,
+    Local,
+}
 impl Mode {
     fn cache_category(self) -> i16 {
         use catenary::shape_fetcher::{Category, tile_category_to_number};
@@ -197,7 +245,8 @@ impl Mode {
 // segmented shapes only at overview zooms.
 fn segment_sql(mode: Mode) -> String {
     let predicate = mode.predicate("s");
-    format!(r#"
+    format!(
+        r#"
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.segment_id, s.route_id, s.agency_id, s.scope, s.group_id,
        s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
@@ -209,13 +258,19 @@ SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
 FROM gtfs.rail_shape_segments s
 WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
-"#)
+"#
+    )
 }
 fn original_sql(mode: Mode, overview: bool) -> String {
     let predicate = mode.predicate("s");
     // Maple materializes full shape coverage during feed promotion.
-    let coverage = if overview { "AND NOT s.rail_segmented" } else { "" };
-    format!(r#"
+    let coverage = if overview {
+        "AND NOT s.rail_segmented"
+    } else {
+        ""
+    };
+    format!(
+        r#"
 SELECT s.onestop_feed_id, s.chateau, s.shape_id,
        s.routes, s.route_type, s.color, s.text_color, s.route_label,
        coalesce(s.stop_to_stop_generated,false) AS stop_to_stop_generated,
@@ -225,48 +280,100 @@ SELECT s.onestop_feed_id, s.chateau, s.shape_id,
 FROM gtfs.shapes s
 WHERE s.allowed_spatial_query AND ({predicate}) {coverage}
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
-"#)
+"#
+    )
 }
 
-fn encode_row(encoder: &mut Encoder, row: &sqlx::postgres::PgRow, segment: bool) -> Result<(), sqlx::Error> {
+fn encode_row(
+    encoder: &mut Encoder,
+    row: &sqlx::postgres::PgRow,
+    segment: bool,
+) -> Result<(), sqlx::Error> {
     let bytes: Option<Vec<u8>> = row.try_get("geom")?;
-    let Some(geometry) = bytes.as_deref().and_then(geometry_commands) else { return Ok(()); };
-    if geometry.is_empty() { return Ok(()); }
+    let Some(geometry) = bytes.as_deref().and_then(geometry_commands) else {
+        return Ok(());
+    };
+    if geometry.is_empty() {
+        return Ok(());
+    }
     let mut props = Vec::new();
-    let keys = ["onestop_feed_id", "chateau", "shape_id", "color", "text_color", "route_label"];
+    let keys = [
+        "onestop_feed_id",
+        "chateau",
+        "shape_id",
+        "color",
+        "text_color",
+        "route_label",
+    ];
     for key in keys {
         if let Some(v) = row.try_get::<Option<String>, _>(key)? {
             props.push((key, Property::Text(v)));
         }
     }
-    let routes = row.try_get::<Option<Vec<Option<String>>>, _>("routes")?.unwrap_or_default()
-        .into_iter().flatten().collect::<Vec<_>>();
-    props.push(("routes", Property::Text(serde_json::to_string(&routes).expect("string array"))));
-    props.push(("route_type", Property::Int(i64::from(row.try_get::<i16, _>("route_type")?))));
-    props.push(("stop_to_stop_generated", Property::Bool(row.try_get("stop_to_stop_generated")?)));
-    props.push(("geometry_type", Property::Text(if segment { "segment" } else { "original" }.into())));
+    let routes = row
+        .try_get::<Option<Vec<Option<String>>>, _>("routes")?
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    props.push((
+        "routes",
+        Property::Text(serde_json::to_string(&routes).expect("string array")),
+    ));
+    props.push((
+        "route_type",
+        Property::Int(i64::from(row.try_get::<i16, _>("route_type")?)),
+    ));
+    props.push((
+        "stop_to_stop_generated",
+        Property::Bool(row.try_get("stop_to_stop_generated")?),
+    ));
+    props.push((
+        "geometry_type",
+        Property::Text(if segment { "segment" } else { "original" }.into()),
+    ));
     if segment {
-        for key in ["segment_id","route_id","agency_id","scope","group_id","from_station_id",
-            "to_station_id","from_node_id","to_node_id","source_shape_id"] {
+        for key in [
+            "segment_id",
+            "route_id",
+            "agency_id",
+            "scope",
+            "group_id",
+            "from_station_id",
+            "to_station_id",
+            "from_node_id",
+            "to_node_id",
+            "source_shape_id",
+        ] {
             if let Some(v) = row.try_get::<Option<String>, _>(key)? {
                 props.push((key, Property::Text(v)));
             }
         }
         let length: f64 = row.try_get("length_m")?;
-        if length.is_finite() { props.push(("length_m", Property::Double(length.to_bits()))); }
+        if length.is_finite() {
+            props.push(("length_m", Property::Double(length.to_bits())));
+        }
     } else {
         // Adapt legacy geometry into the same property contract. Do not invent
         // station IDs or imply a legacy shape is a consolidated graph edge.
         let id: String = row.try_get("shape_id")?;
         props.push(("source_shape_id", Property::Text(id)));
         props.push(("scope", Property::Text("original".into())));
-        if routes.len() == 1 { props.push(("route_id", Property::Text(routes[0].clone()))); }
+        if routes.len() == 1 {
+            props.push(("route_id", Property::Text(routes[0].clone())));
+        }
     }
     encoder.add(geometry, props);
     Ok(())
 }
 
-pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode) -> Result<Vec<u8>, sqlx::Error> {
+pub(super) async fn build_tile(
+    pool: &PgPool,
+    z: u8,
+    x: u32,
+    y: u32,
+    mode: Mode,
+) -> Result<Vec<u8>, sqlx::Error> {
     let overview = z < DETAIL_ZOOM;
     let category = mode.cache_category();
     // Cache overview tiles only, just like the original intercity layer.
@@ -287,24 +394,44 @@ pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode)
     // two independent queries, which would otherwise hide both representations.
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx).await?;
+        .execute(&mut *tx)
+        .await?;
     let snapshot_time = if overview {
-        Some(sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT transaction_timestamp()")
-            .fetch_one(&mut *tx).await?)
-    } else { None };
+        Some(
+            sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT transaction_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?,
+        )
+    } else {
+        None
+    };
     let mut encoder = Encoder::default();
     if overview {
         let sql = segment_sql(mode);
         // Only the internal Mode predicate is interpolated; tile values are bound.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i32::from(z)).bind(x as i32).bind(y as i32)
-            .bind(simplification).fetch_all(&mut *tx).await?;
-        for row in &rows { encode_row(&mut encoder, row, true)?; }
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(i32::from(z))
+            .bind(x as i32)
+            .bind(y as i32)
+            .bind(simplification)
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in &rows {
+            encode_row(&mut encoder, row, true)?;
+        }
     }
     let sql = original_sql(mode, overview);
     // Only internal mode/overview predicates are interpolated.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i32::from(z)).bind(x as i32).bind(y as i32)
-        .bind(simplification).fetch_all(&mut *tx).await?;
-    for row in &rows { encode_row(&mut encoder, row, false)?; }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(i32::from(z))
+        .bind(x as i32)
+        .bind(y as i32)
+        .bind(simplification)
+        .fetch_all(&mut *tx)
+        .await?;
+    for row in &rows {
+        encode_row(&mut encoder, row, false)?;
+    }
     tx.commit().await?;
     let bytes = encoder.finish();
     if let Some(snapshot_time) = snapshot_time {
@@ -315,9 +442,17 @@ pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode)
              VALUES ($1,$2,$3,$4,$5,$6)
              ON CONFLICT (category,z,x,y) DO UPDATE
              SET mvt_data = EXCLUDED.mvt_data, added_time = EXCLUDED.added_time
-             WHERE gtfs.tile_storage.added_time <= EXCLUDED.added_time"
-        ).bind(category).bind(i16::from(z)).bind(x as i32).bind(y as i32)
-            .bind(bytes.as_slice()).bind(snapshot_time).execute(pool).await {
+             WHERE gtfs.tile_storage.added_time <= EXCLUDED.added_time",
+        )
+        .bind(category)
+        .bind(i16::from(z))
+        .bind(x as i32)
+        .bind(y as i32)
+        .bind(bytes.as_slice())
+        .bind(snapshot_time)
+        .execute(pool)
+        .await
+        {
             log::warn!("rail v2 tile cache write failed: {err}");
         }
     }
@@ -327,11 +462,15 @@ pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode)
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn line(points: &[[f64;2]]) -> Vec<u8> {
+    fn line(points: &[[f64; 2]]) -> Vec<u8> {
         let mut bytes = vec![1];
         bytes.extend(2u32.to_le_bytes());
         bytes.extend((points.len() as u32).to_le_bytes());
-        for p in points { for v in p { bytes.extend(v.to_le_bytes()); } }
+        for p in points {
+            for v in p {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
         bytes
     }
     #[test]
@@ -345,23 +484,31 @@ mod tests {
         let mut bytes = vec![1];
         bytes.extend(5u32.to_le_bytes());
         bytes.extend(2u32.to_le_bytes());
-        bytes.extend(line(&[[1.,2.],[4.,2.]]));
-        bytes.extend(line(&[[5.,1.],[5.,3.]]));
-        assert_eq!(geometry_commands(&bytes), Some(vec![9,2,4,10,6,0,9,2,1,10,0,4]));
-        assert!(geometry_commands(&bytes[..bytes.len()-1]).is_none());
+        bytes.extend(line(&[[1., 2.], [4., 2.]]));
+        bytes.extend(line(&[[5., 1.], [5., 3.]]));
+        assert_eq!(
+            geometry_commands(&bytes),
+            Some(vec![9, 2, 4, 10, 6, 0, 9, 2, 1, 10, 0, 4])
+        );
+        assert!(geometry_commands(&bytes[..bytes.len() - 1]).is_none());
     }
     #[test]
     fn one_layer_and_shared_dictionaries() {
         let mut enc = Encoder::default();
-        for _ in 0..2 { enc.add(vec![9,0,0,10,2,0], vec![("routes",Property::Text("[\"R\"]".into()))]); }
+        for _ in 0..2 {
+            enc.add(
+                vec![9, 0, 0, 10, 2, 0],
+                vec![("routes", Property::Text("[\"R\"]".into()))],
+            );
+        }
         let tile = Tile::decode(enc.finish().as_slice()).unwrap();
-        assert_eq!(tile.layers.len(),1);
+        assert_eq!(tile.layers.len(), 1);
         let l = &tile.layers[0];
-        assert_eq!(l.name,"data");
-        assert_eq!(l.features.len(),2);
-        assert_eq!(l.keys.len(),1);
-        assert_eq!(l.values.len(),1);
-        assert_eq!(l.features[1].tags,vec![0,0]);
+        assert_eq!(l.name, "data");
+        assert_eq!(l.features.len(), 2);
+        assert_eq!(l.keys.len(), 1);
+        assert_eq!(l.values.len(), 1);
+        assert_eq!(l.features[1].tags, vec![0, 0]);
     }
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
@@ -372,10 +519,10 @@ mod tests {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
-        assert!(original_sql(Mode::Rail,true).contains("NOT s.rail_segmented"));
-        assert!(original_sql(Mode::Local,true).contains("NOT s.rail_segmented"));
-        assert!(!original_sql(Mode::Rail,false).contains("rail_segmented"));
-        assert!(!original_sql(Mode::Local,false).contains("rail_shape_segments"));
+        assert!(original_sql(Mode::Rail, true).contains("NOT s.rail_segmented"));
+        assert!(original_sql(Mode::Local, true).contains("NOT s.rail_segmented"));
+        assert!(!original_sql(Mode::Rail, false).contains("rail_segmented"));
+        assert!(!original_sql(Mode::Local, false).contains("rail_shape_segments"));
         assert!(segment_sql(Mode::Local).contains("IN (0,1,5,7,12)"));
         assert!(segment_sql(Mode::Rail).contains("s.route_type = 2"));
         assert!(!segment_sql(Mode::Rail).contains("IN (0,1,5,7,12)"));
