@@ -52,6 +52,11 @@ pub async fn update_schedules_with_new_chateau_id(
         .execute(conn)
         .await?;
 
+    diesel::sql_query("UPDATE gtfs.rail_shape_segments SET chateau = $1 WHERE onestop_feed_id = $2")
+        .bind::<diesel::sql_types::Text, _>(new_chateau_id)
+        .bind::<diesel::sql_types::Text, _>(feed_id)
+        .execute(conn).await?;
+
     //stops
 
     use catenary::schema::gtfs::stops;
