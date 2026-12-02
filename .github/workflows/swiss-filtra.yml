@@ -49,8 +49,9 @@ jobs:
       fail-fast: false
       matrix:
         # witness: walk arrivals are egress witnesses (assumes egress offsets
-        # closed under footpaths). strict: only trip arrivals (any egress).
-        egress: [witness, strict]
+        # closed under footpaths). The strict mode (--no-egress-witness)
+        # stays available in the binary but is not benchmarked.
+        egress: [witness]
     env:
       FILTRA_EGRESS_WITNESS: ${{ matrix.egress == 'witness' && '1' || '0' }}
       FILTRA_WINDOW_HOURS: ${{ inputs.window_hours || '36' }}
