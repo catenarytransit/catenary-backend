@@ -361,7 +361,8 @@ pub async fn assign_production_tables(
                         )
                         UPDATE gtfs.shapes raw
                         SET rail_segmented = (
-                            coalesce(cardinality(raw.routes), 0) > 0
+                            NOT coalesce(raw.stop_to_stop_generated, false)
+                            AND coalesce(cardinality(raw.routes), 0) > 0
                             AND NOT EXISTS (
                                 SELECT 1 FROM unnest(raw.routes) AS r(id)
                                 WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.route_id = r.id)
