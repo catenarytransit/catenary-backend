@@ -503,7 +503,11 @@ fn complete_journey(
                 point.start_time
             },
             arrival_unix_seconds: if state.reverse {
-                point.start_time
+                // A reverse point search starts at an arrival deadline, not
+                // necessarily an actual arrival event. The final ride may
+                // arrive earlier. Report its real arrival plus egress, so
+                // the journey validator does not invent waiting at the end.
+                shift(first_event, ep.seconds, false)
             } else {
                 point.dest_time
             },

@@ -1248,9 +1248,18 @@ mod parallel_tests {
             assert_eq!(normal.round_times_,pure.round_times_);
             assert!(pure.stats_.mhypraptor_groups_scanned>0);
             assert!(!b.is_empty());
-            for point in b{
-                super::super::nigiri_reconstruct::reconstruct(&pure,&tt,&q,point)
+            for (baseline, point) in a.into_iter().zip(b){
+                let expected=super::super::nigiri_reconstruct::reconstruct(&normal,&tt,&q,baseline)
+                    .expect("original route witnesses must reconstruct");
+                let actual=super::super::nigiri_reconstruct::reconstruct(&pure,&tt,&q,point)
                     .expect("pure fill-in witnesses must reconstruct using original IDs");
+                assert_eq!((expected.departure_unix_seconds,expected.arrival_unix_seconds,expected.boardings),
+                    (actual.departure_unix_seconds,actual.arrival_unix_seconds,actual.boardings));
+                if reverse{
+                    // The fixture's deadline is later than the final train.
+                    assert!(actual.arrival_unix_seconds<point.start_time);
+                    assert_eq!(actual.departure_unix_seconds,point.dest_time);
+                }
             }
         }
     }
