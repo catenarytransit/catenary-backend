@@ -11,7 +11,7 @@ use super::routing_index::{IndexArray, Section, read_slice, write_slice};
 use bytemuck::{Pod, Zeroable};
 use memmap2::{Mmap, MmapOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use super::transport_index::{SelectedTransport, TransportChain, TransportIndex, consolidate_retained_trips_with_days};
+use super::transport_index::{SelectedTransport, TransportChain, TransportIndex, consolidate_retained_trips_with_days, event_days_intersect};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,9 @@ struct Hypergraph {
     // be audited independently of the subsequent route-only sidecar.
     local_to_global:Vec<usize>,
     stop_routes: Vec<Vec<usize>>,
+    // Soft station affinity is a partitioning objective only. Keep every
+    // platform and transfer in the physical stop graph.
+    station_groups:Vec<Vec<usize>>,
     // Vertex route_count+i represents precisely footpath_vertices[i].
     // Opposite directions are separate zero-weight vertices.
     footpath_vertices:Vec<(usize,usize)>,
@@ -217,7 +220,7 @@ fn assemble_hypergraph(
         .map(|&(a,b)|(a.min(b),a.max(b))).collect::<BTreeSet<_>>().into_iter().collect();
     Hypergraph {
         node_weights,edges,route_count,local_to_global:(0..route_count).collect(),
-        stop_routes,full_directed_footpath_count:footpath_vertices.len(),
+        stop_routes,station_groups:Vec::new(),full_directed_footpath_count:footpath_vertices.len(),
         footpath_vertices,stop_hyperedges,
         transfer_pairs:pairs.clone(),partition_transfer_pairs:pairs,
     }
@@ -320,10 +323,61 @@ fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64,footpath_limit:Option<f
     graph
 }
 
+// Gentian records source-local GTFS parent IDs. Follow nested boarding
+// areas/platforms to a real station; missing, cyclic and cross-source
+// parents never contract unrelated locations.
+fn station_groups(tt:&ZeroCopyTimetable<'_>)->Vec<Vec<usize>>{
+    let n=tt.coordinates().len();
+    let mut groups=BTreeMap::<usize,Vec<usize>>::new();
+    for loc in 0..n{
+        let mut root=loc;
+        for _ in 0..8{
+            if tt.location_type()[root]==2{
+                groups.entry(root).or_default().push(loc);
+                break;
+            }
+            let parent=tt.location_parent()[root].idx();
+            if parent>=n || parent==root
+                || tt.location_source()[parent]!=tt.location_source()[loc]{break;}
+            root=parent;
+        }
+    }
+    groups.into_values().filter(|members|members.len()>1).collect()
+}
+
+fn add_station_affinity(graph:&mut Hypergraph,groups:Vec<Vec<usize>>,
+    stop_weights:&[i64],multiplier:f64){
+    graph.station_groups=groups;
+    if multiplier==0.0{return;}
+    // Weight by existing platform importance; additional edges are soft,
+    // not hard route co-location constraints. Merge identical pin sets
+    // without changing the original stop-to-hyperedge mapping.
+    let mut extra=BTreeMap::<Vec<usize>,i64>::new();
+    for members in &graph.station_groups{
+        let mut pins=members.iter().flat_map(|&s|graph.stop_routes[s].iter().copied())
+            .collect::<Vec<_>>();
+        pins.sort_unstable();pins.dedup();
+        if pins.len()<2{continue;}
+        let weight=(members.iter().map(|&s|stop_weights[s]).sum::<i64>() as f64*multiplier)
+            .round().max(1.0) as i64;
+        *extra.entry(pins).or_default()+=weight;
+    }
+    let edges=extra.len();
+    for (pins,weight) in &mut graph.edges{
+        if let Some(add)=extra.remove(pins){*weight+=add;}
+    }
+    graph.edges.extend(extra);
+    eprintln!("HypRAPTOR station affinity multiplier={multiplier} station_groups={} weighted_pin_sets={edges}",
+        graph.station_groups.len());
+}
+
 fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>, output:&Path)->Result<Vec<(Vec<u8>,Option<u8>)>> {
     let min_core_km=std::env::var("MHYPRAPTOR_BACKBONE_KM").unwrap_or_else(|_|"0".into()).parse::<f64>()?;
     ensure!(min_core_km.is_finite()&&min_core_km>=0.0,"invalid backbone distance");
-    let graph=hypergraph(tt,min_core_km,partition_footpath_limit()?);
+    let affinity=std::env::var("MHYPRAPTOR_STATION_AFFINITY").unwrap_or_else(|_|"1".into()).parse::<f64>()?;
+    ensure!(affinity.is_finite() && (0.0..=8.0).contains(&affinity),"station affinity must be in [0,8]");
+    let mut graph=hypergraph(tt,min_core_km,partition_footpath_limit()?);
+    add_station_affinity(&mut graph,station_groups(tt),&edge_weights(tt,&route_instances(tt)),affinity);
     let input=output.with_extension("hypergraph.json");
     let vertices=output.with_extension("vertex-partitions.json");
     let result=output.with_extension("partitions.json");
@@ -1791,6 +1845,17 @@ pub(crate) struct PureRoute {
     pub(crate) members:Vec<PureMember>,
     pub(crate) chains:Vec<PureChain>,
     cells:u64,
+    event_days:Vec<u64>,
+}
+impl PureRoute{
+    fn rebuild_event_days(&mut self){
+        self.event_days.clear();
+        for chain in &self.chains{
+            let words=&chain.transport.event_days;
+            if self.event_days.len()<words.len(){self.event_days.resize(words.len(),0);}
+            for (out,&word) in self.event_days.iter_mut().zip(words.iter()){*out|=word;}
+        }
+    }
 }
 /// HypRAPTOR-cr: globally regroup trips by their *resulting* stop sequence,
 /// not their original route. The packed key deliberately includes boarding,
@@ -1807,7 +1872,7 @@ fn regroup_pure_routes(
             let id=if let Some(&id)=by_pattern.get(&key){id}else{
                 let id=pure.len();
                 pure.push(PureRoute{
-                    stops:group.stops.to_vec(),members:Vec::new(),chains:Vec::new(),cells:0
+                    stops:group.stops.to_vec(),members:Vec::new(),chains:Vec::new(),cells:0,event_days:Vec::new()
                 });
                 by_pattern.insert(key,id);
                 id
@@ -2096,6 +2161,7 @@ fn map_pure_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,
             route.chains.push(PureChain{transport:chain,cells:chain_cells,mask_ids,service_days:Arc::clone(&service_days)});
         }
         ensure!(expected.is_empty() && !route.chains.is_empty(),"missing consolidated transports");
+        route.rebuild_event_days();
     }
     ensure!(ids.is_empty(),"missing consolidated routes");
     Ok((routes,at))
@@ -2103,16 +2169,35 @@ fn map_pure_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,
 
 fn consolidation_costs(routes:&[PureRoute],n:usize)->(Vec<bool>,Vec<usize>){
     let mut shared=vec![false;n];
-    let mut costs=vec![0usize;n];
+    // A reduced stop pattern on Tuesday and another on Saturday should
+    // not both be charged to every query. Estimate the maximum simultaneous
+    // scan slots over a two-UTC-day window. This is a cost heuristic only:
+    // long queries still scan all eligible chains, and expansion is a
+    // conservative superset. Per-round bounds determine actual eligibility.
+    let mut chains=vec![Vec::<(usize,&TransportChain)>::new();n];
     for pure in routes{
         let Some(first)=pure.members.first() else{continue;};
         if pure.members.iter().any(|m|m.route!=first.route){
-            // The cost of a shared chain cannot be charged independently
-            // to each original route. Do not undo cross-route consolidation.
             for m in &pure.members{shared[m.route.idx()]=true;}
         }else{
-            costs[first.route.idx()]+=pure.stops.len()*pure.chains.len();
+            chains[first.route.idx()].extend(pure.chains.iter()
+                .map(|c|(pure.stops.len(),&c.transport)));
         }
+    }
+    let mut costs=vec![0usize;n];
+    let mut day_costs=Vec::<usize>::new();
+    for (r,chains) in chains.into_iter().enumerate(){
+        if shared[r] || chains.is_empty(){continue;}
+        let days=chains.iter().map(|(_,c)|c.event_days.len()*64).max().unwrap_or(0);
+        day_costs.clear();day_costs.resize(days,0);
+        for (slots,c) in chains{
+            for (day,cost) in day_costs.iter_mut().enumerate().take(c.event_days.len()*64){
+                if c.has_event_days(day as i64,day as i64+1){
+                    *cost=cost.saturating_add(slots);
+                }
+            }
+        }
+        costs[r]=day_costs.iter().copied().max().unwrap_or(0);
     }
     (shared,costs)
 }
@@ -2173,12 +2258,14 @@ impl QueryMask {
     // The dedicated pure stop adjacency contains (new route ID, reduced
     // position), never an original timetable route or stop position.
     pub(crate) fn mark_pure_at(&self,stop:usize,reverse:bool,
-        first:&mut [usize],touched:&mut Vec<usize>)->bool{
+        window:(i64,i64),first:&mut [usize],touched:&mut Vec<usize>)->bool{
         let mut any=false;
         for &(id,pos) in self.pure_routes_at(stop){
             let id=id as usize;
             if self.pure_enabled[id]==0{continue;}
-            let stops=&self.pure_routes[id].stops;
+            let pure=&self.pure_routes[id];
+            if !event_days_intersect(&pure.event_days,window.0,window.1){continue;}
+            let stops=&pure.stops;
             let pos=pos as usize;
             let board=if reverse{pos>0 && stops[pos].inbound()}
                 else{pos+1<stops.len() && stops[pos].outbound()};
@@ -2280,6 +2367,12 @@ impl Index {
             return None;
         }
         let active=src|dst|level.core_cell.map_or(0,|c|1u64<<c);
+        // A saturated query cannot benefit from the compressed index.
+        // Return before allocating route masks or visiting pure members.
+        if active.count_ones() as usize==level.cell_count{
+            eprintln!("HypRAPTOR query-mask fallback: all endpoint cells active src={src:#x} dst={dst:#x}");
+            return None;
+        }
         let mut routes=vec![false;n];
         let mut restricted=vec![false;n];
         for (r,&c) in level.cells.iter().enumerate() {
@@ -2432,6 +2525,7 @@ pub(crate) fn all_pure_routes_for_test(
         pure.chains=consolidate_retained_trips_with_days(tt,rows,&service_days).into_iter()
             .map(|(transport,ids)|PureChain{transport,cells:1,mask_ids:IndexArray::owned(ids),
                 service_days:Arc::clone(&service_days)}).collect();
+        pure.rebuild_event_days();
     }
     let count=pure_routes.len();
     QueryMask{
@@ -2599,6 +2693,28 @@ mod tests {
         let error=validate_profile_event_order(&[0,4],&inverted).unwrap_err().to_string();
         assert!(error.contains("timing profile 0 events 1/2"));
         assert!(error.contains("180 > 120"));
+    }
+
+    #[test]
+    fn station_affinity_adds_soft_edges_without_contracting_platforms(){
+        let mut owned=graph_test_timetable();
+        owned.location_type[4]=2;
+        owned.location_parent[0]=LocationIdx(4);
+        owned.location_parent[2]=LocationIdx(4);
+        let bytes=owned.encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let groups=station_groups(&tt);
+        assert_eq!(groups,vec![vec![0,2,4]]);
+        let mut graph=hypergraph(&tt,0.0,None);
+        let original_routes=graph.stop_routes.clone();
+        let original_walks=graph.transfer_pairs.clone();
+        let original_mapping=graph.stop_hyperedges.clone();
+        add_station_affinity(&mut graph,groups,&[10,10,20,20,5],2.0);
+        assert_eq!(graph.station_groups,vec![vec![0,2,4]]);
+        assert!(graph.edges.iter().any(|(pins,w)|pins==&vec![0,1] && *w==70));
+        assert_eq!(graph.stop_routes,original_routes);
+        assert_eq!(graph.transfer_pairs,original_walks);
+        assert_eq!(graph.stop_hyperedges,original_mapping);
     }
 
     #[test]

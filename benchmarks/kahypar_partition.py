@@ -88,6 +88,10 @@ def validate_graph(graph):
                for routes in graph["stop_routes"]):
             raise ValueError("invalid stop route incidence")
         stops = len(graph["stop_routes"])
+        if any(len(group) < 2 or sorted(set(group)) != group
+               or any(type(s) is not int or not 0 <= s < stops for s in group)
+               for group in graph.get("station_groups", [])):
+            raise ValueError("invalid parent station groups")
         for field in ("transfer_pairs", "partition_transfer_pairs", "footpath_vertices"):
             if any(len(pair) != 2 or any(type(s) is not int or not 0 <= s < stops for s in pair)
                    for pair in graph.get(field, [])):
@@ -242,16 +246,39 @@ def partition_quality(graph, cells, *, selected_only=False):
         if (masks[a] | masks[b]).bit_count() > 1:
             boundaries[a] |= masks[a]
             boundaries[b] |= masks[b]
+    def expected_mass(endpoint_masks):
+        nonempty = sum(bool(m) for m in endpoint_masks)
+        incidence = [0] * k
+        for mask in endpoint_masks:
+            while mask:
+                bit = mask & -mask
+                incidence[bit.bit_length() - 1] += 1
+                mask ^= bit
+        return sum(w * (1 - (1 - count / max(1, nonempty)) ** 2)
+                   for w, count in zip(mass, incidence)) / sum(mass)
+
     nonempty = sum(bool(m) for m in masks)
-    incidence = [0] * k
-    for mask in masks:
-        for c in range(k):
-            incidence[c] += bool(mask & (1 << c))
-    active_mass = sum(w * (1 - (1 - count / max(1, nonempty)) ** 2)
-                      for w, count in zip(mass, incidence)) / sum(mass)
+    active_mass = expected_mass(masks)
+    # Real access/egress is multi-platform, often multi-stop. Approximate
+    # that independently of benchmark queries using a station and one-hop
+    # walk catchment. Do not recursively close the transfer graph.
+    station_masks = masks.copy()
+    for members in graph.get("station_groups", []):
+        group_mask = 0
+        for s in members:
+            group_mask |= masks[s]
+        for s in members:
+            station_masks[s] |= group_mask
+    catchments = station_masks.copy()
+    for a, b in pairs:
+        catchments[a] |= station_masks[b]
+        catchments[b] |= station_masks[a]
+    access_mass = expected_mass(catchments)
     cut_memberships = sum(m.bit_count() for m in boundaries)
     return {"score": active_mass + cut_memberships / max(1, nonempty),
             "expected_active_mass": active_mass,
+            "expected_access_active_mass": access_mass,
+            "saturated_access_stops": sum(m.bit_count() == k for m in catchments),
             "boundary_memberships": cut_memberships,
             "unique_boundary_stops": sum(bool(m) for m in boundaries),
             "transit_balance": max(mass) / min(mass)}
@@ -294,11 +321,10 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
         print(f"Mt-KaHyPar candidate seed={seed} epsilon={settings['epsilon']} "
               f"weighted_cut={metrics['weighted_cut']} "
               f"full_transfer_quality={actual}", flush=True)
-        # The native weighted cut is a partitioning objective, not a proxy
-        # for how many one-to-many profiles Rust must finish. Full-transfer
-        # boundary membership is a closer proxy for profile source count.
-        # Compare candidates under the *same* epsilon and positive-mass bound.
-        key = ((actual["boundary_memberships"], actual["expected_active_mass"],
+        # Optimize the endpoint catchment proxy first: a saturated mask
+        # makes even a perfect fill-in useless. Break ties by full-graph
+        # boundary burden and native weighted cut. Balance gates are unchanged.
+        key = ((actual["expected_access_active_mass"], actual["boundary_memberships"],
                 metrics["weighted_cut"], seed) if actual is not None
                else (metrics["weighted_cut"], 0, 0, seed))
         if best is None or key < best[0]:
@@ -307,7 +333,7 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
             best_cut=(metrics["weighted_cut"],seed)
     if best is None:
         raise ValueError("no valid balanced transit partition candidate")
-    report["selection_objective"] = "minimum_full_transfer_boundary_memberships_then_activation_then_cut"
+    report["selection_objective"] = "minimum_expected_access_active_mass_then_full_transfer_boundary_memberships_then_cut"
     report["selected_seed"] = best[2]["seed"]
     report["selected"] = best[2]
     print(f"Mt-KaHyPar selected seed={best[2]['seed']} "
