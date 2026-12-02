@@ -1160,7 +1160,7 @@ pub async fn rail_shape_segments_meta() -> impl Responder {
     }
     fields.insert("length_m".to_owned(), "double precision".to_owned());
     serve_tilejson(fields, "rail_shape_segments".into(), vec![
-        "https://birch.catenarymaps.org/rail_shape_segments/{z}/{x}/{y}".into()
+        "https://birchrailsegments.catenarymaps.org/rail_shape_segments/{z}/{x}/{y}".into()
     ], Some(0), Some(11), 300)
 }
 
@@ -1217,7 +1217,7 @@ fn unified_rail_meta(name: &str) -> HttpResponse {
     }
     fields.insert("length_m".into(),"double precision".into());
     serve_tilejson(fields,name.into(),vec![format!(
-        "https://birch.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
+        "https://birchrailsegments.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
     )],Some(0),Some(15),300)
 }
 
