@@ -186,8 +186,8 @@ impl Mode {
 }
 
 // Both queries return WKB in tile coordinates, not pre-encoded MVT. Each
-// query uses its own spatial predicate; the raw branch excludes processed
-// memberships only at overview zooms.
+// query uses its own spatial predicate; the raw branch excludes fully
+// segmented shapes only at overview zooms.
 fn segment_sql(mode: Mode) -> String {
     let predicate = mode.predicate("s");
     format!(r#"
@@ -206,31 +206,16 @@ WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
 }
 fn original_sql(mode: Mode, overview: bool) -> String {
     let predicate = mode.predicate("s");
-    let membership = if overview {
-        r#"CROSS JOIN LATERAL (
-            SELECT ARRAY(SELECT id FROM unnest(s.routes) AS r(id)
-                WHERE coalesce(s.stop_to_stop_generated,false) OR NOT EXISTS (
-                    SELECT 1 FROM gtfs.rail_shape_segments c
-                    WHERE c.onestop_feed_id = s.onestop_feed_id
-                      AND c.attempt_id = s.attempt_id
-                      AND c.scope = 'route' AND c.allowed_spatial_query
-                      AND c.route_id = r.id
-                )) AS routes
-        ) remaining"#
-    } else { "" };
-    let routes = if overview { "remaining.routes" } else { "s.routes" };
-    let coverage = if overview {
-        "AND NOT s.rail_segmented AND (coalesce(cardinality(s.routes),0)=0 OR cardinality(remaining.routes)>0)"
-    } else { "" };
+    // Maple materializes full shape coverage during feed promotion.
+    let coverage = if overview { "AND NOT s.rail_segmented" } else { "" };
     format!(r#"
 SELECT s.onestop_feed_id, s.chateau, s.shape_id,
-       {routes} AS routes, s.route_type, s.color, s.text_color, s.route_label,
+       s.routes, s.route_type, s.color, s.text_color, s.route_label,
        coalesce(s.stop_to_stop_generated,false) AS stop_to_stop_generated,
        ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
            ST_Transform(ST_Simplify(s.linestring, $4),3857),
            ST_TileEnvelope($1,$2,$3),4096,64,true),2)) AS geom
 FROM gtfs.shapes s
-{membership}
 WHERE s.allowed_spatial_query AND ({predicate}) {coverage}
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
 "#)
@@ -332,8 +317,13 @@ mod tests {
     }
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
-        assert!(original_sql(Mode::Rail,true).contains("NOT EXISTS"));
-        assert!(original_sql(Mode::Rail,true).contains("WHERE coalesce(s.stop_to_stop_generated,false) OR NOT EXISTS"));
+        for mode in [Mode::Rail, Mode::Local] {
+            let sql = original_sql(mode, true);
+            assert!(sql.contains("s.routes, s.route_type"));
+            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
+                assert!(!sql.contains(forbidden), "{sql}");
+            }
+        }
         assert!(original_sql(Mode::Rail,true).contains("NOT s.rail_segmented"));
         assert!(original_sql(Mode::Local,true).contains("NOT s.rail_segmented"));
         assert!(!original_sql(Mode::Rail,false).contains("rail_segmented"));
