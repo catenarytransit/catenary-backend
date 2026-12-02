@@ -285,7 +285,8 @@ pub async fn persist(
         .execute(conn)
         .await?;
     diesel::sql_query("DROP TABLE pg_temp.maple_v2_unified_stage")
-        .execute(conn).await?;
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -317,10 +318,8 @@ mod tests {
 
     #[test]
     fn runtime_config_edits_are_visible_without_recompiling() {
-        let path = std::env::temp_dir().join(format!(
-            "maple-syrup-v2-{}.toml",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("maple-syrup-v2-{}.toml", uuid::Uuid::new_v4()));
         let feed = "f-9q5-metro~losangeles";
         std::fs::write(&path, "feeds = [\"f-9q5-metro~losangeles~rail\"]").unwrap();
         let before = enabled_for_path(feed, &path);

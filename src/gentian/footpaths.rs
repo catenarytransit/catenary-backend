@@ -1,11 +1,11 @@
 //! Compile directed stop-to-stop transfers directly against Gentian location indexes.
 //! The OSR graph and stop coordinates are opened once per regional timetable.
+use super::footpath_spool::{DiskFootpaths, FootpathSpool};
 use anyhow::{Context, Result, ensure};
 use catenary::routing_common::timetable::Coordinate;
 use osr_ffi::{Profile, ffi};
 use std::collections::HashMap;
 use std::path::Path;
-use super::footpath_spool::{DiskFootpaths, FootpathSpool};
 
 /// Haversine distance is only a conservative geographic candidate filter.
 /// Native OSR supplies the actual legal walking path and travel duration.
@@ -325,7 +325,11 @@ pub fn bounded_closure(
         if source % 1000 == 0 {
             eprintln!(
                 "Gentian footpath closure: {}/{} sources, {} edges (raw {}), search_capacity={}",
-                source, edges.len(), shortcuts.len(), edges.edge_count(), distances.capacity()
+                source,
+                edges.len(),
+                shortcuts.len(),
+                edges.edge_count(),
+                distances.capacity()
             );
         }
     }
@@ -360,8 +364,10 @@ mod tests {
         let edges = writer.finish().unwrap();
         let closure = bounded_closure(&edges, 900, &root).unwrap();
         for source in 0..3 {
-            assert_eq!(closure.row(source).collect::<Vec<_>>(),
-                       edges.row(source).collect::<Vec<_>>());
+            assert_eq!(
+                closure.row(source).collect::<Vec<_>>(),
+                edges.row(source).collect::<Vec<_>>()
+            );
         }
     }
 

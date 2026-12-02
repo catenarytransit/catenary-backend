@@ -126,7 +126,12 @@ pub async fn fetch_stop_data_for_chateau(
     // 2. Fetch Itinerary Pattern Rows (filtered by both ID and Stop)
     // CRITICAL: We filter by stop_id_any(&stop_ids) to only fetch the rows for the stops we care about.
     // This dramatically reduces the amount of data fetched compared to fetching the whole itinerary.
-    let itins = catenary::maple_v2_reader::load_stop_rows(&mut conn, &chateau_id, &itinerary_list, &stop_ids)
+    let itins = catenary::maple_v2_reader::load_stop_rows(
+        &mut conn,
+        &chateau_id,
+        &itinerary_list,
+        &stop_ids,
+    )
     .await
     .unwrap_or_default();
 

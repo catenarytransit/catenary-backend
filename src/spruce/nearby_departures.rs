@@ -574,7 +574,12 @@ async fn fetch_chateau_intermediate(
         async {
             let mut conn = pool_clone.get().await.unwrap();
             // Read only matched stop occurrences, including loop stops.
-            catenary::maple_v2_reader::load_stop_rows(&mut conn, &chateau_clone_itin, &filtered_itinerary_ids, &direction_stop_ids)
+            catenary::maple_v2_reader::load_stop_rows(
+                &mut conn,
+                &chateau_clone_itin,
+                &filtered_itinerary_ids,
+                &direction_stop_ids,
+            )
             .await
             .unwrap_or_default()
         },
@@ -889,9 +894,10 @@ async fn fetch_chateau_intermediate(
     let mut itinerary_final_station_name = HashMap::new();
     if chateau == "île~de~france~mobilités" && !filtered_itinerary_ids.is_empty() {
         let mut conn = pool.get().await.unwrap();
-        let itin_rows_all: Vec<catenary::models::ItineraryPatternRow> = catenary::maple_v2_reader::load_trip_rows(&mut conn, &chateau, &filtered_itinerary_ids)
-        .await
-        .unwrap_or_default();
+        let itin_rows_all: Vec<catenary::models::ItineraryPatternRow> =
+            catenary::maple_v2_reader::load_trip_rows(&mut conn, &chateau, &filtered_itinerary_ids)
+                .await
+                .unwrap_or_default();
 
         let mut itinerary_last_stop_id = HashMap::new();
         for row in &itin_rows_all {

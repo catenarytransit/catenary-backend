@@ -4,9 +4,8 @@ use catenary::gtfs_schedule_protobuf::GtfsFrequenciesProto;
 use catenary::routing_common::realtime_identity::GtfsIdentityBuilder;
 use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{
-    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range,
-    RouteIdx, TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx,
-    TripTransportRange,
+    BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range, RouteIdx,
+    TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
 };
 use catenary_time::Tz;
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
@@ -1225,7 +1224,9 @@ pub fn build(
         },
     ]);
     let bytes = catenary::routing_common::timetable_mmap::publish_with_external_sections(
-        &tt, output, &footpath_columns,
+        &tt,
+        output,
+        &footpath_columns,
     )?;
     drop(footpath_columns);
     drop(incoming);
@@ -1256,8 +1257,7 @@ pub fn build(
     std::fs::rename(&staging, &sidecar)?;
     println!(
         "Wrote {} bytes; {} stops, {} RAPTOR routes, {} trips, {} footpaths",
-        bytes,
-        stats.0, stats.1, stats.2, stats.3
+        bytes, stats.0, stats.1, stats.2, stats.3
     );
     Ok(())
 }
@@ -1323,14 +1323,16 @@ mod tests {
         let disk = writer.finish().unwrap();
         let mut tt = TimetableOwned::empty(0, 1);
         tt.add_source("demo", "feed", "attempt").unwrap();
-        let stops = (0..3).map(|i| Stop {
-            id: format!("stop-{i}"),
-            name: format!("Stop {i}"),
-            lat: 33.65,
-            lon: -117.82 + f64::from(i) * 0.001,
-            parent: None,
-            kind: 0,
-        }).collect::<Vec<_>>();
+        let stops = (0..3)
+            .map(|i| Stop {
+                id: format!("stop-{i}"),
+                name: format!("Stop {i}"),
+                lat: 33.65,
+                lon: -117.82 + f64::from(i) * 0.001,
+                parent: None,
+                kind: 0,
+            })
+            .collect::<Vec<_>>();
         add_locations(&mut tt, 0, &stops).unwrap();
         tt.location_routes_offsets.extend_from_slice(&[0, 0, 0]);
         let incoming = add_footpaths(&mut tt, &disk, &root).unwrap();
@@ -1339,10 +1341,15 @@ mod tests {
         assert!(tt.footpaths_out.is_empty());
         assert!(tt.footpaths_in.is_empty());
         let unpack = |bytes: Vec<u8>| -> Vec<(u32, u32)> {
-            bytes.chunks_exact(8).map(|edge| (
-                u32::from_le_bytes(edge[..4].try_into().unwrap()),
-                u32::from_le_bytes(edge[4..].try_into().unwrap()),
-            )).collect()
+            bytes
+                .chunks_exact(8)
+                .map(|edge| {
+                    (
+                        u32::from_le_bytes(edge[..4].try_into().unwrap()),
+                        u32::from_le_bytes(edge[4..].try_into().unwrap()),
+                    )
+                })
+                .collect()
         };
         assert_eq!(
             unpack(std::fs::read(incoming.path()).unwrap()),
@@ -1354,7 +1361,10 @@ mod tests {
         );
         // Publish the standard timetable file, verify Edelweiss reads exactly
         // the same two directed columns without ever building them on heap.
-        let target = root.join(format!("gentian-external-test-{}.bin", uuid::Uuid::new_v4()));
+        let target = root.join(format!(
+            "gentian-external-test-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
         let external = [
             catenary::routing_common::timetable::ExternalTimetableSection {
                 name: "footpaths_out",
@@ -1369,17 +1379,25 @@ mod tests {
         ];
         catenary::routing_common::timetable_mmap::publish_with_external_sections(
             &tt, &target, &external,
-        ).unwrap();
-        let mapped = catenary::routing_common::timetable_mmap::MappedTimetable::open(&target).unwrap();
+        )
+        .unwrap();
+        let mapped =
+            catenary::routing_common::timetable_mmap::MappedTimetable::open(&target).unwrap();
         let view = mapped.view().unwrap();
         assert_eq!(view.footpaths_out_offsets(), &[0, 2, 3, 4]);
         assert_eq!(view.footpaths_in_offsets(), &[0, 1, 2, 4]);
         assert_eq!(
-            view.footpaths_in().iter().map(|e| (e.target().0, e.seconds())).collect::<Vec<_>>(),
+            view.footpaths_in()
+                .iter()
+                .map(|e| (e.target().0, e.seconds()))
+                .collect::<Vec<_>>(),
             vec![(2, 8), (0, 10), (1, 3), (0, 4)]
         );
         assert_eq!(
-            view.footpaths_out().iter().map(|e| (e.target().0, e.seconds())).collect::<Vec<_>>(),
+            view.footpaths_out()
+                .iter()
+                .map(|e| (e.target().0, e.seconds()))
+                .collect::<Vec<_>>(),
             vec![(2, 4), (1, 10), (2, 3), (0, 8)]
         );
         drop(view);
@@ -1416,8 +1434,11 @@ mod tests {
         assert!(schedules.is_empty());
         assemble_routes(&mut tt, schedules).unwrap();
         {
-            let mut spool = super::super::footpath_spool::FootpathSpool::create(&root, stops.len()).unwrap();
-            for _ in 0..stops.len() { spool.append(&[]).unwrap(); }
+            let mut spool =
+                super::super::footpath_spool::FootpathSpool::create(&root, stops.len()).unwrap();
+            for _ in 0..stops.len() {
+                spool.append(&[]).unwrap();
+            }
             let disk = spool.finish().unwrap();
             add_footpaths(&mut tt, &disk, &root).unwrap();
         }

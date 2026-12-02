@@ -835,8 +835,11 @@ pub async fn fetch_trip_information(
             .select(crate::models::ItineraryPatternMeta::as_select())
             .load(conn),
         crate::maple_v2_reader::load_trip_rows_scoped(
-            conn2, &chateau, std::slice::from_ref(&trip_compressed.itinerary_pattern_id),
-            Some(&trip_compressed.onestop_feed_id), Some(&trip_compressed.attempt_id),
+            conn2,
+            &chateau,
+            std::slice::from_ref(&trip_compressed.itinerary_pattern_id),
+            Some(&trip_compressed.onestop_feed_id),
+            Some(&trip_compressed.attempt_id),
         ),
         routes_pg_schema::dsl::routes
             .filter(routes_pg_schema::dsl::chateau.eq(&chateau))

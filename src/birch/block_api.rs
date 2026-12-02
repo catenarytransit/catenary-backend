@@ -93,9 +93,10 @@ pub async fn block_api(
         .collect::<BTreeSet<String>>();
 
     let itin_ids: Vec<String> = itin_id_list.iter().cloned().collect();
-    let itin_rows: Vec<catenary::models::ItineraryPatternRow> = catenary::maple_v2_reader::load_trip_rows(conn, &query.chateau, &itin_ids)
-    .await
-    .unwrap();
+    let itin_rows: Vec<catenary::models::ItineraryPatternRow> =
+        catenary::maple_v2_reader::load_trip_rows(conn, &query.chateau, &itin_ids)
+            .await
+            .unwrap();
 
     let itin_metas: Vec<catenary::models::ItineraryPatternMeta> =
         catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta

@@ -1819,8 +1819,8 @@ pub async fn new_rt_data(
             // Full itinerary timing is needed for realtime stop matching.
             // The reader prefers v2 trip-major data and falls back per itinerary.
             catenary::maple_v2_reader::load_trip_rows(&mut conn, &chateau_ipr, &list_ip_2)
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         };
 
         // Query for stops with parent_station to build parent-child mappings
@@ -4657,8 +4657,7 @@ mod tests {
     fn long_beach_drops_only_realtime_trip_short_name() {
         let original = sample_trip_properties();
         let normalized =
-            normalize_rt_trip_properties("f-longbeachtransit~rt", Some(original.clone()))
-                .unwrap();
+            normalize_rt_trip_properties("f-longbeachtransit~rt", Some(original.clone())).unwrap();
 
         assert_eq!(normalized.trip_short_name, None);
         assert_eq!(normalized.trip_id, original.trip_id);
@@ -4672,8 +4671,7 @@ mod tests {
     fn other_feeds_keep_realtime_trip_short_name() {
         for feed_id in ["f-metrolinktrains~rt", "f-longbeachtransit~rt~other"] {
             let original = sample_trip_properties();
-            let normalized =
-                normalize_rt_trip_properties(feed_id, Some(original.clone())).unwrap();
+            let normalized = normalize_rt_trip_properties(feed_id, Some(original.clone())).unwrap();
             assert_eq!(normalized.trip_short_name, original.trip_short_name);
         }
     }

@@ -1,10 +1,10 @@
 //! Asynchronous, bounded route-shape hit testing for map taps.
 //! Keep selection independent of vector-tile feature decoding on mobile.
 use actix_web::{HttpResponse, web};
+use catenary::map_layer_category::MapLayerCategory;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::f64::consts::PI;
-use catenary::map_layer_category::MapLayerCategory;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -66,7 +66,8 @@ pub async fn routes_at_point(
     // work from growing with the number of shapes crossing a dense map tap.
     // Geography is only evaluated AFTER this cheap indexed candidate search.
     // Route types come from MapLayerCategory so taps match the layers that are drawn.
-    let sql = format!(r#"
+    let sql = format!(
+        r#"
         WITH candidates AS MATERIALIZED (
             SELECT s.chateau, s.onestop_feed_id, s.attempt_id,
                    s.routes, s.route_type, s.route_label, s.color, s.linestring

@@ -78,8 +78,13 @@ impl MapLayerCategory {
     /// 2026-11-29-120000_shapes_coach_and_other_indexes) uses this exact list, and
     /// Postgres only uses a partial index when the query implies its predicate.
     fn claimed_list() -> String {
-        let all: Vec<i16> = [RAIL_ROUTE_TYPES, METRO_ROUTE_TYPES, BUS_ROUTE_TYPES, COACH_ROUTE_TYPES]
-            .concat();
+        let all: Vec<i16> = [
+            RAIL_ROUTE_TYPES,
+            METRO_ROUTE_TYPES,
+            BUS_ROUTE_TYPES,
+            COACH_ROUTE_TYPES,
+        ]
+        .concat();
         join(&all)
     }
 }
@@ -100,9 +105,23 @@ mod tests {
     fn classifies_every_stored_route_type() {
         use MapLayerCategory::*;
         for (rt, expected) in [
-            (0, Metro), (1, Metro), (2, Rail), (3, Bus), (4, Other), (5, Metro),
-            (6, Other), (7, Metro), (11, Bus), (12, Metro), (200, Coach),
-            (1100, Other), (1500, Other), (1700, Other), (1702, Other), (9999, Other), (-1, Other),
+            (0, Metro),
+            (1, Metro),
+            (2, Rail),
+            (3, Bus),
+            (4, Other),
+            (5, Metro),
+            (6, Other),
+            (7, Metro),
+            (11, Bus),
+            (12, Metro),
+            (200, Coach),
+            (1100, Other),
+            (1500, Other),
+            (1700, Other),
+            (1702, Other),
+            (9999, Other),
+            (-1, Other),
         ] {
             assert_eq!(MapLayerCategory::from_route_type(rt), expected, "{rt}");
         }
@@ -110,11 +129,18 @@ mod tests {
 
     #[test]
     fn sql_predicates_are_consistent() {
-        assert_eq!(MapLayerCategory::Coach.sql_predicate("route_type"), "route_type IN (200)");
+        assert_eq!(
+            MapLayerCategory::Coach.sql_predicate("route_type"),
+            "route_type IN (200)"
+        );
         assert_eq!(
             MapLayerCategory::Other.sql_predicate("route_type"),
             "route_type NOT IN (2,0,1,5,7,12,3,11,200)"
         );
-        assert!(MapLayerCategory::Bus.sql_array_predicate("route_types").contains("ARRAY[3,11]"));
+        assert!(
+            MapLayerCategory::Bus
+                .sql_array_predicate("route_types")
+                .contains("ARRAY[3,11]")
+        );
     }
 }

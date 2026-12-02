@@ -18,9 +18,9 @@ use postgres::{Client, NoTls};
 mod compile;
 mod external_assembly;
 mod file_sizes;
-mod footpaths;
-mod footpath_spool;
 mod footpath_columns;
+mod footpath_spool;
+mod footpaths;
 mod transfer_rules;
 
 #[derive(Parser, Debug)]

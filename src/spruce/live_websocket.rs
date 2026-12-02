@@ -281,14 +281,18 @@ impl LiveLocationsWebSocket {
             };
 
             let bounds = match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &params.bounds_input.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
+                    &params.bounds_input.level8
+                }
                 CategoryOfRealtimeVehicleData::Rail => &params.bounds_input.level7,
                 CategoryOfRealtimeVehicleData::Bus => &params.bounds_input.level12,
                 CategoryOfRealtimeVehicleData::Other => &params.bounds_input.level5,
             };
 
             let prev_bounds_for_level = last_sent_bounds.as_ref().map(|b| match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &b.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
+                    &b.level8
+                }
                 CategoryOfRealtimeVehicleData::Rail => &b.level7,
                 CategoryOfRealtimeVehicleData::Bus => &b.level12,
                 CategoryOfRealtimeVehicleData::Other => &b.level5,
@@ -480,14 +484,18 @@ impl LiveLocationsWebSocket {
             };
 
             let bounds = match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &params.bounds_input.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
+                    &params.bounds_input.level8
+                }
                 CategoryOfRealtimeVehicleData::Rail => &params.bounds_input.level7,
                 CategoryOfRealtimeVehicleData::Bus => &params.bounds_input.level12,
                 CategoryOfRealtimeVehicleData::Other => &params.bounds_input.level5,
             };
 
             let prev_bounds_for_level = last_sent_bounds.as_ref().map(|b| match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => &b.level8,
+                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
+                    &b.level8
+                }
                 CategoryOfRealtimeVehicleData::Rail => &b.level7,
                 CategoryOfRealtimeVehicleData::Bus => &b.level12,
                 CategoryOfRealtimeVehicleData::Other => &b.level5,
@@ -889,8 +897,8 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for LiveLocationsWebS
                             bounds_coach,
                             bounds_other,
                         ]
-                            .into_iter()
-                            .flatten()
+                        .into_iter()
+                        .flatten()
                         {
                             let chateaus = self
                                 .chateau_rtree

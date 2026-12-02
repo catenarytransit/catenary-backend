@@ -1,13 +1,13 @@
 use actix::prelude::*;
 use ahash::AHashMap;
 use catenary::EtcdConnectionIps;
-use catenary::map_layer_category::MapLayerCategory;
 use catenary::aspen::lib::connection_manager::AspenClientManager;
 use catenary::aspen::lib::{ChateauMetadataEtcd, GetVehicleLocationsResponse};
 use catenary::aspen_dataset::AspenisedVehicleDescriptor;
 use catenary::aspen_dataset::CatenaryRtVehiclePosition;
 use catenary::aspen_dataset::{AspenisedVehiclePosition, AspenisedVehicleRouteCache};
 use catenary::bincode_deserialize;
+use catenary::map_layer_category::MapLayerCategory;
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};

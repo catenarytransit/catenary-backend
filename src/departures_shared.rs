@@ -125,16 +125,28 @@ pub async fn load_stop_itineraries(
     )
     .await;
     let native = crate::maple_v2_reader::load_v2_stops(
-        &mut conn, chateau_id, stop_ids, None, direction_pattern_ids, None, &[], false,
-    ).await;
+        &mut conn,
+        chateau_id,
+        stop_ids,
+        None,
+        direction_pattern_ids,
+        None,
+        &[],
+        false,
+    )
+    .await;
     let legacy = legacy.unwrap_or_else(|e| {
         eprintln!("legacy stop itinerary query failed for {chateau_id}: {e}");
         Vec::new()
     });
-    let native = native.unwrap_or_else(|e| {
-        eprintln!("native v2 stop itinerary query failed for {chateau_id}: {e}");
-        Vec::new()
-    }).into_iter().map(|(stop_row, metadata)| StopItineraryMatch { stop_row, metadata }).collect();
+    let native = native
+        .unwrap_or_else(|e| {
+            eprintln!("native v2 stop itinerary query failed for {chateau_id}: {e}");
+            Vec::new()
+        })
+        .into_iter()
+        .map(|(stop_row, metadata)| StopItineraryMatch { stop_row, metadata })
+        .collect();
     let matching = crate::maple_v2_reader::merge(legacy, native, |m| &m.stop_row);
 
     let mut rows = Vec::with_capacity(matching.len());
@@ -869,8 +881,7 @@ VALUES
         )
         .await
         .unwrap();
-        let statement = STOP_ITINERARY_SQL
-            .replace("gtfs.", "pg_temp.");
+        let statement = STOP_ITINERARY_SQL.replace("gtfs.", "pg_temp.");
         let stops = vec!["near".to_string()];
         let direction = vec!["d1".to_string()];
         let empty: Vec<String> = Vec::new();

@@ -353,7 +353,10 @@ impl SpilledTimetable {
         std::fs::create_dir_all(root)?;
         let dir = root.join(format!("gentian-timetable-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir)?;
-        Ok(Self { dir, columns: Vec::new() })
+        Ok(Self {
+            dir,
+            columns: Vec::new(),
+        })
     }
 
     fn spill<T: Pod>(&mut self, name: &'static str, values: &mut Vec<T>) -> anyhow::Result<()> {
@@ -372,16 +375,23 @@ impl SpilledTimetable {
     }
 
     pub fn sections(&self) -> Vec<ExternalTimetableSection<'_>> {
-        self.columns.iter().map(|(name, path, count)| ExternalTimetableSection {
-            name: *name,
-            path: path.as_path(),
-            count: *count,
-        }).collect()
+        self.columns
+            .iter()
+            .map(|(name, path, count)| ExternalTimetableSection {
+                name: *name,
+                path: path.as_path(),
+                count: *count,
+            })
+            .collect()
     }
 
     pub fn string_pool_path(&self) -> &std::path::Path {
-        self.columns.iter().find(|(name, _, _)| *name == "string_pool")
-            .expect("spilled timetable always includes string_pool").1.as_path()
+        self.columns
+            .iter()
+            .find(|(name, _, _)| *name == "string_pool")
+            .expect("spilled timetable always includes string_pool")
+            .1
+            .as_path()
     }
 }
 
@@ -389,7 +399,10 @@ impl Drop for SpilledTimetable {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.dir) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("Gentian: unable to clean timetable scratch {}: {error}", self.dir.display());
+                eprintln!(
+                    "Gentian: unable to clean timetable scratch {}: {error}",
+                    self.dir.display()
+                );
             }
         }
     }
@@ -589,13 +602,20 @@ fn write_section_or_external<W: std::io::Write + std::io::Seek, T: Pod>(
     let Some(section) = external.iter().find(|section| section.name == name) else {
         return write_section(output, values);
     };
-    ensure!(values.is_empty(), "external section {name} must have an empty in-memory column");
+    ensure!(
+        values.is_empty(),
+        "external section {name} must have an empty in-memory column"
+    );
     let bytes = section
         .count
         .checked_mul(u64::try_from(std::mem::size_of::<T>())?)
         .ok_or(FormatError::Overflow)?;
-    let source = std::fs::File::open(section.path)
-        .with_context(|| format!("opening external timetable column {}", section.path.display()))?;
+    let source = std::fs::File::open(section.path).with_context(|| {
+        format!(
+            "opening external timetable column {}",
+            section.path.display()
+        )
+    })?;
     ensure!(
         source.metadata()?.len() == bytes,
         "external timetable column {name} has unexpected byte size"
@@ -603,13 +623,21 @@ fn write_section_or_external<W: std::io::Write + std::io::Seek, T: Pod>(
     let at = output.stream_position()?;
     let padding = ((8 - at % 8) % 8) as usize;
     output.write_all(&[0u8; 8][..padding])?;
-    let offset = at.checked_add(padding as u64).ok_or(FormatError::Overflow)?;
+    let offset = at
+        .checked_add(padding as u64)
+        .ok_or(FormatError::Overflow)?;
     let copied = std::io::copy(
         &mut std::io::BufReader::with_capacity(1024 * 1024, source),
         output,
     )?;
-    ensure!(copied == bytes, "external timetable column {name} changed during publication");
-    Ok(Section { offset, count: section.count })
+    ensure!(
+        copied == bytes,
+        "external timetable column {name} changed during publication"
+    );
+    Ok(Section {
+        offset,
+        count: section.count,
+    })
 }
 
 fn view<'a, T: Pod>(b: &'a [u8], sec: Section) -> Result<&'a [T], FormatError> {
@@ -1547,7 +1575,8 @@ mod tests {
         assert!(!tt.coordinates.is_empty());
         assert!(!tt.osr_candidates.is_empty());
         let mut out = std::io::Cursor::new(Vec::new());
-        tt.write_to_with_external_sections(&mut out, &spill.sections()).unwrap();
+        tt.write_to_with_external_sections(&mut out, &spill.sections())
+            .unwrap();
         assert_eq!(out.into_inner(), expected);
         drop(spill);
         assert!(!dir.exists());

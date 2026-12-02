@@ -158,9 +158,7 @@ pub async fn apply_departure_realtime_timed(
         if !affected.is_empty() {
             let sql_started = std::time::Instant::now();
             if let Ok(mut conn) = pool.get().await {
-                use crate::schema::gtfs::{
-                    itinerary_pattern_meta as im, trips_compressed as tc,
-                };
+                use crate::schema::gtfs::{itinerary_pattern_meta as im, trips_compressed as tc};
                 let trips = tc::table
                     .filter(tc::chateau.eq(chateau))
                     .filter(tc::trip_id.eq_any(&affected))
@@ -173,8 +171,8 @@ pub async fn apply_departure_realtime_timed(
                     .map(|trip| trip.itinerary_pattern_id.clone())
                     .collect();
                 let rows = crate::maple_v2_reader::load_trip_rows(&mut conn, chateau, &patterns)
-                .await
-                .unwrap_or_default();
+                    .await
+                    .unwrap_or_default();
                 let timezones = im::table
                     .filter(im::chateau.eq(chateau))
                     .filter(im::itinerary_pattern_id.eq_any(&patterns))

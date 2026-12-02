@@ -400,8 +400,16 @@ impl LowerBoundTopology {
             {
                 continue;
             }
-            graph.forward.entry(from).or_default().push((to as u32, seconds));
-            graph.reverse.entry(to).or_default().push((from as u32, seconds));
+            graph
+                .forward
+                .entry(from)
+                .or_default()
+                .push((to as u32, seconds));
+            graph
+                .reverse
+                .entry(to)
+                .or_default()
+                .push((from as u32, seconds));
             graph.edge_count += 1;
         }
         for edges in graph.forward.values_mut().chain(graph.reverse.values_mut()) {
@@ -580,7 +588,8 @@ fn lower_bounds_with_realtime(
         }
     }
     stats.realtime_lower_bound_edges = realtime.map_or(0, |rt| rt.edge_count as u64);
-    let additional = realtime.filter(|rt| rt.edge_count != 0)
+    let additional = realtime
+        .filter(|rt| rt.edge_count != 0)
         .map(|rt| if reverse { &rt.forward } else { &rt.reverse });
     let work = dijkstra(
         &graph.offsets,

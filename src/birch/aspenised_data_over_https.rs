@@ -1,11 +1,11 @@
 use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use ahash::AHashMap;
-use catenary::map_layer_category::MapLayerCategory;
 use catenary::EtcdConnectionIps;
 use catenary::aspen::lib::ChateauMetadataEtcd;
 use catenary::aspen::lib::GetVehicleLocationsResponse;
 use catenary::aspen_dataset::*;
+use catenary::map_layer_category::MapLayerCategory;
 use catenary::models::CompressedTrip;
 use catenary::postgres_tools::CatenaryPostgresPool;
 use diesel::prelude::*;
@@ -419,9 +419,7 @@ pub async fn bulk_realtime_fetch_v3(
                 let filtered_vehicle_positions = response
                     .vehicle_positions
                     .iter()
-                    .filter(|vehicle_position| {
-                        layer.contains(vehicle_position.1.route_type)
-                    })
+                    .filter(|vehicle_position| layer.contains(vehicle_position.1.route_type))
                     //.map(|(a, b)| (a.clone(), b))
                     .map(|(a, b)| (a.clone(), convert_to_output(&b)))
                     .collect::<AHashMap<String, AspenisedVehiclePositionOutput>>();
@@ -435,7 +433,9 @@ pub async fn bulk_realtime_fetch_v3(
                 > = BTreeMap::new();
 
                 let zoom = match category {
-                    CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
+                    CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
+                        8
+                    }
                     CategoryOfRealtimeVehicleData::Rail => 7,
                     CategoryOfRealtimeVehicleData::Bus => 12,
                     CategoryOfRealtimeVehicleData::Other => 5,
@@ -446,7 +446,8 @@ pub async fn bulk_realtime_fetch_v3(
                         for (vehicle_id, vehicle_position) in filtered_vehicle_positions {
                             if let Some(pos) = &vehicle_position.position {
                                 let bounds = match category {
-                                    CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
+                                    CategoryOfRealtimeVehicleData::Metro
+                                    | CategoryOfRealtimeVehicleData::Coach => {
                                         &params.bounds_input.level8
                                     }
                                     CategoryOfRealtimeVehicleData::Rail => {
@@ -487,7 +488,8 @@ pub async fn bulk_realtime_fetch_v3(
                     false => {
                         // We only send back vehicle positions for tiles that are new to the user.
                         let (bounds, prev_bounds_params) = match category {
-                            CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => (
+                            CategoryOfRealtimeVehicleData::Metro
+                            | CategoryOfRealtimeVehicleData::Coach => (
                                 &params.bounds_input.level8,
                                 chateau_params_for_this_category.as_ref(),
                             ),
@@ -574,7 +576,8 @@ pub async fn bulk_realtime_fetch_v3(
                     last_updated_time_ms: response.last_updated_time_ms,
                     replaces_all: replace_all_tiles,
                     z_level: match category {
-                        CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
+                        CategoryOfRealtimeVehicleData::Metro
+                        | CategoryOfRealtimeVehicleData::Coach => 8,
                         CategoryOfRealtimeVehicleData::Rail => 7,
                         CategoryOfRealtimeVehicleData::Bus => 12,
                         CategoryOfRealtimeVehicleData::Other => 5,
@@ -683,9 +686,7 @@ pub async fn get_realtime_locations(
                 let filtered_vehicle_positions = response
                     .vehicle_positions
                     .into_iter()
-                    .filter(|vehicle_position| {
-                        layer.contains(vehicle_position.1.route_type)
-                    })
+                    .filter(|vehicle_position| layer.contains(vehicle_position.1.route_type))
                     .collect::<AHashMap<String, AspenisedVehiclePosition>>();
 
                 let filtered_routes_cache: Option<AHashMap<String, AspenisedVehicleRouteCache>> =
