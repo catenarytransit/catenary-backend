@@ -1,0 +1,314 @@
+//! Materialize route and operator views of the same station-normalized graph.
+use super::rail_graph::{self, Edge, Station};
+use crate::gtfs_handlers::{colour_correction, rename_route_labels::rename_route_string};
+use crate::shapes_reader::MmapShapeReader;
+use catenary::maple_syrup::DirectionPattern;
+use catenary::models::RailShapeSegment;
+use catenary::postgres_tools::CatenaryPostgresPool;
+use catenary::schema::gtfs::rail_shape_segments::dsl::rail_shape_segments;
+use diesel_async::RunQueryDsl;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error;
+use std::sync::Arc;
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+fn canonical_station(gtfs: &gtfs_structures::Gtfs, id: &str) -> String {
+    let mut current = id.to_owned();
+    let mut visited = BTreeSet::new();
+    while visited.insert(current.clone()) {
+        let Some(parent) = gtfs.stops.get(&current).and_then(|s| s.parent_station.as_ref()) else {
+            return current;
+        };
+        if parent.is_empty() || !gtfs.stops.contains_key(parent) {
+            return current;
+        }
+        current = parent.clone();
+    }
+    // All members of a malformed cycle must resolve deterministically.
+    visited.into_iter().min().unwrap_or_else(|| id.to_owned())
+}
+
+fn stop_point(gtfs: &gtfs_structures::Gtfs, id: &str) -> Option<[f64; 2]> {
+    let s = gtfs.stops.get(id)?;
+    let p = [s.longitude?, s.latitude?];
+    (p[0].is_finite() && p[1].is_finite() && p[0].abs() <= 180.0 && p[1].abs() <= 90.0).then_some(p)
+}
+
+fn stations(gtfs: &gtfs_structures::Gtfs, pattern: &DirectionPattern) -> Option<Vec<Station>> {
+    let mut out: Vec<Station> = Vec::new();
+    for stop in &pattern.stop_sequence {
+        let id = canonical_station(gtfs, stop.as_str());
+        if out.last().is_some_and(|s| s.id == id) {
+            continue;
+        }
+        let point = stop_point(gtfs, stop.as_str()).or_else(|| stop_point(gtfs, &id))?;
+        out.push(Station { id, point });
+    }
+    Some(out)
+}
+
+/// nationalrail-gtfs emits ATOC_origin for ordinary, generated routes.
+/// Explicit named IDs (LO-*, ME-*, XR-ELIZABETH, GX-GATWICK, HX-HEATHROW)
+/// are deliberately excluded. New explicit IDs are excluded automatically.
+fn combine_national_rail_route(feed_id: &str, agency_id: &str, route_id: &str) -> bool {
+    feed_id == "f-networkrail" && !agency_id.is_empty()
+        && route_id.strip_prefix(agency_id).is_some_and(|rest| rest.starts_with('_'))
+}
+
+fn operator_id(gtfs: &gtfs_structures::Gtfs, route: &gtfs_structures::Route) -> Option<String> {
+    route.agency_id.clone().or_else(|| {
+        if gtfs.agencies.len() == 1 {
+            Some(gtfs.agencies[0].id.clone().unwrap_or_default())
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Group {
+    agency: String,
+    route_type: i16,
+}
+
+fn colour_string(c: rgb::RGB<u8>) -> String {
+    format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+fn label(route: &gtfs_structures::Route) -> String {
+    rename_route_string(route.short_name.as_ref().filter(|s| !s.is_empty())
+        .or(route.long_name.as_ref()).cloned().unwrap_or_else(|| route.id.clone()))
+}
+
+fn route_edges(
+    gtfs: &gtfs_structures::Gtfs,
+    route: &gtfs_structures::Route,
+    patterns: &[&DirectionPattern],
+    reader: Option<&MmapShapeReader>,
+    feed_id: &str,
+    route_type: i16,
+) -> Option<Vec<Edge>> {
+    let mut input = Vec::new();
+    let mut seen = BTreeSet::new();
+    let (bg, _) = colour_correction::corrected_route_colours(feed_id, gtfs, route);
+    let bg = colour_string(bg);
+    for pattern in patterns {
+        let key = (pattern.gtfs_shape_id.as_deref(), pattern.stop_sequence.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let stops = stations(gtfs, pattern)?;
+        let points = match pattern.gtfs_shape_id.as_deref() {
+            Some(id) => {
+                let raw = reader?.get_shape(id)?;
+                let points: Vec<_> = raw.into_iter().map(|p| [p.geometry.x(), p.geometry.y()])
+                    .filter(|p| {
+                        // Apply the same LA rail yard exclusion as the raw shape writer.
+                        !(feed_id == "f-9q5-metro~losangeles~rail" &&
+                            matches!(bg.as_str(), "eb131b" | "a05da5") && p[0] >= -118.2335698)
+                    }).filter(|p| p[0] != 0.0 && p[1] != 0.0).collect();
+                if points.windows(2).any(|p| (p[0][0] - p[1][0]).abs() > 1.0 || (p[0][1] - p[1][1]).abs() > 1.0) {
+                    return None;
+                }
+                points
+            }
+            None => {
+                // The existing fallback draws a line through stops. Use the
+                // canonical parent coordinates when available to avoid platform
+                // variants in generated geometry.
+                if stops.len() < 2 {
+                    return None;
+                }
+                stops.iter().map(|s| stop_point(gtfs, &s.id).unwrap_or(s.point)).collect()
+            }
+        };
+        let edges = rail_graph::pattern_edges(&route.id, pattern.gtfs_shape_id.as_deref(),
+            points, &stops, rail_graph::projection_radius(route_type))?;
+        input.extend(edges);
+    }
+    if input.is_empty() {
+        return None;
+    }
+    let output = rail_graph::consolidate(input, rail_graph::corridor_tolerance(route_type));
+    (!output.is_empty()).then_some(output)
+}
+
+struct Writer<'a> {
+    feed: &'a str,
+    attempt: &'a str,
+    chateau: &'a str,
+    gtfs: &'a gtfs_structures::Gtfs,
+}
+
+impl Writer<'_> {
+    fn rows(&self, edges: Vec<Edge>, route_type: i16, agency: Option<&str>,
+        route_id: Option<&str>, operator_display: bool) -> Vec<RailShapeSegment> {
+        let mut rows = Vec::new();
+        for edge in edges {
+            let Some(route) = edge.routes.iter().next().and_then(|id| self.gtfs.routes.get(id)) else {
+                continue;
+            };
+            let (bg, fg) = colour_correction::corrected_route_colours(self.feed, self.gtfs, route);
+            let route_label = if operator_display {
+                self.gtfs.agencies.iter().find(|a| a.id.as_deref().unwrap_or_default() == agency.unwrap_or_default())
+                    .map(|a| a.name.clone()).unwrap_or_else(|| label(route))
+            } else {
+                label(route)
+            };
+            let scope = if route_id.is_some() { "route" } else { "operator" };
+            let group_id = route_id.or(agency).unwrap_or_default();
+            let segment_id = edge.id();
+            let length_m = edge.length();
+            if !length_m.is_finite() || length_m <= 0.0 {
+                continue;
+            }
+            rows.push(RailShapeSegment {
+                onestop_feed_id: self.feed.to_owned(),
+                attempt_id: self.attempt.to_owned(),
+                chateau: self.chateau.to_owned(),
+                scope: scope.to_owned(),
+                group_id: group_id.to_owned(),
+                segment_id,
+                route_id: route_id.map(str::to_owned),
+                agency_id: agency.map(str::to_owned),
+                route_type,
+                routes: edge.routes.into_iter().map(Some).collect(),
+                route_label: Some(route_label),
+                color: Some(colour_string(bg)),
+                text_color: Some(colour_string(fg)),
+                from_station_id: edge.from.station,
+                to_station_id: edge.to.station,
+                from_node_id: edge.from.node,
+                to_node_id: edge.to.node,
+                source_shape_id: edge.source_shape_id,
+                length_m,
+                linestring: postgis_diesel::types::LineString {
+                    srid: Some(4326),
+                    points: edge.points.into_iter().map(|p| postgis_diesel::types::Point {
+                        x: p[0], y: p[1], srid: Some(4326),
+                    }).collect(),
+                },
+                stop_to_stop_generated: edge.generated,
+                allowed_spatial_query: false,
+                use_for_map: operator_display || route_id.is_some(),
+            });
+        }
+        rows
+    }
+}
+
+async fn insert_rows(conn: &mut diesel_async::AsyncPgConnection, rows: &[RailShapeSegment]) -> Result<()> {
+    for batch in rows.chunks(250) {
+        diesel::insert_into(rail_shape_segments).values(batch)
+            .on_conflict_do_nothing().execute(conn).await?;
+    }
+    Ok(())
+}
+
+pub async fn write_rail_shape_segments(
+    gtfs: &gtfs_structures::Gtfs,
+    patterns: &HashMap<String, Vec<&DirectionPattern>>,
+    reader: Option<&MmapShapeReader>,
+    pool: Arc<CatenaryPostgresPool>,
+    feed_id: &str,
+    attempt_id: &str,
+    chateau_id: &str,
+) -> Result<()> {
+    use catenary::map_layer_category::{RAIL_ROUTE_TYPES, METRO_ROUTE_TYPES};
+    let writer = Writer { feed: feed_id, attempt: attempt_id, chateau: chateau_id, gtfs };
+    let mut conn = pool.get().await?;
+    let mut grouped: BTreeMap<Group, Vec<&gtfs_structures::Route>> = BTreeMap::new();
+    let mut independent = Vec::new();
+    for route in gtfs.routes.values() {
+        let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);
+        if !RAIL_ROUTE_TYPES.contains(&rt) && !METRO_ROUTE_TYPES.contains(&rt) {
+            continue;
+        }
+        if let Some(agency) = operator_id(gtfs, route) {
+            grouped.entry(Group { agency, route_type: rt }).or_default().push(route);
+        } else {
+            independent.push(route);
+        }
+    }
+    // Process one operator/mode at a time. Never keep an entire feed of
+    // geometry in memory. Unresolved multi-agency routes remain independent.
+    let mut count = 0usize;
+    let mut skipped = 0usize;
+    for (group, mut routes) in grouped {
+        routes.sort_by(|a,b| a.id.cmp(&b.id));
+        let mut operator_edges = Vec::new();
+        let mut display_edges = Vec::new();
+        let mut display_route_ids = Vec::new();
+        for route in routes {
+            let Some(p) = patterns.get(&route.id) else { continue; };
+            let Some(edges) = route_edges(gtfs, route, p, reader, feed_id, group.route_type) else {
+                skipped += 1;
+                continue;
+            };
+            let combine = combine_national_rail_route(feed_id, &group.agency, &route.id);
+            let mut rows = writer.rows(edges.clone(), group.route_type, Some(&group.agency), Some(&route.id), false);
+            // Only replace the entire original route when every pattern was
+            // successfully represented. For operator-rendered routes this
+            // flag is disabled after the operator graph is written.
+            count += rows.len();
+            insert_rows(&mut conn, &rows).await?;
+            if combine && !rows.is_empty() {
+                display_route_ids.push(route.id.clone());
+                display_edges.extend(edges.iter().cloned());
+            }
+            rows.clear();
+            operator_edges.extend(edges);
+        }
+        if !operator_edges.is_empty() {
+            let edges = rail_graph::consolidate(operator_edges, rail_graph::corridor_tolerance(group.route_type));
+            let rows = writer.rows(edges, group.route_type, Some(&group.agency), None, false);
+            count += rows.len();
+            insert_rows(&mut conn, &rows).await?;
+        }
+        if !display_edges.is_empty() {
+            // Separate scope for the subset of anonymous national-rail routes.
+            // Explicit named lines retain independent route colors and labels.
+            let edges = rail_graph::consolidate(display_edges, rail_graph::corridor_tolerance(group.route_type));
+            let mut rows = writer.rows(edges, group.route_type, Some(&group.agency), None, true);
+            for row in &mut rows { row.scope = "operator_map".to_owned(); }
+            if !rows.is_empty() {
+                count += rows.len();
+                insert_rows(&mut conn, &rows).await?;
+                diesel::sql_query("UPDATE gtfs.rail_shape_segments SET use_for_map = false WHERE onestop_feed_id = $1 AND attempt_id = $2 AND scope = 'route' AND route_id = ANY($3)")
+                    .bind::<diesel::sql_types::Text,_>(feed_id)
+                    .bind::<diesel::sql_types::Text,_>(attempt_id)
+                    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>,_>(&display_route_ids)
+                    .execute(&mut conn).await?;
+            }
+        }
+    }
+    independent.sort_by(|a,b| a.id.cmp(&b.id));
+    for route in independent {
+        let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);
+        let Some(p) = patterns.get(&route.id) else { continue; };
+        let Some(edges) = route_edges(gtfs, route, p, reader, feed_id, rt) else {
+            skipped += 1; continue;
+        };
+        let rows = writer.rows(edges, rt, None, Some(&route.id), false);
+        count += rows.len();
+        insert_rows(&mut conn, &rows).await?;
+    }
+    println!("Rail segments {feed_id}: {count} rows, {skipped} routes retained as raw shapes");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::combine_national_rail_route;
+    #[test]
+    fn national_rail_named_lines_remain_distinct() {
+        for (agency, route) in [("LO","LO-LIONESS"),("LO","LO-WINDRUSH"),
+            ("LO","LO-MILDMAY"),("ME","ME-WIRRAL"),("XR","XR-ELIZABETH"),
+            ("GX","GX-GATWICK"),("HX","HX-HEATHROW")] {
+            assert!(!combine_national_rail_route("f-networkrail", agency, route));
+        }
+        assert!(combine_national_rail_route("f-networkrail", "GW", "GW_LONDON PADDINGTON"));
+        assert!(!combine_national_rail_route("another-feed", "GW", "GW_LONDON PADDINGTON"));
+    }
+}
