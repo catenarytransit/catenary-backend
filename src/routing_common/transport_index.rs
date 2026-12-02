@@ -247,8 +247,16 @@ pub(crate) fn consolidate_retained_trips_with_days(
 )->Vec<(TransportChain,Vec<u32>)>{
     if rows.is_empty(){return Vec::new();}
     let slots=rows[0].1.len();
-    assert!(slots>0 && rows.iter().all(|(_,events,mask)|events.len()==slots
-        && events.windows(2).all(|w|w[0]<=w[1]) && (*mask as usize)<day_masks.len()));
+    assert!(slots>0,"empty retained event pattern");
+    for (transport,events,mask) in &rows{
+        assert_eq!(events.len(),slots,"retained event width for transport {}",transport.0);
+        assert!((*mask as usize)<day_masks.len(),
+            "invalid retained mask {mask} for transport {}",transport.0);
+        if let Some((slot,pair))=events.windows(2).enumerate().find(|(_,w)|w[0]>w[1]){
+            panic!("nonchronological retained transport {} mask {mask} events {slot}/{}: {} > {}",
+                transport.0,slot+1,pair[0],pair[1]);
+        }
+    }
     rows.sort_unstable_by(|a,b|a.1.cmp(&b.1).then_with(||a.0.0.cmp(&b.0.0)).then_with(||a.2.cmp(&b.2)));
     let mut groups=Vec::<Vec<(TransportIdx,Vec<u32>,u32)>>::new();
     let mut by_days=HashMap::<Vec<u32>,Vec<usize>>::new();

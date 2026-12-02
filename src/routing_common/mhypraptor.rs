@@ -1485,9 +1485,27 @@ fn compute_incident_fills(
     }).collect()
 }
 
+// Fail before partitioning or an hours-long fill if Gentian produced a
+// malformed v6 timing profile. Validate each interned profile only once,
+// using decoded elapsed seconds (not the packed Delta representation).
+fn validate_profile_event_order(offsets:&[u32],events:&[super::timetable::Delta])->Result<()>{
+    for (profile,range) in offsets.windows(2).enumerate(){
+        let row=events.get(range[0] as usize..range[1] as usize)
+            .context("invalid timing profile range")?;
+        for (slot,pair) in row.windows(2).enumerate(){
+            ensure!(pair[0].seconds()<=pair[1].seconds(),
+                "timing profile {profile} events {slot}/{} run backwards: {} > {} seconds; rebuild timetable with corrected Gentian (arrival before departure at intermediate stops)",
+                slot+1,pair[0].seconds(),pair[1].seconds());
+        }
+    }
+    Ok(())
+}
+
 pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let mapped = super::timetable_mmap::MappedTimetable::open(timetable)?;
     let tt = mapped.view()?;
+    validate_profile_event_order(tt.timing_profile_offsets(),tt.timing_profile_events())
+        .context("validate timetable before HypRAPTOR preprocessing")?;
     let topology = super::routing_index::load(timetable,&tt)?;
     let transports = topology.transport_index();
     let route_count=tt.route_transport_ranges().len();
@@ -2569,6 +2587,18 @@ mod tests {
             from:LocationIdx(3),to:LocationIdx(0),min_seconds:0,flags:1,
         });
         tt
+    }
+
+    #[test]
+    fn reversed_dwell_slots_are_rejected_before_fill_in() {
+        use super::super::timetable::Delta;
+        let encode=|seconds:&[u32]|seconds.iter().map(|&s|Delta::from_seconds(s).unwrap()).collect::<Vec<_>>();
+        let valid=encode(&[0,120,180,400,0,86_390,86_410,86_600]);
+        assert!(validate_profile_event_order(&[0,4,8],&valid).is_ok());
+        let inverted=encode(&[0,180,120,400]);
+        let error=validate_profile_event_order(&[0,4],&inverted).unwrap_err().to_string();
+        assert!(error.contains("timing profile 0 events 1/2"));
+        assert!(error.contains("180 > 120"));
     }
 
     #[test]
