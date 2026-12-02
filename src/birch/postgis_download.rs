@@ -1078,7 +1078,7 @@ fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
-           route_id, agency_id, scope, group_id, routes, route_type,
+           route_id, agency_id, scope, group_id, array_to_json(routes)::text AS routes, route_type,
            route_label, color, text_color, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
            ST_AsMVTGeom(ST_Transform(ST_Simplify(linestring, {simplification}), 3857),
@@ -1097,7 +1097,7 @@ SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT raw.onestop_feed_id, raw.chateau, raw.shape_id, raw.route_type,
            raw.color, raw.text_color, raw.route_label, raw.stop_to_stop_generated,
-           remaining.routes,
+           array_to_json(remaining.routes)::text AS routes,
            ST_AsMVTGeom(ST_Transform(ST_Simplify(raw.linestring, {simplification}), 3857),
                ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
     FROM gtfs.shapes raw
