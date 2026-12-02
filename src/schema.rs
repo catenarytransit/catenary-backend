@@ -532,6 +532,7 @@ pub mod gtfs {
             chateau -> Text,
             allowed_spatial_query -> Bool,
             stop_to_stop_generated -> Nullable<Bool>,
+            rail_segmented -> Bool,
         }
     }
 
