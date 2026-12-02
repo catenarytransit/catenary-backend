@@ -7,6 +7,7 @@ use catenary::models::RailShapeSegment;
 use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::schema::gtfs::rail_shape_segments::dsl::rail_shape_segments;
 use diesel_async::RunQueryDsl;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::sync::Arc;
@@ -233,6 +234,17 @@ pub async fn write_rail_shape_segments(
     }
     // Process one operator/mode at a time. Never keep an entire feed of
     // geometry in memory. Unresolved multi-agency routes remain independent.
+    // Bound the number of simultaneously materialized route graphs. The
+    // positioned-read shape reader has no shared seek cursor on Unix.
+    let workers = std::env::var("MAPLE_RAIL_GRAPH_THREADS").ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
+    // Windows FileExt::seek_read may change the shared file cursor.
+    #[cfg(windows)]
+    let workers = 1;
+    let compute = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    println!("Rail segments {feed_id}: route workers={workers}");
     let mut count = 0usize;
     let mut skipped = 0usize;
     for (group, mut routes) in grouped {
@@ -241,9 +253,13 @@ pub async fn write_rail_shape_segments(
         let mut operator_edges = Vec::new();
         let mut display_edges = Vec::new();
         let mut display_route_ids = Vec::new();
-        for route in routes {
-            let Some(p) = patterns.get(&route.id) else { continue; };
-            let Some(edges) = route_edges(gtfs, route, p, reader, feed_id, group.route_type) else {
+        for batch in routes.chunks(workers) {
+            let results: Vec<_> = compute.install(|| batch.par_iter().map(|&route| {
+                patterns.get(&route.id).map(|p| route_edges(gtfs, route, p, reader, feed_id, group.route_type))
+            }).collect());
+            for (&route, result) in batch.iter().zip(results) {
+            let Some(result) = result else { continue; };
+            let Some(edges) = result else {
                 skipped += 1;
                 continue;
             };
@@ -260,6 +276,7 @@ pub async fn write_rail_shape_segments(
             }
             rows.clear();
             operator_edges.extend(edges);
+            }
         }
         if !operator_edges.is_empty() {
             println!("Rail segments {feed_id}: consolidating operator={} edges={}", group.agency, operator_edges.len());
@@ -286,15 +303,20 @@ pub async fn write_rail_shape_segments(
         }
     }
     independent.sort_by(|a,b| a.id.cmp(&b.id));
-    for route in independent {
-        let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);
-        let Some(p) = patterns.get(&route.id) else { continue; };
-        let Some(edges) = route_edges(gtfs, route, p, reader, feed_id, rt) else {
+    for batch in independent.chunks(workers) {
+        let results: Vec<_> = compute.install(|| batch.par_iter().map(|&route| {
+            let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);
+            (rt, patterns.get(&route.id).map(|p| route_edges(gtfs, route, p, reader, feed_id, rt)))
+        }).collect());
+        for (&route, (rt, result)) in batch.iter().zip(results) {
+        let Some(result) = result else { continue; };
+        let Some(edges) = result else {
             skipped += 1; continue;
         };
         let rows = writer.rows(edges, rt, None, Some(&route.id), false);
         count += rows.len();
         insert_rows(&mut conn, &rows).await?;
+        }
     }
     println!("Rail segments {feed_id}: {count} rows, {skipped} routes retained as raw shapes");
     Ok(())
