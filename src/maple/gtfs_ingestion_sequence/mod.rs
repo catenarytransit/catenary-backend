@@ -9,4 +9,4 @@ pub mod stops_into_postgres;
 pub mod transfers_into_postgres;
 
 pub mod rail_graph;
-pub mod rail_shape_segments_into_postgres;
+pub mod rail_map_corridors_into_postgres;
