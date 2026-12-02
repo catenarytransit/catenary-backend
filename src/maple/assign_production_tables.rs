@@ -343,6 +343,12 @@ pub async fn assign_production_tables(
                     .execute(conn)
                     .await?;
 
+                    diesel::sql_query("UPDATE gtfs.rail_shape_segments SET allowed_spatial_query = $1 WHERE onestop_feed_id = $2 AND attempt_id = $3")
+                        .bind::<diesel::sql_types::Bool, _>(is_this_feed_spatial_queriable)
+                        .bind::<diesel::sql_types::Text, _>(&feed_id)
+                        .bind::<diesel::sql_types::Text, _>(&production_list_id)
+                        .execute(conn).await?;
+
                     //update the stops to be queriable
                     let _ = diesel::update(
                         stops
@@ -387,6 +393,11 @@ pub async fn assign_production_tables(
                     )
                     .execute(conn)
                     .await?;
+
+                    diesel::sql_query("DELETE FROM gtfs.rail_shape_segments WHERE onestop_feed_id = $1 AND attempt_id = $2")
+                        .bind::<diesel::sql_types::Text, _>(&feed_id)
+                        .bind::<diesel::sql_types::Text, _>(&drop_id)
+                        .execute(conn).await?;
 
                     //delete all the stops
                     let _ = diesel::delete(
