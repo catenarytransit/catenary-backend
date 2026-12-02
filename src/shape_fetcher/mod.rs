@@ -10,6 +10,8 @@ pub enum Category {
     LocalRailOriginal,
     BusOriginal,
     FerryOriginal,
+    IntercityRailV2,
+    LocalRailV2,
 }
 
 fn tile_category_to_number(category: &Category) -> i16 {
@@ -18,6 +20,8 @@ fn tile_category_to_number(category: &Category) -> i16 {
         Category::LocalRailOriginal => 2,
         Category::BusOriginal => 3,
         Category::FerryOriginal => 4,
+        Category::IntercityRailV2 => 5,
+        Category::LocalRailV2 => 6,
     }
 }
 
@@ -91,7 +95,11 @@ pub async fn wipe_all_relevant_tiles_for_bbox(
     >,
     bbox: &BBox,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    for z in 4u8..=11u8 {
+    for z in 0u8..=11u8 {
+        for category in [Category::IntercityRailV2, Category::LocalRailV2] {
+            delete_tile_storage_for_bbox_and_category_zoom(conn, bbox, &category, z).await?;
+        }
+        if z < 4 { continue; }
         delete_tile_storage_for_bbox_and_category_zoom(
             conn,
             bbox,
@@ -163,4 +171,14 @@ pub async fn insert_tile(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unified_categories_do_not_collide_with_legacy_tiles() {
+        assert_eq!(tile_category_to_number(&Category::IntercityRailV2), 5);
+        assert_eq!(tile_category_to_number(&Category::LocalRailV2), 6);
+    }
 }
