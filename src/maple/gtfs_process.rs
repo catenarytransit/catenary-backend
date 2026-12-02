@@ -2559,6 +2559,7 @@ pub async fn gtfs_process_feed(
 
     println!("Inserting shapes for {}", feed_id);
 
+    let raw_shape_started = std::time::Instant::now();
     //shove raw geometry into postgresql
 
     shapes_into_postgres(
@@ -2574,12 +2575,14 @@ pub async fn gtfs_process_feed(
     )
     .await?;
 
+    println!("Raw shapes inserted for {feed_id} in {:.2}s; starting rail consolidation", raw_shape_started.elapsed().as_secs_f64());
+    let rail_started = std::time::Instant::now();
     crate::gtfs_ingestion_sequence::rail_shape_segments_into_postgres::write_rail_shape_segments(
         &gtfs, &route_to_direction_patterns, gtfs_shapes_minimised.as_ref(),
         Arc::clone(&arc_conn_pool), feed_id, attempt_id, chateau_id,
     ).await?;
 
-    println!("Shapes inserted for {}", feed_id);
+    println!("Shapes inserted for {feed_id}; rail consolidation took {:.2}s", rail_started.elapsed().as_secs_f64());
 
     //insert calendar
 
