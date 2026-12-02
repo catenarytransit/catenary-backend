@@ -1190,3 +1190,47 @@ mod rail_segment_api_tests {
         }
     }
 }
+
+async fn unified_rail_tile(
+    pool: &sqlx::PgPool, path: web::Path<(u8,u32,u32)>, mode: super::rail_mvt::Mode,
+) -> HttpResponse {
+    let (z,x,y) = path.into_inner();
+    if !valid_rail_tile(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile"); }
+    match super::rail_mvt::build_tile(pool,z,x,y,mode).await {
+        Ok(bytes) => HttpResponse::Ok()
+            .insert_header(("Content-Type","application/x-protobuf"))
+            .insert_header(("Cache-Control","max-age=300, public"))
+            .body(bytes),
+        Err(err) => {
+            log::warn!("unified rail tile {z}/{x}/{y}: {err}");
+            HttpResponse::ServiceUnavailable().body("Rail tile temporarily unavailable")
+        }
+    }
+}
+
+fn unified_rail_meta(name: &str) -> HttpResponse {
+    let mut fields = get_shapes_fields();
+    fields.insert("routes".into(),"text".into());
+    for field in ["geometry_type","segment_id","route_id","agency_id","scope","group_id",
+        "from_station_id","to_station_id","from_node_id","to_node_id","source_shape_id"] {
+        fields.insert(field.into(),"text".into());
+    }
+    fields.insert("length_m".into(),"double precision".into());
+    serve_tilejson(fields,name.into(),vec![format!(
+        "https://birch.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
+    )],Some(0),Some(15),300)
+}
+
+#[actix_web::get("/shapes_intercity_rail_v2/{z}/{x}/{y}")]
+pub async fn shapes_intercity_rail_v2_tile(pool: web::Data<Arc<sqlx::PgPool>>, path: web::Path<(u8,u32,u32)>) -> HttpResponse {
+    unified_rail_tile(pool.as_ref().as_ref(),path,super::rail_mvt::Mode::Rail).await
+}
+#[actix_web::get("/shapes_intercity_rail_v2")]
+pub async fn shapes_intercity_rail_v2_meta() -> HttpResponse { unified_rail_meta("shapes_intercity_rail_v2") }
+
+#[actix_web::get("/shapes_local_rail_v2/{z}/{x}/{y}")]
+pub async fn shapes_local_rail_v2_tile(pool: web::Data<Arc<sqlx::PgPool>>, path: web::Path<(u8,u32,u32)>) -> HttpResponse {
+    unified_rail_tile(pool.as_ref().as_ref(),path,super::rail_mvt::Mode::Local).await
+}
+#[actix_web::get("/shapes_local_rail_v2")]
+pub async fn shapes_local_rail_v2_meta() -> HttpResponse { unified_rail_meta("shapes_local_rail_v2") }
