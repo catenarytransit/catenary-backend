@@ -315,7 +315,8 @@ pub async fn shapes_intercity_rail(
         _ => 1000,
     };
 
-    match sqlx::query(query_str.as_str())
+    // SQL is generated from numeric tile coordinates and internal, allowlisted predicates.
+    match sqlx::query(sqlx::AssertSqlSafe(query_str))
         .fetch_one(sqlx_pool_ref)
         .await
     {
@@ -1181,7 +1182,8 @@ mod rail_segment_api_tests {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
-    }}
+    }
+}
 
 async fn unified_rail_tile(
     pool: &sqlx::PgPool, path: web::Path<(u8,u32,u32)>, mode: super::rail_mvt::Mode,
