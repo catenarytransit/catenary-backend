@@ -2574,6 +2574,11 @@ pub async fn gtfs_process_feed(
     )
     .await?;
 
+    crate::gtfs_ingestion_sequence::rail_shape_segments_into_postgres::write_rail_shape_segments(
+        &gtfs, &route_to_direction_patterns, gtfs_shapes_minimised.as_ref(),
+        Arc::clone(&arc_conn_pool), feed_id, attempt_id, chateau_id,
+    ).await?;
+
     println!("Shapes inserted for {}", feed_id);
 
     //insert calendar
