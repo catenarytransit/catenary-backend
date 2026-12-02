@@ -1100,26 +1100,12 @@ SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT raw.onestop_feed_id, raw.chateau, raw.shape_id, raw.route_type,
            raw.color, raw.text_color, raw.route_label, raw.stop_to_stop_generated,
-           remaining.routes,
+           raw.routes,
            ST_AsMVTGeom(ST_Transform(ST_Simplify(raw.linestring, {simplification}), 3857),
                ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
     FROM gtfs.shapes raw
-    CROSS JOIN LATERAL (
-        SELECT ARRAY(
-            SELECT r.route_id FROM unnest(raw.routes) AS r(route_id)
-            WHERE coalesce(raw.stop_to_stop_generated,false) OR NOT EXISTS (
-                SELECT 1 FROM gtfs.rail_shape_segments s
-                WHERE s.onestop_feed_id = raw.onestop_feed_id
-                  AND s.attempt_id = raw.attempt_id
-                  AND s.scope = 'route'
-                  AND s.allowed_spatial_query
-                  AND s.route_id = r.route_id
-            )
-        ) AS routes
-    ) remaining
     WHERE raw.allowed_spatial_query AND NOT raw.rail_segmented AND ({mode})
       AND raw.linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
-      AND (coalesce(cardinality(raw.routes), 0) = 0 OR cardinality(remaining.routes) > 0)
 ) q
 "#)
 }
@@ -1185,14 +1171,17 @@ mod rail_segment_api_tests {
         assert!(rail_segment_predicate(&RailSegmentOptions { scope: Some("invalid".into()), mode: None }).is_none());
     }
     #[test]
-    fn fallback_checks_feed_attempt_and_route_membership() {
-        let sql = unprocessed_rail_shapes_query(11,0,0,"route_type = 2");
-        for predicate in ["s.onestop_feed_id = raw.onestop_feed_id", "s.attempt_id = raw.attempt_id",
-            "s.route_id = r.route_id", "s.allowed_spatial_query", "NOT EXISTS", "NOT raw.rail_segmented", "WHERE coalesce(raw.stop_to_stop_generated,false) OR NOT EXISTS"] {
-            assert!(sql.contains(predicate));
+    fn fallback_uses_materialized_coverage_without_joins() {
+        for mode in ["route_type = 2", "route_type IN (0,1,5,7,12)", "route_type IN (0,1,2,5,7,12)"] {
+            let sql = unprocessed_rail_shapes_query(11,0,0,mode);
+            for predicate in ["raw.allowed_spatial_query", "NOT raw.rail_segmented", "raw.routes", "raw.linestring &&"] {
+                assert!(sql.contains(predicate));
+            }
+            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
+                assert!(!sql.contains(forbidden), "{sql}");
+            }
         }
-    }
-}
+    }}
 
 async fn unified_rail_tile(
     pool: &sqlx::PgPool, path: web::Path<(u8,u32,u32)>, mode: super::rail_mvt::Mode,
