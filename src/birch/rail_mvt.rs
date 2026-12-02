@@ -209,7 +209,7 @@ fn original_sql(mode: Mode, overview: bool) -> String {
     let membership = if overview {
         r#"CROSS JOIN LATERAL (
             SELECT ARRAY(SELECT id FROM unnest(s.routes) AS r(id)
-                WHERE NOT EXISTS (
+                WHERE coalesce(s.stop_to_stop_generated,false) OR NOT EXISTS (
                     SELECT 1 FROM gtfs.rail_shape_segments c
                     WHERE c.onestop_feed_id = s.onestop_feed_id
                       AND c.attempt_id = s.attempt_id
@@ -333,6 +333,7 @@ mod tests {
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
         assert!(original_sql(Mode::Rail,true).contains("NOT EXISTS"));
+        assert!(original_sql(Mode::Rail,true).contains("WHERE coalesce(s.stop_to_stop_generated,false) OR NOT EXISTS"));
         assert!(original_sql(Mode::Rail,true).contains("NOT s.rail_segmented"));
         assert!(original_sql(Mode::Local,true).contains("NOT s.rail_segmented"));
         assert!(!original_sql(Mode::Rail,false).contains("rail_segmented"));
