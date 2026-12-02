@@ -486,36 +486,6 @@ pub mod gtfs {
     diesel::table! {
         use postgis_diesel::sql_types::*;
         use diesel::sql_types::*;
-        gtfs.rail_shape_segments (onestop_feed_id, attempt_id, scope, group_id, route_type, segment_id) {
-            onestop_feed_id -> Text,
-            attempt_id -> Text,
-            chateau -> Text,
-            scope -> Text,
-            group_id -> Text,
-            segment_id -> Text,
-            route_id -> Nullable<Text>,
-            agency_id -> Nullable<Text>,
-            route_type -> Int2,
-            routes -> Array<Nullable<Text>>,
-            route_label -> Nullable<Text>,
-            color -> Nullable<Text>,
-            text_color -> Nullable<Text>,
-            from_station_id -> Nullable<Text>,
-            to_station_id -> Nullable<Text>,
-            from_node_id -> Text,
-            to_node_id -> Text,
-            source_shape_id -> Nullable<Text>,
-            length_m -> Float8,
-            linestring -> Geometry,
-            stop_to_stop_generated -> Bool,
-            allowed_spatial_query -> Bool,
-            use_for_map -> Bool,
-        }
-    }
-
-    diesel::table! {
-        use postgis_diesel::sql_types::*;
-        use diesel::sql_types::*;
         gtfs.rail_map_corridors (onestop_feed_id, attempt_id, scope, group_id, route_type, segment_id) {
             onestop_feed_id -> Text,
             attempt_id -> Text,
@@ -898,7 +868,6 @@ pub mod gtfs {
         realtime_feeds,
         realtime_passwords,
         routes,
-        rail_shape_segments,
         rail_map_corridors,
         shapes,
         static_download_attempts,
