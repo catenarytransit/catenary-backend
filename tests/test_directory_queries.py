@@ -1,7 +1,7 @@
 """Run against PostgreSQL with DIRECTORY_TEST_DATABASE_URL and psycopg[binary].
 
 Uses a uniquely named schema, drops it on completion, and never touches gtfs.
-The SQL files are the exact queries included by Birch.
+The SQL files are the exact queries included by the Directory service.
 """
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import uuid
 import psycopg
 from psycopg.rows import dict_row
 
-SQL_DIR = Path(__file__).resolve().parents[1] / 'src/birch/sql'
+SQL_DIR = Path(__file__).resolve().parents[1] / 'src/directory/sql'
 
 
 @unittest.skipUnless(os.environ.get('DIRECTORY_TEST_DATABASE_URL'),
