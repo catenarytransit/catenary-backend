@@ -255,7 +255,7 @@ SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
            ST_Transform(ST_Simplify(s.linestring, $4), 3857),
            ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2)) AS geom
-FROM gtfs.rail_shape_segments s
+FROM gtfs.rail_map_corridors s
 WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
 "#
@@ -515,14 +515,14 @@ mod tests {
         for mode in [Mode::Rail, Mode::Local] {
             let sql = original_sql(mode, true);
             assert!(sql.contains("s.routes, s.route_type"));
-            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
+            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_map_corridors"] {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
         assert!(original_sql(Mode::Rail, true).contains("NOT s.rail_segmented"));
         assert!(original_sql(Mode::Local, true).contains("NOT s.rail_segmented"));
         assert!(!original_sql(Mode::Rail, false).contains("rail_segmented"));
-        assert!(!original_sql(Mode::Local, false).contains("rail_shape_segments"));
+        assert!(!original_sql(Mode::Local, false).contains("rail_map_corridors"));
         assert!(segment_sql(Mode::Local).contains("IN (0,1,5,7,12)"));
         assert!(segment_sql(Mode::Rail).contains("s.route_type = 2"));
         assert!(!segment_sql(Mode::Rail).contains("IN (0,1,5,7,12)"));
