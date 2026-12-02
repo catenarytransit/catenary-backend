@@ -199,6 +199,7 @@ pub async fn shapes_into_postgres(
                             text_color: Some(text_color),
                             allowed_spatial_query: false,
                             stop_to_stop_generated: Some(false),
+                            rail_segmented: false,
                         };
 
                         batch_of_shapes.push(shape_value);
