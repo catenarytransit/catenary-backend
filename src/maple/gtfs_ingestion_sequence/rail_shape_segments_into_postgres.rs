@@ -7,6 +7,7 @@ use catenary::models::RailShapeSegment;
 use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::schema::gtfs::rail_shape_segments::dsl::rail_shape_segments;
 use diesel_async::RunQueryDsl;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::sync::Arc;
@@ -51,8 +52,12 @@ fn stations(gtfs: &gtfs_structures::Gtfs, pattern: &DirectionPattern) -> Option<
 /// nationalrail-gtfs emits ATOC_origin for ordinary, generated routes.
 /// Explicit named IDs (LO-*, ME-*, XR-ELIZABETH, GX-GATWICK, HX-HEATHROW)
 /// are deliberately excluded. New explicit IDs are excluded automatically.
+fn consolidate_operator(feed_id: &str) -> bool {
+    feed_id == "f-networkrail"
+}
+
 fn combine_national_rail_route(feed_id: &str, agency_id: &str, route_id: &str) -> bool {
-    feed_id == "f-networkrail" && !agency_id.is_empty()
+    consolidate_operator(feed_id) && !agency_id.is_empty()
         && route_id.strip_prefix(agency_id).is_some_and(|rest| rest.starts_with('_'))
 }
 
@@ -94,36 +99,23 @@ fn route_edges(
     let (bg, _) = colour_correction::corrected_route_colours(feed_id, gtfs, route);
     let bg = colour_string(bg);
     for pattern in patterns {
-        let key = (pattern.gtfs_shape_id.as_deref(), pattern.stop_sequence.clone());
+        // Synthetic stop-to-stop lines remain in gtfs.shapes only.
+        let Some(shape_id) = pattern.gtfs_shape_id.as_deref() else { continue; };
+        let key = (shape_id, pattern.stop_sequence.clone());
         if !seen.insert(key) {
             continue;
         }
         let stops = stations(gtfs, pattern)?;
-        let points = match pattern.gtfs_shape_id.as_deref() {
-            Some(id) => {
-                let raw = reader?.get_shape(id)?;
-                let points: Vec<_> = raw.into_iter().map(|p| [p.geometry.x(), p.geometry.y()])
-                    .filter(|p| {
-                        // Apply the same LA rail yard exclusion as the raw shape writer.
-                        !(feed_id == "f-9q5-metro~losangeles~rail" &&
-                            matches!(bg.as_str(), "eb131b" | "a05da5") && p[0] >= -118.2335698)
-                    }).filter(|p| p[0] != 0.0 && p[1] != 0.0).collect();
-                if points.windows(2).any(|p| (p[0][0] - p[1][0]).abs() > 1.0 || (p[0][1] - p[1][1]).abs() > 1.0) {
-                    return None;
-                }
-                points
-            }
-            None => {
-                // The existing fallback draws a line through stops. Use the
-                // canonical parent coordinates when available to avoid platform
-                // variants in generated geometry.
-                if stops.len() < 2 {
-                    return None;
-                }
-                stops.iter().map(|s| stop_point(gtfs, &s.id).unwrap_or(s.point)).collect()
-            }
-        };
-        let edges = rail_graph::pattern_edges(&route.id, pattern.gtfs_shape_id.as_deref(),
+        let raw = reader?.get_shape(shape_id)?;
+        let points: Vec<_> = raw.into_iter().map(|p| [p.geometry.x(), p.geometry.y()])
+            .filter(|p| {
+                !(feed_id == "f-9q5-metro~losangeles~rail" &&
+                    matches!(bg.as_str(), "eb131b" | "a05da5") && p[0] >= -118.2335698)
+            }).filter(|p| p[0] != 0.0 && p[1] != 0.0).collect();
+        if points.windows(2).any(|p| (p[0][0] - p[1][0]).abs() > 1.0 || (p[0][1] - p[1][1]).abs() > 1.0) {
+            return None;
+        }
+        let edges = rail_graph::pattern_edges(&route.id, Some(shape_id),
             points, &stops, rail_graph::projection_radius(route_type))?;
         input.extend(edges);
     }
@@ -146,6 +138,7 @@ impl Writer<'_> {
         route_id: Option<&str>, operator_display: bool) -> Vec<RailShapeSegment> {
         let mut rows = Vec::new();
         for edge in edges {
+            if edge.generated { continue; }
             let Some(route) = edge.routes.iter().next().and_then(|id| self.gtfs.routes.get(id)) else {
                 continue;
             };
@@ -189,7 +182,7 @@ impl Writer<'_> {
                         x: p[0], y: p[1], srid: Some(4326),
                     }).collect(),
                 },
-                stop_to_stop_generated: edge.generated,
+                stop_to_stop_generated: false,
                 allowed_spatial_query: false,
                 use_for_map: operator_display || route_id.is_some(),
             });
@@ -233,22 +226,42 @@ pub async fn write_rail_shape_segments(
     }
     // Process one operator/mode at a time. Never keep an entire feed of
     // geometry in memory. Unresolved multi-agency routes remain independent.
+    // Bound the number of simultaneously materialized route graphs. The
+    // positioned-read shape reader has no shared seek cursor on Unix.
+    let workers = std::env::var("MAPLE_RAIL_GRAPH_THREADS").ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
+    // Windows FileExt::seek_read may change the shared file cursor.
+    #[cfg(windows)]
+    let workers = 1;
+    let compute = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    println!("Rail segments {feed_id}: route workers={workers}");
     let mut count = 0usize;
     let mut skipped = 0usize;
+    let build_operator = consolidate_operator(feed_id);
     for (group, mut routes) in grouped {
         routes.sort_by(|a,b| a.id.cmp(&b.id));
         println!("Rail segments {feed_id}: operator={} mode={} routes={}", group.agency, group.route_type, routes.len());
         let mut operator_edges = Vec::new();
         let mut display_edges = Vec::new();
         let mut display_route_ids = Vec::new();
-        for route in routes {
-            let Some(p) = patterns.get(&route.id) else { continue; };
-            let Some(edges) = route_edges(gtfs, route, p, reader, feed_id, group.route_type) else {
+        for batch in routes.chunks(workers) {
+            let results: Vec<_> = compute.install(|| batch.par_iter().map(|&route| {
+                patterns.get(&route.id).map(|p| route_edges(gtfs, route, p, reader, feed_id, group.route_type))
+            }).collect());
+            for (&route, result) in batch.iter().zip(results) {
+            let Some(result) = result else { continue; };
+            let Some(edges) = result else {
                 skipped += 1;
                 continue;
             };
             let combine = combine_national_rail_route(feed_id, &group.agency, &route.id);
-            let mut rows = writer.rows(edges.clone(), group.route_type, Some(&group.agency), Some(&route.id), false);
+            let display_geometry = if combine { Some(edges.clone()) } else { None };
+            if build_operator {
+                operator_edges.extend(edges.iter().cloned());
+            }
+            let rows = writer.rows(edges, group.route_type, Some(&group.agency), Some(&route.id), false);
             // Only replace the entire original route when every pattern was
             // successfully represented. For operator-rendered routes this
             // flag is disabled after the operator graph is written.
@@ -256,14 +269,15 @@ pub async fn write_rail_shape_segments(
             insert_rows(&mut conn, &rows).await?;
             if combine && !rows.is_empty() {
                 display_route_ids.push(route.id.clone());
-                display_edges.extend(edges.iter().cloned());
+                if let Some(geometry) = display_geometry {
+                    display_edges.extend(geometry);
+                }
             }
-            rows.clear();
-            operator_edges.extend(edges);
+            }
         }
-        if !operator_edges.is_empty() {
+        if build_operator && !operator_edges.is_empty() {
             println!("Rail segments {feed_id}: consolidating operator={} edges={}", group.agency, operator_edges.len());
-            let edges = rail_graph::consolidate(operator_edges, rail_graph::corridor_tolerance(group.route_type));
+            let edges = rail_graph::consolidate_routes(operator_edges, rail_graph::corridor_tolerance(group.route_type));
             let rows = writer.rows(edges, group.route_type, Some(&group.agency), None, false);
             count += rows.len();
             insert_rows(&mut conn, &rows).await?;
@@ -271,7 +285,7 @@ pub async fn write_rail_shape_segments(
         if !display_edges.is_empty() {
             // Separate scope for the subset of anonymous national-rail routes.
             // Explicit named lines retain independent route colors and labels.
-            let edges = rail_graph::consolidate(display_edges, rail_graph::corridor_tolerance(group.route_type));
+            let edges = rail_graph::consolidate_routes(display_edges, rail_graph::corridor_tolerance(group.route_type));
             let mut rows = writer.rows(edges, group.route_type, Some(&group.agency), None, true);
             for row in &mut rows { row.scope = "operator_map".to_owned(); }
             if !rows.is_empty() {
@@ -286,15 +300,20 @@ pub async fn write_rail_shape_segments(
         }
     }
     independent.sort_by(|a,b| a.id.cmp(&b.id));
-    for route in independent {
-        let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);
-        let Some(p) = patterns.get(&route.id) else { continue; };
-        let Some(edges) = route_edges(gtfs, route, p, reader, feed_id, rt) else {
+    for batch in independent.chunks(workers) {
+        let results: Vec<_> = compute.install(|| batch.par_iter().map(|&route| {
+            let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);
+            (rt, patterns.get(&route.id).map(|p| route_edges(gtfs, route, p, reader, feed_id, rt)))
+        }).collect());
+        for (&route, (rt, result)) in batch.iter().zip(results) {
+        let Some(result) = result else { continue; };
+        let Some(edges) = result else {
             skipped += 1; continue;
         };
         let rows = writer.rows(edges, rt, None, Some(&route.id), false);
         count += rows.len();
         insert_rows(&mut conn, &rows).await?;
+        }
     }
     println!("Rail segments {feed_id}: {count} rows, {skipped} routes retained as raw shapes");
     Ok(())
@@ -302,7 +321,14 @@ pub async fn write_rail_shape_segments(
 
 #[cfg(test)]
 mod tests {
-    use super::combine_national_rail_route;
+    use super::{combine_national_rail_route, consolidate_operator};
+    #[test]
+    fn operator_graph_is_network_rail_only() {
+        assert!(consolidate_operator("f-networkrail"));
+        for feed in ["f-sncf~fr", "f-u0-switzerland", "f-networkrail~rt", "nationalrailuk", "f-9q5-metro~losangeles~rail"] {
+            assert!(!consolidate_operator(feed));
+        }
+    }
     #[test]
     fn national_rail_named_lines_remain_distinct() {
         for (agency, route) in [("LO","LO-LIONESS"),("LO","LO-WINDRUSH"),

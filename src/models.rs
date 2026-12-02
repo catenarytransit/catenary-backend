@@ -150,6 +150,7 @@ pub struct Shape {
     //insert with false, then enable after when mark for production
     pub allowed_spatial_query: bool,
     pub stop_to_stop_generated: Option<bool>,
+    pub rail_segmented: bool,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone, Serialize, Deserialize)]

@@ -349,6 +349,32 @@ pub async fn assign_production_tables(
                         .bind::<diesel::sql_types::Text, _>(&production_list_id)
                         .execute(conn).await?;
 
+                    // Cache complete route coverage once per attempt, rather than
+                    // probing the segment table for every raw shape in every tile.
+                    // Mixed or unknown memberships must remain eligible for fallback.
+                    diesel::sql_query(r#"
+                        WITH covered AS MATERIALIZED (
+                            SELECT DISTINCT route_id
+                            FROM gtfs.rail_shape_segments
+                            WHERE onestop_feed_id = $1 AND attempt_id = $2
+                              AND scope = 'route' AND route_id IS NOT NULL
+                        )
+                        UPDATE gtfs.shapes raw
+                        SET rail_segmented = (
+                            NOT coalesce(raw.stop_to_stop_generated, false)
+                            AND coalesce(cardinality(raw.routes), 0) > 0
+                            AND NOT EXISTS (
+                                SELECT 1 FROM unnest(raw.routes) AS r(id)
+                                WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.route_id = r.id)
+                            )
+                        )
+                        WHERE raw.onestop_feed_id = $1 AND raw.attempt_id = $2
+                          AND raw.route_type IN (0,1,2,5,7,12)
+                    "#)
+                        .bind::<diesel::sql_types::Text, _>(&feed_id)
+                        .bind::<diesel::sql_types::Text, _>(&production_list_id)
+                        .execute(conn).await?;
+
                     //update the stops to be queriable
                     let _ = diesel::update(
                         stops

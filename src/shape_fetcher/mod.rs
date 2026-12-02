@@ -10,14 +10,18 @@ pub enum Category {
     LocalRailOriginal,
     BusOriginal,
     FerryOriginal,
+    IntercityRailV2,
+    LocalRailV2,
 }
 
-fn tile_category_to_number(category: &Category) -> i16 {
+pub fn tile_category_to_number(category: &Category) -> i16 {
     match category {
         Category::IntercityRailOriginal => 1,
         Category::LocalRailOriginal => 2,
         Category::BusOriginal => 3,
         Category::FerryOriginal => 4,
+        Category::IntercityRailV2 => 5,
+        Category::LocalRailV2 => 6,
     }
 }
 
@@ -42,10 +46,15 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
     let nw_corner_tile = nw_corner.tile(zoom);
     let se_corner_tile = se_corner.tile(zoom);
 
-    let left_x = nw_corner_tile.x();
-    let right_x = se_corner_tile.x();
-    let top_y = nw_corner_tile.y();
-    let bottom_y = se_corner_tile.y();
+    // Unified rail tiles include a 64-unit geometry buffer. Invalidate
+    // neighboring tiles too, including wraparound at the antimeridian.
+    let buffered = matches!(category, Category::IntercityRailV2 | Category::LocalRailV2);
+    let last = (1u32 << zoom) - 1;
+    let pad = u32::from(buffered);
+    let left_x = nw_corner_tile.x().saturating_sub(pad);
+    let right_x = se_corner_tile.x().saturating_add(pad).min(last);
+    let top_y = nw_corner_tile.y().saturating_sub(pad);
+    let bottom_y = se_corner_tile.y().saturating_add(pad).min(last);
 
     /*
     for tile in bbox.tiles_for_zoom(zoom) {
@@ -70,6 +79,8 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
             crate::schema::gtfs::tile_storage::dsl::x
                 .ge(left_x as i32)
                 .and(crate::schema::gtfs::tile_storage::dsl::x.le(right_x as i32))
+                .or(crate::schema::gtfs::tile_storage::dsl::x.eq(if buffered && nw_corner_tile.x() == 0 { last as i32 } else { -1 }))
+                .or(crate::schema::gtfs::tile_storage::dsl::x.eq(if buffered && se_corner_tile.x() == last { 0 } else { -1 }))
                 .and(crate::schema::gtfs::tile_storage::dsl::y.le(bottom_y as i32))
                 .and(crate::schema::gtfs::tile_storage::dsl::y.ge(top_y as i32))
                 .and(crate::schema::gtfs::tile_storage::dsl::z.eq(zoom as i16))
@@ -91,7 +102,11 @@ pub async fn wipe_all_relevant_tiles_for_bbox(
     >,
     bbox: &BBox,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    for z in 4u8..=11u8 {
+    for z in 0u8..=11u8 {
+        for category in [Category::IntercityRailV2, Category::LocalRailV2] {
+            delete_tile_storage_for_bbox_and_category_zoom(conn, bbox, &category, z).await?;
+        }
+        if z < 4 { continue; }
         delete_tile_storage_for_bbox_and_category_zoom(
             conn,
             bbox,
@@ -163,4 +178,14 @@ pub async fn insert_tile(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unified_categories_do_not_collide_with_legacy_tiles() {
+        assert_eq!(tile_category_to_number(&Category::IntercityRailV2), 5);
+        assert_eq!(tile_category_to_number(&Category::LocalRailV2), 6);
+    }
 }
