@@ -1491,38 +1491,61 @@ async fn fetch_chateau_data(
                 let sql_started = Instant::now();
                 let legacy = query.load::<NearbyItineraryMatch>(&mut conn).await;
                 record_sql_timing(
-                    sql_timings, request_started, Some(chateau.to_string()),
-                    "itinerary_rows_by_selected_stops", input_ids, checkout_started,
-                    sql_started, &legacy,
+                    sql_timings,
+                    request_started,
+                    Some(chateau.to_string()),
+                    "itinerary_rows_by_selected_stops",
+                    input_ids,
+                    checkout_started,
+                    sql_started,
+                    &legacy,
                 );
                 let native_started = Instant::now();
                 let native = crate::maple_v2_reader::load_v2_stops(
-                    &mut conn, chateau, &stop_batch, None, Some(direction_pattern_ids),
-                    priority_route_ids, excluded_local_route_ids, true,
-                ).await;
+                    &mut conn,
+                    chateau,
+                    &stop_batch,
+                    None,
+                    Some(direction_pattern_ids),
+                    priority_route_ids,
+                    excluded_local_route_ids,
+                    true,
+                )
+                .await;
                 record_sql_timing(
-                    sql_timings, request_started, Some(chateau.to_string()),
-                    "native_v2_itinerary_rows_by_selected_stops", input_ids,
-                    native_started, native_started, &native,
+                    sql_timings,
+                    request_started,
+                    Some(chateau.to_string()),
+                    "native_v2_itinerary_rows_by_selected_stops",
+                    input_ids,
+                    native_started,
+                    native_started,
+                    &native,
                 );
                 let legacy = legacy.unwrap_or_else(|e| {
                     eprintln!("legacy nearby itinerary query failed for {chateau}: {e}");
                     Vec::new()
                 });
-                let native = native.unwrap_or_else(|e| {
-                    eprintln!("native v2 nearby itinerary query failed for {chateau}: {e}");
-                    Vec::new()
-                }).into_iter().map(|(stop_row, m)| NearbyItineraryMatch {
-                    stop_row,
-                    metadata: NearbyItineraryPatternMeta {
-                        itinerary_pattern_id: m.itinerary_pattern_id,
-                        route_id: m.route_id,
-                        direction_pattern_id: m.direction_pattern_id,
-                        timezone: m.timezone,
-                        row_count: m.row_count,
-                    },
-                }).collect();
-                Ok::<_, diesel::result::Error>(crate::maple_v2_reader::merge(legacy, native, |m| &m.stop_row))
+                let native = native
+                    .unwrap_or_else(|e| {
+                        eprintln!("native v2 nearby itinerary query failed for {chateau}: {e}");
+                        Vec::new()
+                    })
+                    .into_iter()
+                    .map(|(stop_row, m)| NearbyItineraryMatch {
+                        stop_row,
+                        metadata: NearbyItineraryPatternMeta {
+                            itinerary_pattern_id: m.itinerary_pattern_id,
+                            route_id: m.route_id,
+                            direction_pattern_id: m.direction_pattern_id,
+                            timezone: m.timezone,
+                            row_count: m.row_count,
+                        },
+                    })
+                    .collect();
+                Ok::<_, diesel::result::Error>(crate::maple_v2_reader::merge(legacy, native, |m| {
+                    &m.stop_row
+                }))
             }
         })
         .await
@@ -1937,10 +1960,8 @@ async fn fetch_chateau_data(
 
     let mut itinerary_final_station_name = HashMap::new();
     if chateau == "île~de~france~mobilités" && !filtered_itinerary_ids.is_empty() {
-        let itin_rows_all: Vec<crate::models::ItineraryPatternRow> = load_pattern_batches(
-            &filtered_itinerary_ids,
-            &query_slots,
-            |itinerary_batch| {
+        let itin_rows_all: Vec<crate::models::ItineraryPatternRow> =
+            load_pattern_batches(&filtered_itinerary_ids, &query_slots, |itinerary_batch| {
                 let pool = &pool;
                 let chateau = &chateau;
                 let sql_timings = &sql_timings;
@@ -1949,19 +1970,26 @@ async fn fetch_chateau_data(
                     let mut conn = pool.get().await.unwrap();
                     let sql_started = Instant::now();
                     let result = crate::maple_v2_reader::load_trip_rows(
-                        &mut conn, chateau, &itinerary_batch,
-                    ).await;
+                        &mut conn,
+                        chateau,
+                        &itinerary_batch,
+                    )
+                    .await;
                     record_sql_timing(
-                        sql_timings, request_started, Some(chateau.to_string()),
-                        "paris_terminal_itinerary_rows", itinerary_batch.len(),
-                        checkout_started, sql_started, &result,
+                        sql_timings,
+                        request_started,
+                        Some(chateau.to_string()),
+                        "paris_terminal_itinerary_rows",
+                        itinerary_batch.len(),
+                        checkout_started,
+                        sql_started,
+                        &result,
                     );
                     result
                 }
-            },
-        )
-        .await
-        .unwrap_or_default();
+            })
+            .await
+            .unwrap_or_default();
 
         let mut itinerary_last_stop_id = HashMap::new();
         for row in &itin_rows_all {
@@ -3412,8 +3440,7 @@ INSERT INTO itinerary_pattern (
 
         // The production query is schema-qualified. Redirect only the
         // fixture query to this connection's temporary schema.
-        let fixture_sql = NEARBY_ITINERARY_SQL
-            .replace("gtfs.", "pg_temp.");
+        let fixture_sql = NEARBY_ITINERARY_SQL.replace("gtfs.", "pg_temp.");
         let stops = vec!["near".to_string()];
         let directions = vec!["d".to_string()];
         let shared = vec!["shared".to_string()];

@@ -103,12 +103,7 @@ pub async fn bus_stops(
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
-    let query_str = build_stops_query(
-        z,
-        x,
-        y,
-        &stops_where(&[MapLayerCategory::Bus]),
-    );
+    let query_str = build_stops_query(z, x, y, &stops_where(&[MapLayerCategory::Bus]));
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
 }
 
@@ -195,12 +190,7 @@ pub async fn other_stops(
     }
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
-    let query_str = build_stops_query(
-        z,
-        x,
-        y,
-        &stops_where(&[MapLayerCategory::Other]),
-    );
+    let query_str = build_stops_query(z, x, y, &stops_where(&[MapLayerCategory::Other]));
     fetch_mvt(sqlx_pool_ref, query_str, 1000).await
 }
 

@@ -732,6 +732,16 @@ pub async fn gtfs_process_feed(
             )
             .await?;
         }
+        "f-dq-mtamaryland~subwaylink" => {
+            let _ = execute_pfaedle_rs(
+                path.as_str(),
+                "./railonly-north-america-latest.osm.pbf",
+                None,
+                true,
+                false,
+            )
+            .await?;
+        }
         "f-china~railway" => {
             let _ = execute_pfaedle_rs(
                 path.as_str(),

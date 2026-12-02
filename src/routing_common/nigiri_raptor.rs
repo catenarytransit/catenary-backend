@@ -127,7 +127,10 @@ impl NigiriRaptor {
         realtime: Option<Arc<RegionRealtimeSnapshot>>,
     ) -> Result<Self> {
         if let Some(region) = &realtime {
-            ensure!(region.is_published(), "realtime region has not been published");
+            ensure!(
+                region.is_published(),
+                "realtime region has not been published"
+            );
             ensure!(
                 region.event_epoch == i64::from(tt.header().first_utc_day) * 86_400,
                 "realtime timetable epoch mismatch"
@@ -432,11 +435,18 @@ impl NigiriRaptor {
         let stats = &mut self.stats_;
         let lower_bounds = &self.lb_;
         let destination_bound = self.time_at_dest_[k];
-        let ping_bounds = self.bounds_.as_ref().map(|b| &b.rows[self.bounds_last_k_ - k][..]);
+        let ping_bounds = self
+            .bounds_
+            .as_ref()
+            .map(|b| &b.rows[self.bounds_last_k_ - k][..]);
         let transfer_sensitive = &self.transfer_sensitive;
         let reachable = |loc: usize, time: DeltaTime| {
             lower_bounds[loc] != u32::MAX
-                && !better(destination_bound, shift_delta(time, lower_bounds[loc], reverse), reverse)
+                && !better(
+                    destination_bound,
+                    shift_delta(time, lower_bounds[loc], reverse),
+                    reverse,
+                )
         };
         crate::routing_common::realtime_scan::scan_realtime_round_bounded(
             tt,
@@ -449,9 +459,7 @@ impl NigiriRaptor {
                 (t != (if reverse { NEG_INF } else { INF }) && reachable(loc, t))
                     .then_some(base + i64::from(t))
             },
-            |loc, event| {
-                i32::try_from(event - base).is_ok_and(|time| reachable(loc, time))
-            },
+            |loc, event| i32::try_from(event - base).is_ok_and(|time| reachable(loc, time)),
             |candidate| {
                 stats.realtime_ride_candidates += 1;
                 let (loc, event) = if reverse {

@@ -1,6 +1,9 @@
 //! Native Maple Syrup v2 readers. Fetch each packed payload once per selected
 //! stop column / timing variant; decode in Rust, not in compatibility views.
-use crate::models::{ItineraryPatternMeta, ItineraryPatternRow, MapleV2Stop, MapleV2StopColumn, MapleV2StopMajor, MapleV2TimingKey, MapleV2TripMajor};
+use crate::models::{
+    ItineraryPatternMeta, ItineraryPatternRow, MapleV2Stop, MapleV2StopColumn, MapleV2StopMajor,
+    MapleV2TimingKey, MapleV2TripMajor,
+};
 use diesel::{QueryResult, prelude::*, sql_types::*};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::Deserialize;
@@ -11,12 +14,20 @@ type Times = (Option<i32>, Option<i32>, Option<i32>);
 type Key = (String, String, String);
 
 fn key(row: &ItineraryPatternRow) -> Key {
-    (row.onestop_feed_id.clone(), row.attempt_id.clone(), row.itinerary_pattern_id.clone())
+    (
+        row.onestop_feed_id.clone(),
+        row.attempt_id.clone(),
+        row.itinerary_pattern_id.clone(),
+    )
 }
 
 /// Prefer v2 for dual-written patterns, but retain all v1-only patterns and
 /// repeated stop occurrences. Never deduplicate across feed attempts.
-pub fn merge<T>(mut legacy: Vec<T>, native: Vec<T>, row: impl Fn(&T) -> &ItineraryPatternRow) -> Vec<T> {
+pub fn merge<T>(
+    mut legacy: Vec<T>,
+    native: Vec<T>,
+    row: impl Fn(&T) -> &ItineraryPatternRow,
+) -> Vec<T> {
     let keys: HashSet<_> = native.iter().map(|v| key(row(v))).collect();
     legacy.retain(|v| !keys.contains(&key(row(v))));
     legacy.extend(native);
@@ -25,7 +36,8 @@ pub fn merge<T>(mut legacy: Vec<T>, native: Vec<T>, row: impl Fn(&T) -> &Itinera
 
 fn invalid(message: &'static str) -> diesel::result::Error {
     diesel::result::Error::DeserializationError(Box::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidData, message,
+        std::io::ErrorKind::InvalidData,
+        message,
     )))
 }
 
@@ -83,9 +95,18 @@ impl Exceptions<'_> {
 
     fn times(&self, idx: i32, primary: impl FnOnce() -> QueryResult<i32>) -> QueryResult<Times> {
         if let Ok(pos) = self.exception_indices.binary_search(&Some(idx)) {
-            let a = self.exception_arrivals.get(pos).ok_or_else(|| invalid("v2 arrival exception"))?;
-            let d = self.exception_departures.get(pos).ok_or_else(|| invalid("v2 departure exception"))?;
-            let i = self.exception_interpolated.get(pos).ok_or_else(|| invalid("v2 interpolation exception"))?;
+            let a = self
+                .exception_arrivals
+                .get(pos)
+                .ok_or_else(|| invalid("v2 arrival exception"))?;
+            let d = self
+                .exception_departures
+                .get(pos)
+                .ok_or_else(|| invalid("v2 departure exception"))?;
+            let i = self
+                .exception_interpolated
+                .get(pos)
+                .ok_or_else(|| invalid("v2 interpolation exception"))?;
             return Ok((*a, *d, *i));
         }
         let p = primary()?;
@@ -94,10 +115,22 @@ impl Exceptions<'_> {
 }
 
 fn fixed(data: &[u8], width: i32, idx: i32) -> QueryResult<i32> {
-    let width = match width { 2 => 2usize, 4 => 4, _ => return Err(invalid("v2 fixed width")) };
-    let start = usize::try_from(idx).ok().and_then(|i| i.checked_mul(width))
+    let width = match width {
+        2 => 2usize,
+        4 => 4,
+        _ => return Err(invalid("v2 fixed width")),
+    };
+    let start = usize::try_from(idx)
+        .ok()
+        .and_then(|i| i.checked_mul(width))
         .ok_or_else(|| invalid("v2 fixed index"))?;
-    let bytes = data.get(start..start.checked_add(width).ok_or_else(|| invalid("v2 fixed range"))?)
+    let bytes = data
+        .get(
+            start
+                ..start
+                    .checked_add(width)
+                    .ok_or_else(|| invalid("v2 fixed range"))?,
+        )
         .ok_or_else(|| invalid("v2 fixed payload truncated"))?;
     let mut word = [0u8; 4];
     word[..width].copy_from_slice(bytes);
@@ -115,12 +148,22 @@ fn column(data: &[u8], base: i64, unit: i64, width: i32, idx: i32) -> QueryResul
     let start = usize::try_from(bit / 8).map_err(|_| invalid("v2 column index"))?;
     let shift = (bit % 8) as u32;
     let count = ((shift + width as u32 + 7) / 8) as usize;
-    let bytes = data.get(start..start.checked_add(count).ok_or_else(|| invalid("v2 column range"))?)
+    let bytes = data
+        .get(
+            start
+                ..start
+                    .checked_add(count)
+                    .ok_or_else(|| invalid("v2 column range"))?,
+        )
         .ok_or_else(|| invalid("v2 column payload truncated"))?;
     let mut word = 0u64;
-    for (i, &b) in bytes.iter().enumerate() { word |= (b as u64) << (8*i); }
+    for (i, &b) in bytes.iter().enumerate() {
+        word |= (b as u64) << (8 * i);
+    }
     let scaled = ((word >> shift) & ((1u64 << width) - 1)) as i64;
-    let value = unit.checked_mul(scaled).and_then(|v| base.checked_add(v))
+    let value = unit
+        .checked_mul(scaled)
+        .and_then(|v| base.checked_add(v))
         .ok_or_else(|| invalid("v2 column overflow"))?;
     i32::try_from(value).map_err(|_| invalid("v2 column overflow"))
 }
@@ -154,22 +197,36 @@ impl TryFrom<MapleV2Stop> for Stop {
     }
 }
 
-fn make_row(feed: &str, attempt: &str, pattern: &str, chateau: &str, stop: &Stop, times: Times) -> ItineraryPatternRow {
+fn make_row(
+    feed: &str,
+    attempt: &str,
+    pattern: &str,
+    chateau: &str,
+    stop: &Stop,
+    times: Times,
+) -> ItineraryPatternRow {
     ItineraryPatternRow {
-        onestop_feed_id: feed.into(), attempt_id: attempt.into(), itinerary_pattern_id: pattern.into(),
-        stop_sequence: stop.stop_index, stop_id: stop.stop_id.as_str().into(), chateau: chateau.into(),
+        onestop_feed_id: feed.into(),
+        attempt_id: attempt.into(),
+        itinerary_pattern_id: pattern.into(),
+        stop_sequence: stop.stop_index,
+        stop_id: stop.stop_id.as_str().into(),
+        chateau: chateau.into(),
         gtfs_stop_sequence: stop.gtfs_stop_sequence,
-        arrival_time_since_start: times.0, departure_time_since_start: times.1,
-        interpolated_time_since_start: times.2, timepoint: stop.metadata.timepoint,
+        arrival_time_since_start: times.0,
+        departure_time_since_start: times.1,
+        interpolated_time_since_start: times.2,
+        timepoint: stop.metadata.timepoint,
         stop_headsign_idx: stop.metadata.stop_headsign_idx,
-        pickup_type: stop.metadata.pickup_type, drop_off_type: stop.metadata.drop_off_type,
+        pickup_type: stop.metadata.pickup_type,
+        drop_off_type: stop.metadata.drop_off_type,
     }
 }
 
 fn from_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> QueryResult<T> {
-    serde_json::from_value(value).map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))
+    serde_json::from_value(value)
+        .map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))
 }
-
 
 // The stable view chooses unified columns for ready attempts and falls
 // back for old writers. A later contract migration can remove the fallback
@@ -300,9 +357,14 @@ fn log_stage(chateau: &str, stage: &str, started: Instant, rows: usize) {
 }
 
 pub async fn load_v2_stops(
-    conn: &mut AsyncPgConnection, chateau: &str, stops: &[String],
-    patterns: Option<&[String]>, directions: Option<&[String]>, routes: Option<&[String]>,
-    excluded_local: &[String], nearby: bool,
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    stops: &[String],
+    patterns: Option<&[String]>,
+    directions: Option<&[String]>,
+    routes: Option<&[String]>,
+    excluded_local: &[String],
+    nearby: bool,
 ) -> QueryResult<Vec<(ItineraryPatternRow, ItineraryPatternMeta)>> {
     if stops.is_empty()
         || patterns.is_some_and(|p| p.is_empty())
@@ -321,38 +383,67 @@ pub async fn load_v2_stops(
         .run::<_, diesel::result::Error, _>(|conn| {
             Box::pin(async move {
                 diesel::sql_query("SET LOCAL statement_timeout = '10s'")
-                    .execute(conn).await?;
+                    .execute(conn)
+                    .await?;
                 // These indexed, short-lived nearby queries do not benefit
                 // from compiling a fresh high-cost plan for every request.
                 // Keep this setting local to the native nearby transaction.
                 if nearby && directions.is_some() {
                     diesel::sql_query("SET LOCAL jit = off")
-                        .execute(conn).await?;
+                        .execute(conn)
+                        .await?;
                 }
-                load_v2_stops_inner(conn, chateau, stops, patterns, directions, routes, excluded_local, nearby).await
+                load_v2_stops_inner(
+                    conn,
+                    chateau,
+                    stops,
+                    patterns,
+                    directions,
+                    routes,
+                    excluded_local,
+                    nearby,
+                )
+                .await
             })
         })
         .await
 }
 
 async fn load_v2_stops_inner(
-    conn: &mut AsyncPgConnection, chateau: &str, stops: &[String],
-    patterns: Option<&[String]>, directions: Option<&[String]>, routes: Option<&[String]>,
-    excluded_local: &[String], nearby: bool,
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    stops: &[String],
+    patterns: Option<&[String]>,
+    directions: Option<&[String]>,
+    routes: Option<&[String]>,
+    excluded_local: &[String],
+    nearby: bool,
 ) -> QueryResult<Vec<(ItineraryPatternRow, ItineraryPatternMeta)>> {
     let started = Instant::now();
     let columns = diesel::sql_query(STOP_SQL)
-        .bind::<Text,_>(chateau)
-        .bind::<Array<Text>,_>(stops)
-        .load::<MapleV2StopColumn>(conn).await?;
+        .bind::<Text, _>(chateau)
+        .bind::<Array<Text>, _>(stops)
+        .load::<MapleV2StopColumn>(conn)
+        .await?;
     log_stage(chateau, "stop_columns_unified", started, columns.len());
     let payload_bytes: usize = columns.iter().map(|c| c.timing.payload.len()).sum();
     tracing::debug!(chateau, payload_bytes, "Maple v2 stop-major packed bytes");
-    if columns.is_empty() { return Ok(Vec::new()); }
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let mut structure_keys: Vec<Key> = columns.iter().map(|c| (
-        c.stop.onestop_feed_id.clone(), c.stop.attempt_id.clone(), c.stop.structure_id.clone()
-    )).collect::<HashSet<_>>().into_iter().collect();
+    let mut structure_keys: Vec<Key> = columns
+        .iter()
+        .map(|c| {
+            (
+                c.stop.onestop_feed_id.clone(),
+                c.stop.attempt_id.clone(),
+                c.stop.structure_id.clone(),
+            )
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     structure_keys.sort_unstable();
     let allowed_patterns = patterns.map(|p| p.iter().map(String::as_str).collect::<HashSet<_>>());
     let mut timing_keys = Vec::new();
@@ -360,34 +451,52 @@ async fn load_v2_stops_inner(
     for batch in structure_keys.chunks(LOOKUP_BATCH_SIZE) {
         let (feeds, attempts, ids) = key_arrays(batch);
         let mut rows = diesel::sql_query(TIMING_KEYS_SQL)
-            .bind::<Array<Text>,_>(&feeds)
-            .bind::<Array<Text>,_>(&attempts)
-            .bind::<Array<Text>,_>(&ids)
-            .load::<MapleV2TimingKey>(conn).await?;
-        rows.retain(|t| allowed_patterns.as_ref()
-            .is_none_or(|p| p.contains(t.itinerary_pattern_id.as_str())));
+            .bind::<Array<Text>, _>(&feeds)
+            .bind::<Array<Text>, _>(&attempts)
+            .bind::<Array<Text>, _>(&ids)
+            .load::<MapleV2TimingKey>(conn)
+            .await?;
+        rows.retain(|t| {
+            allowed_patterns
+                .as_ref()
+                .is_none_or(|p| p.contains(t.itinerary_pattern_id.as_str()))
+        });
         timing_keys.extend(rows);
     }
     log_stage(chateau, "timing_keys", started, timing_keys.len());
 
-    if timing_keys.is_empty() { return Ok(Vec::new()); }
-    let pattern_keys: HashSet<Key> = timing_keys.iter().map(|t| (
-        t.onestop_feed_id.clone(), t.attempt_id.clone(), t.itinerary_pattern_id.clone()
-    )).collect();
+    if timing_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern_keys: HashSet<Key> = timing_keys
+        .iter()
+        .map(|t| {
+            (
+                t.onestop_feed_id.clone(),
+                t.attempt_id.clone(),
+                t.itinerary_pattern_id.clone(),
+            )
+        })
+        .collect();
     let mut metadata = HashMap::new();
     let started = Instant::now();
     if let Some(directions) = directions.filter(|_| nearby) {
         let rows = diesel::sql_query(NEARBY_DIRECTION_METADATA_SQL)
-            .bind::<Text,_>(chateau)
-            .bind::<Array<Text>,_>(directions)
-            .bind::<Nullable<Array<Text>>,_>(routes)
-            .bind::<Array<Text>,_>(excluded_local)
-            .load::<ItineraryPatternMeta>(conn).await?;
+            .bind::<Text, _>(chateau)
+            .bind::<Array<Text>, _>(directions)
+            .bind::<Nullable<Array<Text>>, _>(routes)
+            .bind::<Array<Text>, _>(excluded_local)
+            .load::<ItineraryPatternMeta>(conn)
+            .await?;
         // A direction can contain legacy-only patterns, other feed attempts
         // or patterns that never visit this stop batch. Keep only the exact
         // keys represented by its timing mappings, not bare pattern IDs.
         for row in rows {
-            let key = (row.onestop_feed_id.clone(), row.attempt_id.clone(), row.itinerary_pattern_id.clone());
+            let key = (
+                row.onestop_feed_id.clone(),
+                row.attempt_id.clone(),
+                row.itinerary_pattern_id.clone(),
+            );
             if pattern_keys.contains(&key) {
                 metadata.insert(key, row);
             }
@@ -400,17 +509,25 @@ async fn load_v2_stops_inner(
         for batch in pattern_keys.chunks(LOOKUP_BATCH_SIZE) {
             let (feeds, attempts, ids) = key_arrays(batch);
             let rows = diesel::sql_query(METADATA_SQL)
-                .bind::<Array<Text>,_>(&feeds)
-                .bind::<Array<Text>,_>(&attempts)
-                .bind::<Array<Text>,_>(&ids)
-                .bind::<Text,_>(chateau)
-                .bind::<Nullable<Array<Text>>,_>(directions)
-                .bind::<Nullable<Array<Text>>,_>(routes)
-                .bind::<Array<Text>,_>(excluded_local)
-                .bind::<Bool,_>(nearby)
-                .load::<ItineraryPatternMeta>(conn).await?;
+                .bind::<Array<Text>, _>(&feeds)
+                .bind::<Array<Text>, _>(&attempts)
+                .bind::<Array<Text>, _>(&ids)
+                .bind::<Text, _>(chateau)
+                .bind::<Nullable<Array<Text>>, _>(directions)
+                .bind::<Nullable<Array<Text>>, _>(routes)
+                .bind::<Array<Text>, _>(excluded_local)
+                .bind::<Bool, _>(nearby)
+                .load::<ItineraryPatternMeta>(conn)
+                .await?;
             for row in rows {
-                metadata.insert((row.onestop_feed_id.clone(), row.attempt_id.clone(), row.itinerary_pattern_id.clone()), row);
+                metadata.insert(
+                    (
+                        row.onestop_feed_id.clone(),
+                        row.attempt_id.clone(),
+                        row.itinerary_pattern_id.clone(),
+                    ),
+                    row,
+                );
             }
         }
     }
@@ -422,21 +539,48 @@ async fn load_v2_stops_inner(
     let started = Instant::now();
     let mut by_structure: HashMap<Key, Vec<(i32, &ItineraryPatternMeta)>> = HashMap::new();
     for t in timing_keys {
-        if let Some(m) = metadata.get(&(t.onestop_feed_id.clone(), t.attempt_id.clone(), t.itinerary_pattern_id)) {
-            by_structure.entry((t.onestop_feed_id, t.attempt_id, t.structure_id))
-                .or_default().push((t.timing_index, m));
+        if let Some(m) = metadata.get(&(
+            t.onestop_feed_id.clone(),
+            t.attempt_id.clone(),
+            t.itinerary_pattern_id,
+        )) {
+            by_structure
+                .entry((t.onestop_feed_id, t.attempt_id, t.structure_id))
+                .or_default()
+                .push((t.timing_index, m));
         }
     }
     let mut out = Vec::new();
     for c in columns {
         let timing = c.timing;
-        let structure = (timing.onestop_feed_id.clone(), timing.attempt_id.clone(), timing.structure_id.clone());
-        let Some(mappings) = by_structure.get(&structure) else { continue; };
+        let structure = (
+            timing.onestop_feed_id.clone(),
+            timing.attempt_id.clone(),
+            timing.structure_id.clone(),
+        );
+        let Some(mappings) = by_structure.get(&structure) else {
+            continue;
+        };
         let stop = Stop::try_from(c.stop)?;
         let exceptions = Exceptions::try_from(&timing)?;
         for &(idx, m) in mappings {
-            let times = exceptions.times(idx, || column(&timing.payload, timing.base, timing.unit, timing.bit_width, idx))?;
-            let row = make_row(&timing.onestop_feed_id, &timing.attempt_id, &m.itinerary_pattern_id, chateau, &stop, times);
+            let times = exceptions.times(idx, || {
+                column(
+                    &timing.payload,
+                    timing.base,
+                    timing.unit,
+                    timing.bit_width,
+                    idx,
+                )
+            })?;
+            let row = make_row(
+                &timing.onestop_feed_id,
+                &timing.attempt_id,
+                &m.itinerary_pattern_id,
+                chateau,
+                &stop,
+                times,
+            );
             out.push((row, m.clone()));
         }
     }
@@ -445,21 +589,29 @@ async fn load_v2_stops_inner(
 }
 
 pub async fn load_stop_rows(
-    conn: &mut AsyncPgConnection, chateau: &str, patterns: &[String], stops: &[String],
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    patterns: &[String],
+    stops: &[String],
 ) -> QueryResult<Vec<ItineraryPatternRow>> {
-    if patterns.is_empty() || stops.is_empty() { return Ok(Vec::new()); }
+    if patterns.is_empty() || stops.is_empty() {
+        return Ok(Vec::new());
+    }
     use crate::schema::gtfs::itinerary_pattern as ip;
     let legacy = ip::table
         .filter(ip::chateau.eq(chateau))
         .filter(ip::itinerary_pattern_id.eq_any(patterns))
         .filter(ip::stop_id.eq_any(stops))
         .select(ItineraryPatternRow::as_select())
-        .load::<ItineraryPatternRow>(conn).await?;
+        .load::<ItineraryPatternRow>(conn)
+        .await?;
     let native = load_v2_stops(conn, chateau, stops, Some(patterns), None, None, &[], false)
-        .await?.into_iter().map(|(row, _)| row).collect();
+        .await?
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect();
     Ok(merge(legacy, native, |r| r))
 }
-
 
 const TRIP_SQL: &str = r#"
 SELECT t.* FROM gtfs.itinerary_pattern_meta m
@@ -473,15 +625,24 @@ WHERE m.chateau=$1 AND m.itinerary_pattern_id=ANY($2)
   AND ($4::text IS NULL OR m.attempt_id=$4)
 "#;
 
-pub async fn load_trip_rows(conn: &mut AsyncPgConnection, chateau: &str, patterns: &[String]) -> QueryResult<Vec<ItineraryPatternRow>> {
+pub async fn load_trip_rows(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    patterns: &[String],
+) -> QueryResult<Vec<ItineraryPatternRow>> {
     load_trip_rows_scoped(conn, chateau, patterns, None, None).await
 }
 
 pub async fn load_trip_rows_scoped(
-    conn: &mut AsyncPgConnection, chateau: &str, patterns: &[String],
-    feed: Option<&str>, attempt: Option<&str>,
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    patterns: &[String],
+    feed: Option<&str>,
+    attempt: Option<&str>,
 ) -> QueryResult<Vec<ItineraryPatternRow>> {
-    if patterns.is_empty() { return Ok(Vec::new()); }
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
     use crate::schema::gtfs::itinerary_pattern as ip;
     let mut legacy_query = ip::table
         .filter(ip::chateau.eq(chateau))
@@ -495,33 +656,72 @@ pub async fn load_trip_rows_scoped(
         legacy_query = legacy_query.filter(ip::attempt_id.eq(attempt));
     }
     let legacy = legacy_query.load::<ItineraryPatternRow>(conn).await?;
-    let trips = diesel::sql_query(TRIP_SQL).bind::<Text,_>(chateau).bind::<Array<Text>,_>(patterns)
-        .bind::<Nullable<Text>,_>(feed).bind::<Nullable<Text>,_>(attempt)
-        .load::<MapleV2TripMajor>(conn).await?;
-    let keys: HashSet<_> = trips.iter().map(|t| (t.onestop_feed_id.clone(),t.attempt_id.clone(),t.structure_id.clone())).collect();
+    let trips = diesel::sql_query(TRIP_SQL)
+        .bind::<Text, _>(chateau)
+        .bind::<Array<Text>, _>(patterns)
+        .bind::<Nullable<Text>, _>(feed)
+        .bind::<Nullable<Text>, _>(attempt)
+        .load::<MapleV2TripMajor>(conn)
+        .await?;
+    let keys: HashSet<_> = trips
+        .iter()
+        .map(|t| {
+            (
+                t.onestop_feed_id.clone(),
+                t.attempt_id.clone(),
+                t.structure_id.clone(),
+            )
+        })
+        .collect();
     let (mut feeds, mut attempts, mut structures) = (Vec::new(), Vec::new(), Vec::new());
-    for (f,a,s) in keys { feeds.push(f); attempts.push(a); structures.push(s); }
+    for (f, a, s) in keys {
+        feeds.push(f);
+        attempts.push(a);
+        structures.push(s);
+    }
     let mut decoded: std::collections::HashMap<Key, Vec<Stop>> = std::collections::HashMap::new();
     if !structures.is_empty() {
-        let stops = diesel::sql_query(TRIP_STOPS_SQL).bind::<Array<Text>,_>(&feeds).bind::<Array<Text>,_>(&attempts).bind::<Array<Text>,_>(&structures)
-            .load::<MapleV2Stop>(conn).await?;
+        let stops = diesel::sql_query(TRIP_STOPS_SQL)
+            .bind::<Array<Text>, _>(&feeds)
+            .bind::<Array<Text>, _>(&attempts)
+            .bind::<Array<Text>, _>(&structures)
+            .load::<MapleV2Stop>(conn)
+            .await?;
         for s in stops {
-            let key = (s.onestop_feed_id.clone(), s.attempt_id.clone(), s.structure_id.clone());
+            let key = (
+                s.onestop_feed_id.clone(),
+                s.attempt_id.clone(),
+                s.structure_id.clone(),
+            );
             decoded.entry(key).or_default().push(Stop::try_from(s)?);
         }
     }
     let mut native = Vec::new();
     for t in trips {
-        let stops = decoded.get(&(t.onestop_feed_id.clone(),t.attempt_id.clone(),t.structure_id.clone()))
+        let stops = decoded
+            .get(&(
+                t.onestop_feed_id.clone(),
+                t.attempt_id.clone(),
+                t.structure_id.clone(),
+            ))
             .ok_or_else(|| invalid("v2 missing structure"))?;
         let exceptions = Exceptions::try_from(&t)?;
         for stop in stops {
-            let times = exceptions.times(stop.stop_index, || fixed(&t.payload,t.byte_width,stop.stop_index))?;
-            native.push(make_row(&t.onestop_feed_id,&t.attempt_id,&t.itinerary_pattern_id,chateau,stop,times));
+            let times = exceptions.times(stop.stop_index, || {
+                fixed(&t.payload, t.byte_width, stop.stop_index)
+            })?;
+            native.push(make_row(
+                &t.onestop_feed_id,
+                &t.attempt_id,
+                &t.itinerary_pattern_id,
+                chateau,
+                stop,
+                times,
+            ));
         }
     }
-    let mut out = merge(legacy,native,|r| r);
-    out.sort_unstable_by(|a,b| a.stop_sequence.cmp(&b.stop_sequence));
+    let mut out = merge(legacy, native, |r| r);
+    out.sort_unstable_by(|a, b| a.stop_sequence.cmp(&b.stop_sequence));
     Ok(out)
 }
 
@@ -552,9 +752,17 @@ mod tests {
 
     #[test]
     fn nearby_metadata_uses_direction_index_and_complete_route_keys() {
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("im.direction_pattern_id = ANY($2::text[])"));
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("(im.onestop_feed_id, im.attempt_id, im.route_id) IN"));
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("SELECT r.onestop_feed_id, r.attempt_id, r.route_id"));
+        assert!(
+            NEARBY_DIRECTION_METADATA_SQL.contains("im.direction_pattern_id = ANY($2::text[])")
+        );
+        assert!(
+            NEARBY_DIRECTION_METADATA_SQL
+                .contains("(im.onestop_feed_id, im.attempt_id, im.route_id) IN")
+        );
+        assert!(
+            NEARBY_DIRECTION_METADATA_SQL
+                .contains("SELECT r.onestop_feed_id, r.attempt_id, r.route_id")
+        );
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains(")) IS TRUE"));
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.route_type <> 200"));
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.route_id <> ALL($4::text[])"));
@@ -568,8 +776,8 @@ mod tests {
     #[test]
     #[ignore = "requires MAPLE_V2_TEST_DATABASE_URL (PostgreSQL)"]
     fn nearby_direction_metadata_postgres_parity() {
-        let url = std::env::var("MAPLE_V2_TEST_DATABASE_URL")
-            .expect("set MAPLE_V2_TEST_DATABASE_URL");
+        let url =
+            std::env::var("MAPLE_V2_TEST_DATABASE_URL").expect("set MAPLE_V2_TEST_DATABASE_URL");
         let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         db.batch_execute(r#"
             CREATE TEMP TABLE itinerary_pattern_meta (
@@ -605,15 +813,15 @@ mod tests {
         "#).unwrap();
 
         let keys: Vec<Key> = vec![
-            ("f".into(),"a".into(),"p".into()),
-            ("f".into(),"b".into(),"p".into()),
-            ("g".into(),"a".into(),"p".into()),
-            ("f".into(),"a".into(),"q".into()),
-            ("f".into(),"a".into(),"z".into()),
-            ("f".into(),"a".into(),"wrong-direction".into()),
-            ("f".into(),"a".into(),"missing-route".into()),
-            ("f".into(),"a".into(),"foreign-route".into()),
-            ("f".into(),"a".into(),"wrong-chateau".into()),
+            ("f".into(), "a".into(), "p".into()),
+            ("f".into(), "b".into(), "p".into()),
+            ("g".into(), "a".into(), "p".into()),
+            ("f".into(), "a".into(), "q".into()),
+            ("f".into(), "a".into(), "z".into()),
+            ("f".into(), "a".into(), "wrong-direction".into()),
+            ("f".into(), "a".into(), "missing-route".into()),
+            ("f".into(), "a".into(), "foreign-route".into()),
+            ("f".into(), "a".into(), "wrong-chateau".into()),
         ];
         let (feeds, attempts, ids) = key_arrays(&keys);
         let wanted: HashSet<_> = keys.iter().cloned().collect();
@@ -623,19 +831,57 @@ mod tests {
         let old_directions = Some(directions.clone());
         let row_key = |r: &postgres::Row| -> Key { (r.get(0), r.get(1), r.get(2)) };
         for (priority, excluded, expected) in [
-            (None, vec![], vec![("f","a","p"), ("f","a","q"), ("f","a","z"), ("g","a","p")]),
-            (None, vec!["local".to_string(),"rail".to_string()], vec![("f","a","p"), ("f","a","z")]),
-            (Some(vec!["rail".to_string()]), vec![], vec![("f","a","p"), ("g","a","p")]),
+            (
+                None,
+                vec![],
+                vec![
+                    ("f", "a", "p"),
+                    ("f", "a", "q"),
+                    ("f", "a", "z"),
+                    ("g", "a", "p"),
+                ],
+            ),
+            (
+                None,
+                vec!["local".to_string(), "rail".to_string()],
+                vec![("f", "a", "p"), ("f", "a", "z")],
+            ),
+            (
+                Some(vec!["rail".to_string()]),
+                vec![],
+                vec![("f", "a", "p"), ("g", "a", "p")],
+            ),
             (Some(vec![]), vec![], vec![]),
         ] {
-            let mut original: Vec<Key> = db.query(&old_sql,
-                &[&feeds, &attempts, &ids, &"c", &old_directions, &priority, &excluded, &true])
-                .unwrap().iter().map(row_key).collect();
-            let mut optimized: Vec<Key> = db.query(&new_sql,
-                &[&"c", &directions, &priority, &excluded])
-                .unwrap().iter().map(row_key).filter(|k| wanted.contains(k)).collect();
-            let mut expected: Vec<Key> = expected.into_iter()
-                .map(|(f,a,p)| (f.into(),a.into(),p.into())).collect();
+            let mut original: Vec<Key> = db
+                .query(
+                    &old_sql,
+                    &[
+                        &feeds,
+                        &attempts,
+                        &ids,
+                        &"c",
+                        &old_directions,
+                        &priority,
+                        &excluded,
+                        &true,
+                    ],
+                )
+                .unwrap()
+                .iter()
+                .map(row_key)
+                .collect();
+            let mut optimized: Vec<Key> = db
+                .query(&new_sql, &[&"c", &directions, &priority, &excluded])
+                .unwrap()
+                .iter()
+                .map(row_key)
+                .filter(|k| wanted.contains(k))
+                .collect();
+            let mut expected: Vec<Key> = expected
+                .into_iter()
+                .map(|(f, a, p)| (f.into(), a.into(), p.into()))
+                .collect();
             original.sort_unstable();
             optimized.sort_unstable();
             expected.sort_unstable();
@@ -646,8 +892,10 @@ mod tests {
 
     #[test]
     fn batched_keys_preserve_feed_attempt_identity() {
-        let keys = vec![("feed1".into(), "old".into(), "same".into()),
-                        ("feed2".into(), "new".into(), "same".into())];
+        let keys = vec![
+            ("feed1".into(), "old".into(), "same".into()),
+            ("feed2".into(), "new".into(), "same".into()),
+        ];
         let (feeds, attempts, ids) = key_arrays(&keys);
         assert_eq!(feeds, vec!["feed1", "feed2"]);
         assert_eq!(attempts, vec!["old", "new"]);
@@ -655,18 +903,18 @@ mod tests {
     }
     #[test]
     fn fixed_and_packed_boundaries() {
-        assert_eq!(fixed(&[0xff,0xff,1,0],2,0).unwrap(),65535);
-        assert_eq!(fixed(&[0,0,1,0],4,0).unwrap(),65536);
-        assert_eq!(column(&[],123,1,0,400).unwrap(),123);
+        assert_eq!(fixed(&[0xff, 0xff, 1, 0], 2, 0).unwrap(), 65535);
+        assert_eq!(fixed(&[0, 0, 1, 0], 4, 0).unwrap(), 65536);
+        assert_eq!(column(&[], 123, 1, 0, 400).unwrap(), 123);
         // Three 5-bit values 3, 31, 17; last two cross byte boundaries.
-        let data = (3u16 | (31<<5) | (17<<10)).to_le_bytes();
-        assert_eq!(column(&data,10,2,5,0).unwrap(),16);
-        assert_eq!(column(&data,10,2,5,1).unwrap(),72);
-        assert_eq!(column(&data,10,2,5,2).unwrap(),44);
-        assert!(column(&[],0,1,5,1).is_err());
-        assert!(fixed(&[0],2,0).is_err());
+        let data = (3u16 | (31 << 5) | (17 << 10)).to_le_bytes();
+        assert_eq!(column(&data, 10, 2, 5, 0).unwrap(), 16);
+        assert_eq!(column(&data, 10, 2, 5, 1).unwrap(), 72);
+        assert_eq!(column(&data, 10, 2, 5, 2).unwrap(), 44);
+        assert!(column(&[], 0, 1, 5, 1).is_err());
+        assert!(fixed(&[0], 2, 0).is_err());
         let data = [0xff, 0xff, 0xff, 0x7f, 0x78, 0x56, 0x34, 0x12];
-        assert_eq!(column(&data,0,1,32,1).unwrap(),0x12345678);
+        assert_eq!(column(&data, 0, 1, 32, 1).unwrap(), 0x12345678);
     }
     #[test]
     fn rejects_malformed_exception_indices() {
@@ -695,22 +943,55 @@ mod tests {
 
     #[test]
     fn nullable_signed_and_interpolated_exceptions() {
-        let e = Exceptions { exception_indices: &[Some(1),Some(3)], exception_arrivals: &[None,Some(-8)],
-            exception_departures: &[None,Some(7)], exception_interpolated: &[Some(4),None] };
+        let e = Exceptions {
+            exception_indices: &[Some(1), Some(3)],
+            exception_arrivals: &[None, Some(-8)],
+            exception_departures: &[None, Some(7)],
+            exception_interpolated: &[Some(4), None],
+        };
         e.validate().unwrap();
-        assert_eq!(e.times(1, || panic!("exception must bypass primary")).unwrap(),(None,None,Some(4)));
-        assert_eq!(e.times(3, || panic!("exception must bypass primary")).unwrap(),(Some(-8),Some(7),None));
-        assert_eq!(e.times(2, || Ok(42)).unwrap(),(Some(42),Some(42),None));
+        assert_eq!(
+            e.times(1, || panic!("exception must bypass primary"))
+                .unwrap(),
+            (None, None, Some(4))
+        );
+        assert_eq!(
+            e.times(3, || panic!("exception must bypass primary"))
+                .unwrap(),
+            (Some(-8), Some(7), None)
+        );
+        assert_eq!(e.times(2, || Ok(42)).unwrap(), (Some(42), Some(42), None));
     }
     #[test]
     fn dual_written_attempts_are_not_duplicated() {
-        let stop = Stop {stop_index:0,stop_id:"x".into(),gtfs_stop_sequence:1,
-            metadata:StopMetadata{timepoint:Some(true),stop_headsign_idx:None,pickup_type:0,drop_off_type:0}};
-        let row = |attempt,pattern| make_row("f",attempt,pattern,"c",&stop,(Some(1),Some(1),None));
-        let mut loop_row = row("new","p"); loop_row.stop_sequence = 2;
-        let result = merge(vec![row("old","p"),row("new","p"),row("new","q")],
-            vec![row("new","p"),loop_row], |r| r);
-        assert_eq!(result.len(),4);
-        assert_eq!(result.iter().filter(|r|r.attempt_id=="new" && r.itinerary_pattern_id=="p").count(),2);
+        let stop = Stop {
+            stop_index: 0,
+            stop_id: "x".into(),
+            gtfs_stop_sequence: 1,
+            metadata: StopMetadata {
+                timepoint: Some(true),
+                stop_headsign_idx: None,
+                pickup_type: 0,
+                drop_off_type: 0,
+            },
+        };
+        let row = |attempt, pattern| {
+            make_row("f", attempt, pattern, "c", &stop, (Some(1), Some(1), None))
+        };
+        let mut loop_row = row("new", "p");
+        loop_row.stop_sequence = 2;
+        let result = merge(
+            vec![row("old", "p"), row("new", "p"), row("new", "q")],
+            vec![row("new", "p"), loop_row],
+            |r| r,
+        );
+        assert_eq!(result.len(), 4);
+        assert_eq!(
+            result
+                .iter()
+                .filter(|r| r.attempt_id == "new" && r.itinerary_pattern_id == "p")
+                .count(),
+            2
+        );
     }
 }

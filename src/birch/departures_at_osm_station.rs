@@ -446,9 +446,14 @@ pub async fn departures_at_osm_station(
     if let Some(itin_meta) = itin_meta_btreemap_by_chateau.get("île~de~france~mobilités") {
         let filtered_itinerary_ids: Vec<String> = itin_meta.keys().cloned().collect();
         if !filtered_itinerary_ids.is_empty() {
-            let itin_rows_all: Vec<catenary::models::ItineraryPatternRow> = catenary::maple_v2_reader::load_trip_rows(&mut *conn, "île~de~france~mobilités", &filtered_itinerary_ids)
-            .await
-            .unwrap_or_default();
+            let itin_rows_all: Vec<catenary::models::ItineraryPatternRow> =
+                catenary::maple_v2_reader::load_trip_rows(
+                    &mut *conn,
+                    "île~de~france~mobilités",
+                    &filtered_itinerary_ids,
+                )
+                .await
+                .unwrap_or_default();
 
             let mut itinerary_last_stop_id = HashMap::new();
             for row in &itin_rows_all {

@@ -68,7 +68,14 @@ pub fn scan_realtime_round_filtered(
     emit: impl FnMut(RtScanCandidate),
 ) {
     scan_realtime_round_bounded(
-        tt, snapshot, marked, reverse, allowed_modes, ready_at, |_, _| true, emit,
+        tt,
+        snapshot,
+        marked,
+        reverse,
+        allowed_modes,
+        ready_at,
+        |_, _| true,
+        emit,
     );
 }
 

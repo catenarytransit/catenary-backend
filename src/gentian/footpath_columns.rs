@@ -33,8 +33,10 @@ impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.0) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("Gentian: unable to clean incoming scratch {}: {error}",
-                          self.0.display());
+                eprintln!(
+                    "Gentian: unable to clean incoming scratch {}: {error}",
+                    self.0.display()
+                );
             }
         }
     }
@@ -84,7 +86,9 @@ fn read_edge(input: &mut impl Read) -> Result<Option<ReverseEdge>> {
         return Ok(None);
     }
     let mut rest = [0u8; 11];
-    input.read_exact(&mut rest).context("truncated reverse footpath run")?;
+    input
+        .read_exact(&mut rest)
+        .context("truncated reverse footpath run")?;
     Ok(Some(ReverseEdge {
         to: u32::from_le_bytes([first[0], rest[0], rest[1], rest[2]]),
         seconds: u32::from_le_bytes(rest[3..7].try_into()?),
@@ -104,7 +108,10 @@ fn flush_run(
     records.sort_unstable();
     let path = scratch.join(format!("{:016x}.run", *serial));
     *serial += 1;
-    let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
     let mut output = BufWriter::with_capacity(BUFFER_BYTES, file);
     for record in records.drain(..) {
         record.write(&mut output)?;
@@ -125,9 +132,9 @@ fn merge_sorted(
     input_paths: &[PathBuf],
     mut consume: impl FnMut(ReverseEdge) -> Result<()>,
 ) -> Result<()> {
-    let mut inputs: Vec<BufReader<File>> = input_paths.iter()
-        .map(|p| File::open(p)
-             .map(|f| BufReader::with_capacity(BUFFER_BYTES, f)))
+    let mut inputs: Vec<BufReader<File>> = input_paths
+        .iter()
+        .map(|p| File::open(p).map(|f| BufReader::with_capacity(BUFFER_BYTES, f)))
         .collect::<std::io::Result<_>>()?;
     let mut heap = BinaryHeap::<Reverse<HeapItem>>::new();
     for (reader, input) in inputs.iter_mut().enumerate() {
@@ -146,10 +153,7 @@ fn merge_sorted(
 
 /// External sort and transpose without allocating either regional packed
 /// footpath array. Outgoing rows must be directed, unique and exclude self.
-pub(super) fn transpose(
-    outgoing: &DiskFootpaths,
-    root: &Path,
-) -> Result<IncomingFootpaths> {
+pub(super) fn transpose(outgoing: &DiskFootpaths, root: &Path) -> Result<IncomingFootpaths> {
     transpose_with_run_limit(outgoing, root, RUN_RECORDS)
 }
 
@@ -158,7 +162,10 @@ fn transpose_with_run_limit(
     root: &Path,
     run_records: usize,
 ) -> Result<IncomingFootpaths> {
-    ensure!(run_records > 0, "external sort must hold at least one record");
+    ensure!(
+        run_records > 0,
+        "external sort must hold at least one record"
+    );
     let scratch = ScratchDirectory::create(root)?;
     let mut batch = Vec::<ReverseEdge>::with_capacity(run_records);
     let mut runs = Vec::<PathBuf>::new();
@@ -167,18 +174,30 @@ fn transpose_with_run_limit(
     for from in 0..outgoing.len() {
         let from_id = u32::try_from(from)?;
         for (to, seconds) in outgoing.row(from) {
-            ensure!((to as usize) < outgoing.len(), "footpath destination out of range");
+            ensure!(
+                (to as usize) < outgoing.len(),
+                "footpath destination out of range"
+            );
             ensure!(seconds > 0, "nonpositive footpath duration");
             ensure!(from_id != to, "closed footpath contains a self edge");
-            observed = observed.checked_add(1).context("footpath edge count overflow")?;
-            batch.push(ReverseEdge { to, seconds, from: from_id });
+            observed = observed
+                .checked_add(1)
+                .context("footpath edge count overflow")?;
+            batch.push(ReverseEdge {
+                to,
+                seconds,
+                from: from_id,
+            });
             if batch.len() >= run_records {
                 flush_run(&scratch.0, &mut serial, &mut batch, &mut runs)?;
             }
         }
     }
     flush_run(&scratch.0, &mut serial, &mut batch, &mut runs)?;
-    ensure!(observed == outgoing.edge_count(), "footpath edge count mismatch");
+    ensure!(
+        observed == outgoing.edge_count(),
+        "footpath edge count mismatch"
+    );
 
     let mut pass = 0usize;
     while runs.len() > MERGE_FAN_IN {
@@ -187,7 +206,10 @@ fn transpose_with_run_limit(
             let path = scratch.0.join(format!("{:016x}.run", serial));
             serial += 1;
             {
-                let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
                 let mut output = BufWriter::with_capacity(BUFFER_BYTES, file);
                 merge_sorted(files, |edge| edge.write(&mut output))?;
                 output.flush()?;
@@ -198,11 +220,17 @@ fn transpose_with_run_limit(
             }
         }
         pass += 1;
-        eprintln!("Gentian incoming footpaths: external merge pass {pass}, {} runs", runs.len());
+        eprintln!(
+            "Gentian incoming footpaths: external merge pass {pass}, {} runs",
+            runs.len()
+        );
     }
 
     let path = scratch.0.join("incoming-packed.bin");
-    let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
     let mut output = BufWriter::with_capacity(BUFFER_BYTES, file);
     let mut offsets = Vec::with_capacity(outgoing.len() + 1);
     offsets.push(0);
@@ -210,7 +238,10 @@ fn transpose_with_run_limit(
     let mut previous: Option<ReverseEdge> = None;
     merge_sorted(&runs, |edge| {
         if let Some(prev) = previous {
-            ensure!(prev < edge, "reverse footpath run has a duplicate or is out of order");
+            ensure!(
+                prev < edge,
+                "reverse footpath run has a duplicate or is out of order"
+            );
         }
         previous = Some(edge);
         while offsets.len() <= edge.to as usize {
@@ -220,7 +251,9 @@ fn transpose_with_run_limit(
         // 32 bits; emitting (from, seconds) is byte-for-byte identical on LE.
         output.write_all(&edge.from.to_le_bytes())?;
         output.write_all(&edge.seconds.to_le_bytes())?;
-        written = written.checked_add(1).context("incoming footpath index overflow")?;
+        written = written
+            .checked_add(1)
+            .context("incoming footpath index overflow")?;
         Ok(())
     })?;
     while offsets.len() <= outgoing.len() {
@@ -231,17 +264,30 @@ fn transpose_with_run_limit(
     for run in &runs {
         fs::remove_file(run)?;
     }
-    ensure!(written == observed, "incoming/outgoing transfer count differs");
-    ensure!(offsets.len() == outgoing.len() + 1, "invalid incoming offset count");
-    ensure!(fs::metadata(&path)?.len() == u64::from(written) * 8,
-            "invalid incoming packed byte length");
-    Ok(IncomingFootpaths { _scratch: scratch, path, offsets, count: written })
+    ensure!(
+        written == observed,
+        "incoming/outgoing transfer count differs"
+    );
+    ensure!(
+        offsets.len() == outgoing.len() + 1,
+        "invalid incoming offset count"
+    );
+    ensure!(
+        fs::metadata(&path)?.len() == u64::from(written) * 8,
+        "invalid incoming packed byte length"
+    );
+    Ok(IncomingFootpaths {
+        _scratch: scratch,
+        path,
+        offsets,
+        count: written,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::footpath_spool::FootpathSpool;
+    use super::*;
 
     #[test]
     fn incoming_transpose_merges_multiple_generations_of_runs() {
@@ -260,10 +306,15 @@ mod tests {
         assert_eq!(incoming.count(), 30);
         assert_eq!(incoming.offsets(), &[0, 5, 10, 15, 20, 25, 30]);
         let bytes = fs::read(incoming.path()).unwrap();
-        let all = bytes.chunks_exact(8).map(|edge| (
-            u32::from_le_bytes(edge[0..4].try_into().unwrap()),
-            u32::from_le_bytes(edge[4..8].try_into().unwrap())
-        )).collect::<Vec<_>>();
+        let all = bytes
+            .chunks_exact(8)
+            .map(|edge| {
+                (
+                    u32::from_le_bytes(edge[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(edge[4..8].try_into().unwrap()),
+                )
+            })
+            .collect::<Vec<_>>();
         for to in 0..6u32 {
             let expected = (0..6u32)
                 .filter(|&from| from != to)
@@ -286,10 +337,15 @@ mod tests {
         assert_eq!(incoming.offsets(), &[0, 1, 2, 4, 4]);
         assert_eq!(incoming.count(), 4);
         let bytes = fs::read(incoming.path()).unwrap();
-        let edges: Vec<(u32, u32)> = bytes.chunks_exact(8).map(|b| (
-            u32::from_le_bytes(b[0..4].try_into().unwrap()),
-            u32::from_le_bytes(b[4..8].try_into().unwrap())
-        )).collect();
+        let edges: Vec<(u32, u32)> = bytes
+            .chunks_exact(8)
+            .map(|b| {
+                (
+                    u32::from_le_bytes(b[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                )
+            })
+            .collect();
         assert_eq!(edges, vec![(2, 8), (0, 10), (1, 3), (0, 4)]);
 
         let mut empty = FootpathSpool::create(&root, 2).unwrap();

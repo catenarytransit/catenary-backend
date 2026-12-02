@@ -944,38 +944,51 @@ mod tests {
         let added = rt_region(&tt, true, true);
         let base = 20_000_i64 * 86_400;
         let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 2);
-        builder.add_run(RtRunInput {
-            source: SourceIdx(0),
-            original: Some((
-                crate::routing_common::timetable::TransportIdx(0),
-                crate::routing_common::timetable::DayIdx(0),
-            )),
-            service_date: 20_000,
-            external_id: None,
-            pattern: RtPatternInput::Static(RouteIdx(0)),
-            event_times: vec![base + 8 * 3600 + 300, base + 8 * 3600 + 540],
-            metadata: None,
-        }).unwrap();
+        builder
+            .add_run(RtRunInput {
+                source: SourceIdx(0),
+                original: Some((
+                    crate::routing_common::timetable::TransportIdx(0),
+                    crate::routing_common::timetable::DayIdx(0),
+                )),
+                service_date: 20_000,
+                external_id: None,
+                pattern: RtPatternInput::Static(RouteIdx(0)),
+                event_times: vec![base + 8 * 3600 + 300, base + 8 * 3600 + 540],
+                metadata: None,
+            })
+            .unwrap();
         let faster = RegionRealtimeSnapshot::compose(
-            &tt, [4; 32], 2, &BTreeSet::from(["test".to_owned()]),
+            &tt,
+            [4; 32],
+            2,
+            &BTreeSet::from(["test".to_owned()]),
             vec![ChateauRealtimeShard {
                 chateau: "test".into(),
                 overlay: Arc::new(builder.finish().unwrap()),
             }],
-        ).unwrap();
+        )
+        .unwrap();
         for reverse in [false, true] {
             let q = Query {
                 allowed_modes: u16::MAX,
                 departure_unix_seconds: base + 8 * 3600,
-                access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 17 }],
-                egress: vec![WalkingEndpoint { stop: LocationIdx(2), seconds: 23 }],
+                access: vec![WalkingEndpoint {
+                    stop: LocationIdx(0),
+                    seconds: 17,
+                }],
+                egress: vec![WalkingEndpoint {
+                    stop: LocationIdx(2),
+                    seconds: 23,
+                }],
                 direct_walk_seconds: None,
                 max_boardings: 2,
                 max_duration_seconds: 7200,
             };
             let mut stats = RaptorStats::default();
             let static_lb = point_lower_bounds(&tt, &q, reverse, &topology, None, &mut stats);
-            let delayed_lb = point_lower_bounds(&tt, &q, reverse, &topology, Some(&delayed), &mut stats);
+            let delayed_lb =
+                point_lower_bounds(&tt, &q, reverse, &topology, Some(&delayed), &mut stats);
             assert_eq!(static_lb, delayed_lb);
             assert_eq!(stats.realtime_lower_bound_edges, 0);
             let rt_lb = point_lower_bounds(&tt, &q, reverse, &topology, Some(&added), &mut stats);
@@ -985,7 +998,8 @@ mod tests {
             assert_eq!(rt_lb[1], u32::MAX);
             assert_eq!(stats.realtime_lower_bound_edges, 1);
             assert!(stats.realtime_lower_bound_edges_examined > 0);
-            let faster_lb = point_lower_bounds(&tt, &q, reverse, &topology, Some(&faster), &mut stats);
+            let faster_lb =
+                point_lower_bounds(&tt, &q, reverse, &topology, Some(&faster), &mut stats);
             assert_eq!(faster_lb[start], 240 + end_offset);
             assert_eq!(faster_lb[1], u32::MAX);
         }
@@ -1003,38 +1017,61 @@ mod tests {
         let t = 20_000_i64 * 86_400 + 8 * 3600;
         let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
         for (id, locations, events) in [
-            ("shortcut", vec![0, 1, 2], vec![t + 100, t + 150, t + 160, t + 210]),
+            (
+                "shortcut",
+                vec![0, 1, 2],
+                vec![t + 100, t + 150, t + 160, t + 210],
+            ),
             ("outbound-dead-end", vec![0, 3], vec![t + 100, t + 180]),
             ("inbound-dead-end", vec![4, 2], vec![t + 100, t + 210]),
             ("late-run", vec![0, 2], vec![t + 5000, t + 5100]),
         ] {
-            builder.add_run(RtRunInput {
-                source: SourceIdx(0),
-                original: None,
-                service_date: 20_000,
-                external_id: Some(id.into()),
-                pattern: RtPatternInput::Stops(locations.into_iter().map(|loc| {
-                    PackedStop::new(LocationIdx(loc), true, true, true, true).unwrap()
-                }).collect()),
-                event_times: events,
-                metadata: None,
-            }).unwrap();
+            builder
+                .add_run(RtRunInput {
+                    source: SourceIdx(0),
+                    original: None,
+                    service_date: 20_000,
+                    external_id: Some(id.into()),
+                    pattern: RtPatternInput::Stops(
+                        locations
+                            .into_iter()
+                            .map(|loc| {
+                                PackedStop::new(LocationIdx(loc), true, true, true, true).unwrap()
+                            })
+                            .collect(),
+                    ),
+                    event_times: events,
+                    metadata: None,
+                })
+                .unwrap();
         }
-        let snapshot = Arc::new(RegionRealtimeSnapshot::compose(
-            &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
-            vec![ChateauRealtimeShard {
-                chateau: "test".into(),
-                overlay: Arc::new(builder.finish().unwrap()),
-            }],
-        ).unwrap());
+        let snapshot = Arc::new(
+            RegionRealtimeSnapshot::compose(
+                &tt,
+                [4; 32],
+                1,
+                &BTreeSet::from(["test".to_owned()]),
+                vec![ChateauRealtimeShard {
+                    chateau: "test".into(),
+                    overlay: Arc::new(builder.finish().unwrap()),
+                }],
+            )
+            .unwrap(),
+        );
         for reverse in [false, true] {
             let anchor = if reverse { t + 300 } else { t };
             let worst = if reverse { t } else { t + 300 };
             let q = Query {
                 allowed_modes: u16::MAX,
                 departure_unix_seconds: anchor,
-                access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
-                egress: vec![WalkingEndpoint { stop: LocationIdx(2), seconds: 0 }],
+                access: vec![WalkingEndpoint {
+                    stop: LocationIdx(0),
+                    seconds: 0,
+                }],
+                egress: vec![WalkingEndpoint {
+                    stop: LocationIdx(2),
+                    seconds: 0,
+                }],
                 direct_walk_seconds: None,
                 max_boardings: 1,
                 max_duration_seconds: 300,
@@ -1046,8 +1083,13 @@ mod tests {
             assert_eq!(lb[if reverse { 2 } else { 0 }], 100);
             assert_eq!(lb[if reverse { 4 } else { 3 }], u32::MAX);
             let mut state = NigiriRaptor::new_with_realtime(
-                &tt, &q, reverse, Some(&topology), Some(Arc::clone(&snapshot)),
-            ).unwrap();
+                &tt,
+                &q,
+                reverse,
+                Some(&topology),
+                Some(Arc::clone(&snapshot)),
+            )
+            .unwrap();
             let points = state.execute_point(&tt, &q, anchor, 1, worst).unwrap();
             assert_eq!(points.len(), 1);
             assert_eq!(points[0].dest_time, if reverse { t + 100 } else { t + 210 });

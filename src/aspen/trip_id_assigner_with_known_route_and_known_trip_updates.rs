@@ -221,8 +221,7 @@ pub async fn assign_trips_for_dresden(
         .map(|m| m.itinerary_pattern_id.clone())
         .collect();
 
-    let ip_rows = catenary::maple_v2_reader::load_trip_rows(conn, "deutschland", &meta_ids)
-    .await?;
+    let ip_rows = catenary::maple_v2_reader::load_trip_rows(conn, "deutschland", &meta_ids).await?;
 
     debug!("Loaded {} itinerary pattern rows", ip_rows.len());
 
