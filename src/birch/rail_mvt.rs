@@ -177,6 +177,13 @@ fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
 #[derive(Clone, Copy)]
 pub(super) enum Mode { Rail, Local }
 impl Mode {
+    fn cache_category(self) -> i16 {
+        use catenary::shape_fetcher::{Category, tile_category_to_number};
+        tile_category_to_number(&match self {
+            Self::Rail => Category::IntercityRailV2,
+            Self::Local => Category::LocalRailV2,
+        })
+    }
     fn predicate(self, alias: &str) -> String {
         match self {
             Self::Rail => format!("{alias}.route_type = 2"),
@@ -261,12 +268,30 @@ fn encode_row(encoder: &mut Encoder, row: &sqlx::postgres::PgRow, segment: bool)
 
 pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode) -> Result<Vec<u8>, sqlx::Error> {
     let overview = z < DETAIL_ZOOM;
+    let category = mode.cache_category();
+    // Cache overview tiles only, just like the original intercity layer.
+    // A bounded lifetime also covers missed invalidations or an old snapshot
+    // completing just after Maple invalidates the corresponding tile.
+    if overview {
+        match sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT mvt_data FROM gtfs.tile_storage WHERE category = $1 AND z = $2 AND x = $3 AND y = $4 AND added_time > now() - interval '1 hour'"
+        ).bind(category).bind(i16::from(z)).bind(x as i32).bind(y as i32)
+            .fetch_optional(pool).await {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => {},
+            Err(err) => log::warn!("rail v2 tile cache read failed: {err}"),
+        }
+    }
     let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
     // A repeatable-read snapshot avoids a feed promotion occurring between the
     // two independent queries, which would otherwise hide both representations.
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx).await?;
+    let snapshot_time = if overview {
+        Some(sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT transaction_timestamp()")
+            .fetch_one(&mut *tx).await?)
+    } else { None };
     let mut encoder = Encoder::default();
     if overview {
         let sql = segment_sql(mode);
@@ -279,7 +304,22 @@ pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode)
         .bind(simplification).fetch_all(&mut *tx).await?;
     for row in &rows { encode_row(&mut encoder, row, false)?; }
     tx.commit().await?;
-    Ok(encoder.finish())
+    let bytes = encoder.finish();
+    if let Some(snapshot_time) = snapshot_time {
+        // Store the completed combined MVT, including empty tiles. Concurrent
+        // cache misses must not overwrite a more recent snapshot.
+        if let Err(err) = sqlx::query(
+            "INSERT INTO gtfs.tile_storage (category,z,x,y,mvt_data,added_time)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (category,z,x,y) DO UPDATE
+             SET mvt_data = EXCLUDED.mvt_data, added_time = EXCLUDED.added_time
+             WHERE gtfs.tile_storage.added_time <= EXCLUDED.added_time"
+        ).bind(category).bind(i16::from(z)).bind(x as i32).bind(y as i32)
+            .bind(bytes.as_slice()).bind(snapshot_time).execute(pool).await {
+            log::warn!("rail v2 tile cache write failed: {err}");
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -291,6 +331,12 @@ mod tests {
         bytes.extend((points.len() as u32).to_le_bytes());
         for p in points { for v in p { bytes.extend(v.to_le_bytes()); } }
         bytes
+    }
+    #[test]
+    fn unified_cache_keys_are_distinct() {
+        assert_eq!(Mode::Rail.cache_category(), 5);
+        assert_eq!(Mode::Local.cache_category(), 6);
+        assert_eq!(DETAIL_ZOOM, 12);
     }
     #[test]
     fn line_commands_and_shared_cursor() {
