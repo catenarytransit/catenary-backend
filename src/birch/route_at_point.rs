@@ -140,7 +140,9 @@ pub async fn routes_at_point(
         return HttpResponse::ServiceUnavailable().finish();
     }
 
-    let result = sqlx::query(&sql)
+    // Only fixed MapLayerCategory predicates with a literal column name are
+    // interpolated above. All request-derived values are bound parameters.
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(q.longitude)
         .bind(q.latitude)
         .bind(q.longitude - lon_delta)

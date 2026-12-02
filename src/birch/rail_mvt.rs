@@ -177,6 +177,13 @@ fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
 #[derive(Clone, Copy)]
 pub(super) enum Mode { Rail, Local }
 impl Mode {
+    fn cache_category(self) -> i16 {
+        use catenary::shape_fetcher::{Category, tile_category_to_number};
+        tile_category_to_number(&match self {
+            Self::Rail => Category::IntercityRailV2,
+            Self::Local => Category::LocalRailV2,
+        })
+    }
     fn predicate(self, alias: &str) -> String {
         match self {
             Self::Rail => format!("{alias}.route_type = 2"),
@@ -186,8 +193,8 @@ impl Mode {
 }
 
 // Both queries return WKB in tile coordinates, not pre-encoded MVT. Each
-// query uses its own spatial predicate; the raw branch excludes processed
-// memberships only at overview zooms.
+// query uses its own spatial predicate; the raw branch excludes fully
+// segmented shapes only at overview zooms.
 fn segment_sql(mode: Mode) -> String {
     let predicate = mode.predicate("s");
     format!(r#"
@@ -206,31 +213,16 @@ WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
 }
 fn original_sql(mode: Mode, overview: bool) -> String {
     let predicate = mode.predicate("s");
-    let membership = if overview {
-        r#"CROSS JOIN LATERAL (
-            SELECT ARRAY(SELECT id FROM unnest(s.routes) AS r(id)
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM gtfs.rail_shape_segments c
-                    WHERE c.onestop_feed_id = s.onestop_feed_id
-                      AND c.attempt_id = s.attempt_id
-                      AND c.scope = 'route' AND c.allowed_spatial_query
-                      AND c.route_id = r.id
-                )) AS routes
-        ) remaining"#
-    } else { "" };
-    let routes = if overview { "remaining.routes" } else { "s.routes" };
-    let coverage = if overview {
-        "AND (coalesce(cardinality(s.routes),0)=0 OR cardinality(remaining.routes)>0)"
-    } else { "" };
+    // Maple materializes full shape coverage during feed promotion.
+    let coverage = if overview { "AND NOT s.rail_segmented" } else { "" };
     format!(r#"
 SELECT s.onestop_feed_id, s.chateau, s.shape_id,
-       {routes} AS routes, s.route_type, s.color, s.text_color, s.route_label,
+       s.routes, s.route_type, s.color, s.text_color, s.route_label,
        coalesce(s.stop_to_stop_generated,false) AS stop_to_stop_generated,
        ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
            ST_Transform(ST_Simplify(s.linestring, $4),3857),
            ST_TileEnvelope($1,$2,$3),4096,64,true),2)) AS geom
 FROM gtfs.shapes s
-{membership}
 WHERE s.allowed_spatial_query AND ({predicate}) {coverage}
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
 "#)
@@ -276,25 +268,60 @@ fn encode_row(encoder: &mut Encoder, row: &sqlx::postgres::PgRow, segment: bool)
 
 pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode) -> Result<Vec<u8>, sqlx::Error> {
     let overview = z < DETAIL_ZOOM;
+    let category = mode.cache_category();
+    // Cache overview tiles only, just like the original intercity layer.
+    // A bounded lifetime also covers missed invalidations or an old snapshot
+    // completing just after Maple invalidates the corresponding tile.
+    if overview {
+        match sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT mvt_data FROM gtfs.tile_storage WHERE category = $1 AND z = $2 AND x = $3 AND y = $4 AND added_time > now() - interval '1 hour'"
+        ).bind(category).bind(i16::from(z)).bind(x as i32).bind(y as i32)
+            .fetch_optional(pool).await {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => {},
+            Err(err) => log::warn!("rail v2 tile cache read failed: {err}"),
+        }
+    }
     let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
     // A repeatable-read snapshot avoids a feed promotion occurring between the
     // two independent queries, which would otherwise hide both representations.
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx).await?;
+    let snapshot_time = if overview {
+        Some(sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT transaction_timestamp()")
+            .fetch_one(&mut *tx).await?)
+    } else { None };
     let mut encoder = Encoder::default();
     if overview {
         let sql = segment_sql(mode);
-        let rows = sqlx::query(&sql).bind(i32::from(z)).bind(x as i32).bind(y as i32)
+        // Only the internal Mode predicate is interpolated; tile values are bound.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i32::from(z)).bind(x as i32).bind(y as i32)
             .bind(simplification).fetch_all(&mut *tx).await?;
         for row in &rows { encode_row(&mut encoder, row, true)?; }
     }
     let sql = original_sql(mode, overview);
-    let rows = sqlx::query(&sql).bind(i32::from(z)).bind(x as i32).bind(y as i32)
+    // Only internal mode/overview predicates are interpolated.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i32::from(z)).bind(x as i32).bind(y as i32)
         .bind(simplification).fetch_all(&mut *tx).await?;
     for row in &rows { encode_row(&mut encoder, row, false)?; }
     tx.commit().await?;
-    Ok(encoder.finish())
+    let bytes = encoder.finish();
+    if let Some(snapshot_time) = snapshot_time {
+        // Store the completed combined MVT, including empty tiles. Concurrent
+        // cache misses must not overwrite a more recent snapshot.
+        if let Err(err) = sqlx::query(
+            "INSERT INTO gtfs.tile_storage (category,z,x,y,mvt_data,added_time)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (category,z,x,y) DO UPDATE
+             SET mvt_data = EXCLUDED.mvt_data, added_time = EXCLUDED.added_time
+             WHERE gtfs.tile_storage.added_time <= EXCLUDED.added_time"
+        ).bind(category).bind(i16::from(z)).bind(x as i32).bind(y as i32)
+            .bind(bytes.as_slice()).bind(snapshot_time).execute(pool).await {
+            log::warn!("rail v2 tile cache write failed: {err}");
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -306,6 +333,12 @@ mod tests {
         bytes.extend((points.len() as u32).to_le_bytes());
         for p in points { for v in p { bytes.extend(v.to_le_bytes()); } }
         bytes
+    }
+    #[test]
+    fn unified_cache_keys_are_distinct() {
+        assert_eq!(Mode::Rail.cache_category(), 5);
+        assert_eq!(Mode::Local.cache_category(), 6);
+        assert_eq!(DETAIL_ZOOM, 12);
     }
     #[test]
     fn line_commands_and_shared_cursor() {
@@ -332,7 +365,16 @@ mod tests {
     }
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
-        assert!(original_sql(Mode::Rail,true).contains("NOT EXISTS"));
+        for mode in [Mode::Rail, Mode::Local] {
+            let sql = original_sql(mode, true);
+            assert!(sql.contains("s.routes, s.route_type"));
+            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
+                assert!(!sql.contains(forbidden), "{sql}");
+            }
+        }
+        assert!(original_sql(Mode::Rail,true).contains("NOT s.rail_segmented"));
+        assert!(original_sql(Mode::Local,true).contains("NOT s.rail_segmented"));
+        assert!(!original_sql(Mode::Rail,false).contains("rail_segmented"));
         assert!(!original_sql(Mode::Local,false).contains("rail_shape_segments"));
         assert!(segment_sql(Mode::Local).contains("IN (0,1,5,7,12)"));
         assert!(segment_sql(Mode::Rail).contains("s.route_type = 2"));

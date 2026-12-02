@@ -49,6 +49,7 @@ pub async fn insert_stop_to_stop_geometry(
         text_color: Some(text_color.clone()),
         allowed_spatial_query: false,
         stop_to_stop_generated: Some(true),
+                            rail_segmented: false,
     };
 
     use catenary::schema::gtfs::shapes::dsl::shapes as shapes_table;
