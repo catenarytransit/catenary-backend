@@ -1,5 +1,6 @@
 // Dedicated directory API process. The reverse proxy forwards /directory/ unchanged.
 mod directory;
+mod route_alerts;
 use actix_web::{App, HttpResponse, HttpServer, middleware, web};
 use catenary::{catenaryconfig, region_names::RegionNamesStore};
 use sqlx::postgres::PgPoolOptions;
@@ -26,6 +27,29 @@ async fn main() -> io::Result<()> {
     let pool = Arc::new(PgPoolOptions::new()
         .max_connections(max_connections)
         .connect(&database_url).await.map_err(io::Error::other)?);
+    let etcd_urls = std::env::var("ETCD_URLS").ok()
+        .or_else(|| config.aspen.etcd_urls.as_ref().map(|urls| urls.join(",")))
+        .unwrap_or_else(|| "localhost:2379".to_string());
+    let etcd_ips = Arc::new(catenary::EtcdConnectionIps {
+        ip_addresses: etcd_urls.split(',').map(str::to_string).collect(),
+    });
+    let etcd_username = std::env::var("ETCD_USERNAME").ok()
+        .or_else(|| config.birch.etcd_username.clone())
+        .or_else(|| config.aspen.etcd_username.clone());
+    let etcd_password = std::env::var("ETCD_PASSWORD").ok()
+        .or_else(|| config.birch.etcd_password.clone())
+        .or_else(|| config.aspen.etcd_password.clone());
+    let etcd_options = match (etcd_username, etcd_password) {
+        (Some(user), Some(password)) => Some(etcd_client::ConnectOptions::new().with_user(user, password)),
+        _ => None,
+    };
+    let aspen_cache = Arc::new(
+        catenary::etcd_cache::EtcdCache::<catenary::aspen::lib::ChateauMetadataEtcd>::new(
+            etcd_ips,
+            Arc::new(etcd_options),
+            "/aspen_assigned_chateaux/",
+        ).await.map_err(io::Error::other)?,
+    );
     let addr = std::env::var("DIRECTORY_LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:17420".to_string());
     HttpServer::new(move || {
@@ -36,11 +60,13 @@ async fn main() -> io::Result<()> {
                 .allow_any_origin().allow_any_method().allow_any_header())
             .app_data(web::Data::new(Arc::clone(&pool)))
             .app_data(web::Data::new(Arc::clone(&region_names)))
+            .app_data(web::Data::new(Arc::clone(&aspen_cache)))
             .route("/health", web::get().to(|| async { HttpResponse::Ok().finish() }))
             .service(directory::directory_locales)
             .service(directory::directory_regions)
             .service(directory::directory_region)
             .service(directory::directory_agency)
             .service(directory::directory_route)
+            .service(route_alerts::directory_route_alerts)
     }).bind(&addr)?.run().await
 }
