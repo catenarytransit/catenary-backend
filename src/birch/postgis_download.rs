@@ -1092,6 +1092,9 @@ FROM (
 
 fn unprocessed_rail_shapes_query(z: u8, x: u32, y: u32, mode: &str) -> String {
     let simplification = tile_width_degrees_from_z(z) * 0.001;
+    let mode = if mode == "route_type IN (0,1,2,5,7,12)" {
+        "(route_type = 2 OR route_type IN (0,1,5,7,12))"
+    } else { mode };
     format!(r#"
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
@@ -1114,7 +1117,7 @@ FROM (
             )
         ) AS routes
     ) remaining
-    WHERE raw.allowed_spatial_query AND ({mode})
+    WHERE raw.allowed_spatial_query AND NOT raw.rail_segmented AND ({mode})
       AND raw.linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
       AND (coalesce(cardinality(raw.routes), 0) = 0 OR cardinality(remaining.routes) > 0)
 ) q
@@ -1185,7 +1188,7 @@ mod rail_segment_api_tests {
     fn fallback_checks_feed_attempt_and_route_membership() {
         let sql = unprocessed_rail_shapes_query(11,0,0,"route_type = 2");
         for predicate in ["s.onestop_feed_id = raw.onestop_feed_id", "s.attempt_id = raw.attempt_id",
-            "s.route_id = r.route_id", "s.allowed_spatial_query", "NOT EXISTS"] {
+            "s.route_id = r.route_id", "s.allowed_spatial_query", "NOT EXISTS", "NOT raw.rail_segmented"] {
             assert!(sql.contains(predicate));
         }
     }
