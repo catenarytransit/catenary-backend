@@ -1228,7 +1228,7 @@ mod rail_segment_api_tests {
             ] {
                 assert!(sql.contains(predicate));
             }
-            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
+            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_map_corridors", "rail_shape_segments"] {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
