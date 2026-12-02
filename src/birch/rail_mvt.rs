@@ -175,11 +175,10 @@ fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode { All, Rail, Local }
+pub(super) enum Mode { Rail, Local }
 impl Mode {
     fn predicate(self, alias: &str) -> String {
         match self {
-            Self::All => format!("{alias}.route_type IN (0,1,2,5,7,12)"),
             Self::Rail => format!("{alias}.route_type = 2"),
             Self::Local => format!("{alias}.route_type IN (0,1,5,7,12)"),
         }
@@ -333,8 +332,10 @@ mod tests {
     }
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
-        assert!(original_sql(Mode::All,true).contains("NOT EXISTS"));
-        assert!(!original_sql(Mode::All,false).contains("rail_shape_segments"));
+        assert!(original_sql(Mode::Rail,true).contains("NOT EXISTS"));
+        assert!(!original_sql(Mode::Local,false).contains("rail_shape_segments"));
         assert!(segment_sql(Mode::Local).contains("IN (0,1,5,7,12)"));
+        assert!(segment_sql(Mode::Rail).contains("s.route_type = 2"));
+        assert!(!segment_sql(Mode::Rail).contains("IN (0,1,5,7,12)"));
     }
 }
