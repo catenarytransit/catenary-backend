@@ -1053,8 +1053,6 @@ async fn main() -> std::io::Result<()> {
             .service(rail_shape_segments_meta)
             .service(rail_shapes_unprocessed_tile)
             .service(rail_shapes_unprocessed_meta)
-            .service(rail_shapes_v2_tile)
-            .service(rail_shapes_v2_meta)
             .service(shapes_intercity_rail_v2_tile)
             .service(shapes_intercity_rail_v2_meta)
             .service(shapes_local_rail_v2_tile)
