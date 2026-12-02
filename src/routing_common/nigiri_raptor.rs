@@ -538,8 +538,7 @@ impl NigiriRaptor {
         let pure_work = self.route_mask.as_ref().map_or(0, |mask| {
             pure_routes.iter().map(|&id| {
                 let pure=mask.pure_route(id);
-                let chains=pure.members.iter().filter(|m|mask.member_enabled(m))
-                    .map(|m|mask.pure_group(m).chains.len()).sum::<usize>();
+                let chains=pure.chains.iter().filter(|c|mask.chain_enabled(id,c)).count();
                 (pure.stops.len()-self.compressed_first[id]).saturating_mul(chains)
             }).sum::<usize>()
         });
@@ -811,9 +810,9 @@ struct RouteScan<'a> {
 }
 impl RouteScan<'_> {
     /// Run a globally regrouped pure fill-in route. Its stop sequence is
-    /// detached from every original route; each member retains the original
-    /// FIFO columns, service calendars and TransportIdx for realtime parity.
-    /// A pure route can merge trip groups from DIFFERENT original routes.
+    /// detached from every original route. Its independently rebuilt chains
+    /// share event-major columns across original routes; the original trip ID
+    /// still selects the exact calendar and reconstruction provenance.
     fn update_pure_route(
         &self,tt:&ZeroCopyTimetable<'_>,id:usize,stats:&mut RaptorStats,
         mut emit:impl FnMut(usize,DeltaTime),
@@ -823,16 +822,15 @@ impl RouteScan<'_> {
         let first_step=self.compressed_first[id];
         if first_step==usize::MAX{return;}
         stats.routes_scanned+=1;
-        stats.mhypraptor_groups_considered+=pure.members.len() as u64;
+        stats.mhypraptor_groups_considered+=pure.chains.len() as u64;
         let scanned_before=stats.stop_events_scanned;
         let stops=&pure.stops[..];
         let len=stops.len();
-        for member in &pure.members{
-            if !mask.member_enabled(member){continue;}
-            let group=mask.pure_group(member);
+        for pure_chain in &pure.chains{
+            if !mask.chain_enabled(id,pure_chain){continue;}
+            let chain=&pure_chain.transport;
             stats.mhypraptor_groups_scanned+=1;
-            for chain in &group.chains{
-                let mut onboard:Option<(DeltaTime,usize)>=None;
+            let mut onboard:Option<(DeltaTime,usize)>=None;
                 for step in first_step..len{
                     let pos=if self.reverse{len-step-1}else{step};
                     let stop=stops[pos];
@@ -871,12 +869,12 @@ impl RouteScan<'_> {
                         stats.transport_lookup_skipped_onboard+=1;
                         continue;
                     }
-                    let Some(selected)=chain.select_filtered(
+                    let Some((selected,col))=chain.select_filtered_column(
                         tt,slot,self.base+i64::from(ready),self.reverse,
                         self.base+i64::from(self.destination_bound),
                         self.lower_bounds[loc],stats,
                         |transport,day|{
-                            self.realtime.is_none_or(|rt|{
+                            mask.transport_enabled(tt,transport) && self.realtime.is_none_or(|rt|{
                                 u16::try_from(day).ok().is_some_and(|d|
                                     !rt.is_static_suppressed(transport,DayIdx(d)))
                             })
@@ -888,13 +886,9 @@ impl RouteScan<'_> {
                             as DeltaTime,self.reverse)
                     }){
                         let first=selected.start_day as DeltaTime*86_400;
-                        let col=chain.transports.binary_search_by_key(
-                            &selected.transport.0,|t|t.0)
-                            .expect("selected pure fill-in transport");
                         onboard=Some((first,col));
                     }
                 }
-            }
         }
         stats.mhypraptor_compressed_stop_events+=
             stats.stop_events_scanned-scanned_before;

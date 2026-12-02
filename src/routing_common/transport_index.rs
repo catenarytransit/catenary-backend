@@ -109,6 +109,23 @@ impl TransportChain {
         stats: &mut RaptorStats,
         allow: impl Fn(TransportIdx, usize) -> bool,
     ) -> Option<SelectedTransport> {
+        self.select_filtered_column(tt,slot,ready,reverse,destination_bound,lower_bound,stats,allow)
+            .map(|(selected,_)|selected)
+    }
+
+    // A consolidated chain is sorted by event time, not by TransportIdx.
+    // Return the selected event-major column without an ID search.
+    pub(crate) fn select_filtered_column(
+        &self,
+        tt: &ZeroCopyTimetable<'_>,
+        slot: usize,
+        ready: i64,
+        reverse: bool,
+        destination_bound: i64,
+        lower_bound: u32,
+        stats: &mut RaptorStats,
+        allow: impl Fn(TransportIdx, usize) -> bool,
+    ) -> Option<(SelectedTransport,usize)> {
         stats.transport_lookup_calls += 1;
         let base = i64::from(tt.header().first_utc_day) * DAY;
         let first_day = (ready - base).div_euclid(DAY);
@@ -183,17 +200,94 @@ impl TransportChain {
                     {
                         continue;
                     }
-                    return Some(SelectedTransport {
+                    return Some((SelectedTransport {
                         transport: self.transports[col],
                         start_day: start_day as usize,
                         event,
-                    });
+                    },col));
                 }
             }
             day += if reverse { -1 } else { 1 };
         }
         None
     }
+}
+
+/// Rebuild FIFO chains from absolute offsets of retained trip events, across
+/// original route and timing-profile IDs. All rows have the same packed stop
+/// sequence. Equal day-offset vectors are essential: modulo-day sorting alone
+/// is insufficient for a trip crossing midnight or running for several days.
+/// Sort lexicographically by all retained events (stable ID tie-break), then
+/// greedily place each row in a compatible non-overtaking chain.
+pub(crate) fn consolidate_retained_trips(
+    tt: &ZeroCopyTimetable<'_>,
+    mut rows: Vec<(TransportIdx,Vec<u32>)>,
+) -> Vec<TransportChain> {
+    if rows.is_empty(){return Vec::new();}
+    let slots=rows[0].1.len();
+    assert!(slots>0 && rows.iter().all(|(_,events)|events.len()==slots
+        && events.windows(2).all(|w|w[0]<=w[1])));
+    rows.sort_unstable_by(|a,b|a.1.cmp(&b.1).then_with(||a.0.0.cmp(&b.0.0)));
+    let mut groups=Vec::<Vec<(TransportIdx,Vec<u32>)>>::new();
+    let mut by_days=HashMap::<Vec<u32>,Vec<usize>>::new();
+    for (transport,events) in rows{
+        let days=events.iter().map(|&event|event/(DAY as u32)).collect::<Vec<_>>();
+        let candidates=by_days.entry(days).or_default();
+        if let Some(i)=candidates.iter().copied().find(|&i|{
+            groups[i].last().unwrap().1.iter().zip(&events).all(|(a,b)|a<=b)
+        }){
+            groups[i].push((transport,events));
+        }else{
+            candidates.push(groups.len());
+            groups.push(vec![(transport,events)]);
+        }
+    }
+    groups.into_iter().map(|group|{
+        let mut transports=Vec::with_capacity(group.len());
+        let mut first_departures=Vec::with_capacity(group.len());
+        let mut calendars=Vec::with_capacity(group.len());
+        let mut patterns=Vec::with_capacity(group.len());
+        let mut ids=HashMap::<Vec<u32>,usize>::new();
+        let mut profiles=Vec::<Vec<u32>>::new();
+        let max_day=group[0].1[slots-1] as usize/(DAY as usize);
+        let mut event_days=vec![0u64;(tt.header().day_count as usize+max_day).div_ceil(64)];
+        for (transport,events) in group{
+            let first=events[0];
+            let relative=events.iter().map(|&event|event-first).collect::<Vec<_>>();
+            let pattern=*ids.entry(relative.clone()).or_insert_with(||{
+                let id=profiles.len();profiles.push(relative);id
+            });
+            let calendar=tt.transport_traffic_days()[transport.idx()];
+            transports.push(transport);
+            first_departures.push(first);
+            calendars.push(calendar);
+            patterns.push(pattern);
+            // Keep the original service-day calendar; event-day coverage is
+            // shifted by each possible offset, including overnight arrivals.
+            for shift in 0..=max_day{
+                for (wi,&word) in tt.bitfields()[calendar.idx()].words.iter().enumerate(){
+                    let out=wi+shift/64;
+                    let bits=shift%64;
+                    if out<event_days.len(){event_days[out]|=word<<bits;}
+                    if bits!=0 && out+1<event_days.len(){event_days[out+1]|=word>>(64-bits);}
+                }
+            }
+        }
+        let n_patterns=profiles.len();
+        let mut offsets=Vec::with_capacity(slots*n_patterns);
+        for slot in 0..slots{
+            for profile in &profiles{offsets.push(profile[slot]);}
+        }
+        TransportChain{
+            transports:IndexArray::owned(transports),
+            first_departures:IndexArray::owned(first_departures),
+            calendars:IndexArray::owned(calendars),
+            patterns:IndexArray::owned(patterns),
+            offsets:IndexArray::owned(offsets),
+            n_patterns,
+            event_days:IndexArray::owned(event_days),
+        }
+    }).collect()
 }
 
 pub(crate) struct TransportIndex {
@@ -394,6 +488,63 @@ mod tests {
             .push(BitfieldIdx(tt.bitfields.len() as u32));
         tt.bitfields.push(union);
         tt
+    }
+
+    #[test]
+    fn consolidated_fifo_handles_unsorted_ids_overtaking_and_overnight() {
+        // Synthetic reduced rows come from independent route IDs, so their
+        // event order need not agree with the original TransportIdx order.
+        let bytes=fixture(
+            &[vec![50,150],vec![100,200],vec![120,210],vec![86_390,86_600]],
+            &[vec![0,2],vec![0,1,2],vec![1],vec![0,2]],3
+        ).encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let rows=vec![
+            (TransportIdx(0),vec![100,200]),
+            (TransportIdx(1),vec![50,150]),
+            (TransportIdx(2),vec![120,180]), // overtakes transport 0
+            (TransportIdx(3),vec![86_390,86_600]),
+        ];
+        let chains=consolidate_retained_trips(&tt,rows.clone());
+        assert_eq!(chains.len(),3);
+        let shared=&chains[0];
+        assert_eq!(&*shared.transports,&[TransportIdx(1),TransportIdx(0)]);
+        assert_eq!(shared.n_patterns,1);
+        let base=20_000*DAY;
+        // Verify both directions and a query-time route eligibility filter.
+        for reverse in [false,true]{
+            for slot in 0..2{
+                for delta in [0,75,160,DAY+100,2*DAY+100,3*DAY+300]{
+                    let ready=base+delta;
+                    let limit=ready+if reverse{-4*DAY}else{4*DAY};
+                    for excluded in [None,Some(TransportIdx(1))]{
+                        let mut expected=Vec::new();
+                        for (transport,events) in &rows{
+                            if excluded==Some(*transport){continue;}
+                            let cal=tt.transport_traffic_days()[transport.idx()];
+                            for day in 0..3{
+                                if !tt.bitfields()[cal.idx()].test(day){continue;}
+                                let event=base+day as i64*DAY+i64::from(events[slot]);
+                                if if reverse{event<=ready && event>=limit}else{event>=ready && event<=limit}{
+                                    expected.push(event);
+                                }
+                            }
+                        }
+                        let expected=if reverse{expected.into_iter().max()}else{expected.into_iter().min()};
+                        let found=chains.iter().filter_map(|chain|{
+                            chain.select_filtered_column(&tt,slot,ready,reverse,limit,0,
+                                &mut RaptorStats::default(),|transport,_|excluded!=Some(transport))
+                                .map(|(selected,col)|{
+                                    assert_eq!(chain.transports[col],selected.transport);
+                                    selected.event
+                                })
+                        }).collect::<Vec<_>>();
+                        let found=if reverse{found.into_iter().max()}else{found.into_iter().min()};
+                        assert_eq!(found,expected,"reverse={reverse} slot={slot} delta={delta}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
