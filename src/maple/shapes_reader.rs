@@ -148,7 +148,9 @@ impl MmapShapeReader {
     }
 
     pub fn shape_ids(&self) -> impl Iterator<Item = &str> {
-        self.index.keys().map(|shape_id| shape_id.as_ref())
+        let mut entries: Vec<_> = self.index.iter().collect();
+        entries.sort_unstable_by_key(|(_, range)| range.start);
+        entries.into_iter().map(|(shape_id, _)| shape_id.as_ref())
     }
 
     pub fn get_shape(&self, shape_id: &str) -> Option<Vec<ShapePoint>> {

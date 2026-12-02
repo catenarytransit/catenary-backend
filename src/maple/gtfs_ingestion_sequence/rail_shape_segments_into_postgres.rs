@@ -237,6 +237,7 @@ pub async fn write_rail_shape_segments(
     let mut skipped = 0usize;
     for (group, mut routes) in grouped {
         routes.sort_by(|a,b| a.id.cmp(&b.id));
+        println!("Rail segments {feed_id}: operator={} mode={} routes={}", group.agency, group.route_type, routes.len());
         let mut operator_edges = Vec::new();
         let mut display_edges = Vec::new();
         let mut display_route_ids = Vec::new();
@@ -261,6 +262,7 @@ pub async fn write_rail_shape_segments(
             operator_edges.extend(edges);
         }
         if !operator_edges.is_empty() {
+            println!("Rail segments {feed_id}: consolidating operator={} edges={}", group.agency, operator_edges.len());
             let edges = rail_graph::consolidate(operator_edges, rail_graph::corridor_tolerance(group.route_type));
             let rows = writer.rows(edges, group.route_type, Some(&group.agency), None, false);
             count += rows.len();
