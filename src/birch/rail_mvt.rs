@@ -1,7 +1,6 @@
-//! Single-layer MVT encoding for rail tiles. PostGIS handles indexed selection,
-//! projection and clipping; Rust owns the feature schema and protobuf dictionaries.
+//! PostGIS encodes each rail tile; Birch merges the two MVT dictionaries.
 use prost::Message;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use std::collections::HashMap;
 
 const DETAIL_ZOOM: u8 = 12;
@@ -29,15 +28,24 @@ struct Layer {
 }
 #[derive(Clone, PartialEq, Message)]
 struct Feature {
+    #[prost(uint64, optional, tag = "1")]
+    id: Option<u64>,
     #[prost(uint32, repeated, packed = "true", tag = "2")]
     tags: Vec<u32>,
     #[prost(uint32, optional, tag = "3")]
     geometry_type: Option<u32>,
-    #[prost(uint32, repeated, packed = "true", tag = "4")]
-    geometry: Vec<u32>,
+    // PostGIS emits packed uint32 commands (wire type 2). Keep that payload opaque.
+    #[prost(bytes = "vec", repeated, tag = "4")]
+    geometry: Vec<Vec<u8>>,
 }
 #[derive(Clone, PartialEq, Message)]
 struct Value {
+    #[prost(float, optional, tag = "2")]
+    float_value: Option<f32>,
+    #[prost(uint64, optional, tag = "5")]
+    uint_value: Option<u64>,
+    #[prost(sint64, optional, tag = "6")]
+    sint_value: Option<i64>,
     #[prost(string, optional, tag = "1")]
     string_value: Option<String>,
     #[prost(int64, optional, tag = "4")]
@@ -48,175 +56,52 @@ struct Value {
     double_value: Option<f64>,
 }
 
-#[derive(Clone, Eq, PartialEq, Hash)]
-enum Property {
-    Text(String),
-    Int(i64),
-    Bool(bool),
-    Double(u64),
-}
-impl Property {
-    fn value(&self) -> Value {
-        let mut v = Value::default();
-        match self {
-            Self::Text(s) => v.string_value = Some(s.clone()),
-            Self::Int(i) => v.int_value = Some(*i),
-            Self::Bool(b) => v.bool_value = Some(*b),
-            Self::Double(bits) => v.double_value = Some(f64::from_bits(*bits)),
-        }
-        v
-    }
-}
-
-#[derive(Default)]
-struct Encoder {
-    features: Vec<Feature>,
-    keys: Vec<String>,
-    key_ids: HashMap<String, u32>,
-    values: Vec<Value>,
-    value_ids: HashMap<Property, u32>,
-}
-impl Encoder {
-    fn add(&mut self, geometry: Vec<u32>, properties: Vec<(&str, Property)>) {
-        if geometry.is_empty() {
-            return;
-        }
-        let mut tags = Vec::with_capacity(properties.len() * 2);
-        for (key, value) in properties {
-            let key_id = *self.key_ids.entry(key.to_owned()).or_insert_with(|| {
-                let id = self.keys.len() as u32;
-                self.keys.push(key.to_owned());
-                id
-            });
-            let value_id = *self.value_ids.entry(value.clone()).or_insert_with(|| {
-                let id = self.values.len() as u32;
-                self.values.push(value.value());
-                id
-            });
-            tags.extend([key_id, value_id]);
-        }
-        self.features.push(Feature {
-            tags,
-            geometry_type: Some(2),
-            geometry,
-        });
-    }
-    fn finish(self) -> Vec<u8> {
-        Tile {
-            layers: vec![Layer {
-                name: "data".into(),
-                version: 2,
-                extent: Some(EXTENT),
-                features: self.features,
-                keys: self.keys,
-                values: self.values,
-            }],
-        }
-        .encode_to_vec()
-    }
-}
-
-// Standard 2D little/big endian WKB, emitted by ST_AsBinary after clipping.
-// The MVT coordinate cursor is shared across all parts of a feature.
-struct Wkb<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-impl Wkb<'_> {
-    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let end = self.offset.checked_add(N)?;
-        let out = self.bytes.get(self.offset..end)?.try_into().ok()?;
-        self.offset = end;
-        Some(out)
-    }
-    fn header(&mut self) -> Option<(bool, u32)> {
-        let le = match self.take::<1>()?[0] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        Some((le, self.u32(le)?))
-    }
-    fn u32(&mut self, le: bool) -> Option<u32> {
-        let bytes = self.take::<4>()?;
-        Some(if le {
-            u32::from_le_bytes(bytes)
-        } else {
-            u32::from_be_bytes(bytes)
-        })
-    }
-    fn f64(&mut self, le: bool) -> Option<f64> {
-        let bytes = self.take::<8>()?;
-        Some(if le {
-            f64::from_le_bytes(bytes)
-        } else {
-            f64::from_be_bytes(bytes)
-        })
-    }
-    fn line(&mut self, le: bool, cursor: &mut [i32; 2], out: &mut Vec<u32>) -> Option<()> {
-        let count = self.u32(le)? as usize;
-        if count > self.bytes.len().saturating_sub(self.offset) / 16 {
-            return None;
-        }
-        let mut points = Vec::with_capacity(count);
-        for _ in 0..count {
-            let x = self.f64(le)?;
-            let y = self.f64(le)?;
-            // Clipped MVT coordinates have a 64-unit buffer.
-            if !x.is_finite()
-                || !y.is_finite()
-                || !(-64.0..=4160.0).contains(&x)
-                || !(-64.0..=4160.0).contains(&y)
-            {
-                return None;
+// A protobuf Tile can contain multiple layers, but duplicate layer names are
+// not valid MVT. Merge dictionaries and remap tags, keeping geometry packed.
+fn merge_tiles(first: Vec<u8>, second: Vec<u8>) -> Result<Vec<u8>, sqlx::Error> {
+    if first.is_empty() { return Ok(second); }
+    if second.is_empty() { return Ok(first); }
+    let invalid = |message: &str| sqlx::Error::Protocol(message.into());
+    let decode = |bytes: &[u8]| Tile::decode(bytes)
+        .map_err(|e| sqlx::Error::Protocol(format!("invalid rail MVT: {e}")));
+    let mut result = Layer {
+        name: "data".into(), version: 2, extent: Some(EXTENT),
+        features: Vec::new(), keys: Vec::new(), values: Vec::new(),
+    };
+    let mut key_ids = HashMap::new();
+    // Encoded Value is a type-sensitive key, preserving every MVT scalar
+    // including signed/unsigned integers and exact floating point bits.
+    let mut value_ids = HashMap::new();
+    for tile in [decode(&first)?, decode(&second)?] {
+        for layer in tile.layers {
+            if layer.name != "data" || layer.version != 2 || layer.extent.unwrap_or(4096) != EXTENT {
+                return Err(invalid("incompatible rail MVT layer"));
             }
-            let p = [x.round() as i32, y.round() as i32];
-            if points.last() != Some(&p) {
-                points.push(p);
-            }
-        }
-        if points.len() < 2 {
-            return Some(());
-        }
-        out.push(9); // MoveTo, count 1
-        encode_point(points[0], cursor, out);
-        out.push((((points.len() - 1) as u32) << 3) | 2); // LineTo
-        for &p in &points[1..] {
-            encode_point(p, cursor, out);
-        }
-        Some(())
-    }
-}
-fn encode_point(p: [i32; 2], cursor: &mut [i32; 2], out: &mut Vec<u32>) {
-    for i in 0..2 {
-        let d = p[i] - cursor[i];
-        out.push(((d << 1) ^ (d >> 31)) as u32);
-    }
-    *cursor = p;
-}
-fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
-    let mut w = Wkb { bytes, offset: 0 };
-    let (le, kind) = w.header()?;
-    let mut out = Vec::new();
-    let mut cursor = [0, 0];
-    match kind {
-        2 => w.line(le, &mut cursor, &mut out)?,
-        5 => {
-            let n = w.u32(le)? as usize;
-            if n > bytes.len().saturating_sub(w.offset) / 9 {
-                return None;
-            }
-            for _ in 0..n {
-                let (le, kind) = w.header()?;
-                if kind != 2 {
-                    return None;
+            let key_map: Vec<u32> = layer.keys.into_iter().map(|key| {
+                *key_ids.entry(key.clone()).or_insert_with(|| {
+                    let id = result.keys.len() as u32;
+                    result.keys.push(key);
+                    id
+                })
+            }).collect();
+            let value_map: Vec<u32> = layer.values.into_iter().map(|value| {
+                *value_ids.entry(value.encode_to_vec()).or_insert_with(|| {
+                    let id = result.values.len() as u32;
+                    result.values.push(value);
+                    id
+                })
+            }).collect();
+            for mut feature in layer.features {
+                if feature.tags.len() % 2 != 0 { return Err(invalid("odd MVT tag count")); }
+                for pair in feature.tags.chunks_exact_mut(2) {
+                    pair[0] = *key_map.get(pair[0] as usize).ok_or_else(|| invalid("invalid MVT key index"))?;
+                    pair[1] = *value_map.get(pair[1] as usize).ok_or_else(|| invalid("invalid MVT value index"))?;
                 }
-                w.line(le, &mut cursor, &mut out)?;
+                result.features.push(feature);
             }
         }
-        _ => return None,
     }
-    (w.offset == bytes.len()).then_some(out)
+    Ok(Tile { layers: vec![result] }.encode_to_vec())
 }
 
 #[derive(Clone, Copy)]
@@ -240,24 +125,25 @@ impl Mode {
     }
 }
 
-// Both queries return WKB in tile coordinates, not pre-encoded MVT. Each
-// query uses its own spatial predicate; the raw branch excludes fully
-// segmented shapes only at overview zooms.
+// Each query returns one compact PostGIS MVT bytea with the same feature schema.
 fn segment_sql(mode: Mode) -> String {
     let predicate = mode.predicate("s");
     format!(
         r#"
+SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea) FROM (
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.segment_id, s.route_id, s.agency_id, s.scope, s.group_id,
        s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
-       s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
+       s.source_shape_id, s.length_m, array_to_json(array_remove(s.routes,NULL))::text AS routes, s.route_type, s.color,
        s.text_color, s.route_label, s.stop_to_stop_generated,
-       ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
+       'segment'::text AS geometry_type,
+       ST_CollectionExtract(ST_AsMVTGeom(
            ST_Transform(ST_Simplify(s.linestring, $4), 3857),
-           ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2)) AS geom
+           ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2) AS geom
 FROM gtfs.rail_shape_segments s
 WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
+) q WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
 "#
     )
 }
@@ -271,100 +157,23 @@ fn original_sql(mode: Mode, overview: bool) -> String {
     };
     format!(
         r#"
+SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea) FROM (
 SELECT s.onestop_feed_id, s.chateau, s.shape_id,
-       s.routes, s.route_type, s.color, s.text_color, s.route_label,
+       COALESCE(array_to_json(array_remove(s.routes,NULL))::text, '[]') AS routes,
+       s.route_type, s.color, s.text_color, s.route_label,
+       s.shape_id AS source_shape_id, 'original'::text AS scope,
+       'original'::text AS geometry_type,
+       CASE WHEN cardinality(array_remove(s.routes,NULL)) = 1 THEN (array_remove(s.routes,NULL))[1] END AS route_id,
        coalesce(s.stop_to_stop_generated,false) AS stop_to_stop_generated,
-       ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
+       ST_CollectionExtract(ST_AsMVTGeom(
            ST_Transform(ST_Simplify(s.linestring, $4),3857),
-           ST_TileEnvelope($1,$2,$3),4096,64,true),2)) AS geom
+           ST_TileEnvelope($1,$2,$3),4096,64,true),2) AS geom
 FROM gtfs.shapes s
 WHERE s.allowed_spatial_query AND ({predicate}) {coverage}
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
+) q WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
 "#
     )
-}
-
-fn encode_row(
-    encoder: &mut Encoder,
-    row: &sqlx::postgres::PgRow,
-    segment: bool,
-) -> Result<(), sqlx::Error> {
-    let bytes: Option<Vec<u8>> = row.try_get("geom")?;
-    let Some(geometry) = bytes.as_deref().and_then(geometry_commands) else {
-        return Ok(());
-    };
-    if geometry.is_empty() {
-        return Ok(());
-    }
-    let mut props = Vec::new();
-    let keys = [
-        "onestop_feed_id",
-        "chateau",
-        "shape_id",
-        "color",
-        "text_color",
-        "route_label",
-    ];
-    for key in keys {
-        if let Some(v) = row.try_get::<Option<String>, _>(key)? {
-            props.push((key, Property::Text(v)));
-        }
-    }
-    let routes = row
-        .try_get::<Option<Vec<Option<String>>>, _>("routes")?
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    props.push((
-        "routes",
-        Property::Text(serde_json::to_string(&routes).expect("string array")),
-    ));
-    props.push((
-        "route_type",
-        Property::Int(i64::from(row.try_get::<i16, _>("route_type")?)),
-    ));
-    props.push((
-        "stop_to_stop_generated",
-        Property::Bool(row.try_get("stop_to_stop_generated")?),
-    ));
-    props.push((
-        "geometry_type",
-        Property::Text(if segment { "segment" } else { "original" }.into()),
-    ));
-    if segment {
-        for key in [
-            "segment_id",
-            "route_id",
-            "agency_id",
-            "scope",
-            "group_id",
-            "from_station_id",
-            "to_station_id",
-            "from_node_id",
-            "to_node_id",
-            "source_shape_id",
-        ] {
-            if let Some(v) = row.try_get::<Option<String>, _>(key)? {
-                props.push((key, Property::Text(v)));
-            }
-        }
-        let length: f64 = row.try_get("length_m")?;
-        if length.is_finite() {
-            props.push(("length_m", Property::Double(length.to_bits())));
-        }
-    } else {
-        // Adapt legacy geometry into the same property contract. Do not invent
-        // station IDs or imply a legacy shape is a consolidated graph edge.
-        let id: String = row.try_get("shape_id")?;
-        props.push(("source_shape_id", Property::Text(id)));
-        props.push(("scope", Property::Text("original".into())));
-        if routes.len() == 1 {
-            props.push(("route_id", Property::Text(routes[0].clone())));
-        }
-    }
-    encoder.add(geometry, props);
-    Ok(())
 }
 
 pub(super) async fn build_tile(
@@ -390,50 +199,27 @@ pub(super) async fn build_tile(
         }
     }
     let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
-    // A repeatable-read snapshot avoids a feed promotion occurring between the
-    // two independent queries, which would otherwise hide both representations.
+    // Detailed tiles already contain only original shapes. Return PostGIS bytes
+    // directly, without a transaction or a protobuf decode/re-encode.
+    if !overview {
+        return sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(original_sql(mode, false)))
+            .bind(i32::from(z)).bind(x as i32).bind(y as i32).bind(simplification)
+            .fetch_one(pool).await;
+    }
+    // Keep both independent queries on the same snapshot during Maple promotion.
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let snapshot_time = if overview {
-        Some(
-            sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT transaction_timestamp()")
-                .fetch_one(&mut *tx)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let mut encoder = Encoder::default();
-    if overview {
-        let sql = segment_sql(mode);
-        // Only the internal Mode predicate is interpolated; tile values are bound.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(i32::from(z))
-            .bind(x as i32)
-            .bind(y as i32)
-            .bind(simplification)
-            .fetch_all(&mut *tx)
-            .await?;
-        for row in &rows {
-            encode_row(&mut encoder, row, true)?;
-        }
-    }
-    let sql = original_sql(mode, overview);
-    // Only internal mode/overview predicates are interpolated.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(i32::from(z))
-        .bind(x as i32)
-        .bind(y as i32)
-        .bind(simplification)
-        .fetch_all(&mut *tx)
-        .await?;
-    for row in &rows {
-        encode_row(&mut encoder, row, false)?;
-    }
+        .execute(&mut *tx).await?;
+    let snapshot_time = Some(sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
+        "SELECT transaction_timestamp()").fetch_one(&mut *tx).await?);
+    let segments = sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(segment_sql(mode)))
+        .bind(i32::from(z)).bind(x as i32).bind(y as i32).bind(simplification)
+        .fetch_one(&mut *tx).await?;
+    let originals = sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(original_sql(mode, true)))
+        .bind(i32::from(z)).bind(x as i32).bind(y as i32).bind(simplification)
+        .fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    let bytes = encoder.finish();
+    let bytes = merge_tiles(segments, originals)?;
     if let Some(snapshot_time) = snapshot_time {
         // Store the completed combined MVT, including empty tiles. Concurrent
         // cache misses must not overwrite a more recent snapshot.
@@ -462,16 +248,13 @@ pub(super) async fn build_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn line(points: &[[f64; 2]]) -> Vec<u8> {
-        let mut bytes = vec![1];
-        bytes.extend(2u32.to_le_bytes());
-        bytes.extend((points.len() as u32).to_le_bytes());
-        for p in points {
-            for v in p {
-                bytes.extend(v.to_le_bytes());
-            }
-        }
-        bytes
+    fn sample(keys: Vec<&str>, values: Vec<Value>, tags: Vec<u32>) -> Vec<u8> {
+        Tile { layers: vec![Layer {
+            name: "data".into(), version: 2, extent: Some(EXTENT),
+            keys: keys.into_iter().map(str::to_owned).collect(), values,
+            features: vec![Feature { id: Some(42), tags, geometry_type: Some(2),
+                geometry: vec![vec![9,0,0,10,2,0]] }],
+        }] }.encode_to_vec()
     }
     #[test]
     fn unified_cache_keys_are_distinct() {
@@ -480,41 +263,37 @@ mod tests {
         assert_eq!(DETAIL_ZOOM, 12);
     }
     #[test]
-    fn line_commands_and_shared_cursor() {
-        let mut bytes = vec![1];
-        bytes.extend(5u32.to_le_bytes());
-        bytes.extend(2u32.to_le_bytes());
-        bytes.extend(line(&[[1., 2.], [4., 2.]]));
-        bytes.extend(line(&[[5., 1.], [5., 3.]]));
-        assert_eq!(
-            geometry_commands(&bytes),
-            Some(vec![9, 2, 4, 10, 6, 0, 9, 2, 1, 10, 0, 4])
-        );
-        assert!(geometry_commands(&bytes[..bytes.len() - 1]).is_none());
+    fn merge_remaps_both_dictionaries_and_preserves_packed_geometry() {
+        let text = Value { string_value: Some("R".into()), ..Default::default() };
+        let number = Value { uint_value: Some(2), ..Default::default() };
+        let first = sample(vec!["routes","route_type"], vec![text.clone(),number.clone()], vec![0,0,1,1]);
+        let second = sample(vec!["route_type","routes","scope"], vec![number,text,Value {
+            string_value: Some("original".into()), ..Default::default()
+        }], vec![0,0,1,1,2,2]);
+        let tile = Tile::decode(merge_tiles(first.clone(),second).unwrap().as_slice()).unwrap();
+        assert_eq!(tile.layers.len(),1);
+        let l = &tile.layers[0];
+        assert_eq!(l.keys,vec!["routes","route_type","scope"]);
+        assert_eq!(l.values.len(),3);
+        assert_eq!(l.features[1].tags,vec![1,1,0,0,2,2]);
+        assert_eq!(l.features[1].geometry,vec![vec![9,0,0,10,2,0]]);
+        assert_eq!(l.features[1].id,Some(42));
+        assert_eq!(merge_tiles(first.clone(),vec![]).unwrap(),first);
+        assert!(merge_tiles(vec![],vec![]).unwrap().is_empty());
     }
     #[test]
-    fn one_layer_and_shared_dictionaries() {
-        let mut enc = Encoder::default();
-        for _ in 0..2 {
-            enc.add(
-                vec![9, 0, 0, 10, 2, 0],
-                vec![("routes", Property::Text("[\"R\"]".into()))],
-            );
-        }
-        let tile = Tile::decode(enc.finish().as_slice()).unwrap();
-        assert_eq!(tile.layers.len(), 1);
-        let l = &tile.layers[0];
-        assert_eq!(l.name, "data");
-        assert_eq!(l.features.len(), 2);
-        assert_eq!(l.keys.len(), 1);
-        assert_eq!(l.values.len(), 1);
-        assert_eq!(l.features[1].tags, vec![0, 0]);
+    fn invalid_dictionary_index_is_rejected() {
+        let valid = sample(vec![],vec![],vec![]);
+        let invalid = sample(vec![],vec![],vec![0,0]);
+        assert!(merge_tiles(valid,invalid).is_err());
     }
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
         for mode in [Mode::Rail, Mode::Local] {
             let sql = original_sql(mode, true);
-            assert!(sql.contains("s.routes, s.route_type"));
+            assert!(sql.contains("AS routes"));
+            assert!(sql.contains("ST_AsMVT(q"));
+            assert!(!sql.contains("ST_AsBinary"));
             for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
