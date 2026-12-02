@@ -295,12 +295,14 @@ pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode)
     let mut encoder = Encoder::default();
     if overview {
         let sql = segment_sql(mode);
-        let rows = sqlx::query(&sql).bind(i32::from(z)).bind(x as i32).bind(y as i32)
+        // Only the internal Mode predicate is interpolated; tile values are bound.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i32::from(z)).bind(x as i32).bind(y as i32)
             .bind(simplification).fetch_all(&mut *tx).await?;
         for row in &rows { encode_row(&mut encoder, row, true)?; }
     }
     let sql = original_sql(mode, overview);
-    let rows = sqlx::query(&sql).bind(i32::from(z)).bind(x as i32).bind(y as i32)
+    // Only internal mode/overview predicates are interpolated.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i32::from(z)).bind(x as i32).bind(y as i32)
         .bind(simplification).fetch_all(&mut *tx).await?;
     for row in &rows { encode_row(&mut encoder, row, false)?; }
     tx.commit().await?;
