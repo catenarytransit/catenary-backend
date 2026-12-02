@@ -8,9 +8,9 @@ pub type Point = [f64; 2];
 const METRES_PER_DEGREE: f64 = 111_195.0;
 const CUT_EPSILON: f64 = 0.5;
 // Bound expensive geometric work, rather than merely counting path pairs.
-const MAX_SAMPLE_WORK: usize = 5_000_000;
+const MAX_SAMPLE_WORK: usize = 250_000_000;
 const SECTION_LENGTH_M: f64 = 2_000.0;
-const MAX_CANDIDATES_PER_PATH: usize = 4096;
+const MAX_CANDIDATES_PER_PATH: usize = 32_768;
 
 #[derive(Clone)]
 struct IndexedBox {
@@ -570,11 +570,16 @@ fn section_boxes(path: &Path, index: usize, radius: f64) -> Vec<IndexedBox> {
     }).collect()
 }
 
+#[cfg(test)]
 fn local_candidates(path: &Path, i: usize, index: &RTree<IndexedBox>, tolerance: f64) -> BTreeSet<usize> {
+    filtered_candidates(path, i, index, tolerance, |_| true)
+}
+
+fn filtered_candidates(path: &Path, i: usize, index: &RTree<IndexedBox>, tolerance: f64, include: impl Fn(usize) -> bool) -> BTreeSet<usize> {
     let mut candidates = BTreeSet::new();
     for section in section_boxes(path, i, tolerance) {
         for hit in index.locate_in_envelope_intersecting(&section.bounds) {
-            if hit.index > i {
+            if hit.index > i && include(hit.index) {
                 candidates.insert(hit.index);
                 if candidates.len() >= MAX_CANDIDATES_PER_PATH { return candidates; }
             }
@@ -585,7 +590,18 @@ fn local_candidates(path: &Path, i: usize, index: &RTree<IndexedBox>, tolerance:
 
 /// Consolidate a route or an operator's routes. The same algorithm is used for
 /// both scopes. Route memberships are unioned, never overwritten.
-pub fn consolidate(mut input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
+pub fn consolidate(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
+    consolidate_impl(input, tolerance, false)
+}
+
+/// Route inputs have already been consolidated individually. Avoid repeating
+/// expensive overlap discovery for edges belonging exclusively to the same
+/// route; the final endpoint grouping still merges newly cut pieces.
+pub fn consolidate_routes(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
+    consolidate_impl(input, tolerance, true)
+}
+
+fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<Edge> {
     for e in &mut input {
         e.normalize();
     }
@@ -620,7 +636,9 @@ pub fn consolidate(mut input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
     let mut work = 0usize;
     let mut limited = false;
     'pairs: for (i, a) in paths.iter().enumerate() {
-        let nearby = local_candidates(a, i, &index, tolerance);
+        let nearby = filtered_candidates(a, i, &index, tolerance, |j| {
+            !route_first || edges[i].routes.len() != 1 || edges[i].routes != edges[j].routes
+        });
         limited |= nearby.len() >= MAX_CANDIDATES_PER_PATH;
         for j in nearby {
             // Charge for the maximum traversal length of each verification,
@@ -793,6 +811,18 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out.iter().all(|e| e.routes.len() == 2));
         assert!(out.iter().all(|e| e.from.station.as_deref() == Some("B") || e.to.station.as_deref() == Some("B")));
+    }
+    #[test]
+    fn route_first_operator_merge_preserves_cross_route_membership() {
+        let a = [0.0,45.0];
+        let b = [0.02,45.0];
+        let c = [0.04,45.0];
+        let mut input = consolidate(vec![edge("local","A","B",vec![a,b]),
+            edge("local","B","C",vec![b,c])],40.0);
+        input.extend(consolidate(vec![edge("express","A","C",vec![a,b,c])],40.0));
+        let out = consolidate_routes(input,40.0);
+        assert_eq!(out.len(),2);
+        assert!(out.iter().all(|e| e.routes.len() == 2));
     }
     #[test]
     fn distinct_paths_between_same_stations_survive() {
