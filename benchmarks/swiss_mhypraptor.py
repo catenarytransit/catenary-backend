@@ -892,7 +892,8 @@ def main():
                                   "cutstops": sum(f["cutstops"] for f in level["fill"]),
                                   "anchors": sum(f["anchors"] for f in level["fill"]),
                                   "compressed_groups": sum(len(e["groups"]) for f in level["fill"] for e in f["events"]),
-                                  "retained_trip_events": sum(len(g["positions"])*len(g["transports"]) for f in level["fill"] for e in f["events"] for g in e["groups"])} for level in fill["levels"]]}
+                                  "retained_trip_events": sum(len(g["positions"])*len(g["transports"]) for f in level["fill"] for e in f["events"] for g in e["groups"]),
+                                  "retained_service_stop_events": sum(len(g["positions"])*sum(word.bit_count() for word in mask) for f in level["fill"] for e in f["events"] for g in e["groups"] for mask in g["service_days"])} for level in fill["levels"]]}
         dump(OUT / "fill-in-stats.json", fill_stats)
         print("Fill-in preprocessing: " + json.dumps(fill_stats), flush=True)
         n_routes = len(fill["levels"][-1]["cells"])

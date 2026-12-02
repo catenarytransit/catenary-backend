@@ -271,7 +271,7 @@ fn visit_static_transports(
                         } else {
                             finish - distance
                         };
-                        if sparse.is_some_and(|s|!s.ride_allowed(transport,start,finish)){continue;}
+                        if sparse.is_some_and(|s|!s.ride_allowed(transport,start,finish,day as usize)){continue;}
                         let entry = stops[start];
                         if !(if reverse {
                             entry.inbound()

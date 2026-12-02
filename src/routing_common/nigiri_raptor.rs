@@ -869,12 +869,13 @@ impl RouteScan<'_> {
                         stats.transport_lookup_skipped_onboard+=1;
                         continue;
                     }
-                    let Some((selected,col))=chain.select_filtered_column(
+                    let Some((selected,col))=chain.select_filtered_column_with_index(
                         tt,slot,self.base+i64::from(ready),self.reverse,
                         self.base+i64::from(self.destination_bound),
                         self.lower_bounds[loc],stats,
-                        |transport,day|{
-                            mask.transport_enabled(tt,transport) && self.realtime.is_none_or(|rt|{
+                        |transport,day,column|{
+                            pure_chain.active_on(column,day)
+                                && mask.transport_enabled(tt,transport) && self.realtime.is_none_or(|rt|{
                                 u16::try_from(day).ok().is_some_and(|d|
                                     !rt.is_static_suppressed(transport,DayIdx(d)))
                             })

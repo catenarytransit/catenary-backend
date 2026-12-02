@@ -188,6 +188,7 @@ jobs:
           cargo test --release --lib routing_common::mhypraptor
           cargo test --release --lib independent_pure_routes_match_all_original_routes_in_both_directions
           cargo test --release --lib consolidated_fifo_handles_unsorted_ids_overtaking_and_overnight
+          cargo test --release --lib retained_service_days_filter_columns_and_overnight_events
           MHYPRAPTOR_KAHYPAR_HELPER="$GITHUB_WORKSPACE/benchmarks/kahypar_partition.py" cargo test --release --lib mt_kahypar_partitions_the_rust_exported_hypergraph -- --ignored
           cargo test --release --lib routing_common::routing_index
       - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, partition and benchmark
