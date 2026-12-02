@@ -1042,3 +1042,151 @@ FROM (
         maximum_importance_level = maximum_importance_level
     )
 }
+
+
+#[derive(Deserialize)]
+pub struct RailSegmentOptions {
+    // map = named routes plus anonymous operator groups; operator = all routes
+    // grouped by agency; route = all individual route graphs.
+    scope: Option<String>,
+    mode: Option<String>,
+}
+
+fn rail_segment_predicate(options: &RailSegmentOptions) -> Option<(&'static str, &'static str)> {
+    let scope = match options.scope.as_deref().unwrap_or("map") {
+        "map" => "use_for_map",
+        "route" => "scope = 'route'",
+        "operator" => "scope = 'operator'",
+        _ => return None,
+    };
+    let mode = match options.mode.as_deref().unwrap_or("all") {
+        "all" => "route_type IN (0,1,2,5,7,12)",
+        "rail" => "route_type = 2",
+        "metro" => "route_type IN (0,1,5,7,12)",
+        _ => return None,
+    };
+    Some((scope, mode))
+}
+
+fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
+    z <= 22 && x < (1u32 << z) && y < (1u32 << z)
+}
+
+fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
+    let simplification = tile_width_degrees_from_z(z) * 0.001;
+    format!(r#"
+SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
+FROM (
+    SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
+           route_id, agency_id, scope, group_id, routes, route_type,
+           route_label, color, text_color, from_station_id, to_station_id,
+           from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
+           ST_AsMVTGeom(ST_Transform(ST_Simplify(linestring, {simplification}), 3857),
+               ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
+    FROM gtfs.rail_shape_segments
+    WHERE allowed_spatial_query AND ({scope}) AND ({mode})
+      AND linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
+) q
+"#)
+}
+
+fn unprocessed_rail_shapes_query(z: u8, x: u32, y: u32, mode: &str) -> String {
+    let simplification = tile_width_degrees_from_z(z) * 0.001;
+    format!(r#"
+SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
+FROM (
+    SELECT raw.onestop_feed_id, raw.chateau, raw.shape_id, raw.route_type,
+           raw.color, raw.text_color, raw.route_label, raw.stop_to_stop_generated,
+           remaining.routes,
+           ST_AsMVTGeom(ST_Transform(ST_Simplify(raw.linestring, {simplification}), 3857),
+               ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
+    FROM gtfs.shapes raw
+    CROSS JOIN LATERAL (
+        SELECT ARRAY(
+            SELECT r.route_id FROM unnest(raw.routes) AS r(route_id)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM gtfs.rail_shape_segments s
+                WHERE s.onestop_feed_id = raw.onestop_feed_id
+                  AND s.attempt_id = raw.attempt_id
+                  AND s.scope = 'route'
+                  AND s.allowed_spatial_query
+                  AND s.route_id = r.route_id
+            )
+        ) AS routes
+    ) remaining
+    WHERE raw.allowed_spatial_query AND ({mode})
+      AND raw.linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
+      AND (coalesce(cardinality(raw.routes), 0) = 0 OR cardinality(remaining.routes) > 0)
+) q
+"#)
+}
+
+#[actix_web::get("/rail_shape_segments/{z}/{x}/{y}")]
+pub async fn rail_shape_segments_tile(
+    pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
+    path: web::Path<(u8, u32, u32)>,
+    options: web::Query<RailSegmentOptions>,
+) -> HttpResponse {
+    let (z,x,y) = path.into_inner();
+    let Some((scope,mode)) = rail_segment_predicate(&options) else {
+        return HttpResponse::BadRequest().body("Invalid scope or mode");
+    };
+    if !valid_rail_tile(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile"); }
+    fetch_mvt(pool.as_ref().as_ref(), rail_segments_query(z,x,y,scope,mode), 300).await
+}
+
+#[actix_web::get("/rail_shapes_unprocessed/{z}/{x}/{y}")]
+pub async fn rail_shapes_unprocessed_tile(
+    pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
+    path: web::Path<(u8, u32, u32)>,
+    options: web::Query<RailSegmentOptions>,
+) -> HttpResponse {
+    let (z,x,y) = path.into_inner();
+    let Some((_,mode)) = rail_segment_predicate(&options) else {
+        return HttpResponse::BadRequest().body("Invalid mode");
+    };
+    if options.scope.as_deref().is_some_and(|s| s != "map") || !valid_rail_tile(z,x,y) {
+        return HttpResponse::BadRequest().body("Invalid tile or scope");
+    }
+    fetch_mvt(pool.as_ref().as_ref(), unprocessed_rail_shapes_query(z,x,y,mode), 300).await
+}
+
+#[actix_web::get("/rail_shape_segments")]
+pub async fn rail_shape_segments_meta() -> impl Responder {
+    let mut fields = get_shapes_fields();
+    for field in ["segment_id","route_id","agency_id","scope","group_id","from_station_id",
+        "to_station_id","from_node_id","to_node_id","source_shape_id"] {
+        fields.insert(field.to_owned(), "text".to_owned());
+    }
+    fields.insert("length_m".to_owned(), "double precision".to_owned());
+    serve_tilejson(fields, "rail_shape_segments".into(), vec![
+        "https://birch.catenarymaps.org/rail_shape_segments/{z}/{x}/{y}".into()
+    ], Some(0), Some(11), 300)
+}
+
+#[actix_web::get("/rail_shapes_unprocessed")]
+pub async fn rail_shapes_unprocessed_meta() -> impl Responder {
+    serve_tilejson(get_shapes_fields(), "rail_shapes_unprocessed".into(), vec![
+        "https://birch.catenarymaps.org/rail_shapes_unprocessed/{z}/{x}/{y}".into()
+    ], Some(0), Some(11), 300)
+}
+
+#[cfg(test)]
+mod rail_segment_api_tests {
+    use super::*;
+    #[test]
+    fn tile_bounds_and_allowlisted_filters() {
+        assert!(valid_rail_tile(11,2047,2047));
+        assert!(!valid_rail_tile(11,2048,0));
+        assert!(!valid_rail_tile(255,0,0));
+        assert!(rail_segment_predicate(&RailSegmentOptions { scope: Some("invalid".into()), mode: None }).is_none());
+    }
+    #[test]
+    fn fallback_checks_feed_attempt_and_route_membership() {
+        let sql = unprocessed_rail_shapes_query(11,0,0,"route_type = 2");
+        for predicate in ["s.onestop_feed_id = raw.onestop_feed_id", "s.attempt_id = raw.attempt_id",
+            "s.route_id = r.route_id", "s.allowed_spatial_query", "NOT EXISTS"] {
+            assert!(sql.contains(predicate));
+        }
+    }
+}
