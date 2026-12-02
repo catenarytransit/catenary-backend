@@ -109,11 +109,11 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
     let mut retired = 0;
     for obsolete in &plan.obsolete_attempts {
         if diesel::select(exists(
-            catenary::schema::gtfs::rail_shape_segments::table
-                .filter(catenary::schema::gtfs::rail_shape_segments::onestop_feed_id.eq(feed_id))
-                .filter(catenary::schema::gtfs::rail_shape_segments::attempt_id.eq(obsolete))
+            catenary::schema::gtfs::rail_map_corridors::table
+                .filter(catenary::schema::gtfs::rail_map_corridors::onestop_feed_id.eq(feed_id))
+                .filter(catenary::schema::gtfs::rail_map_corridors::attempt_id.eq(obsolete))
                 .filter(
-                    catenary::schema::gtfs::rail_shape_segments::allowed_spatial_query.eq(true),
+                    catenary::schema::gtfs::rail_map_corridors::allowed_spatial_query.eq(true),
                 ),
         ))
         .get_result::<bool>(&mut conn)
