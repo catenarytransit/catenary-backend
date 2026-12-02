@@ -289,7 +289,7 @@ pub(super) async fn build_tile(pool: &PgPool, z: u8, x: u32, y: u32, mode: Mode)
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx).await?;
     let snapshot_time = if overview {
-        Some(sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT transaction_timestamp()")
+        Some(sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT transaction_timestamp()")
             .fetch_one(&mut *tx).await?)
     } else { None };
     let mut encoder = Encoder::default();
