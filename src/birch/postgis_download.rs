@@ -303,7 +303,7 @@ pub async fn shapes_intercity_rail(
         x,
         y,
         simplification_threshold,
-        "route_type = 2 AND chateau != 'nationalrailuk'",
+        "route_type = 2",
     );
 
     // println!("Performing query \n {}", query_str);
