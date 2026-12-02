@@ -99,36 +99,23 @@ fn route_edges(
     let (bg, _) = colour_correction::corrected_route_colours(feed_id, gtfs, route);
     let bg = colour_string(bg);
     for pattern in patterns {
-        let key = (pattern.gtfs_shape_id.as_deref(), pattern.stop_sequence.clone());
+        // Synthetic stop-to-stop lines remain in gtfs.shapes only.
+        let Some(shape_id) = pattern.gtfs_shape_id.as_deref() else { continue; };
+        let key = (shape_id, pattern.stop_sequence.clone());
         if !seen.insert(key) {
             continue;
         }
         let stops = stations(gtfs, pattern)?;
-        let points = match pattern.gtfs_shape_id.as_deref() {
-            Some(id) => {
-                let raw = reader?.get_shape(id)?;
-                let points: Vec<_> = raw.into_iter().map(|p| [p.geometry.x(), p.geometry.y()])
-                    .filter(|p| {
-                        // Apply the same LA rail yard exclusion as the raw shape writer.
-                        !(feed_id == "f-9q5-metro~losangeles~rail" &&
-                            matches!(bg.as_str(), "eb131b" | "a05da5") && p[0] >= -118.2335698)
-                    }).filter(|p| p[0] != 0.0 && p[1] != 0.0).collect();
-                if points.windows(2).any(|p| (p[0][0] - p[1][0]).abs() > 1.0 || (p[0][1] - p[1][1]).abs() > 1.0) {
-                    return None;
-                }
-                points
-            }
-            None => {
-                // The existing fallback draws a line through stops. Use the
-                // canonical parent coordinates when available to avoid platform
-                // variants in generated geometry.
-                if stops.len() < 2 {
-                    return None;
-                }
-                stops.iter().map(|s| stop_point(gtfs, &s.id).unwrap_or(s.point)).collect()
-            }
-        };
-        let edges = rail_graph::pattern_edges(&route.id, pattern.gtfs_shape_id.as_deref(),
+        let raw = reader?.get_shape(shape_id)?;
+        let points: Vec<_> = raw.into_iter().map(|p| [p.geometry.x(), p.geometry.y()])
+            .filter(|p| {
+                !(feed_id == "f-9q5-metro~losangeles~rail" &&
+                    matches!(bg.as_str(), "eb131b" | "a05da5") && p[0] >= -118.2335698)
+            }).filter(|p| p[0] != 0.0 && p[1] != 0.0).collect();
+        if points.windows(2).any(|p| (p[0][0] - p[1][0]).abs() > 1.0 || (p[0][1] - p[1][1]).abs() > 1.0) {
+            return None;
+        }
+        let edges = rail_graph::pattern_edges(&route.id, Some(shape_id),
             points, &stops, rail_graph::projection_radius(route_type))?;
         input.extend(edges);
     }
@@ -151,6 +138,7 @@ impl Writer<'_> {
         route_id: Option<&str>, operator_display: bool) -> Vec<RailShapeSegment> {
         let mut rows = Vec::new();
         for edge in edges {
+            if edge.generated { continue; }
             let Some(route) = edge.routes.iter().next().and_then(|id| self.gtfs.routes.get(id)) else {
                 continue;
             };
@@ -194,7 +182,7 @@ impl Writer<'_> {
                         x: p[0], y: p[1], srid: Some(4326),
                     }).collect(),
                 },
-                stop_to_stop_generated: edge.generated,
+                stop_to_stop_generated: false,
                 allowed_spatial_query: false,
                 use_for_map: operator_display || route_id.is_some(),
             });
