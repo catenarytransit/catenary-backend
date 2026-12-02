@@ -1213,3 +1213,110 @@ mod tests {
         assert_eq!(out.len(), 2);
     }
 }
+
+/// Contract compatible degree-two chains for rendering, not routing.
+/// Never interpolate, snap or bridge a gap. Keep source identity to preserve
+/// source-specific filtering (e.g. UNGL) and exact route memberships.
+pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
+    use std::collections::HashMap;
+    let max_length = match route_type { 2 => 20_000.0, 0 | 5 => 3_000.0, _ => 5_000.0 };
+    const MAX_VERTICES: usize = 1024;
+    let mut incidence: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for (i,e) in input.iter().enumerate() {
+        incidence.entry(&e.from.node).or_default().push((i,0));
+        incidence.entry(&e.to.node).or_default().push((i,1));
+    }
+    let mut links = vec![[None;2];input.len()];
+    for ends in incidence.values() {
+        if ends.len() != 2 { continue; }
+        let (a,sa) = ends[0];
+        let (b,sb) = ends[1];
+        if a == b { continue; }
+        let (ea,eb) = (&input[a],&input[b]);
+        if ea.opaque || eb.opaque || ea.generated || eb.generated ||
+            ea.routes != eb.routes || ea.source_shape_id != eb.source_shape_id { continue; }
+        let endpoint = |e: &Edge, side: usize| {
+            if side == 0 { e.points.first().copied() } else { e.points.last().copied() }
+        };
+        let pa = endpoint(ea,sa);
+        if pa.is_none() || pa != endpoint(eb,sb) { continue; }
+        links[a][sa] = Some((b,sb));
+        links[b][sb] = Some((a,sa));
+    }
+    drop(incidence);
+    let lengths: Vec<_> = input.iter().map(Edge::length).collect();
+    let mut edges: Vec<_> = input.into_iter().map(Some).collect();
+    let mut output = Vec::new();
+    // Start at natural chain boundaries first, then handle cycles and chains
+    // split by size limits. Every edge is consumed exactly once.
+    for boundary_pass in [true,false] {
+        for i in 0..edges.len() {
+            if edges[i].is_none() { continue; }
+            let start = if links[i][0].is_none() { 0 }
+                else if links[i][1].is_none() { 1 }
+                else if boundary_pass { continue; } else { 0 };
+            let mut corridor = edges[i].take().unwrap();
+            if start == 1 {
+                std::mem::swap(&mut corridor.from,&mut corridor.to);
+                corridor.points.reverse();
+            }
+            let mut length = lengths[i];
+            let mut next = links[i][1-start];
+            while let Some((j,side)) = next {
+                let Some(edge) = edges[j].as_ref() else { break; };
+                if length + lengths[j] > max_length ||
+                    corridor.points.len().saturating_add(edge.points.len().saturating_sub(1)) > MAX_VERTICES {
+                    break;
+                }
+                let mut edge = edges[j].take().unwrap();
+                if side == 1 {
+                    std::mem::swap(&mut edge.from,&mut edge.to);
+                    edge.points.reverse();
+                }
+                corridor.points.extend(edge.points.into_iter().skip(1));
+                corridor.to = edge.to;
+                length += lengths[j];
+                corridor.pattern_length_m = corridor.pattern_length_m.max(edge.pattern_length_m);
+                next = links[j][1-side];
+            }
+            corridor.normalize();
+            output.push(corridor);
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod corridor_compaction_tests {
+    use super::*;
+    fn edge(a: &str,b: &str,x: f64,y: f64,route: &str) -> Edge {
+        Edge { from: Endpoint::station(a), to: Endpoint::station(b),
+            points: vec![[x,51.0],[y,51.0]], routes: BTreeSet::from([route.to_owned()]),
+            source_shape_id: Some("source".into()), pattern_length_m: 1000.0,
+            generated: false, opaque: false }
+    }
+    #[test]
+    fn joins_reversed_edges_without_changing_coordinates() {
+        let result = compact_map_corridors(vec![edge("a","b",0.,0.01,"r"),
+            edge("c","b",0.02,0.01,"r")],2);
+        assert_eq!(result.len(),1);
+        assert_eq!(result[0].points,vec![[0.,51.],[0.01,51.],[0.02,51.]]);
+    }
+    #[test]
+    fn keeps_branches_membership_changes_and_gaps() {
+        let a=edge("a","b",0.,0.01,"r");
+        let b=edge("b","c",0.01,0.02,"r");
+        assert_eq!(compact_map_corridors(vec![a.clone(),b.clone(),edge("b","d",0.01,0.03,"r")],2).len(),3);
+        assert_eq!(compact_map_corridors(vec![a.clone(),edge("b","c",0.01,0.02,"s")],2).len(),2);
+        assert_eq!(compact_map_corridors(vec![a,edge("b","c",0.011,0.02,"r")],2).len(),2);
+    }
+    #[test]
+    fn length_limit_and_closed_cycle() {
+        assert_eq!(compact_map_corridors(vec![edge("a","b",0.,0.04,"r"),
+            edge("b","c",0.04,0.08,"r")],0).len(),2);
+        let result=compact_map_corridors(vec![edge("a","b",0.,0.01,"r"),
+            edge("b","c",0.01,0.02,"r"),edge("c","a",0.02,0.,"r")],2);
+        assert_eq!(result.len(),1);
+        assert_eq!(result[0].points.first(),result[0].points.last());
+    }
+}
