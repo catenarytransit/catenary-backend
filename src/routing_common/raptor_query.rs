@@ -9,6 +9,163 @@ use std::time::Instant;
 
 const INF: i64 = i64::MAX / 4;
 
+/// Detailed diagnostics are opt-in and are collected in separate, untimed
+/// benchmark passes. Worker-local counters merge after parallel scanning.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct DiagnosticWork {
+    pub route_scans: u64,
+    pub stop_slots: u64,
+    pub lookup_calls: u64,
+    pub lookup_probes: u64,
+    pub label_emissions_or_improvements: u64,
+    pub footpaths_examined: u64,
+    pub rounds: u64,
+    pub chain_scans: u64,
+    pub slots_onboard: u64,
+    pub slots_before_boarding: u64,
+    pub boarding_attempts: u64,
+    pub route_scan_ms: f64,
+    pub route_mark_ms: f64,
+    pub walking_ms: f64,
+    pub elapsed_ms: f64,
+}
+impl DiagnosticWork {
+    pub(crate) fn snapshot(s:&RaptorStats)->Self {
+        Self{route_scans:s.routes_scanned,stop_slots:s.stop_events_scanned,
+            lookup_calls:s.transport_lookup_calls,lookup_probes:s.transport_lookup_probes,
+            label_emissions_or_improvements:s.labels_improved,footpaths_examined:s.footpath_edges_examined,
+            rounds:s.rounds,route_scan_ms:s.route_scan_ms,route_mark_ms:s.mhypraptor_route_mark_ms,
+            walking_ms:s.walking_ms,..Self::default()}
+    }
+    pub(crate) fn difference(self,before:Self)->Self {
+        Self{
+            route_scans:self.route_scans.saturating_sub(before.route_scans),
+            stop_slots:self.stop_slots.saturating_sub(before.stop_slots),
+            lookup_calls:self.lookup_calls.saturating_sub(before.lookup_calls),
+            lookup_probes:self.lookup_probes.saturating_sub(before.lookup_probes),
+            label_emissions_or_improvements:self.label_emissions_or_improvements.saturating_sub(before.label_emissions_or_improvements),
+            footpaths_examined:self.footpaths_examined.saturating_sub(before.footpaths_examined),
+            rounds:self.rounds.saturating_sub(before.rounds),
+            chain_scans:self.chain_scans.saturating_sub(before.chain_scans),
+            slots_onboard:self.slots_onboard.saturating_sub(before.slots_onboard),
+            slots_before_boarding:self.slots_before_boarding.saturating_sub(before.slots_before_boarding),
+            boarding_attempts:self.boarding_attempts.saturating_sub(before.boarding_attempts),
+            route_scan_ms:(self.route_scan_ms-before.route_scan_ms).max(0.0),
+            route_mark_ms:(self.route_mark_ms-before.route_mark_ms).max(0.0),
+            walking_ms:(self.walking_ms-before.walking_ms).max(0.0),
+            elapsed_ms:(self.elapsed_ms-before.elapsed_ms).max(0.0),
+        }
+    }
+    pub(crate) fn add(&mut self,other:&Self){
+        self.route_scans += other.route_scans;
+        self.stop_slots += other.stop_slots;
+        self.lookup_calls += other.lookup_calls;
+        self.lookup_probes += other.lookup_probes;
+        self.label_emissions_or_improvements += other.label_emissions_or_improvements;
+        self.footpaths_examined += other.footpaths_examined;
+        self.rounds += other.rounds;
+        self.chain_scans += other.chain_scans;
+        self.slots_onboard += other.slots_onboard;
+        self.slots_before_boarding += other.slots_before_boarding;
+        self.boarding_attempts += other.boarding_attempts;
+        self.route_scan_ms += other.route_scan_ms;
+        self.route_mark_ms += other.route_mark_ms;
+        self.walking_ms += other.walking_ms;
+        self.elapsed_ms += other.elapsed_ms;
+    }
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DiagnosticLookup {
+    pub binary_search_probes: u64,
+    pub candidate_probes: u64,
+    pub original_calendar_rejected: u64,
+    pub retained_calendar_rejected: u64,
+    pub partition_rejected: u64,
+    pub realtime_rejected: u64,
+    pub other_filter_rejected: u64,
+    pub invalid_service_day: u64,
+    pub successes: u64,
+    pub exhausted: u64,
+    pub bound_prunes: u64,
+    pub inactive_event_days: u64,
+}
+impl DiagnosticLookup{
+    fn add(&mut self,other:&Self){
+        self.binary_search_probes += other.binary_search_probes;
+        self.candidate_probes += other.candidate_probes;
+        self.original_calendar_rejected += other.original_calendar_rejected;
+        self.retained_calendar_rejected += other.retained_calendar_rejected;
+        self.partition_rejected += other.partition_rejected;
+        self.realtime_rejected += other.realtime_rejected;
+        self.other_filter_rejected += other.other_filter_rejected;
+        self.invalid_service_day += other.invalid_service_day;
+        self.successes += other.successes;
+        self.exhausted += other.exhausted;
+        self.bound_prunes += other.bound_prunes;
+        self.inactive_event_days += other.inactive_event_days;
+    }
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DiagnosticMark {
+    pub entries: u64,
+    pub partition_rejected: u64,
+    pub calendar_rejected: u64,
+    pub direction_rejected: u64,
+    pub mode_rejected: u64,
+    pub duplicates: u64,
+    pub new_marks: u64,
+    pub elapsed_ms:f64,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DetailedRaptorDiagnostics {
+    pub endpoint_activation:Option<serde_json::Value>,
+    pub original_routes:std::collections::BTreeMap<u32,DiagnosticWork>,
+    pub compressed_routes:std::collections::BTreeMap<u32,DiagnosticWork>,
+    pub phases:std::collections::BTreeMap<String,DiagnosticWork>,
+    pub original_lookup:DiagnosticLookup,
+    pub compressed_lookup:DiagnosticLookup,
+    pub original_mark:DiagnosticMark,
+    pub compressed_mark:DiagnosticMark,
+    pub cross_cell_footpaths_examined:u64,
+    pub same_cell_or_unserved_footpaths_examined:u64,
+    pub transfer_labels_improved:u64,
+    pub transfer_labels_dominated:u64,
+    pub transfer_labels_bound_pruned:u64,
+    pub reconstruction_ms:f64,
+}
+impl DetailedRaptorDiagnostics{
+    pub(crate) fn merge_worker(&mut self,other:&Self){
+        for (&route,work) in &other.original_routes{
+            self.original_routes.entry(route).or_default().add(work);
+        }
+        for (&route,work) in &other.compressed_routes{
+            self.compressed_routes.entry(route).or_default().add(work);
+        }
+        self.original_lookup.add(&other.original_lookup);
+        self.compressed_lookup.add(&other.compressed_lookup);
+    }
+}
+impl RaptorStats{
+    pub(crate) fn diagnostic_lookup(&mut self,compressed:bool)->Option<&mut DiagnosticLookup>{
+        self.detailed.as_deref_mut().map(|d|if compressed{&mut d.compressed_lookup}else{&mut d.original_lookup})
+    }
+    pub(crate) fn record_diagnostic_scan(&mut self,route:u32,compressed:bool,
+        before:Option<(DiagnosticWork,Instant)>,chain_scans:u64,onboard:u64,
+        before_boarding:u64,boarding_attempts:u64){
+        let Some((before,started))=before else{return;};
+        let mut work=DiagnosticWork::snapshot(self).difference(before);
+        work.elapsed_ms=started.elapsed().as_secs_f64()*1000.0;
+        work.chain_scans=chain_scans;
+        work.slots_onboard=onboard;
+        work.slots_before_boarding=before_boarding;
+        work.boarding_attempts=boarding_attempts;
+        if let Some(d)=self.detailed.as_deref_mut(){
+            let routes=if compressed{&mut d.compressed_routes}else{&mut d.original_routes};
+            routes.entry(route).or_default().add(&work);
+        }
+    }
+}
+
 /// Work counters describe the search, not allocations in OSR or metadata hydration.
 /// Keep the fields additive so production logs remain comparable across revisions.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -96,6 +253,8 @@ pub struct RaptorStats {
     /// Completed half-open PONG departure/arrival interval in Unix seconds.
     pub pong_interval_from: Option<i64>,
     pub pong_interval_to: Option<i64>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub detailed:Option<Box<DetailedRaptorDiagnostics>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

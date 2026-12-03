@@ -5,7 +5,7 @@
 //! One-to-many latest-first profiles are bounded in wall time; unfinished
 //! sources retain structural coverage. Mt-KaHyPar runs only during preprocessing.
 use super::nigiri_raptor::transfer_duration;
-use super::raptor_query::{Query, RaptorStats, WalkingEndpoint, transport_event_second};
+use super::raptor_query::{DiagnosticMark, Query, RaptorStats, WalkingEndpoint, transport_event_second};
 use super::timetable::{LocationIdx, RouteIdx, TransportIdx, TrafficDays, ZeroCopyTimetable, MAX_DAYS};
 use super::routing_index::{IndexArray, Section, read_slice, write_slice};
 use bytemuck::{Pod, Zeroable};
@@ -2258,20 +2258,34 @@ impl QueryMask {
     // The dedicated pure stop adjacency contains (new route ID, reduced
     // position), never an original timetable route or stop position.
     pub(crate) fn mark_pure_at(&self,stop:usize,reverse:bool,
-        window:(i64,i64),first:&mut [usize],touched:&mut Vec<usize>)->bool{
+        window:(i64,i64),first:&mut [usize],touched:&mut Vec<usize>,
+        mut diagnostic:Option<&mut DiagnosticMark>)->bool{
         let mut any=false;
         for &(id,pos) in self.pure_routes_at(stop){
             let id=id as usize;
-            if self.pure_enabled[id]==0{continue;}
+            if let Some(d)=diagnostic.as_deref_mut(){d.entries+=1;}
+            if self.pure_enabled[id]==0{
+                if let Some(d)=diagnostic.as_deref_mut(){d.partition_rejected+=1;}
+                continue;
+            }
             let pure=&self.pure_routes[id];
-            if !event_days_intersect(&pure.event_days,window.0,window.1){continue;}
+            if !event_days_intersect(&pure.event_days,window.0,window.1){
+                if let Some(d)=diagnostic.as_deref_mut(){d.calendar_rejected+=1;}
+                continue;
+            }
             let stops=&pure.stops;
             let pos=pos as usize;
             let board=if reverse{pos>0 && stops[pos].inbound()}
                 else{pos+1<stops.len() && stops[pos].outbound()};
-            if !board{continue;}
+            if !board{
+                if let Some(d)=diagnostic.as_deref_mut(){d.direction_rejected+=1;}
+                continue;
+            }
             let step=if reverse{stops.len()-pos-1}else{pos};
-            if first[id]==usize::MAX{touched.push(id);}
+            if first[id]==usize::MAX{
+                touched.push(id);
+                if let Some(d)=diagnostic.as_deref_mut(){d.new_marks+=1;}
+            }else if let Some(d)=diagnostic.as_deref_mut(){d.duplicates+=1;}
             first[id]=first[id].min(step);
             any=true;
         }
@@ -2351,7 +2365,45 @@ impl Index {
         Ok(())
     }
 
-    pub(crate) fn mask(&self,tt:&ZeroCopyTimetable<'_>,q:&Query)->Option<QueryMask> {
+    pub(crate) fn diagnostic_endpoint_masks(&self)->Arc<Vec<(u64,u64)>>{
+        Arc::clone(&self.endpoint_masks)
+    }
+
+    pub(crate) fn endpoint_trace(&self,tt:&ZeroCopyTimetable<'_>,q:&Query)->serde_json::Value{
+        let level=self.levels.last().expect("validated partition");
+        let describe=|endpoints:&[WalkingEndpoint],access:bool|{
+            let mut endpoints=endpoints.to_vec();
+            endpoints.sort_by_key(|e|(e.seconds,e.stop.0));
+            let mut combined=0u64;
+            let mut rows=Vec::new();
+            for ep in endpoints{
+                let loc=ep.stop.idx();
+                let masks=self.endpoint_masks[loc];
+                let mask=if access{masks.0}else{masks.1};
+                let new=mask&!combined;combined|=mask;
+                let coords=tt.coordinates()[loc];
+                let routes=tt.routes_at(ep.stop).iter().copied().filter(|&r|{
+                    let stops=tt.stops_on(r);
+                    stops.iter().enumerate().any(|(pos,s)|s.location()==ep.stop &&
+                        if access{pos+1<stops.len() && s.outbound()}else{pos>0 && s.inbound()})
+                }).map(|r|serde_json::json!({"route":r.0,"cell":level.cells[r.idx()]})).collect::<Vec<_>>();
+                rows.push(serde_json::json!({"location":loc,"stop_id":tt.get_string(tt.location_id()[loc]),
+                    "name":tt.get_string(tt.location_name()[loc]),"parent":tt.location_parent()[loc].0,
+                    "lat":coords.lat,"lon":coords.lon,"walking_seconds":ep.seconds,
+                    "cells":mask,"new_cells":new,"cumulative_cells":combined,"routes":routes}));
+            }
+            (combined,rows)
+        };
+        let (src,access)=describe(&q.access,true);
+        let (dst,egress)=describe(&q.egress,false);
+        serde_json::json!({"source_mask":src,"target_mask":dst,
+            "active_mask":src|dst|level.core_cell.map_or(0,|c|1u64<<c),
+            "cell_count":level.cell_count,"access":access,"egress":egress})
+    }
+
+    // The extra modes are diagnostic controls, not the paper's event-flag
+    // variant. Retained-routes restores full original timing and calendars.
+    pub(crate) fn mask_mode(&self,tt:&ZeroCopyTimetable<'_>,q:&Query,mode:&str)->Option<QueryMask> {
         let n=tt.route_transport_ranges().len();
         if q.allowed_modes!=u16::MAX || q.max_boardings>BOARDINGS || i64::from(q.max_duration_seconds)>MAX_PROFILE_DURATION {
             eprintln!("HypRAPTOR query-mask fallback: unsupported query modes={} boardings={} duration={}",
@@ -2369,7 +2421,7 @@ impl Index {
         let active=src|dst|level.core_cell.map_or(0,|c|1u64<<c);
         // A saturated query cannot benefit from the compressed index.
         // Return before allocating route masks or visiting pure members.
-        if active.count_ones() as usize==level.cell_count{
+        if mode!="mask-only" && active.count_ones() as usize==level.cell_count{
             eprintln!("HypRAPTOR query-mask fallback: all endpoint cells active src={src:#x} dst={dst:#x}");
             return None;
         }
@@ -2393,7 +2445,7 @@ impl Index {
             if full_cells&(1u64<<c)!=0 {continue;}
             for e in &f.events{
                 let r=e.route as usize;
-                if self.prefer_full.get(r).copied().unwrap_or(false){
+                if mode=="retained-routes" || self.prefer_full.get(r).copied().unwrap_or(false){
                     routes[r]=true;
                     expanded_routes+=1;
                 }else{
@@ -2401,12 +2453,13 @@ impl Index {
                 }
             }
         }
+        if mode=="mask-only"{routes.fill(true);restricted.fill(false);expanded_routes=0;}
         let mut pure_enabled=vec![0u64;self.pure_routes.len()];
         for (id,pure) in self.pure_routes.iter().enumerate(){
             pure_enabled[id]=pure.members.iter().filter(|m|restricted[m.route.idx()])
                 .fold(0u64,|bits,m|bits|(1u64<<m.cell));
         }
-        if routes.iter().all(|&v|v) && pure_enabled.iter().all(|&m|m==0) {
+        if mode!="mask-only" && routes.iter().all(|&v|v) && pure_enabled.iter().all(|&m|m==0) {
             // An unrestricted scan is faster without the mask branch. This is
             // a safety fallback, not proof that all eight cells must be active.
             // Separate saturated hub memberships from incomplete cells so the

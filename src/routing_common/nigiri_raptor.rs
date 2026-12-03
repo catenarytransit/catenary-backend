@@ -4,10 +4,10 @@
 //! Search labels are best_, tmp_, and round_times_; no predecessor labels
 //! or journey reconstruction participate in route/transfer relaxation.
 use crate::routing_common::profile_compact::{LowerBoundTopology, point_lower_bounds};
-use crate::routing_common::raptor_query::{Query, RaptorStats, WalkingEndpoint};
+use crate::routing_common::raptor_query::{DiagnosticWork, DetailedRaptorDiagnostics, Query, RaptorStats, WalkingEndpoint};
 use crate::routing_common::realtime_region::RegionRealtimeSnapshot;
 use crate::routing_common::timetable::{DayIdx, Delta, LocationIdx, RouteIdx, ZeroCopyTimetable};
-use crate::routing_common::transport_index::TransportIndex;
+use crate::routing_common::transport_index::{TransportIndex,LookupEligibility};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -89,6 +89,7 @@ pub(crate) struct NigiriRaptor {
     prev_station_mark_: Marks,
     route_mark_: Marks,
     route_mask: Option<super::mhypraptor::QueryMask>,
+    diagnostic_endpoint_masks:Option<Arc<Vec<(u64,u64)>>>,
     compressed_first:Vec<usize>,
     compressed_touched:Vec<usize>,
     pub(crate) reverse: bool,
@@ -165,7 +166,23 @@ impl NigiriRaptor {
         };
         let invalid = if reverse { NEG_INF } else { INF };
         let mask_started = Instant::now();
-        let route_mask = topology.mhypraptor.as_ref().and_then(|index| index.mask(tt, q));
+        let detailed=std::env::var("MHYPRAPTOR_DIAGNOSTICS").as_deref()==Ok("1");
+        let query_mode=std::env::var("MHYPRAPTOR_QUERY_MODE").unwrap_or_else(|_|"cr".into());
+        ensure!(matches!(query_mode.as_str(),"cr"|"unrestricted"|"retained-routes"|"mask-only"),
+            "invalid MHYPRAPTOR_QUERY_MODE");
+        if detailed{
+            stats.detailed=Some(Box::new(DetailedRaptorDiagnostics::default()));
+        }
+        let diagnostic_endpoint_masks=if detailed{
+            topology.mhypraptor.as_ref().map(|index|{
+                if let Some(d)=stats.detailed.as_deref_mut(){
+                    d.endpoint_activation=Some(index.endpoint_trace(tt,q));
+                }
+                index.diagnostic_endpoint_masks()
+            })
+        }else{None};
+        let route_mask = topology.mhypraptor.as_ref().and_then(|index|
+            if query_mode=="unrestricted"{None}else{index.mask_mode(tt,q,&query_mode)});
         if let Some(index)=topology.mhypraptor.as_ref() {
             stats.mhypraptor_total_cells=index.cell_count();
             stats.mhypraptor_active_cells=Some(route_mask.as_ref().map_or(stats.mhypraptor_total_cells,|m|m.active_cells));
@@ -190,6 +207,7 @@ impl NigiriRaptor {
             compressed_first:vec![usize::MAX;route_mask.as_ref().map_or(0,|m|m.group_count())],
             compressed_touched:Vec::new(),
             route_mask,
+            diagnostic_endpoint_masks,
             reverse,
             target,
             allowed_modes: q.allowed_modes,
@@ -363,6 +381,8 @@ impl NigiriRaptor {
             max_boardings < self.round_times_.len(),
             "point boarding budget exceeds buffers"
         );
+        let diagnostic_before=self.stats_.detailed.as_ref().map(|_|(DiagnosticWork::snapshot(&self.stats_),Instant::now()));
+        let phase=if self.bounds_.is_some(){"pong"}else if self.stats_.profile_anchor_events==0{"initial_ping"}else{"subsequent_ping"};
         self.bounds_last_k_ = if self.bounds_.is_some() {
             max_boardings
         } else {
@@ -414,24 +434,42 @@ impl NigiriRaptor {
                 if stop == self.target {
                     continue;
                 }
+                let original_started=self.stats_.detailed.as_ref().map(|_|Instant::now());
                 for &route in tt.routes_at(LocationIdx(stop as u32)) {
-                    if !self.route_allowed(route){continue;}
+                    if let Some(d)=self.stats_.detailed.as_deref_mut(){d.original_mark.entries+=1;}
+                    if !self.route_allowed(route){
+                        if let Some(d)=self.stats_.detailed.as_deref_mut(){d.original_mark.partition_rejected+=1;}
+                        continue;
+                    }
                     if !crate::routing_common::mode_filter::allows_route(
                         tt,
                         route,
                         self.allowed_modes,
                     ) {
+                        if let Some(d)=self.stats_.detailed.as_deref_mut(){d.original_mark.mode_rejected+=1;}
                         continue;
+                    }
+                    if let Some(d)=self.stats_.detailed.as_deref_mut(){
+                        if self.route_mark_.test(route.idx()){d.original_mark.duplicates+=1;}
+                        else{d.original_mark.new_marks+=1;}
                     }
                     any_marked = true;
                     self.route_mark_.set(route.idx());
+                }
+                if let (Some(start),Some(d))=(original_started,self.stats_.detailed.as_deref_mut()){
+                    d.original_mark.elapsed_ms+=start.elapsed().as_secs_f64()*1000.0;
                 }
                 if let (Some(mask),Some(window))=(self.route_mask.as_ref(),pure_window){
                     // Paper §4.3: pure fill-in routes have independent IDs.
                     // Skip date variants with no event in this round's
                     // feasible boarding window before touching their scans.
+                    let started=self.stats_.detailed.as_ref().map(|_|Instant::now());
                     any_marked|=mask.mark_pure_at(stop,self.reverse,window,
-                        &mut self.compressed_first,&mut self.compressed_touched);
+                        &mut self.compressed_first,&mut self.compressed_touched,
+                        self.stats_.detailed.as_deref_mut().map(|d|&mut d.compressed_mark));
+                    if let (Some(start),Some(d))=(started,self.stats_.detailed.as_deref_mut()){
+                        d.compressed_mark.elapsed_ms+=start.elapsed().as_secs_f64()*1000.0;
+                    }
                 }
             }
             self.stats_.mhypraptor_route_mark_ms+=mark_started.elapsed().as_secs_f64()*1000.0;
@@ -483,6 +521,13 @@ impl NigiriRaptor {
                 dest_time: destination,
                 boardings: k,
             });
+        }
+        if let Some((before,start))=diagnostic_before{
+            let mut work=DiagnosticWork::snapshot(&self.stats_).difference(before);
+            work.elapsed_ms=start.elapsed().as_secs_f64()*1000.0;
+            if let Some(d)=self.stats_.detailed.as_deref_mut(){
+                d.phases.entry(phase.into()).or_default().add(&work);
+            }
         }
         Ok(result)
     }
@@ -606,11 +651,13 @@ impl NigiriRaptor {
         }
         // The immutable snapshot includes the previous round, station marks,
         // calendars and pruning bounds. No label/bound changes until the join.
+        let detailed=self.stats_.detailed.is_some();
         self.route_buffers[..workers]
             .par_iter_mut()
             .enumerate()
             .for_each(|(worker, buffer)| {
                 buffer.reset(scan.reverse);
+                if detailed{buffer.stats.detailed=Some(Box::new(DetailedRaptorDiagnostics::default()));}
                 let RouteBuffer {
                     arrivals,
                     touched,
@@ -689,6 +736,9 @@ impl NigiriRaptor {
             self.best_[target] = time;
             self.station_mark_.set(target);
             self.stats_.labels_improved += 1;
+            if let Some(d)=self.stats_.detailed.as_deref_mut(){d.transfer_labels_improved+=1;}
+        }else if let Some(d)=self.stats_.detailed.as_deref_mut(){
+            if improves{d.transfer_labels_bound_pruned+=1;}else{d.transfer_labels_dominated+=1;}
         }
     }
     fn update_intermodal_footpaths(&mut self, k: usize) {
@@ -744,6 +794,13 @@ impl NigiriRaptor {
                 }
                 self.stats_.footpath_edges_examined += 1;
                 let to = fp.target().idx();
+                if let (Some(d),Some(masks))=(self.stats_.detailed.as_deref_mut(),self.diagnostic_endpoint_masks.as_ref()){
+                    let (a,b)=if self.reverse{(to,from)}else{(from,to)};
+                    let alight=masks[a].1;let board=masks[b].0;
+                    if alight!=0 && board!=0 && (alight|board).count_ones()>1{
+                        d.cross_cell_footpaths_examined+=1;
+                    }else{d.same_cell_or_unserved_footpaths_examined+=1;}
+                }
                 if let Some(mask)=self.route_mask.as_ref(){
                     use super::mhypraptor::FootpathPolicy;
                     if mask.footpath_policy!=FootpathPolicy::Off && !mask.can_board_at(to,self.reverse){
@@ -842,6 +899,8 @@ impl RouteScan<'_> {
         let pure=mask.pure_route(id);
         let first_step=self.compressed_first[id];
         if first_step==usize::MAX{return;}
+        let before=stats.detailed.as_ref().map(|_|(DiagnosticWork::snapshot(stats),Instant::now()));
+        let (mut chains,mut onboard_slots,mut before_boarding,mut attempts)=(0u64,0u64,0u64,0u64);
         stats.routes_scanned+=1;
         stats.mhypraptor_groups_considered+=pure.chains.len() as u64;
         let scanned_before=stats.stop_events_scanned;
@@ -852,12 +911,14 @@ impl RouteScan<'_> {
             let chain=&pure_chain.transport;
             if !chain.has_event_days(lo,hi){continue;}
             stats.mhypraptor_groups_scanned+=1;
+            if before.is_some(){chains+=1;}
             let mut onboard:Option<(DeltaTime,usize)>=None;
                 for step in first_step..len{
                     let pos=if self.reverse{len-step-1}else{step};
                     let stop=stops[pos];
                     let loc=stop.location().idx();
                     stats.stop_events_scanned+=1;
+                    if before.is_some(){if onboard.is_some(){onboard_slots+=1;}else{before_boarding+=1;}}
                     let finish=if self.reverse{
                         stop.outbound() && pos+1<len
                     }else{stop.inbound() && pos>0};
@@ -891,16 +952,19 @@ impl RouteScan<'_> {
                         stats.transport_lookup_skipped_onboard+=1;
                         continue;
                     }
-                    let Some((selected,col))=chain.select_filtered_column_with_index(
+                    if before.is_some(){attempts+=1;}
+                    let Some((selected,col))=chain.select_filtered_column_diagnosed(
                         tt,slot,self.base+i64::from(ready),self.reverse,
                         self.base+i64::from(self.destination_bound),
-                        self.lower_bounds[loc],stats,
+                        self.lower_bounds[loc],stats,true,
                         |transport,day,column|{
-                            pure_chain.active_on(column,day)
-                                && mask.transport_enabled(tt,transport) && self.realtime.is_none_or(|rt|{
+                            if !pure_chain.active_on(column,day){LookupEligibility::RetainedCalendar}
+                            else if !mask.transport_enabled(tt,transport){LookupEligibility::Partition}
+                            else if !self.realtime.is_none_or(|rt|{
                                 u16::try_from(day).ok().is_some_and(|d|
                                     !rt.is_static_suppressed(transport,DayIdx(d)))
-                            })
+                            }){LookupEligibility::Realtime}
+                            else{LookupEligibility::Allowed}
                         },
                     )else{continue;};
                     if onboard_time.is_none_or(|old|{
@@ -915,6 +979,7 @@ impl RouteScan<'_> {
         }
         stats.mhypraptor_compressed_stop_events+=
             stats.stop_events_scanned-scanned_before;
+        stats.record_diagnostic_scan(id as u32,true,before,chains,onboard_slots,before_boarding,attempts);
     }
 
     fn update_full_route(
@@ -924,6 +989,8 @@ impl RouteScan<'_> {
         stats: &mut RaptorStats,
         mut emit: impl FnMut(usize, DeltaTime),
     ) {
+        let before=stats.detailed.as_ref().map(|_|(DiagnosticWork::snapshot(stats),Instant::now()));
+        let (mut onboard_slots,mut before_boarding,mut attempts)=(0u64,0u64,0u64);
         stats.routes_scanned += 1;
         let stops = tt.stops_on(route);
         // Gentian coalesces FIFO chains under a public route. Each chain is
@@ -937,6 +1004,7 @@ impl RouteScan<'_> {
                 let stop=stops[pos];
                 let loc = stop.location().idx();
                 stats.stop_events_scanned += 1;
+                if before.is_some(){if onboard.is_some(){onboard_slots+=1;}else{before_boarding+=1;}}
                 let finish = if self.reverse {
                     stop.outbound() && pos + 1 < stops.len()
                 } else {
@@ -989,20 +1057,21 @@ impl RouteScan<'_> {
                     stats.transport_lookup_skipped_onboard += 1;
                     continue;
                 }
-                let Some(selected) = chain.select_filtered(
+                if before.is_some(){attempts+=1;}
+                let Some((selected,_)) = chain.select_filtered_column_diagnosed(
                     tt,
                     slot,
                     self.base + i64::from(ready),
                     self.reverse,
                     self.base + i64::from(self.destination_bound),
                     self.lower_bounds[loc],
-                    stats,
-                    |transport, day| {
-                        self.realtime.is_none_or(|rt| {
+                    stats,false,
+                    |transport, day,_| {
+                        if self.realtime.is_none_or(|rt| {
                             u16::try_from(day)
                                 .ok()
                                 .is_some_and(|d| !rt.is_static_suppressed(transport, DayIdx(d)))
-                        })
+                        }){LookupEligibility::Allowed}else{LookupEligibility::Realtime}
                     },
                 ) else {
                     continue;
@@ -1021,6 +1090,8 @@ impl RouteScan<'_> {
                 }
             }
         }
+        stats.record_diagnostic_scan(route.0,false,before,transports.chains(route).len() as u64,
+            onboard_slots,before_boarding,attempts);
     }
 }
 
@@ -1068,6 +1139,9 @@ impl RouteBuffer {
         to.transport_days_tested += from.transport_days_tested;
         to.active_transport_days += from.active_transport_days;
         to.transport_bound_prunes += from.transport_bound_prunes;
+        if let (Some(to),Some(from))=(to.detailed.as_deref_mut(),from.detailed.as_deref()){
+            to.merge_worker(from);
+        }
     }
 }
 
