@@ -7,10 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Point = [f64; 2];
 const METRES_PER_DEGREE: f64 = 111_195.0;
 const CUT_EPSILON: f64 = 0.5;
-// Bound expensive geometric work, rather than merely counting path pairs.
-const MAX_SAMPLE_WORK: usize = 250_000_000;
+// Spatial partition size in degrees; matching uses metric halos per section.
+const PARTITION_DEGREES: f64 = 0.5;
 const SECTION_LENGTH_M: f64 = 2_000.0;
-const MAX_CANDIDATES_PER_PATH: usize = 32_768;
 
 #[derive(Clone)]
 struct IndexedBox {
@@ -382,6 +381,7 @@ pub struct Edge {
     pub points: Vec<Point>,
     pub routes: BTreeSet<String>,
     pub source_shape_id: Option<String>,
+    pub source_shape_ids: BTreeSet<String>,
     pub pattern_length_m: f64,
     pub generated: bool,
     // Unprojectable shapes remain visible as independent full source shapes.
@@ -437,6 +437,7 @@ pub fn pattern_edges(
         points,
         routes: route_ids.clone(),
         source_shape_id: Some(source_shape_id.to_owned()),
+        source_shape_ids: BTreeSet::from([source_shape_id.to_owned()]),
         pattern_length_m: path.length(),
         generated: false,
         opaque,
@@ -767,9 +768,6 @@ fn filtered_candidates(
         for hit in index.locate_in_envelope_intersecting(&section.bounds) {
             if hit.index > i && include(hit.index) {
                 candidates.insert(hit.index);
-                if candidates.len() >= MAX_CANDIDATES_PER_PATH {
-                    return candidates;
-                }
             }
         }
     }
@@ -806,6 +804,7 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         let key = e.id();
         if let Some(old) = exact.get_mut(&key) {
             old.routes.extend(e.routes);
+            old.source_shape_ids.extend(e.source_shape_ids);
         } else {
             exact.insert(key, e);
         }
@@ -824,47 +823,61 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         }
     }
     let started = std::time::Instant::now();
-    let index = RTree::bulk_load(
-        paths
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| section_boxes(p, i, 0.0))
-            .collect(),
-    );
-    let mut common = Vec::new();
-    let mut comparisons = 0usize;
-    let mut work = 0usize;
-    let mut limited = false;
-    'pairs: for (i, a) in paths.iter().enumerate() {
-        let nearby = filtered_candidates(a, i, &index, tolerance, |j| {
-            !route_first || edges[i].routes.len() != 1 || edges[i].routes != edges[j].routes
-        });
-        limited |= nearby.len() >= MAX_CANDIDATES_PER_PATH;
-        for j in nearby {
-            // Charge for the maximum traversal length of each verification,
-            // including forward/reverse equivalence and overlap sampling.
-            let estimate =
-                (a.length().max(paths[j].length()) / (tolerance * 0.35).max(5.0)).ceil() as usize;
-            let charge = estimate.saturating_add(1).saturating_mul(4);
-            if charge > MAX_SAMPLE_WORK.saturating_sub(work) {
-                limited = true;
-                break 'pairs;
+    // Index short sections into geographic cells. Query each section with a
+    // metric halo, including neighboring cells; a path pair is verified once.
+    fn cells(bounds: &AABB<Point>) -> impl Iterator<Item = (i32, i32)> {
+        let lo = bounds.lower();
+        let hi = bounds.upper();
+        let x = |v: f64| (v.clamp(-180.0, 180.0) / PARTITION_DEGREES).floor() as i32;
+        let y = |v: f64| (v.clamp(-90.0, 90.0) / PARTITION_DEGREES).floor() as i32;
+        (x(lo[0])..=x(hi[0])).flat_map(move |i| (y(lo[1])..=y(hi[1])).map(move |j| (i,j)))
+    }
+    let mut partitions: BTreeMap<(i32,i32), Vec<IndexedBox>> = BTreeMap::new();
+    let mut station_pairs: BTreeMap<(String,String), Vec<usize>> = BTreeMap::new();
+    for (i,p) in paths.iter().enumerate() {
+        for section in section_boxes(p,i,0.0) {
+            for cell in cells(&section.bounds) {
+                partitions.entry(cell).or_default().push(section.clone());
             }
-            work += charge;
-            comparisons += 1;
-            common.extend(overlaps(a, &paths[j], i, j, tolerance));
+        }
+        if let (Some(a),Some(b)) = (&edges[i].from.station,&edges[i].to.station) {
+            let key = if a <= b { (a.clone(),b.clone()) } else { (b.clone(),a.clone()) };
+            station_pairs.entry(key).or_default().push(i);
         }
     }
-    if limited {
-        eprintln!("Rail graph work budget reached; retaining unmerged corridors");
+    let partitions: BTreeMap<_,_> = partitions.into_iter()
+        .map(|(cell,sections)| (cell,RTree::bulk_load(sections))).collect();
+    let mut common = Vec::new();
+    let mut comparisons = 0usize;
+    let mut station_candidates = 0usize;
+    for (i,a) in paths.iter().enumerate() {
+        let include = |j: usize| j > i &&
+            (!route_first || edges[i].routes.len() != 1 || edges[i].routes != edges[j].routes);
+        let mut nearby = BTreeSet::new();
+        if let (Some(a),Some(b)) = (&edges[i].from.station,&edges[i].to.station) {
+            let key = if a <= b { (a.clone(),b.clone()) } else { (b.clone(),a.clone()) };
+            if let Some(indices) = station_pairs.get(&key) {
+                nearby.extend(indices.iter().copied().filter(|&j| include(j)));
+            }
+        }
+        station_candidates += nearby.len();
+        for section in section_boxes(a,i,tolerance) {
+            for cell in cells(&section.bounds) {
+                if let Some(index) = partitions.get(&cell) {
+                    for hit in index.locate_in_envelope_intersecting(&section.bounds) {
+                        if include(hit.index) { nearby.insert(hit.index); }
+                    }
+                }
+            }
+        }
+        for j in nearby {
+            comparisons += 1;
+            common.extend(overlaps(a,&paths[j],i,j,tolerance));
+        }
     }
     eprintln!(
-        "Rail graph: paths={} comparisons={} estimated_samples={} overlaps={} elapsed={:.2}s",
-        paths.len(),
-        comparisons,
-        work,
-        common.len(),
-        started.elapsed().as_secs_f64()
+        "Rail graph: paths={} partitions={} station_candidates={} comparisons={} overlaps={} elapsed={:.2}s",
+        paths.len(), partitions.len(), station_candidates, comparisons, common.len(), started.elapsed().as_secs_f64()
     );
     let mut cuts: Vec<Vec<Cut>> = edges
         .iter()
@@ -887,38 +900,30 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
             add_cut(&mut cuts[i], m, Endpoint::virtual_at(paths[i].point(m)));
         }
     }
-    // Propagate intermediate station/junction boundaries through the common
-    // subpaths. Bounded iterations only reduce deduplication, never coverage.
-    for _ in 0..8 {
-        let mut changed = false;
-        for o in &common {
-            let a = cuts[o.a].clone();
-            let b = cuts[o.b].clone();
-            changed |= propagate(
-                &a,
-                &mut cuts[o.b],
-                &paths[o.a],
-                &paths[o.b],
-                o.a0,
-                o.a1,
-                o.b0,
-                o.b1,
-                tolerance,
-            );
-            changed |= propagate(
-                &b,
-                &mut cuts[o.a],
-                &paths[o.b],
-                &paths[o.a],
-                o.b0,
-                o.b1,
-                o.a0,
-                o.a1,
-                tolerance,
-            );
-        }
-        if !changed {
-            break;
+    // Worklist: only revisit overlaps incident to a changed path, until
+    // all cut correspondences stabilize (add_cut coalesces sub-metre cuts).
+    let mut incident = vec![Vec::new(); paths.len()];
+    for (k,o) in common.iter().enumerate() {
+        incident[o.a].push(k);
+        incident[o.b].push(k);
+    }
+    let mut queue: std::collections::VecDeque<_> = (0..common.len()).collect();
+    let mut queued = vec![true; common.len()];
+    while let Some(k) = queue.pop_front() {
+        queued[k] = false;
+        let o = &common[k];
+        let a = cuts[o.a].clone();
+        let b = cuts[o.b].clone();
+        let changed_b = propagate(&a,&mut cuts[o.b],&paths[o.a],&paths[o.b],
+            o.a0,o.a1,o.b0,o.b1,tolerance);
+        let changed_a = propagate(&b,&mut cuts[o.a],&paths[o.b],&paths[o.a],
+            o.b0,o.b1,o.a0,o.a1,tolerance);
+        for (path,changed) in [(o.a,changed_a),(o.b,changed_b)] {
+            if changed {
+                for &next in &incident[path] {
+                    if !queued[next] { queued[next] = true; queue.push_back(next); }
+                }
+            }
         }
     }
     for c in &mut cuts {
@@ -985,6 +990,7 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
                 points: paths[i].slice(pair[0].measure, pair[1].measure),
                 routes: e.routes.clone(),
                 source_shape_id: e.source_shape_id.clone(),
+                source_shape_ids: e.source_shape_ids.clone(),
                 pattern_length_m: e.pattern_length_m,
                 generated: e.generated,
                 opaque: false,
@@ -1017,6 +1023,7 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         });
         if let Some((e, _)) = matched {
             e.routes.extend(piece.routes);
+            e.source_shape_ids.extend(piece.source_shape_ids);
         } else {
             group.push((piece, path));
         }
@@ -1059,6 +1066,7 @@ mod tests {
             points,
             routes: BTreeSet::from([route.into()]),
             source_shape_id: Some(route.into()),
+            source_shape_ids: BTreeSet::from([route.into()]),
             generated: false,
             opaque: false,
         }
@@ -1218,8 +1226,13 @@ mod tests {
 /// Never interpolate, snap or bridge a gap. Keep source identity to preserve
 /// source-specific filtering (e.g. UNGL) and exact route memberships.
 pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
+    compact_corridors(input, route_type, false)
+}
+
+/// Display-only contraction may cross source shape boundaries; keep all provenance.
+pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) -> Vec<Edge> {
     use std::collections::HashMap;
-    let max_length = match route_type { 2 => 20_000.0, 0 | 5 => 3_000.0, _ => 5_000.0 };
+    let max_length = match (route_type,cross_source) { (2,true) => 100_000.0, (2,false) => 20_000.0, (0 | 5,_) => 3_000.0, _ => 5_000.0 };
     const MAX_VERTICES: usize = 1024;
     let mut incidence: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
     for (i,e) in input.iter().enumerate() {
@@ -1234,7 +1247,7 @@ pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
         if a == b { continue; }
         let (ea,eb) = (&input[a],&input[b]);
         if ea.opaque || eb.opaque || ea.generated || eb.generated ||
-            ea.routes != eb.routes || ea.source_shape_id != eb.source_shape_id { continue; }
+            ea.routes != eb.routes || (!cross_source && ea.source_shape_id != eb.source_shape_id) { continue; }
         let endpoint = |e: &Edge, side: usize| {
             if side == 0 { e.points.first().copied() } else { e.points.last().copied() }
         };
@@ -1273,6 +1286,7 @@ pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
                     std::mem::swap(&mut edge.from,&mut edge.to);
                     edge.points.reverse();
                 }
+                corridor.source_shape_ids.extend(edge.source_shape_ids);
                 corridor.points.extend(edge.points.into_iter().skip(1));
                 corridor.to = edge.to;
                 length += lengths[j];
@@ -1292,7 +1306,7 @@ mod corridor_compaction_tests {
     fn edge(a: &str,b: &str,x: f64,y: f64,route: &str) -> Edge {
         Edge { from: Endpoint::station(a), to: Endpoint::station(b),
             points: vec![[x,51.0],[y,51.0]], routes: BTreeSet::from([route.to_owned()]),
-            source_shape_id: Some("source".into()), pattern_length_m: 1000.0,
+            source_shape_id: Some("source".into()), source_shape_ids: BTreeSet::from(["source".into()]), pattern_length_m: 1000.0,
             generated: false, opaque: false }
     }
     #[test]
@@ -1318,5 +1332,40 @@ mod corridor_compaction_tests {
             edge("b","c",0.01,0.02,"r"),edge("c","a",0.02,0.,"r")],2);
         assert_eq!(result.len(),1);
         assert_eq!(result[0].points.first(),result[0].points.last());
+    }
+}
+
+#[cfg(test)]
+mod shared_corridor_regression {
+    use super::*;
+    fn e(a: &str,b: &str,points: Vec<Point>,route: &str,source: &str) -> Edge {
+        Edge { from: Endpoint::station(a), to: Endpoint::station(b), points,
+            routes: BTreeSet::from([route.into()]), source_shape_id: Some(source.into()),
+            source_shape_ids: BTreeSet::from([source.into()]), pattern_length_m: 10_000.0,
+            generated:false, opaque:false }
+    }
+    #[test]
+    fn shared_path_across_partition_boundary() {
+        let b=[0.49,51.0]; let c=[0.51,51.0];
+        let edges=consolidate_routes(vec![
+            e("A","B",vec![[0.48,51.01],b],"IC","one"),
+            e("B","C",vec![b,c],"IC","one"),
+            e("C","D",vec![c,[0.52,51.01]],"IC","one"),
+            e("E","B",vec![[0.48,50.99],b],"EC","two"),
+            e("B","C",vec![b,c],"EC","two"),
+            e("C","F",vec![c,[0.52,50.99]],"EC","two"),
+        ],40.0);
+        assert_eq!(edges.len(),5);
+        let shared=edges.iter().find(|e|e.routes.len()==2).unwrap();
+        assert_eq!(shared.source_shape_ids.len(),2);
+    }
+    #[test]
+    fn contraction_across_sources_keeps_provenance() {
+        let edges=compact_corridors(vec![
+            e("A","B",vec![[0.0,51.0],[0.01,51.0]],"IC","one"),
+            e("B","C",vec![[0.01,51.0],[0.02,51.0]],"IC","two"),
+        ],2,true);
+        assert_eq!(edges.len(),1);
+        assert_eq!(edges[0].source_shape_ids.len(),2);
     }
 }

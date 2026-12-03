@@ -1054,7 +1054,7 @@ fn rail_segment_predicate(options: &RailSegmentOptions) -> Option<(&'static str,
     let scope = match options.scope.as_deref().unwrap_or("map") {
         "map" => "use_for_map",
         "route" => "scope = 'route'",
-        "operator" => "scope = 'operator'",
+        "operator" => "(scope = 'operator' OR (scope = 'operator_map' AND onestop_feed_id IN ('f-u-nl','f-sncb')))",
         _ => return None,
     };
     let mode = match options.mode.as_deref().unwrap_or("all") {
@@ -1072,19 +1072,25 @@ fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
 
 fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
     let simplification = tile_width_degrees_from_z(z) * 0.001;
+    let (geometry, filter) = if z <= 11 {
+        let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
+        (geom.to_owned(), format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"))
+    } else {
+        (format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"), format!("linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"))
+    };
     format!(
         r#"
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
-           route_id, agency_id, scope, group_id, array_to_json(routes)::text AS routes, route_type,
+           route_id, agency_id, scope, group_id, array_to_json(routes)::text AS routes, route_members::text AS route_members, route_type,
            route_label, color, text_color, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
-           ST_AsMVTGeom(ST_Transform(ST_Simplify(linestring, {simplification}), 3857),
+           ST_AsMVTGeom({geometry},
                ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
     FROM gtfs.rail_map_corridors
     WHERE allowed_spatial_query AND ({scope}) AND ({mode})
-      AND linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
+      AND {filter}
 ) q
 "#
     )
@@ -1173,6 +1179,7 @@ pub async fn rail_shape_segments_meta() -> impl Responder {
     ] {
         fields.insert(field.to_owned(), "text".to_owned());
     }
+    fields.insert("route_members".to_owned(), "text".to_owned());
     fields.insert("length_m".to_owned(), "double precision".to_owned());
     serve_tilejson(
         fields,
@@ -1259,6 +1266,7 @@ async fn unified_rail_tile(
 fn unified_rail_meta(name: &str) -> HttpResponse {
     let mut fields = get_shapes_fields();
     fields.insert("routes".into(), "text".into());
+    fields.insert("route_members".into(), "text".into());
     for field in [
         "geometry_type",
         "segment_id",

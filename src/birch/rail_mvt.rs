@@ -243,21 +243,22 @@ impl Mode {
 // Both queries return WKB in tile coordinates, not pre-encoded MVT. Each
 // query uses its own spatial predicate; the raw branch excludes fully
 // segmented shapes only at overview zooms.
-fn segment_sql(mode: Mode) -> String {
+fn segment_sql(mode: Mode, z: u8) -> String {
     let predicate = mode.predicate("s");
+    let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
     format!(
         r#"
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.segment_id, s.route_id, s.agency_id, s.scope, s.group_id,
        s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
        s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
-       s.text_color, s.route_label, s.stop_to_stop_generated,
+       s.text_color, s.route_label, s.stop_to_stop_generated, s.route_members::text AS route_members,
        ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
-           ST_Transform(ST_Simplify(s.linestring, $4), 3857),
+           s.{geom},
            ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2)) AS geom
 FROM gtfs.rail_map_corridors s
 WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
-  AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
+  AND s.{geom} && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)
 "#
     )
 }
@@ -333,6 +334,9 @@ fn encode_row(
         Property::Text(if segment { "segment" } else { "original" }.into()),
     ));
     if segment {
+        if let Some(v) = row.try_get::<Option<String>,_>("route_members")? {
+            props.push(("route_members",Property::Text(v)));
+        }
         for key in [
             "segment_id",
             "route_id",
@@ -407,13 +411,12 @@ pub(super) async fn build_tile(
     };
     let mut encoder = Encoder::default();
     if overview {
-        let sql = segment_sql(mode);
+        let sql = segment_sql(mode,z);
         // Only the internal Mode predicate is interpolated; tile values are bound.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(i32::from(z))
             .bind(x as i32)
             .bind(y as i32)
-            .bind(simplification)
             .fetch_all(&mut *tx)
             .await?;
         for row in &rows {
@@ -523,8 +526,8 @@ mod tests {
         assert!(original_sql(Mode::Local, true).contains("NOT s.rail_segmented"));
         assert!(!original_sql(Mode::Rail, false).contains("rail_segmented"));
         assert!(!original_sql(Mode::Local, false).contains("rail_map_corridors"));
-        assert!(segment_sql(Mode::Local).contains("IN (0,1,5,7,12)"));
-        assert!(segment_sql(Mode::Rail).contains("s.route_type = 2"));
-        assert!(!segment_sql(Mode::Rail).contains("IN (0,1,5,7,12)"));
+        assert!(segment_sql(Mode::Local,9).contains("IN (0,1,5,7,12)"));
+        assert!(segment_sql(Mode::Rail,11).contains("s.route_type = 2"));
+        assert!(!segment_sql(Mode::Rail,11).contains("IN (0,1,5,7,12)"));
     }
 }
