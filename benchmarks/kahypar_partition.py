@@ -6,6 +6,7 @@ Only preprocessing needs Python. The output is a list of assignment vectors;
 the production experiment uses one flat level with eight cells.
 """
 import argparse
+import hashlib
 from importlib.metadata import version
 import json
 import math
@@ -58,7 +59,7 @@ def partition_settings():
 
 
 def validate_factors(factors):
-    if (not 1 <= len(factors) <= 3 or any(type(k) is not int or k < 2 for k in factors)
+    if (not 1 <= len(factors) <= 6 or any(type(k) is not int or k < 2 for k in factors)
             or math.prod(factors) > 64):
         raise ValueError("invalid hierarchy factors")
 
@@ -136,7 +137,7 @@ def weighted_cut(edges, cells):
                if len({cells[v] for v in vertices}) > 1)
 
 
-def partition_metrics(graph, cells, k, epsilon):
+def partition_metrics(graph, cells, k, epsilon, *, maximum_override=None):
     """Validate exact assignments and native balance using unmodified weights."""
     weights = graph["node_weights"]
     if len(cells) != len(weights) or any(type(c) is not int or not 0 <= c < k for c in cells):
@@ -145,7 +146,8 @@ def partition_metrics(graph, cells, k, epsilon):
     for cell, weight in zip(cells, weights):
         mass[cell] += weight
     # Mt-KaHyPar 1.7.1 context.cpp: floor((1+epsilon)*ceil(total/k)).
-    maximum = int((1 + epsilon) * math.ceil(sum(weights) / k))
+    maximum = (int((1 + epsilon) * math.ceil(sum(weights) / k))
+               if maximum_override is None else maximum_override)
     if min(mass) <= 0:
         raise ValueError("Mt-KaHyPar produced a cell without positive transit weight")
     if max(mass) > maximum:
@@ -153,8 +155,10 @@ def partition_metrics(graph, cells, k, epsilon):
     n = graph.get("route_count", len(weights))
     if set(cells[:n]) != set(range(k)):
         raise ValueError("Mt-KaHyPar produced a cell without transit routes")
-    cut_edges = [len({cells[v] for v in vertices}) > 1 for vertices, _ in graph["edges"]]
-    metrics = {"weighted_cut": weighted_cut(graph["edges"], cells),
+    connectivity = [len({cells[v] for v in vertices}) for vertices, _ in graph["edges"]]
+    cut_edges = [n > 1 for n in connectivity]
+    metrics = {"weighted_cut": sum(w for (_, w), cut in zip(graph["edges"], cut_edges) if cut),
+               "weighted_km1": sum(w * (n - 1) for (_, w), n in zip(graph["edges"], connectivity)),
                "cut_hyperedges": sum(cut_edges), "cell_weights": mass,
                "maximum_cell_weight": maximum,
                "implied_minimum_cell_weight": max(1, sum(weights) - (k-1)*maximum),
@@ -284,6 +288,18 @@ def partition_quality(graph, cells, *, selected_only=False):
             "transit_balance": max(mass) / min(mass)}
 
 
+def canonical_assignment_sha(cells):
+    mapping = {}
+    return hashlib.sha256(bytes(mapping.setdefault(cell, len(mapping)) for cell in cells)).hexdigest()
+
+
+def recursive_balance_bound(total, factors, epsilon):
+    # Local split imbalance compounds across recursive levels.
+    for k in factors:
+        total = int((1 + epsilon) * math.ceil(total / k))
+    return total
+
+
 def choose_partition(graph, factors, *, settings=None, diagnostics=None):
     settings = dict(partition_settings() if settings is None else settings)
     settings["factors"] = list(factors)
@@ -295,8 +311,11 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
                   total_vertex_weight=sum(graph["node_weights"]),
                   zero_weight_vertices=sum(w == 0 for w in graph["node_weights"]),
                   candidates=[])
-    if len(factors) != 1:
-        raise ValueError("HypRAPTOR requires one flat partition level")
+    final_cells = math.prod(factors)
+    bound = recursive_balance_bound(sum(graph["node_weights"]), factors, settings["epsilon"])
+    report.update(partition_method="direct" if len(factors) == 1 else "recursive",
+                  final_cells=final_cells, recursive_split_epsilon=settings["epsilon"],
+                  final_cell_weight_bound=bound)
     best = None
     # High balance pressure splits urban interchange communities and explodes
     # the temporal source count. Evaluate the *full* walking graph, not only
@@ -309,9 +328,20 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
         report["candidates"].append(candidate)
         try:
             levels = partition(graph, factors, seed=seed, settings=settings)
-            metrics = partition_metrics(graph, levels[-1], factors[0], settings["epsilon"])
+            metrics = partition_metrics(graph, levels[-1], final_cells, settings["epsilon"],
+                                        maximum_override=bound)
+            metrics["assignment_sha256"] = canonical_assignment_sha(levels[-1])
+            metrics["route_assignment_sha256"] = canonical_assignment_sha(
+                levels[-1][:graph.get("route_count", len(graph["node_weights"]))])
+            # Per-level weights are cheap to accumulate in one pass.
+            metrics["intermediate_level_weights"] = []
+            for level in levels[:-1]:
+                weights = [0] * (max(level) + 1)
+                for weight, cell in zip(graph["node_weights"], level):
+                    weights[cell] += weight
+                metrics["intermediate_level_weights"].append(weights)
             actual = partition_quality(graph, levels[-1]) if "route_count" in graph else None
-            if min(metrics["cell_weights"]) < min_fraction * sum(graph["node_weights"]) / factors[0]:
+            if min(metrics["cell_weights"]) < min_fraction * sum(graph["node_weights"]) / final_cells:
                 raise ValueError("transit cell mass below configured minimum fraction of average")
             candidate.update(valid=True, **metrics, full_transfer_quality=actual)
         except ValueError as error:
@@ -339,7 +369,8 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
     print(f"Mt-KaHyPar selected seed={best[2]['seed']} "
           f"weighted_cut={best[2]['weighted_cut']} "
           f"full_transfer_quality={best[2]['full_transfer_quality']}", flush=True)
-    return best[1]
+    # The runtime remains flat HypRAPTOR: publish only final leaf IDs.
+    return [best[1][-1]]
 
 
 def diagnostics_path(output):
