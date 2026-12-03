@@ -1,4 +1,4 @@
-use catenary::is_null_island;
+use catenary::is_valid_gtfs_coordinate;
 use geo::algorithm::convex_hull::ConvexHull;
 use geo::coord;
 use geo::prelude::*;
@@ -36,8 +36,7 @@ pub fn hull_from_gtfs(gtfs: &gtfs_structures::Gtfs, feed_id: &str) -> Option<Pol
             .flat_map(|(id, points)| {
                 points
                     .iter()
-                    .filter(|point| !is_null_island(point.longitude, point.latitude))
-                    .filter(|point| point.longitude.is_finite() && point.latitude.is_finite())
+                    .filter(|point| is_valid_gtfs_coordinate(point.longitude, point.latitude))
                     .filter(|point| !exclusions.excludes(point.longitude, point.latitude))
                     .map(|point| Point::new(point.longitude, point.latitude))
             })
@@ -48,9 +47,8 @@ pub fn hull_from_gtfs(gtfs: &gtfs_structures::Gtfs, feed_id: &str) -> Option<Pol
         .stops
         .iter()
         .filter(|(_, stop)| stop.longitude.is_some() && stop.latitude.is_some())
-        .filter(|(_, stop)| !is_null_island(stop.latitude.unwrap(), stop.longitude.unwrap()))
         .filter(|(_, stop)| {
-            stop.longitude.unwrap().is_finite() && stop.latitude.unwrap().is_finite()
+            is_valid_gtfs_coordinate(stop.longitude.unwrap(), stop.latitude.unwrap())
         })
         .filter(|(_, stop)| !exclusions.excludes(stop.longitude.unwrap(), stop.latitude.unwrap()))
         .map(|(_, stop)| Point::new(stop.longitude.unwrap(), stop.latitude.unwrap()))

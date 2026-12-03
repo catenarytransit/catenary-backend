@@ -96,46 +96,16 @@ pub async fn stops_into_postgres_and_elastic(
                     .replace(" Light Rail", "")
             });
 
-            let point = match stop.latitude.is_some() && stop.longitude.is_some() {
-                true => Some(postgis_diesel::types::Point::new(
-                    stop.longitude.unwrap(),
-                    stop.latitude.unwrap(),
-                    Some(4326),
-                )),
-                false => match stop.parent_station.is_some() {
-                    true => {
-                        let parent_station = gtfs.stops.get(stop.parent_station.as_ref().unwrap());
-                        match parent_station {
-                            Some(parent_station) => match parent_station.latitude.is_some()
-                                && parent_station.longitude.is_some()
-                            {
-                                true => Some(postgis_diesel::types::Point::new(
-                                    parent_station.longitude.unwrap(),
-                                    parent_station.latitude.unwrap(),
-                                    Some(4326),
-                                )),
-                                false => None,
-                            },
-                            None => None,
-                        }
-                    }
-                    false => None,
-                },
-            };
+            let point = stop.longitude.zip(stop.latitude)
+                .filter(|&(lon, lat)| catenary::is_valid_gtfs_coordinate(lon, lat))
+                .or_else(|| {
+                    let parent = gtfs.stops.get(stop.parent_station.as_ref()?)?;
+                    parent.longitude.zip(parent.latitude)
+                        .filter(|&(lon, lat)| catenary::is_valid_gtfs_coordinate(lon, lat))
+                })
+                .map(|(lon, lat)| postgis_diesel::types::Point::new(lon, lat, Some(4326)));
 
             if point.is_none() {
-                continue;
-            }
-
-            if !(point.as_ref().unwrap().x >= -180.0
-                && point.as_ref().unwrap().x <= 180.0
-                && point.as_ref().unwrap().y >= -90.0
-                && point.as_ref().unwrap().y <= 90.0)
-            {
-                println!(
-                    "Deleted feed id {} stop id {} for being out of bounds",
-                    &feed_id, &stop_id
-                );
                 continue;
             }
 
