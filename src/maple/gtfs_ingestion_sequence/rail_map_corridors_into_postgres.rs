@@ -37,7 +37,7 @@ fn canonical_station(gtfs: &gtfs_structures::Gtfs, id: &str) -> String {
 fn stop_point(gtfs: &gtfs_structures::Gtfs, id: &str) -> Option<[f64; 2]> {
     let s = gtfs.stops.get(id)?;
     let p = [s.longitude?, s.latitude?];
-    (p[0].is_finite() && p[1].is_finite() && p[0].abs() <= 180.0 && p[1].abs() <= 90.0).then_some(p)
+    catenary::is_valid_gtfs_coordinate(p[0], p[1]).then_some(p)
 }
 
 fn stations(gtfs: &gtfs_structures::Gtfs, pattern: &DirectionPattern) -> Option<Vec<Station>> {
@@ -182,7 +182,6 @@ fn route_edges(
                     && matches!(bg.as_str(), "eb131b" | "a05da5")
                     && p[0] >= -118.2335698)
             })
-            .filter(|p| p[0] != 0.0 && p[1] != 0.0)
             .collect();
         if points
             .windows(2)

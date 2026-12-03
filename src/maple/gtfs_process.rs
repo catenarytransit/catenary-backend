@@ -1430,11 +1430,29 @@ pub async fn gtfs_process_feed(
 
     println!("starting GTFS read for feed {}", feed_id);
 
-    let gtfs = gtfs_structures::GtfsReader::default()
+    let mut gtfs = gtfs_structures::GtfsReader::default()
         .read_shapes(false)
         .read_stop_times(false)
         .read(path.as_str())
         .context("Failed to read GTFS via gtfs_structures")?;
+
+    // Normalize invalid geometry before StopTime clones share the stop Arcs.
+    // Keep stop IDs and schedule references intact; a valid parent station can
+    // still supply coordinates when the stop is written to the database.
+    let mut invalid_stop_coordinates = 0;
+    for stop in gtfs.stops.values_mut() {
+        if stop.longitude.zip(stop.latitude).is_some_and(|(lon, lat)| {
+            !catenary::is_valid_gtfs_coordinate(lon, lat)
+        }) {
+            let stop = std::sync::Arc::make_mut(stop);
+            stop.longitude = None;
+            stop.latitude = None;
+            invalid_stop_coordinates += 1;
+        }
+    }
+    if invalid_stop_coordinates != 0 {
+        println!("Removed {invalid_stop_coordinates} invalid stop coordinate pairs for {feed_id}");
+    }
 
     println!("injecting stop times for feed {}", feed_id);
 

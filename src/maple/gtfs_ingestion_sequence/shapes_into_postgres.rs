@@ -133,9 +133,6 @@ pub async fn shapes_into_postgres(
                             srid: Some(4326),
                             points: preshape
                                 .into_iter()
-                                .filter(|point| {
-                                    point.geometry.y() != 0.0 && point.geometry.x() != 0.0
-                                })
                                 .map(|point| postgis_diesel::types::Point {
                                     x: point.geometry.x(),
                                     y: point.geometry.y(),
