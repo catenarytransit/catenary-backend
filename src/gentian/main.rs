@@ -399,6 +399,8 @@ mod tests {
                     chateau: (*chateau).into(),
                     onestop_feed_id: format!("feed-{chateau}"),
                     attempt_id: "attempt".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 })
                 .collect(),
         };
@@ -443,11 +445,15 @@ mod tests {
                     chateau: "other".into(),
                     onestop_feed_id: "f-flixbus~us".into(),
                     attempt_id: "a".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 },
                 ChateauSource {
                     chateau: "other".into(),
                     onestop_feed_id: "regular".into(),
                     attempt_id: "a".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 },
             ],
         };
