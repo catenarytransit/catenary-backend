@@ -65,23 +65,43 @@ struct TripGroup {
 type TripWitnesses = BTreeMap<u32,BTreeMap<u32,TrafficDays>>;
 type Witnesses = BTreeMap<usize,TripWitnesses>;
 
-fn merge_trip_witnesses(dst:&mut TripWitnesses,src:TripWitnesses){
+fn merge_days(dst:&mut TrafficDays,src:&TrafficDays,count:bool)->(u64,u64){
+    let (mut total,mut new)=(0,0);
+    if count{
+        for (&a,&b) in dst.words.iter().zip(&src.words){
+            total+=u64::from(b.count_ones());
+            new+=u64::from((b&!a).count_ones());
+        }
+    }
+    dst.or_assign(src);
+    (total,new)
+}
+fn merge_trip_witnesses(dst:&mut TripWitnesses,src:TripWitnesses,count:bool)->(u64,u64){
+    let (mut total,mut new)=(0,0);
     for (t,positions) in src{
         let target=dst.entry(t).or_default();
         for (pos,days) in positions{
-            target.entry(pos).or_default().or_assign(&days);
+            let (a,b)=merge_days(target.entry(pos).or_default(),&days,count);
+            total+=a;new+=b;
         }
     }
+    (total,new)
 }
 
-fn add_group_witnesses(dst:&mut TripWitnesses,g:&TripGroup){
+fn add_group_witnesses_counted(dst:&mut TripWitnesses,g:&TripGroup,count:bool)->(u64,u64){
+    let (mut total,mut new)=(0,0);
     for (&t,&words) in g.transports.iter().zip(&g.service_days){
         let days=TrafficDays{words};
         let target=dst.entry(t).or_default();
         for &pos in &g.positions{
-            target.entry(pos).or_default().or_assign(&days);
+            let (a,b)=merge_days(target.entry(pos).or_default(),&days,count);
+            total+=a;new+=b;
         }
     }
+    (total,new)
+}
+fn add_group_witnesses(dst:&mut TripWitnesses,g:&TripGroup){
+    add_group_witnesses_counted(dst,g,false);
 }
 
 fn group_witnesses(route:usize,trips:TripWitnesses)->RouteEvents{
@@ -289,11 +309,39 @@ fn include_partition_footpath(limit:Option<f64>,distance:Option<f64>)->bool{
         Some(_)=>false,
     }
 }
+#[cfg(test)]
 fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64,footpath_limit:Option<f64>) -> Hypergraph {
     let instances=route_instances(tt);
-    let weights = edge_weights(tt,&instances);
-    let full_weights:Vec<u64>=(0..tt.route_transport_ranges().len()).map(|r|
+    let weights=edge_weights(tt,&instances);
+    let full_weights=(0..tt.route_transport_ranges().len()).map(|r|
         (tt.stops_on(RouteIdx(r as u32)).len() as u64 * instances[r]).max(1)).collect();
+    hypergraph_weighted(tt,min_core_km,footpath_limit,full_weights,weights)
+}
+
+fn route_vertex_weights(tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,instances:&[u64],
+    scheme:&str,alpha:f64)->Result<Vec<u64>>{
+    ensure!(matches!(scheme,"stops"|"trips"|"trip-instances"|"stop-events"|"fifo-slots"|"fifo-lookup"),
+        "invalid MHYPRAPTOR_VERTEX_WEIGHT {scheme}");
+    ensure!(alpha.is_finite() && (0.0..=10.0).contains(&alpha),"invalid FIFO lookup weight");
+    Ok((0..instances.len()).map(|r|{
+        let route=RouteIdx(r as u32);
+        let stops=tt.stops_on(route).len() as u64;
+        let chains=transports.chains(route);
+        match scheme{
+            "stops"=>stops,
+            "trips"=>u64::from(tt.route_transport_ranges()[r].to-tt.route_transport_ranges()[r].from),
+            "trip-instances"=>instances[r],
+            "stop-events"=>stops.saturating_mul(instances[r]),
+            "fifo-slots"=>stops.saturating_mul(chains.len() as u64),
+            "fifo-lookup"=>(10.0*stops as f64*chains.iter().map(|c|
+                1.0+alpha*(1.0+c.transports.len() as f64).log2()).sum::<f64>()).round() as u64,
+            _=>unreachable!(),
+        }.max(1)
+    }).collect())
+}
+
+fn hypergraph_weighted(tt:&ZeroCopyTimetable<'_>,min_core_km:f64,footpath_limit:Option<f64>,
+    full_weights:Vec<u64>,weights:Vec<i64>)->Hypergraph{
     let core=backbone_routes(tt,&full_weights,min_core_km);
     let local_to_global:Vec<_>=(0..full_weights.len()).filter(|&r|!core[r]).collect();
     let mut local_id=vec![usize::MAX;full_weights.len()];
@@ -371,13 +419,19 @@ fn add_station_affinity(graph:&mut Hypergraph,groups:Vec<Vec<usize>>,
         graph.station_groups.len());
 }
 
-fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>, output:&Path)->Result<Vec<(Vec<u8>,Option<u8>)>> {
+fn kahypar_partitions(tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex, output:&Path)->Result<Vec<(Vec<u8>,Option<u8>)>> {
     let min_core_km=std::env::var("MHYPRAPTOR_BACKBONE_KM").unwrap_or_else(|_|"0".into()).parse::<f64>()?;
     ensure!(min_core_km.is_finite()&&min_core_km>=0.0,"invalid backbone distance");
     let affinity=std::env::var("MHYPRAPTOR_STATION_AFFINITY").unwrap_or_else(|_|"1".into()).parse::<f64>()?;
     ensure!(affinity.is_finite() && (0.0..=8.0).contains(&affinity),"station affinity must be in [0,8]");
-    let mut graph=hypergraph(tt,min_core_km,partition_footpath_limit()?);
-    add_station_affinity(&mut graph,station_groups(tt),&edge_weights(tt,&route_instances(tt)),affinity);
+    let scheme=std::env::var("MHYPRAPTOR_VERTEX_WEIGHT").unwrap_or_else(|_|"stop-events".into());
+    let alpha=std::env::var("MHYPRAPTOR_FIFO_LOOKUP_ALPHA").unwrap_or_else(|_|"1".into()).parse::<f64>()?;
+    let instances=route_instances(tt);
+    let stop_weights=edge_weights(tt,&instances);
+    let vertex_weights=route_vertex_weights(tt,transports,&instances,&scheme,alpha)?;
+    let mut graph=hypergraph_weighted(tt,min_core_km,partition_footpath_limit()?,vertex_weights,stop_weights.clone());
+    add_station_affinity(&mut graph,station_groups(tt),&stop_weights,affinity);
+    eprintln!("HypRAPTOR vertex weighting={scheme} lookup_alpha={alpha} weight_total={}",graph.node_weights.iter().sum::<u64>());
     let input=output.with_extension("hypergraph.json");
     let vertices=output.with_extension("vertex-partitions.json");
     let result=output.with_extension("partitions.json");
@@ -1333,8 +1387,9 @@ fn retained_routes(routes: &[usize], retained: &[bool], complete: bool) -> Vec<u
 
 fn compute_fill(
     tt: &ZeroCopyTimetable<'_>, transports: &TransportIndex, routes: Vec<usize>,
-    cuts: &CutStops, cell: usize, horizon: i64, deadline: Instant, incident:bool,
+    cuts: &CutStops, cell: usize, horizon: i64, deadline: Instant, incident:bool,diagnostic_mask:u64,
 ) -> Fill {
+    let detailed=std::env::var("MHYPRAPTOR_FILL_DIAGNOSTICS").as_deref()==Ok("1");
     let net = CellNetwork::new(tt,routes,cuts,cell);
     let envelope=if incident{Vec::new()}else{structural_fill(tt,&net,&net.entry_ready)};
     let envelope_routes=envelope.len();
@@ -1403,8 +1458,19 @@ fn compute_fill(
                 acc.walks+=workspace.stats.footpath_edges_examined;
                 if done{
                     acc.completed.insert(source);
+                    let (mut tuples,mut added)=(0u64,0u64);
                     for (r,trips) in events{
-                        merge_trip_witnesses(acc.witnesses.entry(r).or_default(),trips);
+                        let (a,b)=merge_trip_witnesses(acc.witnesses.entry(r).or_default(),trips,detailed);
+                        tuples+=a;added+=b;
+                    }
+                    if detailed{
+                        eprintln!("HypRAPTOR source diagnostics: {}",serde_json::json!({
+                            "source":source,"name":tt.get_string(tt.location_name()[source]),
+                            "incident_mask":format!("{diagnostic_mask:#x}"),"complete":true,
+                            "retained_tuples":tuples,"new_tuples_within_group":added,
+                            "overlap_tuples":tuples-added,"anchors":anchors,"routes":found,
+                            "scans":workspace.stats.routes_scanned,"slots":workspace.stats.stop_events_scanned,
+                            "lookups":workspace.stats.transport_lookup_calls,"probes":workspace.stats.transport_lookup_probes}));
                     }
                     for &r in &net.routes{
                         if mask[r] && !acc.retained[r]{
@@ -1464,6 +1530,7 @@ fn compute_incident_fills(
     group_parallelism:usize,
 )->Vec<Fill>{
     let n=groups.len();
+    let detailed=std::env::var("MHYPRAPTOR_FILL_DIAGNOSTICS").as_deref()==Ok("1");
     let mut by_mask=BTreeMap::<u64,Vec<usize>>::new();
     for stop in 0..tt.coordinates().len(){
         let mut incident=cuts.entry[stop]|cuts.exit[stop];
@@ -1497,7 +1564,7 @@ fn compute_incident_fills(
     for chunk in tasks.chunks(group_parallelism.max(1)){
         let done=pool.install(||chunk.par_iter().map(|(mask,routes,local_cuts,expected)|{
             let begin=Instant::now();
-            let f=compute_fill(tt,transports,routes.clone(),local_cuts,0,horizon,deadline,true);
+            let f=compute_fill(tt,transports,routes.clone(),local_cuts,0,horizon,deadline,true,*mask);
             (*mask,*expected,f,begin.elapsed().as_secs_f64())
         }).collect::<Vec<_>>());
         for (mask,expected,f,seconds) in done{
@@ -1513,10 +1580,19 @@ fn compute_incident_fills(
             // incident group failed, its cells retain every original route
             // instead of publishing a speculative incomplete certificate.
             if !f.complete{continue;}
+            let (mut tuples,mut added)=(0u64,0u64);
             for event in f.events{
                 let c=cells[event.route as usize] as usize;
                 let by_route=merged[c].entry(event.route as usize).or_default();
-                for g in &event.groups{add_group_witnesses(by_route,g);}
+                for g in &event.groups{
+                    let (a,b)=add_group_witnesses_counted(by_route,g,detailed);
+                    tuples+=a;added+=b;
+                }
+            }
+            if detailed{
+                eprintln!("HypRAPTOR group diagnostics: {}",serde_json::json!({
+                    "incident_mask":format!("{mask:#x}"),"sources":expected,"retained_tuples":tuples,
+                    "new_tuples_global_merge":added,"overlap_tuples":tuples-added,"seconds":seconds}));
             }
         }
     }
@@ -1537,6 +1613,97 @@ fn compute_incident_fills(
             structural_coverage:false,cutstops,sources_completed:completed_sources[c],
             anchors:anchors[c]}
     }).collect()
+}
+
+// Daily slots count chains active on each UTC transport-start day.
+// A globally shared consolidated chain is counted only once.
+fn write_fragmentation_diagnostics(output:&Path,tt:&ZeroCopyTimetable<'_>,
+    transports:&TransportIndex,idx:&Index,sparse:&[Option<SparseRoute>],
+    pure:&[PureRoute],shared:&[bool],costs:&[usize],cuts:&CutStops)->Result<()>{
+    let level=&idx.levels[0];
+    let days=tt.header().day_count as usize;
+    let mut full_daily=vec![vec![0u64;days];level.cell_count];
+    let mut group_daily=vec![vec![0u64;days];level.cell_count];
+    let mut rows=Vec::new();
+    let mut ranked=Vec::new();
+    let instances=route_instances(tt);
+    for (r,&cell) in level.cells.iter().enumerate(){
+        let route=RouteIdx(r as u32);
+        let stops=tt.stops_on(route);
+        let chains=transports.chains(route);
+        let full=stops.len()*chains.len();
+        for c in chains{
+            let mut mask=TrafficDays::default();
+            for &calendar in c.calendars.iter(){mask.or_assign(&tt.bitfields()[calendar.idx()]);}
+            for day in 0..days{if mask.test(day){full_daily[cell as usize][day]+=stops.len() as u64;}}
+        }
+        let (mut groups,mut compact,mut group_chains)=(0usize,0usize,0usize);
+        let mut unique=HashSet::<u32>::new();
+        let (mut retained_instances,mut retained_events)=(0u64,0u64);
+        if let Some(s)=&sparse[r]{
+            groups=s.groups.len();
+            for (g_id,g) in s.groups.iter().enumerate(){
+                compact+=g.stops.len()*g.chains.len();
+                group_chains+=g.chains.len();
+                for c in &g.chains{
+                    let mut chain_days=TrafficDays::default();
+                    for &t in c.transports.iter(){
+                        unique.insert(t.0);
+                        let mask=&s.service_days[s.group_mask_id(t,g_id).expect("group calendar") as usize];
+                        chain_days.or_assign(mask);
+                        let active=mask.words.iter().map(|w|u64::from(w.count_ones())).sum::<u64>();
+                        retained_instances+=active;
+                        retained_events+=active*g.stops.len() as u64;
+                    }
+                    for day in 0..days{if chain_days.test(day){group_daily[cell as usize][day]+=g.stops.len() as u64;}}
+                }
+            }
+        }
+        let boundaries=stops.iter().filter(|s|{
+            let loc=s.location().idx();
+            (cuts.entry[loc]|cuts.exit[loc])&(1u64<<cell)!=0
+        }).count();
+        rows.push(serde_json::json!({"route":r,"cell":cell,"stops":stops.len(),
+            "boundary_positions":boundaries,"full_chains":chains.len(),"full_slots":full,
+            "original_trip_instances":instances[r],"original_transport_columns":tt.route_transport_ranges()[r].to-tt.route_transport_ranges()[r].from,
+            "retained_transports":unique.len(),"retained_trip_instances":retained_instances,
+            "retained_service_stop_events":retained_events,"reduced_groups":groups,"preconsolidation_chains":group_chains,
+            "preconsolidation_slots":compact,"shared_origin":shared[r],
+            "two_day_consolidated_slots_if_unshared":if shared[r]{None}else{Some(costs[r])},
+            "cost_guard_expands":!shared[r] && sparse[r].is_some() && prefer_full_scan(full,costs[r])}));
+        ranked.push((compact as i64-full as i64,r));
+    }
+    ranked.sort_unstable_by(|a,b|b.cmp(a));
+    let top=ranked.iter().take(100).map(|&(extra,r)|{
+        let stops=tt.stops_on(RouteIdx(r as u32)).iter().map(|s|{
+            let loc=s.location().idx();
+            serde_json::json!({"location":loc,"name":tt.get_string(tt.location_name()[loc])})
+        }).collect::<Vec<_>>();
+        serde_json::json!({"route":r,"extra_preconsolidation_slots":extra,"stop_sequence":stops})
+    }).collect::<Vec<_>>();
+    let mut pure_daily=vec![0u64;days];
+    let mut columns=BTreeMap::<usize,u64>::new();
+    let mut pure_origins=Vec::new();
+    for (id,r) in pure.iter().enumerate(){
+        let mut origins=r.members.iter().map(|m|m.route.0).collect::<Vec<_>>();
+        origins.sort_unstable();origins.dedup();
+        pure_origins.push(serde_json::json!({"id":id,"origins":origins,"cells":format!("{:#x}",r.cells),
+            "stops":r.stops.len(),"chains":r.chains.len()}));
+        for chain in &r.chains{
+            *columns.entry(chain.transport.transports.len()).or_default()+=1;
+            let mut mask=TrafficDays::default();
+            for &id in chain.mask_ids.iter(){mask.or_assign(&chain.service_days[id as usize]);}
+            for day in 0..days{if mask.test(day){pure_daily[day]+=r.stops.len() as u64;}}
+        }
+    }
+    let report=serde_json::json!({"first_utc_day":tt.header().first_utc_day,"day_count":days,
+        "per_cell_original_daily_chain_slots":full_daily,
+        "per_cell_reduced_group_daily_chain_slots_before_global_consolidation":group_daily,
+        "global_consolidated_daily_chain_slots":pure_daily,"consolidated_columns_histogram":columns,
+        "singleton_chains":columns.get(&1).copied().unwrap_or(0),
+        "routes":rows,"top_100_preconsolidation_expansions":top,"pure_route_provenance":pure_origins});
+    std::fs::write(output.with_extension("fragmentation-diagnostics.json"),serde_json::to_vec(&report)?)?;
+    Ok(())
 }
 
 // Fail before partitioning or an hours-long fill if Gentian produced a
@@ -1565,7 +1732,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let route_count=tt.route_transport_ranges().len();
     ensure!(route_count>0,"no routes to partition");
     let mut partitions=Vec::new();
-    for (cells,core_cell) in kahypar_partitions(&tt,output)? {
+    for (cells,core_cell) in kahypar_partitions(&tt,&transports,output)? {
         let count=usize::from(*cells.iter().max().unwrap())+1;
         let mut groups=vec![Vec::new();count];
         for (r,&c) in cells.iter().enumerate() {groups[usize::from(c)].push(r);}
@@ -1577,6 +1744,10 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
             count,cuts.entry.iter().zip(&cuts.exit).filter(|(a,b)|**a|**b!=0).count(),groups.iter().map(Vec::len).collect::<Vec<_>>());
         eprintln!("HypRAPTOR cut memberships per cell={:?}",(0..count).map(|c|cuts.entry.iter().zip(&cuts.exit).filter(|(a,b)|(**a|**b)&(1u64<<c)!=0).count()).collect::<Vec<_>>());
         partitions.push((cells,groups,cuts,core_cell));
+    }
+    if std::env::var("MHYPRAPTOR_PARTITION_ONLY").as_deref()==Ok("1"){
+        eprintln!("HypRAPTOR partition-only diagnostic complete");
+        return Ok(());
     }
     let max_offset = (0..tt.transport_route().len()).filter_map(|t| {
         let events=tt.events_for_transport(TransportIdx(t as u32))?;
@@ -1629,7 +1800,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         for chunk in order.chunks(cell_parallelism.max(1)){
             let completed=pool.install(||chunk.par_iter().map(|&c|{
                 let start=Instant::now();
-                let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline,false);
+                let f=compute_fill(&tt,&transports,groups[c].clone(),&cuts,c,horizon,deadline,false,1u64<<c);
                 (c,f,start.elapsed().as_secs_f64())
             }).collect::<Vec<_>>());
             for (c,f,seconds) in completed {
@@ -1661,6 +1832,10 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let original_group_slots=verified.iter().flatten().flat_map(|r|&r.groups)
         .map(|g|g.stops.len()*g.chains.len()).sum::<usize>();
     let (shared_routes,consolidated_costs)=consolidation_costs(&consolidated,route_count);
+    if std::env::var("MHYPRAPTOR_FILL_DIAGNOSTICS").as_deref()==Ok("1"){
+        write_fragmentation_diagnostics(output,&tt,&transports,&idx,&verified,&consolidated,
+            &shared_routes,&consolidated_costs,&cuts)?;
+    }
     eprintln!("HypRAPTOR FIFO consolidation: chains={original_group_chains}->{consolidated_chains} chain_stop_slots={original_group_slots}->{consolidated_slots} shared_origins={}",
         shared_routes.iter().filter(|&&v|v).count());
     for route in verified.iter().flatten() {
@@ -2595,6 +2770,14 @@ pub(crate) fn all_pure_routes_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_day_union_counts_only_new_transport_stop_days(){
+        let mut a=TrafficDays{words:[5,0,0,0,0,0,0,0]};
+        let b=TrafficDays{words:[6,1,0,0,0,0,0,0]};
+        assert_eq!(merge_days(&mut a,&b,true),(3,2));
+        assert_eq!(a.words,[7,1,0,0,0,0,0,0]);
+    }
+
     #[test]
     fn cost_guard_keeps_full_fifo_when_fragmentation_is_expensive(){
         assert!(prefer_full_scan(100,172));

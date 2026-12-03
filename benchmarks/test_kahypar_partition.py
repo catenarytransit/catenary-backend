@@ -28,6 +28,21 @@ class PartitionTests(unittest.TestCase):
                 "footpath_vertices": [(0,1), (1,0), (0,2), (2,0)],
                 "stop_hyperedges": [0,1,2]}
 
+    def test_recursive_bisection_publishes_only_flat_leaf_assignment(self):
+        from kahypar_partition import canonical_assignment_sha, recursive_balance_bound
+        graph = {"node_weights": [10]*8, "edges": [], "route_count": 8,
+                 "stop_routes": [[r] for r in range(8)], "transfer_pairs": []}
+        levels = [[0]*4+[1]*4, [0,0,1,1,2,2,3,3]]
+        report = {}
+        with patch("kahypar_partition.partition", return_value=levels):
+            result = choose_partition(graph, (2,2), diagnostics=report)
+        self.assertEqual(result, [levels[-1]])
+        self.assertEqual(report["final_cells"], 4)
+        self.assertEqual(report["partition_method"], "recursive")
+        self.assertEqual(report["selected"]["intermediate_level_weights"], [[40,40]])
+        self.assertEqual(canonical_assignment_sha([0,0,1]),canonical_assignment_sha([3,3,2]))
+        self.assertEqual(recursive_balance_bound(80, (2,2), 0.5),45)
+
     def test_weighted_communities_and_nested_levels(self):
         # Two strong local communities joined by one cheap cut.
         graph = {"node_weights": [1]*8, "edges": [
