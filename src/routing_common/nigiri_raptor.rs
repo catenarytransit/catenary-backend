@@ -182,7 +182,11 @@ impl NigiriRaptor {
             })
         }else{None};
         let route_mask = topology.mhypraptor.as_ref().and_then(|index|
-            if query_mode=="unrestricted"{None}else{index.mask_mode(tt,q,&query_mode)});
+            match query_mode.as_str(){
+                "unrestricted"=>None,
+                "cr"=>index.mask(tt,q),
+                _=>index.mask_mode(tt,q,&query_mode),
+            });
         if let Some(index)=topology.mhypraptor.as_ref() {
             stats.mhypraptor_total_cells=index.cell_count();
             stats.mhypraptor_active_cells=Some(route_mask.as_ref().map_or(stats.mhypraptor_total_cells,|m|m.active_cells));
