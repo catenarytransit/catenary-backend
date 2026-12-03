@@ -23,5 +23,13 @@ else:
     assert "test-edge-overlap" in data["chateaux"]
     assert "test-outside" not in data["chateaux"]
     assert "test-hole" not in data["chateaux"]
-    assert len(data["sources"]) == 2
+    assert len(data["sources"]) == 3
+    by_attempt = {(s["onestop_feed_id"], s["attempt_id"]): s for s in data["sources"]}
+    old = by_attempt[("f-test-inside", "active")]
+    new = by_attempt[("f-test-inside", "future")]
+    assert old["service_start_date"] == "2026-12-01"
+    assert old["service_end_date"] == "2026-12-12"
+    assert new["service_start_date"] == "2026-12-13"
+    assert new["service_end_date"] == "2027-01-15"
+    assert by_attempt[("f-test-edge", "active")]["service_end_date"] is None
 print(f"Verified {len(data['chateaux'])} chateaux, {len(data['sources'])} active sources")
