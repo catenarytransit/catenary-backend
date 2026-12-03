@@ -14,6 +14,7 @@ FEEDS = (
     "f-9mu-orangecountytransportationauthority",
     "f-9qh-metrolinktrains",
     "f-9q5-metro~losangeles",
+    "f-9q5-metro~losangeles~rail",
     "f-9q5b-longbeachtransit",
     "f-9q5c-bigbluebus",
     "f-9q5b4-pvpta~ca~us",
