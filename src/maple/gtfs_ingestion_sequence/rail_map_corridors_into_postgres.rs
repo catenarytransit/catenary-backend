@@ -468,8 +468,14 @@ pub async fn write_rail_map_corridors(
                 for edge in display_edges {
                     let names: BTreeSet<_> = edge.routes.iter().filter_map(|id| gtfs.routes.get(id))
                         .filter_map(|r| r.short_name.as_ref()).filter(|s| !s.trim().is_empty()).collect();
-                    if names.len() == 1 { named.entry((*names.first().unwrap()).clone()).or_default().push(edge); }
-                    else { other.push(edge); }
+                    if names.len() == 1 {
+                        // Use the iterator explicitly: Diesel's RunQueryDsl::first
+                        // can otherwise shadow the ordered set lookup.
+                        let name = names.into_iter().next().expect("one short name").clone();
+                        named.entry(name).or_default().push(edge);
+                    } else {
+                        other.push(edge);
+                    }
                 }
                 for edges in named.into_values() { other.extend(rail_graph::consolidate_routes(edges,tolerance)); }
                 other
