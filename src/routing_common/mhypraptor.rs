@@ -2576,6 +2576,10 @@ impl Index {
             "cell_count":level.cell_count,"access":access,"egress":egress})
     }
 
+    pub(crate) fn mask(&self,tt:&ZeroCopyTimetable<'_>,q:&Query)->Option<QueryMask>{
+        self.mask_mode(tt,q,"cr")
+    }
+
     // The extra modes are diagnostic controls, not the paper's event-flag
     // variant. Retained-routes restores full original timing and calendars.
     pub(crate) fn mask_mode(&self,tt:&ZeroCopyTimetable<'_>,q:&Query,mode:&str)->Option<QueryMask> {

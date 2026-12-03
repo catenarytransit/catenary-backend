@@ -43,9 +43,24 @@ on:
         type: string
         default: '1'
       partition_cells:
-        description: "Number of flat local partition cells (2-64)"
+        description: "matrix (default), or custom final cells (8) / recursive factors (2,2,2)"
         type: string
-        default: '8'
+        default: matrix
+      vertex_weight:
+        description: "Vertex weight for custom single run"
+        type: choice
+        options:
+          - stop-events
+          - stops
+          - trips
+          - trip-instances
+          - fifo-slots
+          - fifo-lookup
+        default: stop-events
+      partition_only:
+        description: "Stop after partition and boundary diagnostics; skip expensive fill-in and queries"
+        type: boolean
+        default: false
       footpath_policy:
         description: "Runtime no-boarding footpath diagnostics; prune is experimental PONG-only"
         type: choice
@@ -76,7 +91,79 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      atlas_sha: ${{ steps.atlas.outputs.sha }}
+    env:
+      BENCH_OSM_SOURCE: ${{ inputs.osm_source || 'auto' }}
+      BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
+      BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+      BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
+      REQUESTED_FACTORS: ${{ inputs.partition_cells || 'matrix' }}
+      REQUESTED_WEIGHT: ${{ inputs.vertex_weight || 'stop-events' }}
+      REQUESTED_EPSILON: ${{ inputs.partition_epsilon || '0.20' }}
+      REQUESTED_AFFINITY: ${{ inputs.station_affinity || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: catenary-atlas
+      - id: atlas
+        run: echo "sha=$(git -C catenary-atlas rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: matrix
+        name: Select independent experiments
+        run: |
+          python3 - <<'PY'
+          import json, os, math
+          cases = json.loads('[{"name":"direct8-events","factors":"8","weight":"stop-events","epsilon":"0.20","affinity":"1"},{"name":"recursive4-events","factors":"2,2","weight":"stop-events","epsilon":"0.30","affinity":"1"},{"name":"recursive8-events","factors":"2,2,2","weight":"stop-events","epsilon":"0.30","affinity":"1"},{"name":"recursive16-events","factors":"2,2,2,2","weight":"stop-events","epsilon":"0.30","affinity":"1"},{"name":"recursive8-fifo-slots","factors":"2,2,2","weight":"fifo-slots","epsilon":"0.30","affinity":"1"},{"name":"recursive16-fifo-slots","factors":"2,2,2,2","weight":"fifo-slots","epsilon":"0.30","affinity":"1"},{"name":"recursive8-fifo-lookup","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1"},{"name":"recursive16-fifo-lookup","factors":"2,2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1"},{"name":"recursive8-trip-instances","factors":"2,2,2","weight":"trip-instances","epsilon":"0.30","affinity":"1"},{"name":"recursive8-stops","factors":"2,2,2","weight":"stops","epsilon":"0.30","affinity":"1"},{"name":"direct8-events-e30","factors":"8","weight":"stop-events","epsilon":"0.30","affinity":"1"}]')
+          if os.environ["REQUESTED_FACTORS"] != "matrix":
+              factors = [int(v) for v in os.environ["REQUESTED_FACTORS"].split(",")]
+              assert 1 <= len(factors) <= 6 and all(v >= 2 for v in factors) and math.prod(factors) <= 64
+              cases = [dict(name="custom", factors=",".join(map(str,factors)),
+                            weight=os.environ["REQUESTED_WEIGHT"], epsilon=os.environ["REQUESTED_EPSILON"],
+                            affinity=os.environ["REQUESTED_AFFINITY"])]
+          else:
+              # Change affinity across the entire matrix, not just one case.
+              for case in cases:
+                  case["affinity"] = os.environ["REQUESTED_AFFINITY"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              print("matrix=" + json.dumps({"include": cases}, separators=(",",":")), file=f)
+          print(json.dumps(cases, indent=2))
+          PY
+      - name: Prepare one shared input snapshot
+        run: |
+          python3 -m pip install 'osmium==4.3.2' 'mtkahypar==1.7.1'
+          python3 benchmarks/swiss_mhypraptor.py --prepare-inputs
+          # Explicit paths keep transient provider files, build caches and DB
+          # state out of the snapshot artifact.
+          tar -cf "$RUNNER_TEMP/swiss-inputs.tar" benchmark-results/inputs.json \
+            benchmark-results/osm-integrity.json benchmark-results/osm-source-attempts.json \
+            temp/swiss-raptor/switzerland.zip temp/swiss-raptor/switzerland.osm.pbf \
+            temp/swiss-raptor/switzerland.checked.osm.pbf temp/swiss-raptor/switzerland.boundary \
+            temp/swiss-raptor/switzerland.geojson
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swiss-inputs
+          path: ${{ runner.temp }}/swiss-inputs.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
   benchmark:
+    name: Benchmark (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -97,13 +184,18 @@ jobs:
       MHYPRAPTOR_FILL_WORKERS: '8'
       MHYPRAPTOR_CELL_WORKERS: '2'
       MHYPRAPTOR_FILL_VARIANT: 'incident'
-      MHYPRAPTOR_PARTITION_FACTORS: ${{ inputs.partition_cells || '8' }}
-      MHYPRAPTOR_STATION_AFFINITY: ${{ inputs.station_affinity || '1' }}
+      MHYPRAPTOR_PARTITION_FACTORS: ${{ matrix.factors }}
+      MHYPRAPTOR_VERTEX_WEIGHT: ${{ matrix.weight }}
+      MHYPRAPTOR_STATION_AFFINITY: ${{ matrix.affinity }}
+      MHYPRAPTOR_FIFO_LOOKUP_ALPHA: '1'
+      MHYPRAPTOR_FILL_DIAGNOSTICS: '1'
+      BENCH_QUERY_DIAGNOSTICS: '1'
+      MHYPRAPTOR_PARTITION_ONLY: ${{ inputs.partition_only && '1' || '0' }}
       MHYPRAPTOR_BACKBONE_KM: ${{ inputs.backbone_km || '0' }}
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
       MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
       MHYPRAPTOR_PARTITION_THREADS: ${{ inputs.partition_threads || '2' }}
-      MHYPRAPTOR_PARTITION_EPSILON: ${{ inputs.partition_epsilon || '0.20' }}
+      MHYPRAPTOR_PARTITION_EPSILON: ${{ matrix.epsilon }}
       MHYPRAPTOR_MIN_CELL_FRACTION: '0.25'
       # The pinned flow refinement assumes positive node weights. Keep the
       # verified preset without flow for zero-weight footpath vertices.
@@ -138,6 +230,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: catenarytransit/catenary-atlas
+          ref: ${{ needs.prepare.outputs.atlas_sha }}
           path: catenary-atlas
       - uses: actions/setup-python@v5
         with:
@@ -145,12 +238,19 @@ jobs:
       - name: Install Mt-KaHyPar and test benchmark helpers
         run: |
           python3 -m pip install 'osmium==4.3.2' 'mtkahypar==1.7.1'
-          python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
+          env -u MHYPRAPTOR_PARTITION_FACTORS -u MHYPRAPTOR_PARTITION_EPSILON python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
           python3 -m unittest discover -s benchmarks -p test_swiss_mhypraptor.py -v
           python3 -m unittest discover -s benchmarks -p test_check_swiss_osm.py -v
           python3 -m unittest discover -s benchmarks -p test_swiss_osm_providers.py -v
-      - name: Prepare and verify shared Swiss benchmark inputs
-        run: python3 benchmarks/swiss_mhypraptor.py --prepare-inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: swiss-inputs
+          path: ${{ runner.temp }}/swiss-inputs
+      - name: Extract shared benchmark input snapshot
+        run: |
+          tar -xf "$RUNNER_TEMP/swiss-inputs/swiss-inputs.tar"
+          rm "$RUNNER_TEMP/swiss-inputs/swiss-inputs.tar"
+          test "$(git -C catenary-atlas rev-parse HEAD)" = "${{ needs.prepare.outputs.atlas_sha }}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -202,13 +302,13 @@ jobs:
           cargo test --release --lib event_day_intersection_handles_empty_and_word_boundaries
           MHYPRAPTOR_KAHYPAR_HELPER="$GITHUB_WORKSPACE/benchmarks/kahypar_partition.py" cargo test --release --lib mt_kahypar_partitions_the_rust_exported_hypergraph -- --ignored
           cargo test --release --lib routing_common::routing_index
-      - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, partition and benchmark
-        run: python3 benchmarks/swiss_mhypraptor.py --use-prepared-inputs
+      - name: Build Swiss OSR, ingest, compile, partition and benchmark
+        run: python3 benchmarks/swiss_mhypraptor.py --use-shared-inputs
       - name: Upload raw timings, journeys, sizes and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swiss-mhypraptor
+          name: swiss-mhypraptor-${{ matrix.name }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

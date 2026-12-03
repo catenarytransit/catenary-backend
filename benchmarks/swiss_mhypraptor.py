@@ -273,8 +273,21 @@ def experiment_settings():
         raise ValueError("MHYPRAPTOR_FILL_VARIANT must be incident or one-cell")
     if int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")) < 0:
         raise ValueError("MHYPRAPTOR_FILL_BUDGET_SECONDS must be nonnegative (0 = unlimited)")
+    vertex_weight = os.environ.get("MHYPRAPTOR_VERTEX_WEIGHT", "stop-events")
+    if vertex_weight not in ("stops", "trips", "trip-instances", "stop-events", "fifo-slots", "fifo-lookup"):
+        raise ValueError("invalid MHYPRAPTOR_VERTEX_WEIGHT")
+    alpha = nonnegative_number("MHYPRAPTOR_FIFO_LOOKUP_ALPHA", "1")
+    affinity = nonnegative_number("MHYPRAPTOR_STATION_AFFINITY", "1")
+    if alpha > 10 or affinity > 8:
+        raise ValueError("FIFO alpha or station affinity out of range")
     return {
         "partition": partition_settings(),
+        "vertex_weight": vertex_weight,
+        "fifo_lookup_alpha": alpha,
+        "station_affinity": affinity,
+        "fill_diagnostics": os.environ.get("MHYPRAPTOR_FILL_DIAGNOSTICS", "0") == "1",
+        "query_diagnostics": os.environ.get("BENCH_QUERY_DIAGNOSTICS", "0") == "1",
+        "partition_only": os.environ.get("MHYPRAPTOR_PARTITION_ONLY", "0") == "1",
         "partition_footpath_meters": footpath_limit,
         "backbone_km": nonnegative_number("MHYPRAPTOR_BACKBONE_KM", "0"),
         "footpath_policy": policy,
@@ -297,6 +310,7 @@ def preprocessing_artifacts(sidecar):
         (".partition-diagnostics.json", "mt-kahypar-partition-diagnostics.json"),
         (".boundary-diagnostics.json", "partition-boundary-diagnostics.json"),
         (".diagnostics.json", "partition-layout-diagnostics.json"),
+        (".fragmentation-diagnostics.json", "partition-fragmentation-diagnostics.json"),
     ):
         yield sidecar.with_suffix(suffix), OUT / name
 
@@ -417,15 +431,18 @@ def queries(day):
         dump(path, request)
         yield name, path
 
-def query(mode, name, request, iteration, partition_enabled=True):
-    label = mode if partition_enabled else "same-engine-unpartitioned"
+def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mode=None):
+    label = ("diagnostic-" + diagnostic_mode if diagnostic_mode is not None else
+             mode if partition_enabled else "same-engine-unpartitioned")
     prefix = OUT / f"{name}-{label}-{iteration}"
     timing_path = prefix.with_suffix(".timings.json")
     cfg = config(database(mode))
     rc = WORK / mode / "regions.toml"
     env = env_for(mode)
     env.pop("EDELWEISS_MHYPRAPTOR_INDEX", None)
-    if mode == "mhypraptor" and partition_enabled:
+    env["MHYPRAPTOR_DIAGNOSTICS"] = "1" if diagnostic_mode is not None else "0"
+    env["MHYPRAPTOR_QUERY_MODE"] = diagnostic_mode or "cr"
+    if mode == "mhypraptor" and (partition_enabled or diagnostic_mode is not None):
         env["EDELWEISS_MHYPRAPTOR_INDEX"] = str(WORK / mode / "switzerland.mhypraptor.json")
     cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
            "--query", request, "--query-timings", timing_path, "--database-url", database(mode)]
@@ -442,9 +459,13 @@ def query(mode, name, request, iteration, partition_enabled=True):
     response = json.loads(prefix.with_suffix(".response.json").read_text())
     timing = json.loads(timing_path.read_text())
     stats = response["debugOutput"]["raptor"]
-    if mode == "mhypraptor" and partition_enabled:
-        assert stats["mhypraptor_allowed_routes"] is not None, f"partition filter not active: {prefix}"
+    if mode == "mhypraptor" and (partition_enabled or diagnostic_mode is not None):
         assert "MhypRAPTOR fill-in loaded" in log, f"fill-in was not loaded at startup: {prefix}"
+        if diagnostic_mode != "unrestricted":
+            assert stats["mhypraptor_allowed_routes"] is not None, f"partition stats absent: {prefix}"
+    if diagnostic_mode is not None:
+        assert stats.get("detailed") is not None, f"missing detailed routing diagnostics: {prefix}"
+        assert stats["detailed"].get("endpoint_activation") is not None, f"missing endpoint trace: {prefix}"
     timing.update(route_scan_ms=stats.get("route_scan_ms",0),
                   route_mark_ms=stats.get("mhypraptor_route_mark_ms",0),
                   walking_ms=stats.get("walking_ms",0),
@@ -474,8 +495,52 @@ def query(mode, name, request, iteration, partition_enabled=True):
     assert itineraries, f"{prefix}: no transit itineraries; inspect logs"
     # Compare Pareto objectives, not volatile internal source attempt IDs.
     signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
-    return signature, {"route": name, "group": "urban" if name in URBAN else "intercity", "variant": label, "round": iteration,
-                       "journey_count": len(itineraries), "cli_wall_ms": wall, **timing}
+    sample = {"route": name, "group": "urban" if name in URBAN else "intercity", "variant": label, "round": iteration,
+              "journey_count": len(itineraries), "cli_wall_ms": wall, **timing}
+    if diagnostic_mode is not None:
+        sample["detailed"] = stats["detailed"]
+    return signature, sample
+
+
+def cell_workload(detailed, route_cells):
+    """Assign original-route work to its cell, never double-count shared CR chains."""
+    cells = {}
+    active = int(detailed["endpoint_activation"]["active_mask"])
+    for route, metrics in detailed["original_routes"].items():
+        cell = route_cells[int(route)]
+        row = cells.setdefault(str(cell), {})
+        for key, value in metrics.items():
+            row[key] = row.get(key, 0) + value
+    total = sum(row.get("stop_slots", 0) for row in cells.values())
+    inside = sum(row.get("stop_slots", 0) for c, row in cells.items() if active & (1 << int(c)))
+    return {"cells": cells, "original_stop_slots": total,
+            "original_stop_slots_in_endpoint_cells": inside,
+            "original_fraction_in_endpoint_cells": inside / total if total else None}
+
+
+def diagnostic_queries(day, route_cells, expected):
+    # Every pass is separate from the measured samples; diagnostic worker
+    # timers sum task times, not wall times. The retained-routes control is
+    # NOT HypRAPTOR-r (it restores all events on each retained route).
+    results = []
+    errors = []
+    for name, request in queries(day):
+        for mode in ("unrestricted", "mask-only", "retained-routes", "cr"):
+            try:
+                sig, row = query("mhypraptor", name, request, 0, diagnostic_mode=mode)
+                row["cell_workload"] = cell_workload(row["detailed"], route_cells)
+                row["pareto_matches"] = sig == expected[name]
+                if not row["pareto_matches"]:
+                    errors.append({"route": name, "variant": row["variant"],
+                                   "expected": expected[name], "actual": sig})
+                results.append(row)
+            except Exception as error:
+                errors.append({"route": name, "variant": "diagnostic-" + mode, "error": str(error)})
+            # Preserve every completed diagnostic even if a later query fails.
+            dump(OUT / "diagnostic-samples.json", results)
+            dump(OUT / "diagnostic-errors.json", errors)
+    return errors
+
 
 def percentile(xs, p):
     return sorted(xs)[max(0, math.ceil(len(xs) * p) - 1)]
@@ -744,9 +809,10 @@ def prepare_inputs():
                     "experiment": experiment, "rounds": rounds})
 
 
-def prepared_inputs():
+def prepared_inputs(*, shared=False):
     manifest = json.loads((OUT / "inputs.json").read_text())
-    if manifest.get("experiment") != experiment_settings():
+    experiment = experiment_settings()
+    if not shared and manifest.get("experiment") != experiment:
         raise ValueError("prepared experiment settings differ from benchmark")
     for name, field in (("switzerland.zip", "gtfs_sha256"),
                         ("switzerland.osm.pbf", "pbf_sha256"),
@@ -766,6 +832,12 @@ def prepared_inputs():
         raise ValueError("prepared input settings differ from benchmark")
     if manifest.get("geometry") != benchmark_geometry():
         raise ValueError("prepared geometry differs from benchmark")
+    if shared:
+        # Input hashes, service date, rounds, source and geometry were
+        # verified above. Only partition/query knobs may vary by matrix job.
+        manifest["shared_preparation_experiment"] = manifest["experiment"]
+        manifest["experiment"] = experiment
+        dump(OUT / "inputs.json", manifest)
     return day, manifest["first_utc_day"], rounds
 
 
@@ -842,6 +914,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--prepare-inputs", action="store_true")
     modes.add_argument("--use-prepared-inputs", action="store_true")
+    modes.add_argument("--use-shared-inputs", action="store_true",
+                       help="verify shared snapshot then bind this matrix job's partition settings")
     args = parser.parse_args()
     if args.prepare_inputs:
         prepare_inputs()
@@ -850,9 +924,9 @@ def main():
         raise ValueError("DATABASE_URL is required")
     for folder in ("temp/gtfs_zip", "temp/gtfs_uncompressed"):
         (ROOT / folder).mkdir(parents=True, exist_ok=True)
-    if not args.use_prepared_inputs:
+    if not (args.use_prepared_inputs or args.use_shared_inputs):
         prepare_inputs()
-    day, first_day, rounds = prepared_inputs()
+    day, first_day, rounds = prepared_inputs(shared=args.use_shared_inputs)
     cfg = config(BASE_URL)
     build_local_osr(cfg)
     (WORK / "v2.toml").write_text('feeds = []\n')
@@ -889,6 +963,10 @@ def main():
         sidecar = WORK / "mhypraptor" / "switzerland.mhypraptor.json"
         started = time.perf_counter()
         preprocess_timetable(WORK / "main" / "switzerland.bin", sidecar)
+        if os.environ.get("MHYPRAPTOR_PARTITION_ONLY", "0") == "1":
+            dump(OUT / "acceptance.json", {"partition_only": True, "partition_seconds": time.perf_counter() - started})
+            print("Partition-only experiment completed; no query speedup claimed.", flush=True)
+            return
         fill = json.loads(sidecar.read_text())
         fill_stats = {"root": {k: v for k, v in fill["root"].items() if k != "routes"},
                       "root_routes": len(fill["root"]["routes"]),
@@ -930,6 +1008,7 @@ def main():
         rows = []
         ablation = []
         parity_errors = []
+        expected = {}
         for name, request in queries(day):
             baseline = None
             # Rotate execution order each repetition to reduce systematic
@@ -955,12 +1034,12 @@ def main():
                 if iteration:
                     ablation.append(sample)
                 dump(OUT / "same-engine-unpartitioned.json", ablation)
+            expected[name] = baseline
         report(rows, builds, parity_errors)
         summary_path = OUT / "summary.md"
         if summary_path.exists():
             with summary_path.open("a") as summary:
                 summary.write("\nFill-in certification: " + json.dumps(fill_stats["levels"]) + "\n")
-        assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
         names = sorted({r["route"] for r in rows})
         def med(name, variant, metric):
             return statistics.median(r[metric] for r in rows if r["route"] == name and r["variant"] == variant)
@@ -994,6 +1073,15 @@ def main():
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
                 summary.write("\n" + diagnostics)
         print(f"Acceptance: RAPTOR geometric speedup {speedup:.3f}x; stop-event scan ratio {event_ratio:.3f}", flush=True)
+        dump(OUT / "acceptance.json", {"speedup": speedup, "event_ratio": event_ratio,
+            "same_binary_speedup": control_speedup, "same_binary_event_ratio": control_events,
+            "parity_mismatches": len(parity_errors), "passed": not parity_errors and event_ratio < .95 and speedup > 1.0})
+        # Collect diagnostics even when a measured performance gate fails.
+        # Never include diagnostic timing in the acceptance measurements.
+        if os.environ.get("BENCH_QUERY_DIAGNOSTICS", "0") == "1":
+            errors = diagnostic_queries(day, fill["levels"][-1]["cells"], expected)
+            assert not errors, "detailed diagnostic passes failed; inspect diagnostic-errors.json"
+        assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
         assert event_ratio < 0.95, "HypRAPTOR did not reduce actual stop-event scans by 5%"
         assert speedup > 1.0, "HypRAPTOR remains slower than main"
     finally:

@@ -88,6 +88,21 @@ class ExperimentManifestTests(unittest.TestCase):
                 effective.return_value = {**settings, "partition_footpath_meters": 200}
                 with self.assertRaisesRegex(ValueError, "prepared experiment settings differ"):
                     benchmark.prepared_inputs()
+                self.assertEqual(benchmark.prepared_inputs(shared=True)[0].isoformat(), "2026-11-30")
+                bound = json.loads((out / "inputs.json").read_text())
+                self.assertEqual(bound["experiment"]["partition_footpath_meters"], 200)
+                self.assertEqual(bound["shared_preparation_experiment"], settings)
+                (work / "switzerland.zip").write_text("tampered")
+                with self.assertRaisesRegex(ValueError, "prepared input changed"):
+                    benchmark.prepared_inputs(shared=True)
+
+    def test_cell_workload_counts_only_original_routes(self):
+        detailed = {"endpoint_activation": {"active_mask": 1},
+                    "original_routes": {"0": {"stop_slots": 90}, "1": {"stop_slots": 10}},
+                    "compressed_routes": {"0": {"stop_slots": 1000}}}
+        result = benchmark.cell_workload(detailed, [0,1])
+        self.assertEqual(result["original_stop_slots"], 100)
+        self.assertEqual(result["original_fraction_in_endpoint_cells"], .9)
 
 
 if __name__ == "__main__":
