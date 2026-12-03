@@ -501,6 +501,59 @@ pub fn is_null_island(x: f64, y: f64) -> bool {
     x.abs() < 0.1 && y.abs() < 0.1
 }
 
+/// Valid geographic coordinates for static GTFS geometry (longitude, latitude).
+/// Some feeds use (-1, -1) as a missing-coordinate sentinel, with small
+/// perturbations from coordinate processing. Require both axes to match so
+/// valid points on the -1 degree meridian or parallel are not discarded.
+pub fn is_valid_gtfs_coordinate(lon: f64, lat: f64) -> bool {
+    const NEGATIVE_ONE_TOLERANCE: f64 = 0.001;
+    lon.is_finite()
+        && lat.is_finite()
+        && lon.abs() <= 180.0
+        && lat.abs() <= 90.0
+        && !is_null_island(lon, lat)
+        && !((lon + 1.0).abs() <= NEGATIVE_ONE_TOLERANCE
+            && (lat + 1.0).abs() <= NEGATIVE_ONE_TOLERANCE)
+}
+
+#[cfg(test)]
+mod gtfs_coordinate_tests {
+    use super::is_valid_gtfs_coordinate;
+
+    #[test]
+    fn rejects_placeholder_pairs_and_invalid_coordinates() {
+        for (lon, lat) in [
+            (0.0, 0.0),
+            (0.0003, -0.0002),
+            (-1.0, -1.0),
+            (-1.0000975, -0.9996776),
+            (-0.9996776, -1.0000975),
+            (-0.9995, -1.0005),
+            (f64::NAN, 34.0),
+            (0.0, f64::INFINITY),
+            (181.0, 34.0),
+            (1.0, -91.0),
+        ] {
+            assert!(!is_valid_gtfs_coordinate(lon, lat), "{lon}, {lat}");
+        }
+    }
+
+    #[test]
+    fn retains_real_coordinates_on_zero_and_negative_one_axes() {
+        for (lon, lat) in [
+            (0.0, 51.48),
+            (-1.0, 51.0),
+            (36.8, -1.0),
+            (37.0, 0.0),
+            (-1.01, -1.0),
+            (-1.0, -0.99),
+            (-118.25, 34.05),
+        ] {
+            assert!(is_valid_gtfs_coordinate(lon, lat), "{lon}, {lat}");
+        }
+    }
+}
+
 pub fn contains_rail_or_metro_lines(gtfs: &gtfs_structures::Gtfs) -> bool {
     let mut answer = false;
 
