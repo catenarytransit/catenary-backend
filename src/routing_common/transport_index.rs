@@ -47,6 +47,14 @@ pub(crate) fn event_days_intersect(words:&[u64],lo:i64,hi:i64)->bool{
     words[a]&first!=0 || words[b]&last!=0 || words[a+1..b].iter().any(|&w|w!=0)
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum LookupEligibility{
+    Allowed,
+    RetainedCalendar,
+    Partition,
+    Realtime,
+    Other,
+}
 impl TransportChain {
     pub(crate) fn has_event_days(&self,lo:i64,hi:i64)->bool{
         event_days_intersect(&self.event_days,lo,hi)
@@ -156,6 +164,15 @@ impl TransportChain {
         destination_bound:i64,lower_bound:u32,stats:&mut RaptorStats,
         allow:impl Fn(TransportIdx,usize,usize)->bool,
     )->Option<(SelectedTransport,usize)>{
+        self.select_filtered_column_diagnosed(tt,slot,ready,reverse,destination_bound,
+            lower_bound,stats,false,|t,d,c|if allow(t,d,c){LookupEligibility::Allowed}else{LookupEligibility::Other})
+    }
+
+    pub(crate) fn select_filtered_column_diagnosed(
+        &self,tt:&ZeroCopyTimetable<'_>,slot:usize,ready:i64,reverse:bool,
+        destination_bound:i64,lower_bound:u32,stats:&mut RaptorStats,compressed:bool,
+        allow:impl Fn(TransportIdx,usize,usize)->LookupEligibility,
+    )->Option<(SelectedTransport,usize)>{
         stats.transport_lookup_calls += 1;
         let base = i64::from(tt.header().first_utc_day) * DAY;
         let first_day = (ready - base).div_euclid(DAY);
@@ -171,6 +188,7 @@ impl TransportChain {
             ready > limit
         } {
             stats.transport_bound_prunes += 1;
+            if let Some(d)=stats.diagnostic_lookup(compressed){d.bound_prunes+=1;}
             return None;
         }
         let last_day = (limit - base).div_euclid(DAY);
@@ -196,6 +214,7 @@ impl TransportChain {
                     while first < hi {
                         let mid = first + (hi - first) / 2;
                         stats.transport_lookup_probes += 1;
+                        if let Some(d)=stats.diagnostic_lookup(compressed){d.binary_search_probes+=1;}
                         let value = self.event_offset(column(mid), slot) % DAY;
                         if if reverse {
                             value > second
@@ -210,6 +229,7 @@ impl TransportChain {
                 }
                 for pos in first..n {
                     stats.transport_lookup_probes += 1;
+                    if let Some(d)=stats.diagnostic_lookup(compressed){d.candidate_probes+=1;}
                     let col = column(pos);
                     let offset = self.event_offset(col, slot);
                     let event = base + day * DAY + offset % DAY;
@@ -219,26 +239,42 @@ impl TransportChain {
                         event > limit
                     } {
                         stats.transport_bound_prunes += 1;
+                        if let Some(d)=stats.diagnostic_lookup(compressed){d.bound_prunes+=1;}
                         return None;
                     }
                     let start_day = day - offset / DAY;
                     if start_day < 0 || start_day >= i64::from(tt.header().day_count) {
+                        if let Some(d)=stats.diagnostic_lookup(compressed){d.invalid_service_day+=1;}
                         continue;
                     }
-                    if !tt.bitfields()[self.calendars[col].idx()].test(start_day as usize)
-                        || !allow(self.transports[col], start_day as usize,col)
-                    {
+                    if !tt.bitfields()[self.calendars[col].idx()].test(start_day as usize){
+                        if let Some(d)=stats.diagnostic_lookup(compressed){d.original_calendar_rejected+=1;}
                         continue;
                     }
+                    let eligibility=allow(self.transports[col],start_day as usize,col);
+                    if eligibility!=LookupEligibility::Allowed{
+                        if let Some(d)=stats.diagnostic_lookup(compressed){
+                            match eligibility{
+                                LookupEligibility::RetainedCalendar=>d.retained_calendar_rejected+=1,
+                                LookupEligibility::Partition=>d.partition_rejected+=1,
+                                LookupEligibility::Realtime=>d.realtime_rejected+=1,
+                                LookupEligibility::Other=>d.other_filter_rejected+=1,
+                                LookupEligibility::Allowed=>unreachable!(),
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(d)=stats.diagnostic_lookup(compressed){d.successes+=1;}
                     return Some((SelectedTransport {
                         transport: self.transports[col],
                         start_day: start_day as usize,
                         event,
                     },col));
                 }
-            }
+            }else if let Some(d)=stats.diagnostic_lookup(compressed){d.inactive_event_days+=1;}
             day += if reverse { -1 } else { 1 };
         }
+        if let Some(d)=stats.diagnostic_lookup(compressed){d.exhausted+=1;}
         None
     }
 }

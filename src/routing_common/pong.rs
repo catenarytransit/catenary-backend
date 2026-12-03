@@ -456,12 +456,16 @@ pub(crate) fn route_pong_observed(
                     dest_time: matched.dest_time,
                     boardings: matched.boardings,
                 };
+                let reconstruction_started=state.stats_.detailed.as_ref().map(|_|Instant::now());
                 let journey = crate::routing_common::nigiri_reconstruct::reconstruct(
                     &state,
                     tt,
                     &kernel_query,
                     point,
                 );
+                if let (Some(start),Some(d))=(reconstruction_started,state.stats_.detailed.as_deref_mut()){
+                    d.reconstruction_ms+=start.elapsed().as_secs_f64()*1000.0;
+                }
                 match journey {
                     Ok(valid) => matched.journey = Some(valid),
                     Err(error) => {
