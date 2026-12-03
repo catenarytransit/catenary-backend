@@ -44,6 +44,18 @@ pub struct ChateauSource {
     pub chateau: String,
     pub onestop_feed_id: String,
     pub attempt_id: String,
+    /// Inclusive local GTFS service-date bounds after newer attempts supersede older ones.
+    pub service_start_date: Option<String>,
+    pub service_end_date: Option<String>,
+}
+
+impl ChateauSource {
+    pub fn service_date_bounds(&self) -> Result<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>)> {
+        let parse = |date: &Option<String>| {
+            date.as_deref().map(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")).transpose()
+        };
+        Ok((parse(&self.service_start_date)?, parse(&self.service_end_date)?))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -321,7 +333,10 @@ pub fn select_chateaux(client: &mut Client, geometry_json: &str) -> Result<Vec<S
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
-/// Select a single completed production import for each static feed.
+/// Select every completed production import that still owns service dates.
+/// Match Maple's dated retention: a newer start permanently supersedes older
+/// schedules from that date, even if the newer feed eventually expires.
+/// A newer attempt without a declared start supersedes all older attempts.
 /// The result is sorted for stable SourceIdx assignment.
 pub fn select_active_sources(
     client: &mut Client,
@@ -332,16 +347,39 @@ pub fn select_active_sources(
     }
     let rows = client
         .query(
-            "SELECT DISTINCT ON (sf.onestop_feed_id) \
-           sf.chateau, sf.onestop_feed_id, ingest.attempt_id \
-         FROM gtfs.static_feeds AS sf \
-         JOIN gtfs.ingested_static AS ingest \
-           ON ingest.onestop_feed_id = sf.onestop_feed_id \
-         WHERE sf.chateau = ANY($1::text[]) \
-           AND ingest.production AND ingest.ingestion_successfully_finished \
-           AND NOT ingest.ingesting_in_progress \
-           AND NOT ingest.ingestion_errored AND NOT ingest.deleted \
-         ORDER BY sf.onestop_feed_id, ingest.ingest_end_unix_time_ms DESC, ingest.attempt_id DESC",
+            "WITH eligible AS (
+                SELECT sf.chateau, sf.onestop_feed_id, ingest.attempt_id,
+                       ingest.feed_start_date, ingest.feed_expiration_date,
+                       ingest.ingest_start_unix_time_ms, ingest.ingest_end_unix_time_ms
+                FROM gtfs.static_feeds AS sf
+                JOIN gtfs.ingested_static AS ingest
+                  ON ingest.onestop_feed_id = sf.onestop_feed_id
+                WHERE sf.chateau = ANY($1::text[])
+                  AND ingest.production AND ingest.ingestion_successfully_finished
+                  AND NOT ingest.ingesting_in_progress
+                  AND NOT ingest.ingestion_errored AND NOT ingest.deleted
+                  AND (ingest.feed_start_date IS NULL
+                    OR ingest.feed_expiration_date IS NULL
+                    OR ingest.feed_start_date <= ingest.feed_expiration_date)
+             ), ranked AS (
+                SELECT *,
+                       MIN(COALESCE(feed_start_date, '-infinity'::date)) OVER (
+                         PARTITION BY onestop_feed_id
+                         ORDER BY ingest_start_unix_time_ms DESC,
+                                  ingest_end_unix_time_ms DESC, attempt_id DESC
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                       ) AS newer_start
+                FROM eligible
+             ), owned AS (
+                SELECT *, LEAST(feed_expiration_date, newer_start - 1) AS effective_end
+                FROM ranked
+                WHERE newer_start IS DISTINCT FROM '-infinity'::date
+             )
+             SELECT chateau, onestop_feed_id, attempt_id,
+                    feed_start_date::text, effective_end::text
+             FROM owned
+             WHERE feed_start_date IS NULL OR effective_end IS NULL
+                OR feed_start_date <= effective_end",
             &[&chateaux],
         )
         .context("selecting current production GTFS imports")?;
@@ -351,6 +389,8 @@ pub fn select_active_sources(
             chateau: row.get(0),
             onestop_feed_id: row.get(1),
             attempt_id: row.get(2),
+            service_start_date: row.get(3),
+            service_end_date: row.get(4),
         })
         .collect();
     sources.sort_by(|a, b| {

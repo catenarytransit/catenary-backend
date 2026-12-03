@@ -9,6 +9,8 @@ CREATE TABLE gtfs.ingested_static (
  production boolean NOT NULL, ingestion_successfully_finished boolean NOT NULL,
  ingesting_in_progress boolean NOT NULL, ingestion_errored boolean NOT NULL,
  deleted boolean NOT NULL, ingest_end_unix_time_ms bigint NOT NULL,
+ ingest_start_unix_time_ms bigint NOT NULL,
+ feed_start_date date, feed_expiration_date date,
  PRIMARY KEY(onestop_feed_id,attempt_id)
 );
 -- The geometry literal below is replaced by the Python fixture generator.
@@ -33,7 +35,9 @@ END $$;
 INSERT INTO gtfs.static_feeds VALUES
   ('f-test-inside','test-inside'),('f-test-edge','test-edge-overlap');
 INSERT INTO gtfs.ingested_static VALUES
-  ('f-test-inside','active',true,true,false,false,false,100),
-  ('f-test-inside','old',false,true,false,false,false,90),
-  ('f-test-edge','active',true,true,false,false,false,100),
-  ('f-test-edge','incomplete',true,false,false,false,false,200);
+  ('f-test-inside','active',true,true,false,false,false,100,95,'2026-12-01','2027-01-31'),
+  ('f-test-inside','future',true,true,false,false,false,200,195,'2026-12-13','2027-01-15'),
+  ('f-test-inside','shadowed',true,true,false,false,false,150,145,'2026-12-20','2027-02-01'),
+  ('f-test-inside','old',false,true,false,false,false,90,85,NULL,NULL),
+  ('f-test-edge','active',true,true,false,false,false,100,95,NULL,NULL),
+  ('f-test-edge','incomplete',true,false,false,false,false,200,195,NULL,NULL);

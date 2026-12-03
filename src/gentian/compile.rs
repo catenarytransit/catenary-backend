@@ -90,6 +90,8 @@ struct Calendar {
     weekdays: [bool; 7],
     range: Option<(NaiveDate, NaiveDate)>,
     exceptions: BTreeMap<NaiveDate, bool>,
+    // Feed version ownership overrides even calendar_dates additions.
+    ownership: (Option<NaiveDate>, Option<NaiveDate>),
 }
 
 fn query_source(
@@ -247,10 +249,19 @@ fn load_calendars(
             Ok(())
         },
     )?;
+    let ownership = source.service_date_bounds()?;
+    for calendar in calendars.values_mut() {
+        calendar.ownership = ownership;
+    }
     Ok(calendars)
 }
 
 fn active(calendar: &Calendar, date: NaiveDate) -> bool {
+    if calendar.ownership.0.is_some_and(|start| date < start)
+        || calendar.ownership.1.is_some_and(|end| date > end)
+    {
+        return false;
+    }
     if let Some(v) = calendar.exceptions.get(&date) {
         return *v;
     }
@@ -1155,6 +1166,25 @@ pub fn build(
             source.onestop_feed_id
         );
     }
+    // Match service_utc_anchors' padding for overnight and UTC-offset trips.
+    let first_service_date = start_date(first_utc_day)?
+        .checked_sub_signed(Duration::days(5)).context("service date out of range")?;
+    let last_service_date = start_date(first_utc_day)?
+        .checked_add_signed(Duration::days(i64::from(day_count) + 4))
+        .context("service date out of range")?;
+    let mut eligible = Vec::new();
+    for source in sources {
+        let (start, end) = source.service_date_bounds()?;
+        if start.is_some_and(|d| d > last_service_date)
+            || end.is_some_and(|d| d < first_service_date)
+        {
+            continue;
+        }
+        eprintln!("Gentian: compiling {}/{} attempt {} for local service dates {:?} through {:?}",
+            source.chateau, source.onestop_feed_id, source.attempt_id, start, end);
+        eligible.push(source.clone());
+    }
+    let sources = eligible.as_slice();
     let mut tt = TimetableOwned::empty(first_utc_day, day_count);
     let scratch_root = scratch_dir.unwrap_or_else(|| {
         output
@@ -1897,6 +1927,38 @@ mod tests {
 
     fn sample_stop_lookup() -> HashMap<String, LocationIdx> {
         HashMap::from([("a".into(), LocationIdx(0)), ("b".into(), LocationIdx(1))])
+    }
+
+    #[test]
+    fn feed_version_ownership_clips_service_before_utc_conversion_and_exceptions() {
+        let change = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let previous = change.pred_opt().unwrap();
+        let later = change.succ_opt().unwrap();
+        let mut old = Calendar {
+            weekdays: [true; 7],
+            range: Some((previous, later)),
+            ownership: (None, Some(previous)),
+            ..Default::default()
+        };
+        old.exceptions.insert(change, true);
+        let mut new = Calendar {
+            weekdays: [true; 7],
+            range: Some((previous, later)),
+            ownership: (Some(change), Some(later)),
+            ..Default::default()
+        };
+        new.exceptions.insert(previous, true);
+        new.exceptions.insert(later, false);
+        assert!(active(&old, previous));
+        assert!(!active(&old, change));
+        assert!(!active(&new, previous));
+        assert!(active(&new, change));
+        assert!(!active(&new, later));
+        let tz: Tz = "America/Los_Angeles".parse().unwrap();
+        let anchors = service_utc_anchors(&old, tz, unix_day(previous), 3).unwrap();
+        assert_eq!(anchors, vec![utc_anchor(previous, tz).unwrap()]);
+        // A 25:00 departure still belongs to the old local service date.
+        assert!(anchors[0] + 25 * 3600 > utc_anchor(change, tz).unwrap());
     }
 
     fn single_date_calendar(date: NaiveDate) -> Calendar {
