@@ -118,6 +118,8 @@ pub struct RailMapCorridor {
     pub agency_id: Option<String>,
     pub route_type: i16,
     pub routes: Vec<Option<String>>,
+    pub route_members: serde_json::Value,
+    pub source_shape_ids: Vec<Option<String>>,
     pub route_label: Option<String>,
     pub color: Option<String>,
     pub text_color: Option<String>,
