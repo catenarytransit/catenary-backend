@@ -27,8 +27,8 @@ pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
         && y - margin <= tile_y(49.2112376)
 }
 
-fn use_corridors(mode: Mode, z: u8, x: u32, y: u32) -> bool {
-    z < DETAIL_ZOOM || (matches!(mode, Mode::Rail) && intersects_great_britain(z, x, y))
+fn use_corridors(z: u8, x: u32, y: u32) -> bool {
+    z < DETAIL_ZOOM || intersects_great_britain(z, x, y)
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -447,7 +447,7 @@ pub(super) async fn build_tile(
         None
     };
     let mut encoder = Encoder::default();
-    if use_corridors(mode, z, x, y) {
+    if use_corridors(z, x, y) {
         let sql = segment_sql(mode, z);
         // Only the internal Mode predicate is interpolated; tile values are bound.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -554,19 +554,21 @@ mod tests {
     fn national_rail_detail_tiles_are_geographically_gated() {
         // London, Edinburgh, and London at the maximum accepted zoom.
         for (z, x, y) in [(12, 2046, 1362), (15, 16093, 10211), (22, 2095665, 1394716)] {
-            assert!(use_corridors(Mode::Rail, z, x, y));
-            assert!(!use_corridors(Mode::Local, z, x, y));
+            assert!(use_corridors(z, x, y));
         }
-        assert!(!use_corridors(Mode::Rail, 12, 2074, 1409));
-        assert!(!use_corridors(Mode::Rail, 22, 1 << 22, 0));
+        assert!(!use_corridors(12, 2074, 1409));
+        assert!(!use_corridors(22, 1 << 22, 0));
         assert!(!intersects_great_britain(255, 0, 0));
-        assert!(use_corridors(Mode::Local, 11, 0, 0));
+        assert!(use_corridors(11, 0, 0));
         let detail = segment_sql(Mode::Rail, 12);
         assert!(detail.contains("s.onestop_feed_id = 'f-networkrail'"));
         assert!(detail.contains("ST_Transform(s.linestring,3857)"));
         assert!(detail.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
         assert!(!detail.contains("geom_z11"));
         assert!(!segment_sql(Mode::Rail, 11).contains("f-networkrail"));
+        let local_detail = segment_sql(Mode::Local, 12);
+        assert!(local_detail.contains("s.onestop_feed_id = 'f-networkrail'"));
+        assert!(local_detail.contains("s.route_type IN (0,1,5,7,12)"));
     }
 
     #[test]
