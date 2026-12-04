@@ -257,7 +257,40 @@ fn require_same_transit_region<'a>(
     Ok(origin)
 }
 
+/// Offline benchmark initialization metrics, never charged to a query.
+#[derive(Debug, Serialize)]
+pub struct FootpathDominancePreparation {
+    pub region: String,
+    pub original_edges: usize,
+    pub retained_edges: usize,
+    pub certificates: usize,
+    pub preprocessing_ms: f64,
+}
+
 impl Router {
+    /// Materialize the exact same OnceLock used by the static RAPTOR engine.
+    /// Call before the benchmark readiness handshake; server startup remains unchanged.
+    pub fn prepare_footpath_dominance(&self) -> Result<Vec<FootpathDominancePreparation>> {
+        let mut prepared = Vec::with_capacity(self.transit.len());
+        for region in &self.transit {
+            let tt = region.timetable.view()?;
+            let transports = region.lower_bound_topology.transport_index();
+            let start = Instant::now();
+            let index = transports.dominance.get_or_init(||
+                crate::routing_common::footpath_dominance::DominanceIndex::build(&tt));
+            let preprocessing_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let original_edges = tt.footpaths_out().len();
+            prepared.push(FootpathDominancePreparation {
+                region: region.id.clone(),
+                original_edges,
+                retained_edges: original_edges - index.certificates.len(),
+                certificates: index.certificates.len(),
+                preprocessing_ms,
+            });
+        }
+        Ok(prepared)
+    }
+
     pub fn street_region_ids(&self) -> impl Iterator<Item = &str> {
         self.streets.iter().map(|region| region.id.as_str())
     }
