@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Compare main against main + FILTRA-reduced footpaths.
-Same binary, same Swiss GTFS snapshot, OSR graph and runner; only the
-timetable's footpath columns (and the derived routing index) differ.
-"""
+"""Compare the main-equivalent path against same-trip certificates on shared inputs."""
 import argparse
 import csv
 from datetime import date, datetime, timedelta
@@ -250,8 +247,7 @@ def benchmark_geometry():
 def experiment_settings():
     return {
         "dominance": True,
-        "window_start_hour": int(os.environ.get("FILTRA_WINDOW_START_HOUR", "3")),
-        "window_hours": int(os.environ.get("FILTRA_WINDOW_HOURS", "36")),
+    
     }
 
 
@@ -414,7 +410,10 @@ def query(mode, name, request, iteration, partition_enabled=True):
                   stop_events_scanned=stats["stop_events_scanned"])
     assert not stats.get("profile_budget_exhausted"), f"query budget exhausted: {prefix}"
     if mode == "dominance":
-        assert "footpath dominance:" in log, f"certificate index not exercised: {prefix}"
+        match = re.search(r"footpath dominance: (\d+) -> (\d+) edges; (\d+) certificates; ([\d.]+)s preprocessing", log)
+        if match:
+            timing.update(dominance_before=int(match[1]), dominance_after=int(match[2]),
+                          dominance_certificates=int(match[3]), dominance_preprocess_seconds=float(match[4]))
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
     itineraries = response["itineraries"]
@@ -461,7 +460,9 @@ def report(rows, builds, parity_errors):
         return statistics.median(r[metric] for r in rows if r["route"] == name and r["variant"] == variant)
     lines = ["## Footpath dominance benchmark", "",
              "Same binary, timetable, index and database; main-equivalent flag off versus certificates on.",
-             "Fresh CLI process per sample: CLI and RAPTOR times include lazy certificate construction if incurred.", "",
+             "Fresh CLI process per sample: CLI and RAPTOR times include lazy certificate construction if incurred.",
+             f"Certificate preprocessing median: {statistics.median([r['dominance_preprocess_seconds'] for r in rows if 'dominance_preprocess_seconds' in r] or [0]):.3f}s",
+             f"Certificates (maximum observed): {max([r.get('dominance_certificates', 0) for r in rows] or [0])}", "",
              f"**Pareto (start, end, transfers) mismatches vs main: {len(parity_errors)}** "
              f"(over {len(names)} queries x rounds).", "",
              "| Group | Queries | Geo-mean RAPTOR speedup | Geo-mean query speedup | Walking ms main/dominance (sum of medians) | Route scan ms main/dominance | Footpath edges main/dominance |",
@@ -852,6 +853,8 @@ def main():
                 continue
             random_done += name.startswith("random-")
         print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions)", flush=True)
+        assert random_done == random_target, "insufficient random queries"
+        assert any(r.get("dominance_certificates", 0) > 0 for r in rows), "no certificates exercised"
         report(rows, builds, parity_errors)
     finally:
         server.terminate()
