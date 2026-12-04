@@ -798,9 +798,9 @@ fn build_shapes_query(
     simplification_threshold: f32,
     where_clause: &str,
 ) -> String {
-    // Keep legacy intercity clients working after the covered raw shapes are
-    // removed from the spatial indexes. Other feeds retain the old tile path.
-    let national_rail = if where_clause == "route_type = 2"
+    // Preserve the legacy rail tile contract for corridor-only National Rail.
+    // Other feeds keep their original shapes at every zoom.
+    let national_rail = if matches!(where_clause, "route_type = 2" | "route_type IN (0,1,5,7,12)")
         && super::rail_mvt::intersects_great_britain(z, x, y)
     {
         let (geom, filter) = if z <= 11 {
@@ -821,7 +821,7 @@ fn build_shapes_query(
                     route_type, route_label, text_color, chateau, stop_to_stop_generated,
                     ST_AsMVTGeom({geom}, ST_TileEnvelope({z},{x},{y}),4096,64,true) AS geom
              FROM gtfs.rail_map_corridors
-             WHERE allowed_spatial_query AND use_for_map AND route_type = 2
+             WHERE allowed_spatial_query AND use_for_map AND ({where_clause})
                AND onestop_feed_id = 'f-networkrail' AND {filter}"
         )
     } else {
@@ -1246,7 +1246,10 @@ mod rail_segment_api_tests {
         let paris = build_shapes_query(12, 2074, 1409, 0.00001, "route_type = 2");
         assert!(!paris.contains("rail_map_corridors"));
         let metro = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (0,1,5,7,12)");
-        assert!(!metro.contains("rail_map_corridors"));
+        assert!(metro.contains("rail_map_corridors"));
+        assert!(metro.contains("onestop_feed_id = 'f-networkrail'"));
+        let bus = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (3,11)");
+        assert!(!bus.contains("rail_map_corridors"));
     }
     #[test]
     fn tile_bounds_and_allowlisted_filters() {
