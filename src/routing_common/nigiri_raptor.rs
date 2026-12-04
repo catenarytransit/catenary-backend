@@ -105,6 +105,8 @@ pub(crate) struct NigiriRaptor {
     route_buffers: Vec<RouteBuffer>,
     /// Footpath early pruning (see `update_footpaths`); only disabled by tests/benchmarks.
     early_prune: bool,
+    /// Experimental static same-vehicle certificates; fail open for realtime.
+    use_footpath_dominance: bool,
     /// Pinned for the whole PING/PONG sweep, including lower bounds.
     pub(crate) realtime: Option<Arc<RegionRealtimeSnapshot>>,
 }
@@ -204,6 +206,8 @@ impl NigiriRaptor {
             stats_: stats,
             route_workers,
             early_prune: true,
+            use_footpath_dominance: realtime.is_none()
+                && std::env::var("EDELWEISS_FOOTPATH_DOMINANCE").as_deref() == Ok("1"),
             route_buffers: Vec::new(),
             realtime,
         })
@@ -647,12 +651,19 @@ impl NigiriRaptor {
     }
     fn update_footpaths(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
         let prune = self.early_prune;
+        // Clone the Arc rather than borrowing self across update_ready calls.
+        let transports = Arc::clone(&self.transports);
+        let dominance = (self.use_footpath_dominance && self.realtime.is_none())
+            .then(|| transports.dominance.get_or_init(||
+                crate::routing_common::footpath_dominance::DominanceIndex::build(tt)));
         for from in self.prev_station_mark_.indices() {
             let tmp = self.tmp_[from];
             if tmp == self.invalid() {
                 continue;
             }
-            let paths = if self.reverse {
+            let paths = if let Some(index) = dominance {
+                index.paths(LocationIdx(from as u32), self.reverse)
+            } else if self.reverse {
                 tt.footpaths_to(LocationIdx(from as u32))
             } else {
                 tt.footpaths_from(LocationIdx(from as u32))
@@ -1226,6 +1237,62 @@ mod parallel_tests {
             tt.footpaths_in_offsets.push(tt.footpaths_in.len() as u32);
         }
         tt
+    }
+
+    #[test]
+    fn same_trip_dominance_preserves_point_frontiers() {
+        let stops = 128;
+        let mut owned = network(3, stops);
+        // Make every source offer an upstream boarding and a much longer
+        // downstream boarding, with exact mirrored inbound CSR.
+        owned.footpaths_out.clear();
+        owned.footpaths_in.clear();
+        owned.footpaths_out_offsets = vec![0];
+        owned.footpaths_in_offsets = vec![0];
+        let mut incoming = vec![Vec::new(); stops];
+        for s in 0..stops {
+            for (t, secs) in [(s + 1, 60), (s + 2, 600)] {
+                if t < stops {
+                    owned.footpaths_out.push(PackedFootpath::new(LocationIdx(t as u32), secs).unwrap());
+                    incoming[t].push((s, secs));
+                }
+            }
+            owned.footpaths_out_offsets.push(owned.footpaths_out.len() as u32);
+        }
+        for row in &mut incoming {
+            row.sort_by_key(|&(s, secs)| (secs, s));
+            for &(s, secs) in row.iter() {
+                owned.footpaths_in.push(PackedFootpath::new(LocationIdx(s as u32), secs).unwrap());
+            }
+            owned.footpaths_in_offsets.push(owned.footpaths_in.len() as u32);
+        }
+        let bytes = owned.encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let topo = LowerBoundTopology::build(&tt);
+        let index = topo.transports.dominance.get_or_init(|| crate::routing_common::footpath_dominance::DominanceIndex::build(&tt));
+        assert!(!index.certificates.is_empty());
+        for cert in &index.certificates {
+            assert!(index.paths(cert.source, false).contains(&cert.replacement));
+            assert!(!index.paths(cert.source, false).contains(&cert.removed));
+            assert!(!index.paths(cert.removed.target(), true).contains(
+                &PackedFootpath::new(cert.source, cert.removed.seconds()).unwrap()));
+            for w in &cert.witnesses {
+                assert!(w.upstream < w.downstream);
+                assert_eq!(tt.stops_on(w.route)[w.upstream].location(), cert.replacement.target());
+            }
+        }
+        let q = query(stops);
+        for reverse in [false, true] {
+            let anchor = q.departure_unix_seconds + if reverse { 4 * 3600 } else { 0 };
+            let mut baseline = NigiriRaptor::new(&tt, &q, reverse, Some(&topo)).unwrap();
+            let mut reduced = NigiriRaptor::new(&tt, &q, reverse, Some(&topo)).unwrap();
+            baseline.use_footpath_dominance = false;
+            reduced.use_footpath_dominance = true;
+            let limit = shift(anchor, q.max_duration_seconds, reverse);
+            let a = baseline.execute_point(&tt, &q, anchor, q.max_boardings, limit).unwrap();
+            let b = reduced.execute_point(&tt, &q, anchor, q.max_boardings, limit).unwrap();
+            assert_eq!(frontier(&a), frontier(&b), "reverse={reverse}");
+        }
     }
 
     #[test]
