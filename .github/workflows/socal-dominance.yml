@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: '60'
+      SOCAL_PBF_URL: https://geo2day.com/north_america/us/california/socal.pbf
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
