@@ -269,8 +269,8 @@ def experiment_settings():
     policy = os.environ.get("MHYPRAPTOR_FOOTPATH_POLICY", "off")
     if policy not in ("off", "count", "prune"):
         raise ValueError("MHYPRAPTOR_FOOTPATH_POLICY must be off, count or prune")
-    if os.environ.get("MHYPRAPTOR_FILL_VARIANT", "incident") not in ("incident", "one-cell"):
-        raise ValueError("MHYPRAPTOR_FILL_VARIANT must be incident or one-cell")
+    if os.environ.get("MHYPRAPTOR_FILL_VARIANT", "incident") not in ("incident", "one-cell", "one-cell-departure"):
+        raise ValueError("MHYPRAPTOR_FILL_VARIANT must be incident, one-cell or one-cell-departure")
     if int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")) < 0:
         raise ValueError("MHYPRAPTOR_FILL_BUDGET_SECONDS must be nonnegative (0 = unlimited)")
     vertex_weight = os.environ.get("MHYPRAPTOR_VERTEX_WEIGHT", "stop-events")
