@@ -44,6 +44,10 @@ struct Args {
     /// Write per-phase query timings as JSON; only available with --query.
     #[arg(long, requires = "query")]
     query_timings: Option<PathBuf>,
+    /// Benchmark-only JSON-lines CLI: keep one router/OSR instance alive and
+    /// emit a readiness record after all static preprocessing is finished.
+    #[arg(long, conflicts_with_all = ["query", "realtime_probe_file"])]
+    benchmark_stdin: bool,
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
     /// Maximum concurrent in-process street searches across all requests.
@@ -1214,6 +1218,48 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("writing realtime probe report {}", path.display()))?;
         }
         println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    if args.benchmark_stdin {
+        // Like the single-query CLI, run synchronous PostgreSQL work on the
+        // blocking pool, not the Actix runtime. One request is in flight at
+        // a time; the immutable router/OSR and certificate cache are reused.
+        web::block(move || -> Result<()> {
+            use std::io::{BufRead, Write};
+            let enabled = std::env::var("EDELWEISS_FOOTPATH_DOMINANCE").as_deref() == Ok("1");
+            let preparation = if enabled {
+                router.prepare_footpath_dominance()?
+            } else {
+                Vec::new()
+            };
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            writeln!(output, "{}", serde_json::json!({
+                "ready": true,
+                "dominance_enabled": enabled,
+                "preparation": preparation,
+            }))?;
+            output.flush()?;
+            for line in stdin.lock().lines() {
+                let line = line?;
+                let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
+                    let request: Request = serde_json::from_str(&line)?;
+                    run_query(&router, request, database_url.as_deref(), &osr)
+                })();
+                let record = match result {
+                    Ok((response, timings)) => serde_json::json!({
+                        "response": response, "timings": timings,
+                    }),
+                    Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+                };
+                writeln!(output, "{record}")?;
+                output.flush()?;
+            }
+            Ok(())
+        })
+        .await
+        .context("benchmark CLI worker failed")??;
         return Ok(());
     }
     if let Some(path) = args.query {

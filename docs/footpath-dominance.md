@@ -30,6 +30,14 @@ early pruning and lower bounds); never reuse a view at a different speed.
 No quantisation or intermediate-speed routing change is made here.
 
 The A/B uses the same binary and immutable inputs, flag off (main-equivalent)
-versus on, recording preprocessing, query/CLI timings and exact returned
-(startTime,endTime,transfers) sets. Benchmark gates on any mismatch or
-exhausted query budget; timings are observations, not a required speedup.
+versus on. Both Swiss and SoCal run one persistent benchmark-only Edelweiss
+JSONL worker per variant. The dominance worker eagerly initializes the exact
+static certificate cache before the readiness handshake; both workers warm up
+each request once, then alternate A/B order across measured repetitions.
+RAPTOR, walking and end-to-end query timings exclude certificate construction
+and process startup. Startup wall time, per-region preprocessing time and
+certificate counts are recorded separately in startup-and-preprocessing.json;
+request wall time includes JSONL IPC but not startup. Any lazy construction
+during a measured request fails the benchmark. Exact returned
+(startTime,endTime,transfers) sets and query budget completion remain hard gates;
+timings are observations, not a required speedup.

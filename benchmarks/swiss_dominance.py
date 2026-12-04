@@ -8,6 +8,8 @@ import json
 import math
 import os
 import random
+import queue
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import re
 import shutil
@@ -377,29 +379,135 @@ def haversine_km(a, b):
 def group_of(name):
     return "random" if name.startswith("random-") else "urban" if name in URBAN else "intercity"
 
-def query(mode, name, request, iteration, partition_enabled=True):
-    label = mode if partition_enabled else "same-engine-unpartitioned"
-    prefix = OUT / f"{name}-{label}-{iteration}"
+class BenchmarkWorker:
+    """One persistent, sequential JSONL process per A/B variant."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.log_path = OUT / f"{mode}-worker.log"
+        self.records = queue.Queue()
+        self.process = None
+        self.log = None
+        self.reader = None
+
+    def _read_stdout(self):
+        try:
+            for line in self.process.stdout:
+                self.records.put(line)
+        finally:
+            self.records.put(None)
+
+    def _receive(self, timeout):
+        try:
+            line = self.records.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError(f"{self.mode} worker timed out; see {self.log_path}") from exc
+        if line is None:
+            raise RuntimeError(f"{self.mode} worker exited; see {self.log_path}")
+        try:
+            return json.loads(line)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid JSONL from {self.mode}: {line[:200]!r}") from exc
+
+    def __enter__(self):
+        cmd = [binaries(self.mode) / "edelweiss", "--regions-config",
+               WORK / "main" / "regions.toml", "--catenary-config",
+               config(database(self.mode)), "--benchmark-stdin",
+               "--database-url", database(self.mode)]
+        start = time.perf_counter_ns()
+        self.log = self.log_path.open("wb")
+        try:
+            self.process = subprocess.Popen([str(x) for x in cmd],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
+                env=env_for(self.mode), text=True, encoding="utf-8", bufsize=1)
+            self.reader = threading.Thread(target=self._read_stdout, daemon=True)
+            self.reader.start()
+            ready = self._receive(600)
+            startup_wall_ms = (time.perf_counter_ns() - start) / 1e6
+            assert ready.get("ready") is True, f"{self.mode}: missing readiness record"
+            enabled = self.mode == "dominance"
+            assert ready.get("dominance_enabled") is enabled
+            preparation = ready["preparation"]
+            assert bool(preparation) == enabled
+            for region in preparation:
+                assert region["original_edges"] - region["retained_edges"] == region["certificates"]
+                assert math.isfinite(region["preprocessing_ms"]) and region["preprocessing_ms"] >= 0
+            self.startup = dict(ready, startup_wall_ms=startup_wall_ms)
+            dump(OUT / f"{self.mode}-startup.json", self.startup)
+            assert "precompiled routing index mapped" in self.log_path.read_text(errors="replace"), (
+                f"routing index not mapped: {self.mode}")
+            self.log_offset = self.log_path.stat().st_size
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.process is not None:
+            try:
+                if self.process.stdin is not None:
+                    try:
+                        self.process.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+                if self.reader is not None:
+                    self.reader.join(timeout=5)
+                if self.process.stdout is not None:
+                    self.process.stdout.close()
+            finally:
+                self.process = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def query(self, request, log_path):
+        payload = json.dumps(json.loads(request.read_text()), separators=(",", ":"))
+        start = time.perf_counter_ns()
+        self.process.stdin.write(payload + "\n")
+        self.process.stdin.flush()
+        record = self._receive(300)
+        wall = (time.perf_counter_ns() - start) / 1e6
+        with self.log_path.open("rb") as f:
+            f.seek(self.log_offset)
+            log = f.read()
+            self.log_offset = f.tell()
+        log_path.write_bytes(log)
+        # Fail rather than silently include any unexpected lazy index build.
+        assert b"footpath dominance:" not in log, (
+            f"{self.mode}: certificate construction during query; see {log_path}")
+        return record, wall
+
+
+@contextmanager
+def benchmark_workers():
+    with ExitStack() as stack:
+        workers = {mode: stack.enter_context(BenchmarkWorker(mode)) for mode in VARIANTS}
+        preparation = {mode: worker.startup for mode, worker in workers.items()}
+        dump(OUT / "startup-and-preprocessing.json", preparation)
+        assert sum(r["certificates"] for r in preparation["dominance"]["preparation"]) > 0, (
+            "no certificates constructed")
+        yield workers
+
+
+def query(workers, mode, name, request, iteration):
+    prefix = OUT / f"{name}-{mode}-{iteration}"
     timing_path = prefix.with_suffix(".timings.json")
-    cfg = config(database(mode))
-    rc = WORK / "main" / "regions.toml"
-    env = env_for(mode)
-    cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
-           "--query", request, "--query-timings", timing_path, "--database-url", database(mode)]
-    start = time.perf_counter_ns()
-    with prefix.with_suffix(".response.json").open("w") as stdout, prefix.with_suffix(".log").open("w") as stderr:
-        p = subprocess.run([str(x) for x in cmd], env=env, stdout=stdout, stderr=stderr, timeout=300)
-    wall = (time.perf_counter_ns() - start) / 1e6
-    log = prefix.with_suffix(".log").read_text()
-    if p.returncode != 0 and name.startswith("random-") and "is outside all" in log:
-        raise SkipQuery(log.strip().splitlines()[-1])
-    if p.returncode != 0:
-        # Do not hide the native error inside a downloadable artifact.
-        print(f"Query {prefix.name} exited {p.returncode}:\n{log[-12000:]}", file=sys.stderr, flush=True)
-        raise RuntimeError(f"{prefix} failed with exit {p.returncode}")
-    assert "precompiled routing index mapped" in log, f"routing index not mapped: {prefix}"
-    response = json.loads(prefix.with_suffix(".response.json").read_text())
-    timing = json.loads(timing_path.read_text())
+    record, wall = workers[mode].query(request, prefix.with_suffix(".log"))
+    if "error" in record:
+        if name.startswith("random-") and "is outside all" in record["error"]:
+            raise SkipQuery(record["error"])
+        raise RuntimeError(f"{prefix}: {record['error']}")
+    response, timing = record["response"], record["timings"]
+    dump(prefix.with_suffix(".response.json"), response)
+    dump(timing_path, timing)
     stats = response["debugOutput"]["raptor"]
     timing.update(route_scan_ms=stats.get("route_scan_ms", 0),
                   walking_ms=stats.get("walking_ms", 0),
@@ -409,11 +517,6 @@ def query(mode, name, request, iteration, partition_enabled=True):
                   routes_scanned=stats["routes_scanned"],
                   stop_events_scanned=stats["stop_events_scanned"])
     assert not stats.get("profile_budget_exhausted"), f"query budget exhausted: {prefix}"
-    if mode == "dominance":
-        match = re.search(r"footpath dominance: (\d+) -> (\d+) edges; (\d+) certificates; ([\d.]+)s preprocessing", log)
-        if match:
-            timing.update(dominance_before=int(match[1]), dominance_after=int(match[2]),
-                          dominance_certificates=int(match[3]), dominance_preprocess_seconds=float(match[4]))
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
     itineraries = response["itineraries"]
@@ -421,17 +524,17 @@ def query(mode, name, request, iteration, partition_enabled=True):
     assert itineraries or name.startswith("random-"), f"{prefix}: no transit itineraries; inspect logs"
     # Compare Pareto objectives, not volatile internal source attempt IDs.
     signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
-    return signature, {"route": name, "group": group_of(name), "variant": label, "round": iteration,
-                       "journey_count": len(itineraries), "cli_wall_ms": wall, **timing}
+    return signature, {"route": name, "group": group_of(name), "variant": mode, "round": iteration,
+                       "journey_count": len(itineraries), "request_wall_ms": wall, **timing}
 
-def run_query_rounds(name, request, rounds, rows, parity_errors):
+def run_query_rounds(workers, name, request, rounds, rows, parity_errors):
     baseline = None
     # Rotate execution order each repetition to reduce systematic
     # cache/thermal advantage. Round zero is excluded from timing.
     for iteration in range(rounds + 1):
         order = VARIANTS[iteration % len(VARIANTS):] + VARIANTS[:iteration % len(VARIANTS)]
         for mode in order:
-            signature, sample = query(mode, name, request, iteration)
+            signature, sample = query(workers, mode, name, request, iteration)
             if mode == "main" and baseline is None:
                 baseline = signature
             if baseline is not None and signature != baseline:
@@ -447,7 +550,7 @@ def percentile(xs, p):
 def report(rows, builds, parity_errors):
     with (OUT / "samples.csv").open("w") as f:
         fields = ["route", "group", "variant", "round", "journey_count", "raptor_ms", "query_total_ms",
-                  "cli_wall_ms", "route_scan_ms", "walking_ms", "footpath_edges_examined",
+                  "request_wall_ms", "route_scan_ms", "walking_ms", "footpath_edges_examined",
                   "routes_scanned", "stop_events_scanned", "labels_improved"]
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -458,11 +561,16 @@ def report(rows, builds, parity_errors):
     names = list(dict.fromkeys(r["route"] for r in rows))
     def med(name, variant, metric):
         return statistics.median(r[metric] for r in rows if r["route"] == name and r["variant"] == variant)
+    startup = json.loads((OUT / "startup-and-preprocessing.json").read_text())
+    preparation = startup["dominance"]["preparation"]
     lines = ["## Footpath dominance benchmark", "",
              "Same binary, timetable, index and database; main-equivalent flag off versus certificates on.",
-             "Fresh CLI process per sample: CLI and RAPTOR times include lazy certificate construction if incurred.",
-             f"Certificate preprocessing median: {statistics.median([r['dominance_preprocess_seconds'] for r in rows if 'dominance_preprocess_seconds' in r] or [0]):.3f}s",
-             f"Certificates (maximum observed): {max([r.get('dominance_certificates', 0) for r in rows] or [0])}", "",
+             "One persistent CLI per variant; all startup and certificate construction finish before readiness.",
+             "RAPTOR and query speedups use measured query timings only; round zero is excluded.",
+             f"One-time certificate preprocessing: {sum(r['preprocessing_ms'] for r in preparation)/1000:.3f}s",
+             f"Certificates: {sum(r['certificates'] for r in preparation):,}",
+             f"Retained footpaths: {sum(r['retained_edges'] for r in preparation):,} / {sum(r['original_edges'] for r in preparation):,}",
+             f"Worker startup wall (main/dominance): {startup['main']['startup_wall_ms']/1000:.3f}s / {startup['dominance']['startup_wall_ms']/1000:.3f}s", "",
              f"**Pareto (start, end, transfers) mismatches vs main: {len(parity_errors)}** "
              f"(over {len(names)} queries x rounds).", "",
              "| Group | Queries | Geo-mean RAPTOR speedup | Geo-mean query speedup | Walking ms main/dominance (sum of medians) | Route scan ms main/dominance | Footpath edges main/dominance |",
@@ -840,21 +948,21 @@ def main():
         parity_errors = []
         random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
         random_done = random_skipped = 0
-        for name, request in queries(day):
-            if name.startswith("random-") and random_done >= random_target:
-                break
-            try:
-                run_query_rounds(name, request, rounds, rows, parity_errors)
-            except SkipQuery as reason:
-                random_skipped += 1
-                print(f"Skipping {name}: {reason}", flush=True)
-                rows[:] = [r for r in rows if r["route"] != name]
-                parity_errors[:] = [e for e in parity_errors if e["route"] != name]
-                continue
-            random_done += name.startswith("random-")
+        with benchmark_workers() as workers:
+            for name, request in queries(day):
+                if name.startswith("random-") and random_done >= random_target:
+                    break
+                try:
+                    run_query_rounds(workers, name, request, rounds, rows, parity_errors)
+                except SkipQuery as reason:
+                    random_skipped += 1
+                    print(f"Skipping {name}: {reason}", flush=True)
+                    rows[:] = [r for r in rows if r["route"] != name]
+                    parity_errors[:] = [e for e in parity_errors if e["route"] != name]
+                    continue
+                random_done += name.startswith("random-")
         print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions)", flush=True)
         assert random_done == random_target, "insufficient random queries"
-        assert any(r.get("dominance_certificates", 0) > 0 for r in rows), "no certificates exercised"
         report(rows, builds, parity_errors)
     finally:
         server.terminate()
