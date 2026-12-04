@@ -183,7 +183,7 @@ jobs:
       MHYPRAPTOR_REQUIRE_TEMPORAL_FILL: '1'
       MHYPRAPTOR_FILL_WORKERS: '8'
       MHYPRAPTOR_CELL_WORKERS: '2'
-      MHYPRAPTOR_FILL_VARIANT: 'incident'
+      MHYPRAPTOR_FILL_VARIANT: 'one-cell-departure'
       MHYPRAPTOR_PARTITION_FACTORS: ${{ matrix.factors }}
       MHYPRAPTOR_VERTEX_WEIGHT: ${{ matrix.weight }}
       MHYPRAPTOR_STATION_AFFINITY: ${{ matrix.affinity }}
