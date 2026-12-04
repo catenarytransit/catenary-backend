@@ -464,7 +464,7 @@ impl NigiriRaptor {
                     d.original_mark.elapsed_ms+=start.elapsed().as_secs_f64()*1000.0;
                 }
                 if let (Some(mask),Some(window))=(self.route_mask.as_ref(),pure_window){
-                    // Paper §4.3: pure fill-in routes have independent IDs.
+                    // Mark retained original routes using original positions.
                     // Skip date variants with no event in this round's
                     // feasible boarding window before touching their scans.
                     let started=self.stats_.detailed.as_ref().map(|_|Instant::now());
@@ -601,12 +601,21 @@ impl NigiriRaptor {
                     .saturating_mul(self.transports.chains(route).len())
             })
             .sum();
-        let pure_work = self.route_mask.as_ref().map_or(0, |mask| {
-            pure_routes.iter().map(|&id| {
-                let pure=mask.pure_route(id);
-                let chains=pure.chains.iter().filter(|c|mask.chain_enabled(id,c)
-                    && pure_window.is_some_and(|(lo,hi)|c.transport.has_event_days(lo,hi))).count();
-                (pure.stops.len()-self.compressed_first[id]).saturating_mul(chains)
+        // Resolve each marked route's eligible lanes once per round, before
+        // work estimation and either serial or parallel scan.
+        let enabled:Vec<Vec<usize>>=pure_routes.iter().map(|&id|{
+            match (self.route_mask.as_ref(),pure_window){
+                (Some(mask),Some(window))=>mask.enabled_chains(id,window),
+                _=>Vec::new(),
+            }
+        }).collect();
+        let pure_work=self.route_mask.as_ref().map_or(0,|mask|{
+            pure_routes.iter().zip(&enabled).map(|(&id,chains)|{
+                let route=mask.pure_route(id);
+                chains.iter().map(|&c|{
+                    let lane=&route.chains[c];
+                    lane.positions.len()-lane.first_step(self.compressed_first[id],route.stops.len(),self.reverse)
+                }).sum::<usize>()
             }).sum::<usize>()
         });
         let parallel = workers > 1 && tasks >= workers * 8
@@ -627,7 +636,6 @@ impl NigiriRaptor {
             realtime: self.realtime.as_deref(),
             route_mask:self.route_mask.as_ref(),
             compressed_first:&self.compressed_first,
-            pure_window,
         };
         if !parallel {
             let tmp = &mut self.tmp_;
@@ -638,10 +646,9 @@ impl NigiriRaptor {
                     marks.set(loc);
                 });
             }
-            // Newly rebuilt pure fill-in routes have a separate scan loop,
-            // even when every original source/destination route was filtered.
-            for &pure_id in &self.compressed_touched{
-                scan.update_pure_route(tt,pure_id,&mut self.stats_,|loc,time|{
+            // Masked original routes use the retained event scan loop.
+            for (&pure_id,chains) in self.compressed_touched.iter().zip(&enabled){
+                scan.update_pure_route(tt,pure_id,chains,&mut self.stats_,|loc,time|{
                     tmp[loc]=best(time,tmp[loc],scan.reverse);
                     marks.set(loc);
                 });
@@ -679,7 +686,7 @@ impl NigiriRaptor {
                     if task<routes.len(){
                         scan.update_full_route(tt, RouteIdx(routes[task] as u32), stats, emit);
                     }else{
-                        scan.update_pure_route(tt,pure_routes[task-routes.len()],stats,emit);
+                        scan.update_pure_route(tt,pure_routes[task-routes.len()],&enabled[task-routes.len()],stats,emit);
                     }
                 }
             });
@@ -887,19 +894,16 @@ struct RouteScan<'a> {
     realtime: Option<&'a RegionRealtimeSnapshot>,
     route_mask:Option<&'a super::mhypraptor::QueryMask>,
     compressed_first:&'a [usize],
-    pure_window:Option<(i64,i64)>,
 }
 impl RouteScan<'_> {
-    /// Run a globally regrouped pure fill-in route. Its stop sequence is
-    /// detached from every original route. Its independently rebuilt chains
-    /// share event-major columns across original routes; the original trip ID
-    /// still selects the exact calendar and reconstruction provenance.
+    /// Scan one original route, with separate onboard labels for its retained
+    /// position-pattern lanes. Each lane preserves its original FIFO order.
     fn update_pure_route(
-        &self,tt:&ZeroCopyTimetable<'_>,id:usize,stats:&mut RaptorStats,
+        &self,tt:&ZeroCopyTimetable<'_>,id:usize,enabled:&[usize],stats:&mut RaptorStats,
         mut emit:impl FnMut(usize,DeltaTime),
     ){
         let Some(mask)=self.route_mask else{return;};
-        let Some((lo,hi))=self.pure_window else{return;};
+        if enabled.is_empty(){return;}
         let pure=mask.pure_route(id);
         let first_step=self.compressed_first[id];
         if first_step==usize::MAX{return;}
@@ -909,17 +913,18 @@ impl RouteScan<'_> {
         stats.mhypraptor_groups_considered+=pure.chains.len() as u64;
         let scanned_before=stats.stop_events_scanned;
         let stops=&pure.stops[..];
-        let len=stops.len();
-        for pure_chain in &pure.chains{
-            if !mask.chain_enabled(id,pure_chain){continue;}
+        for &lane in enabled{
+            let pure_chain=&pure.chains[lane];
             let chain=&pure_chain.transport;
-            if !chain.has_event_days(lo,hi){continue;}
+            let len=pure_chain.positions.len();
+            let first_step=pure_chain.first_step(first_step,stops.len(),self.reverse);
+            if first_step>=len{continue;}
             stats.mhypraptor_groups_scanned+=1;
             if before.is_some(){chains+=1;}
             let mut onboard:Option<(DeltaTime,usize)>=None;
                 for step in first_step..len{
                     let pos=if self.reverse{len-step-1}else{step};
-                    let stop=stops[pos];
+                    let stop=stops[pure_chain.positions[pos] as usize];
                     let loc=stop.location().idx();
                     stats.stop_events_scanned+=1;
                     if before.is_some(){if onboard.is_some(){onboard_slots+=1;}else{before_boarding+=1;}}
@@ -957,13 +962,12 @@ impl RouteScan<'_> {
                         continue;
                     }
                     if before.is_some(){attempts+=1;}
-                    let Some((selected,col))=chain.select_filtered_column_diagnosed(
+                    let Some((selected,col))=chain.select_filtered_column_with_calendar(
                         tt,slot,self.base+i64::from(ready),self.reverse,
                         self.base+i64::from(self.destination_bound),
-                        self.lower_bounds[loc],stats,true,
+                        self.lower_bounds[loc],stats,true,Some(&pure_chain.eligible_columns),
                         |transport,day,column|{
                             if !pure_chain.active_on(column,day){LookupEligibility::RetainedCalendar}
-                            else if !mask.transport_enabled(tt,transport){LookupEligibility::Partition}
                             else if !self.realtime.is_none_or(|rt|{
                                 u16::try_from(day).ok().is_some_and(|d|
                                     !rt.is_static_suppressed(transport,DayIdx(d)))
@@ -1329,8 +1333,8 @@ mod parallel_tests {
             let mut pure=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
             let mask=super::super::mhypraptor::all_pure_routes_for_test(
                 &tt,&pure.transports);
-            assert_eq!(mask.group_count(),1,
-                "different original routes with equal stop patterns must regroup");
+            assert_eq!(mask.group_count(),tt.route_transport_ranges().len(),
+                "original routes must not be regrouped");
             pure.compressed_first=vec![usize::MAX;mask.group_count()];
             pure.route_mask=Some(mask);
             let anchor=q.departure_unix_seconds+
