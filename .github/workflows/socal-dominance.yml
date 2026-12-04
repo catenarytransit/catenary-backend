@@ -83,7 +83,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq gdb
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq gdb wget
           if ! command -v diesel >/dev/null 2>&1; then
             cargo install diesel_cli --no-default-features --features postgres --locked
           fi
@@ -106,13 +106,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p routing_regions temp/gtfs_zip temp/gtfs_uncompressed compiled/routing
-          curl -fL --retry 8 --retry-all-errors https://download.geofabrik.de/north-america/us/california.poly -o routing_regions/california.poly
-          python3 src/routing_regions/prepare_socal_test.py --poly routing_regions/california.poly --geojson routing_regions/california.geojson
-          ./src/osm_manager/target/release/osm_manager --config catenaryconfig.toml run
+          python3 benchmarks/prepare_socal_dominance_osm.py
           diesel migration run
           ./target/release/maple
           first_day=$(python3 -c 'from datetime import date,timedelta,datetime; from zoneinfo import ZoneInfo; import os; day=date.fromisoformat(os.environ["BENCH_SERVICE_DATE"]) if os.environ.get("BENCH_SERVICE_DATE") else datetime.now(ZoneInfo("America/Los_Angeles")).date()+timedelta(days=1); print((day-date(1970,1,1)).days-7)')
-          ./target/release/gentian --region southern-california --regions-config routing_regions.toml --first-utc-day "$first_day" --day-count 35 --osr-dir temp/osr-data/regions/north-america/us/california --max-seconds 900 --candidate-meters 1200 --schedule-memory-mib 128 --scratch-dir temp/gentian-scratch --build --output compiled/routing/southern-california.bin
+          ./target/release/gentian --region southern-california --regions-config routing_regions.toml --first-utc-day "$first_day" --day-count 35 --osr-dir temp/osr-data/regions/north-america/us/california/socal --max-seconds 900 --candidate-meters 1200 --schedule-memory-mib 128 --scratch-dir temp/gentian-scratch --build --output compiled/routing/southern-california.bin
           sha256sum compiled/routing/southern-california.bin > benchmark-results/timetable.sha256
       - name: Run paired SoCal queries and compare returned Pareto sets
         run: python3 benchmarks/socal_dominance.py

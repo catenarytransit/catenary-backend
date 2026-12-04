@@ -727,19 +727,19 @@ def prepared_inputs():
     return day, manifest["first_utc_day"], rounds
 
 
-def build_local_osr(cfg):
+def build_local_osr(cfg, stem="switzerland"):
     """Extract the prepared PBF once, with no further requests to OSM providers."""
     inputs = json.loads((OUT / "inputs.json").read_text())
-    geometry = json.loads((WORK / "switzerland.geojson").read_text())
+    geometry = json.loads((WORK / f"{stem}.geojson").read_text())
     if geometry.get("type") != "MultiPolygon":
         raise ValueError("expected converted MultiPolygon boundary")
     OSR.parent.mkdir(parents=True, exist_ok=True)
     # The extractor creates its output directory itself. Use a sibling
     # temporary parent so a failed extraction does not overwrite an existing graph.
-    with tempfile.TemporaryDirectory(prefix="swiss-osr-", dir=OSR.parent) as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"{stem}-osr-", dir=OSR.parent) as tmp:
         staging = Path(tmp) / "graph"
         cmd = [ROOT / "osr-extract", "--with_platforms=true",
-               "-i", WORK / "switzerland.checked.osm.pbf", "-o", staging]
+               "-i", WORK / f"{stem}.checked.osm.pbf", "-o", staging]
         try:
             run(cmd, "osr-extract.log", timeout=7200)
         except RuntimeError:
