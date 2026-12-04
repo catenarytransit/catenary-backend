@@ -47,6 +47,10 @@ fn retain_only_latest_ingest(feed_id: &str) -> bool {
     SINGLE_INGEST_FEEDS.contains(&feed_id)
 }
 
+fn raw_shapes_spatially_queryable(feed_id: &str, attempt_is_active: bool) -> bool {
+    attempt_is_active && feed_id != "f-networkrail"
+}
+
 fn single_ingest_retention(
     all_feeds: &[catenary::models::IngestedStatic],
 ) -> Option<(FeedTimeRange, Vec<String>)> {
@@ -333,13 +337,18 @@ pub async fn assign_production_tables(
                         .map(|current_feed_id| current_feed_id == &production_list_id)
                         .unwrap_or(false);
 
-                    //update the shapes to be queriable
+                    // National Rail is corridor-only at all map zooms. Its raw
+                    // shapes remain stored for exact shape/trip lookup, but never
+                    // enter the map's partial spatial indexes.
+                    let raw_shapes_queryable =
+                        raw_shapes_spatially_queryable(&feed_id, is_this_feed_spatial_queriable);
                     let _ = diesel::update(
                         shapes
                             .filter(shapes_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(shapes_columns::attempt_id.eq(&production_list_id)),
+                            .filter(shapes_columns::attempt_id.eq(&production_list_id))
+                            .filter(shapes_columns::allowed_spatial_query.ne(raw_shapes_queryable)),
                     )
-                    .set(shapes_columns::allowed_spatial_query.eq(is_this_feed_spatial_queriable))
+                    .set(shapes_columns::allowed_spatial_query.eq(raw_shapes_queryable))
                     .execute(conn)
                     .await?;
 
@@ -349,31 +358,36 @@ pub async fn assign_production_tables(
                         .bind::<diesel::sql_types::Text, _>(&production_list_id)
                         .execute(conn).await?;
 
-                    // Cache complete route coverage once per attempt, rather than
-                    // probing the segment table for every raw shape in every tile.
-                    // Mixed or unknown memberships must remain eligible for fallback.
-                    diesel::sql_query(r#"
-                        WITH covered AS MATERIALIZED (
-                            SELECT DISTINCT route_id
-                            FROM gtfs.rail_map_corridors
-                            WHERE onestop_feed_id = $1 AND attempt_id = $2
-                              AND scope = 'route' AND route_id IS NOT NULL
-                        )
-                        UPDATE gtfs.shapes raw
-                        SET rail_segmented = (
-                            NOT coalesce(raw.stop_to_stop_generated, false)
-                            AND coalesce(cardinality(raw.routes), 0) > 0
-                            AND NOT EXISTS (
-                                SELECT 1 FROM unnest(raw.routes) AS r(id)
-                                WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.route_id = r.id)
+                    // Other feeds still need the overview raw-shape fallback.
+                    // National Rail never consults rail_segmented, so skip this
+                    // coverage calculation and its shape updates altogether.
+                    if feed_id != "f-networkrail" {
+                        // Cache complete route coverage once per attempt, rather than
+                        // probing the segment table for every raw shape in every tile.
+                        // Mixed or unknown memberships must remain eligible for fallback.
+                        diesel::sql_query(r#"
+                            WITH covered AS MATERIALIZED (
+                                SELECT DISTINCT route_id
+                                FROM gtfs.rail_map_corridors
+                                WHERE onestop_feed_id = $1 AND attempt_id = $2
+                                  AND scope = 'route' AND route_id IS NOT NULL
                             )
-                        )
-                        WHERE raw.onestop_feed_id = $1 AND raw.attempt_id = $2
-                          AND raw.route_type IN (0,1,2,5,7,12)
-                    "#)
-                        .bind::<diesel::sql_types::Text, _>(&feed_id)
-                        .bind::<diesel::sql_types::Text, _>(&production_list_id)
-                        .execute(conn).await?;
+                            UPDATE gtfs.shapes raw
+                            SET rail_segmented = (
+                                NOT coalesce(raw.stop_to_stop_generated, false)
+                                AND coalesce(cardinality(raw.routes), 0) > 0
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM unnest(raw.routes) AS r(id)
+                                    WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.route_id = r.id)
+                                )
+                            )
+                            WHERE raw.onestop_feed_id = $1 AND raw.attempt_id = $2
+                              AND raw.route_type IN (0,1,2,5,7,12)
+                        "#)
+                            .bind::<diesel::sql_types::Text, _>(&feed_id)
+                            .bind::<diesel::sql_types::Text, _>(&production_list_id)
+                            .execute(conn).await?;
+                    }
 
                     //update the stops to be queriable
                     let _ = diesel::update(
@@ -523,6 +537,15 @@ mod tests {
             default_lang: None,
             languages_avaliable: vec![],
             hash_of_file_contents: None,
+        }
+    }
+
+    #[test]
+    fn national_rail_raw_shapes_are_never_spatially_queryable() {
+        for active in [false, true] {
+            assert!(!raw_shapes_spatially_queryable("f-networkrail", active));
+            assert_eq!(raw_shapes_spatially_queryable("f-networkrail~rt", active), active);
+            assert_eq!(raw_shapes_spatially_queryable("f-sncf~fr", active), active);
         }
     }
 

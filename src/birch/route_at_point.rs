@@ -68,7 +68,7 @@ pub async fn routes_at_point(
     // Route types come from MapLayerCategory so taps match the layers that are drawn.
     let sql = format!(
         r#"
-        WITH candidates AS MATERIALIZED (
+        WITH raw_candidates AS MATERIALIZED (
             SELECT s.chateau, s.onestop_feed_id, s.attempt_id,
                    s.routes, s.route_type, s.route_label, s.color, s.linestring
               FROM gtfs.shapes AS s
@@ -84,6 +84,23 @@ pub async fn routes_at_point(
                )
              ORDER BY s.linestring <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)
              LIMIT 256
+        ), corridor_candidates AS MATERIALIZED (
+            -- National Rail raw shapes are no longer in the spatial map
+            -- indexes. Hit-test displayed corridors and their route memberships.
+            SELECT s.chateau, s.onestop_feed_id, s.attempt_id,
+                   s.routes, s.route_type, s.route_label, s.color, s.linestring
+              FROM gtfs.rail_map_corridors AS s
+             WHERE (($10::boolean AND s.route_type = 2)
+                    OR ($9::boolean AND s.route_type IN (0,1,5,7,12)))
+               AND s.onestop_feed_id = 'f-networkrail'
+               AND s.allowed_spatial_query AND s.use_for_map
+               AND s.linestring && ST_MakeEnvelope($3, $4, $5, $6, 4326)
+             ORDER BY s.linestring <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)
+             LIMIT 256
+        ), candidates AS MATERIALIZED (
+            SELECT * FROM raw_candidates
+            UNION ALL
+            SELECT * FROM corridor_candidates
         ), hits AS MATERIALIZED (
             SELECT c.*, ST_Distance(
                 c.linestring::geography,

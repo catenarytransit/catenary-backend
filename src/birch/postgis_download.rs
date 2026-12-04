@@ -261,8 +261,8 @@ pub async fn shapes_intercity_rail(
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
 
-    if z < 4 {
-        return HttpResponse::BadRequest().body("Zoom level too low");
+    if z < 4 || !valid_rail_tile(z, x, y) {
+        return HttpResponse::BadRequest().body("Invalid intercity rail tile");
     }
 
     let eligible_for_cache_hit = z <= 11;
@@ -798,6 +798,35 @@ fn build_shapes_query(
     simplification_threshold: f32,
     where_clause: &str,
 ) -> String {
+    // Preserve the legacy rail tile contract for corridor-only National Rail.
+    // Other feeds keep their original shapes at every zoom.
+    let national_rail = if matches!(where_clause, "route_type = 2" | "route_type IN (0,1,5,7,12)")
+        && super::rail_mvt::intersects_great_britain(z, x, y)
+    {
+        let (geom, filter) = if z <= 11 {
+            let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
+            (
+                lod.to_owned(),
+                format!("{lod} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
+            )
+        } else {
+            (
+                "ST_Transform(linestring,3857)".to_owned(),
+                format!("linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"),
+            )
+        };
+        format!(
+            "UNION ALL
+             SELECT onestop_feed_id, segment_id AS shape_id, color, routes,
+                    route_type, route_label, text_color, chateau, stop_to_stop_generated,
+                    ST_AsMVTGeom({geom}, ST_TileEnvelope({z},{x},{y}),4096,64,true) AS geom
+             FROM gtfs.rail_map_corridors
+             WHERE allowed_spatial_query AND use_for_map AND ({where_clause})
+               AND onestop_feed_id = 'f-networkrail' AND {filter}"
+        )
+    } else {
+        String::new()
+    };
     format!("
     SELECT
     ST_AsMVT(q, 'data', 4096, 'geom')
@@ -818,6 +847,7 @@ FROM (
         gtfs.shapes
     WHERE
         (linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)) AND allowed_spatial_query = true AND ({where_clause})
+    {national_rail}
 ) q", z = z, x = x, y= y, simplification_threshold = simplification_threshold, where_clause = where_clause)
 }
 
@@ -1206,6 +1236,21 @@ pub async fn rail_shapes_unprocessed_meta() -> impl Responder {
 #[cfg(test)]
 mod rail_segment_api_tests {
     use super::*;
+
+    #[test]
+    fn legacy_intercity_tiles_include_national_rail_only_in_gb() {
+        let gb = build_shapes_query(12, 2046, 1362, 0.00001, "route_type = 2");
+        assert!(gb.contains("UNION ALL"));
+        assert!(gb.contains("onestop_feed_id = 'f-networkrail'"));
+        assert!(gb.contains("ST_Transform(linestring,3857)"));
+        let paris = build_shapes_query(12, 2074, 1409, 0.00001, "route_type = 2");
+        assert!(!paris.contains("rail_map_corridors"));
+        let metro = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (0,1,5,7,12)");
+        assert!(metro.contains("rail_map_corridors"));
+        assert!(metro.contains("onestop_feed_id = 'f-networkrail'"));
+        let bus = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (3,11)");
+        assert!(!bus.contains("rail_map_corridors"));
+    }
     #[test]
     fn tile_bounds_and_allowlisted_filters() {
         assert!(valid_rail_tile(11, 2047, 2047));
