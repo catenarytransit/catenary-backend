@@ -20,6 +20,7 @@ pub(crate) struct SelectedTransport {
 
 /// Nigiri's event_times: first departure + event-major pattern offset.
 /// No expanded stop-times matrix or query-local calendar index is needed.
+#[derive(Clone)]
 pub(crate) struct TransportChain {
     pub(crate) transports: IndexArray<TransportIdx>,
     pub(crate) first_departures: IndexArray<u32>,
@@ -173,6 +174,18 @@ impl TransportChain {
         destination_bound:i64,lower_bound:u32,stats:&mut RaptorStats,compressed:bool,
         allow:impl Fn(TransportIdx,usize,usize)->LookupEligibility,
     )->Option<(SelectedTransport,usize)>{
+        self.select_filtered_column_with_calendar(tt,slot,ready,reverse,destination_bound,
+            lower_bound,stats,compressed,None,allow)
+    }
+
+    // FIFO chains have equal event-day offsets for every column at a slot.
+    // Select the service-start-day bitset before testing candidate timings.
+    pub(crate) fn select_filtered_column_with_calendar(
+        &self,tt:&ZeroCopyTimetable<'_>,slot:usize,ready:i64,reverse:bool,
+        destination_bound:i64,lower_bound:u32,stats:&mut RaptorStats,compressed:bool,
+        eligible:Option<&[u64]>,
+        allow:impl Fn(TransportIdx,usize,usize)->LookupEligibility,
+    )->Option<(SelectedTransport,usize)>{
         stats.transport_lookup_calls += 1;
         let base = i64::from(tt.header().first_utc_day) * DAY;
         let first_day = (ready - base).div_euclid(DAY);
@@ -227,10 +240,27 @@ impl TransportChain {
                         }
                     }
                 }
-                for pos in first..n {
+                let eligible_row=if let Some(words)=eligible{
+                    let width=n.div_ceil(64);
+                    let service_day=day-self.event_offset(0,slot)/DAY;
+                    let row=usize::try_from(service_day).ok()
+                        .and_then(|d|d.checked_mul(width))
+                        .and_then(|start|words.get(start..start+width));
+                    match row{
+                        Some(row) if row.iter().any(|&w|w!=0)=>Some(row),
+                        _=>{day+=if reverse{-1}else{1};continue;}
+                    }
+                }else{None};
+                let mut pos=first;
+                while pos<n {
+                    if let Some(row)=eligible_row{
+                        let Some(next)=next_eligible_position(row,n,pos,reverse) else{break;};
+                        pos=next;
+                    }
+                    let col=column(pos);
+                    pos+=1;
                     stats.transport_lookup_probes += 1;
                     if let Some(d)=stats.diagnostic_lookup(compressed){d.candidate_probes+=1;}
-                    let col = column(pos);
                     let offset = self.event_offset(col, slot);
                     let event = base + day * DAY + offset % DAY;
                     if if reverse {
@@ -277,6 +307,46 @@ impl TransportChain {
         if let Some(d)=stats.diagnostic_lookup(compressed){d.exhausted+=1;}
         None
     }
+}
+
+// Find the next eligible original column in scan order.
+fn next_eligible_position(words:&[u64],n:usize,pos:usize,reverse:bool)->Option<usize>{
+    if pos>=n{return None;}
+    let col=if reverse{n-1-pos}else{pos};
+    let mut wi=col/64;
+    if reverse{
+        let mut word=words[wi]&(u64::MAX>>(63-col%64));
+        loop{
+            if word!=0{
+                let c=wi*64+63-word.leading_zeros() as usize;
+                return Some(n-1-c);
+            }
+            if wi==0{return None;}
+            wi-=1;word=words[wi];
+        }
+    }else{
+        let mut word=words[wi]&(u64::MAX<<(col%64));
+        loop{
+            if word!=0{
+                let c=wi*64+word.trailing_zeros() as usize;
+                return (c<n).then_some(c);
+            }
+            wi+=1;word=*words.get(wi)?;
+        }
+    }
+}
+
+#[test]
+fn eligible_columns_skip_gaps_in_both_directions(){
+    let words=[1u64<<63, (1u64<<0)|(1u64<<5)];
+    assert_eq!(next_eligible_position(&words,70,0,false),Some(63));
+    assert_eq!(next_eligible_position(&words,70,64,false),Some(64));
+    assert_eq!(next_eligible_position(&words,70,65,false),Some(69));
+    assert_eq!(next_eligible_position(&words,70,70,false),None);
+    assert_eq!(next_eligible_position(&words,70,0,true),Some(0));
+    assert_eq!(next_eligible_position(&words,70,1,true),Some(5));
+    assert_eq!(next_eligible_position(&words,70,6,true),Some(6));
+    assert_eq!(next_eligible_position(&words,70,7,true),None);
 }
 
 /// Rebuild FIFO chains from absolute offsets of retained trip events, across

@@ -1,5 +1,5 @@
 //! Flat cell-local HypRAPTOR fill-in (Delling et al., ATMOS 2017, section 4).
-//! Rebuild independent pure fill-in routes across original route boundaries.
+//! Keep original routes and FIFO order; use day-specific masked scan lanes.
 //! Preserve original transport IDs for calendar checks, realtime, and reconstruction;
 //! scan only compact stop events in inactive cells.
 //! One-to-many latest-first profiles are bounded in wall time; unfinished
@@ -11,7 +11,7 @@ use super::routing_index::{IndexArray, Section, read_slice, write_slice};
 use bytemuck::{Pod, Zeroable};
 use memmap2::{Mmap, MmapOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use super::transport_index::{SelectedTransport, TransportChain, TransportIndex, consolidate_retained_trips_with_days, event_days_intersect};
+use super::transport_index::{SelectedTransport, TransportChain, TransportIndex, event_days_intersect};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 const DAY: i64 = 86_400;
 const MAX_PROFILE_DURATION: i64 = 5 * DAY;
 // The benchmark CLI RouterSettings already limits queries to five boardings.
@@ -1732,7 +1732,7 @@ fn write_fragmentation_diagnostics(output:&Path,tt:&ZeroCopyTimetable<'_>,
             *columns.entry(chain.transport.transports.len()).or_default()+=1;
             let mut mask=TrafficDays::default();
             for &id in chain.mask_ids.iter(){mask.or_assign(&chain.service_days[id as usize]);}
-            for day in 0..days{if mask.test(day){pure_daily[day]+=r.stops.len() as u64;}}
+            for day in 0..days{if mask.test(day){pure_daily[day]+=chain.positions.len() as u64;}}
         }
     }
     let report=serde_json::json!({"first_utc_day":tt.header().first_utc_day,"day_count":days,
@@ -1875,12 +1875,11 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let metadata=serde_json::to_vec(&idx)?;
     write_cr(output,&metadata,&idx,&tt,&transports)?;
     let verified=map_cr(output,&metadata,&idx,&tt).context("validate compressed fill-in")?;
-    let (consolidated,_)=map_pure_cr(output,&metadata,&idx,&tt,&verified,true)
-        .context("validate consolidated FIFO chains")?;
+    let (consolidated,_)=original_masked_routes(&verified,&idx.levels[0].cells,&tt);
     let original_group_chains=verified.iter().flatten().flat_map(|r|&r.groups)
         .map(|g|g.chains.len()).sum::<usize>();
     let consolidated_chains=consolidated.iter().map(|r|r.chains.len()).sum::<usize>();
-    let consolidated_slots=consolidated.iter().map(|r|r.stops.len()*r.chains.len()).sum::<usize>();
+    let consolidated_slots=consolidated.iter().flat_map(|r|&r.chains).map(|c|c.positions.len()).sum::<usize>();
     let original_group_slots=verified.iter().flatten().flat_map(|r|&r.groups)
         .map(|g|g.stops.len()*g.chains.len()).sum::<usize>();
     let (shared_routes,consolidated_costs)=consolidation_costs(&consolidated,route_count);
@@ -1888,7 +1887,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         write_fragmentation_diagnostics(output,&tt,&transports,&idx,&verified,&consolidated,
             &shared_routes,&consolidated_costs,&cuts)?;
     }
-    eprintln!("HypRAPTOR FIFO consolidation: chains={original_group_chains}->{consolidated_chains} chain_stop_slots={original_group_slots}->{consolidated_slots} shared_origins={}",
+    eprintln!("HypRAPTOR original FIFO lanes: chains={original_group_chains}->{consolidated_chains} chain_stop_slots={original_group_slots}->{consolidated_slots} shared_origins={}",
         shared_routes.iter().filter(|&&v|v).count());
     for route in verified.iter().flatten() {
         for g in &route.groups {
@@ -1969,11 +1968,8 @@ fn useful_mask(mask:Vec<bool>)->Option<Vec<bool>> {
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct CrHeader {
     magic:u32, version:u32, metadata_digest:[u8;32],
-    file_size:u64, cells:Section, pure_routes:Section, service_days:Section,
+    file_size:u64, cells:Section, service_days:Section,
 }
-#[repr(C)]
-#[derive(Clone,Copy,Pod,Zeroable)]
-struct CrPureRoute { stops:Section, chains:Section }
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct CrCell { full_routes:Section, groups:Section }
@@ -1986,9 +1982,6 @@ struct CrChain {
     transports:Section, first_departures:Section, patterns:Section,
     offsets:Section, calendars:Section, event_days:Section, n_patterns:u64,
 }
-#[repr(C)]
-#[derive(Clone,Copy,Pod,Zeroable)]
-struct CrPureChain { chain:CrChain, mask_ids:Section }
 const CR_MAGIC:u32=0x4352_5948; // HYRC
 fn cr_path(path:&Path)->std::path::PathBuf {path.with_extension("bin")}
 
@@ -2048,9 +2041,7 @@ impl SparseRoute {
         any
     }
 }
-/// A pure fill-in route is independent of the source timetable route ID.
-/// Retained transport columns stay in the memory-mapped CR groups and retain
-/// global TransportIdx values (calendars, realtime cancellation and witnesses).
+/// A masked scan task retains exactly one original timetable route.
 pub(crate) struct PureMember {
     pub(crate) route:RouteIdx,
     pub(crate) group:usize,
@@ -2058,11 +2049,20 @@ pub(crate) struct PureMember {
 }
 pub(crate) struct PureChain {
     pub(crate) transport:TransportChain,
-    cells:u64,
+    pub(crate) positions:Vec<u32>,
+    pub(crate) eligible_columns:Vec<u64>,
     mask_ids:IndexArray<u32>,
     service_days:Arc<IndexArray<TrafficDays>>,
 }
 impl PureChain {
+    pub(crate) fn first_step(&self,first:usize,original_len:usize,reverse:bool)->usize{
+        if reverse{
+            self.positions.len()-self.positions.partition_point(|&p|
+                p as usize<=original_len-1-first)
+        }else{
+            self.positions.partition_point(|&p|(p as usize)<first)
+        }
+    }
     pub(crate) fn active_on(&self,column:usize,day:usize)->bool{
         self.service_days[self.mask_ids[column] as usize].test(day)
     }
@@ -2084,47 +2084,76 @@ impl PureRoute{
         }
     }
 }
-/// HypRAPTOR-cr: globally regroup trips by their *resulting* stop sequence,
-/// not their original route. The packed key deliberately includes boarding,
-/// alighting and wheelchair permissions so no accessibility semantics change.
-fn regroup_pure_routes(
-    sparse:&[Option<SparseRoute>],cells:&[u8],n_stops:usize,
+// One task per original route, with lanes that are subsequences of original
+// FIFO chains. Different retained position patterns must have separate
+// onboard labels: an earlier trip may lack a later trip's alighting event.
+fn original_masked_routes(
+    sparse:&[Option<SparseRoute>],cells:&[u8],tt:&ZeroCopyTimetable<'_>,
 )->(Vec<PureRoute>,Vec<Vec<(u32,u32)>>){
-    let mut by_pattern=BTreeMap::<Vec<u32>,usize>::new();
-    let mut pure=Vec::<PureRoute>::new();
+    let mut routes=Vec::new();
+    let mut at=vec![Vec::new();tt.coordinates().len()];
     for (r,original) in sparse.iter().enumerate(){
         let Some(original)=original else{continue;};
+        let stops=tt.stops_on(RouteIdx(r as u32)).to_vec();
+        let mut route=PureRoute{stops,members:Vec::new(),chains:Vec::new(),
+            cells:1u64<<cells[r],event_days:Vec::new()};
+        let mut positions=BTreeSet::new();
         for (g,group) in original.groups.iter().enumerate(){
-            let key=group.stops.iter().map(|stop|stop.0).collect::<Vec<_>>();
-            let id=if let Some(&id)=by_pattern.get(&key){id}else{
-                let id=pure.len();
-                pure.push(PureRoute{
-                    stops:group.stops.to_vec(),members:Vec::new(),chains:Vec::new(),cells:0,event_days:Vec::new()
-                });
-                by_pattern.insert(key,id);
-                id
-            };
-            pure[id].cells|=1u64<<cells[r];
-            pure[id].members.push(PureMember{
-                route:RouteIdx(r as u32),group:g,cell:cells[r]
-            });
+            route.members.push(PureMember{route:RouteIdx(r as u32),group:g,cell:cells[r]});
+            positions.extend(group.positions.iter().copied());
+            for chain in &group.chains{
+                let ids=chain.transports.iter().map(|&t|
+                    original.group_mask_id(t,g).expect("validated retained mask")).collect::<Vec<_>>();
+                let eligible_columns=calendar_columns(&ids,&original.service_days,tt.header().day_count as usize);
+                route.chains.push(PureChain{transport:chain.clone(),
+                    positions:group.positions.to_vec(),eligible_columns,
+                    mask_ids:IndexArray::owned(ids),service_days:Arc::clone(&original.service_days)});
+            }
         }
-    }
-    let mut at=vec![Vec::<(u32,u32)>::new();n_stops];
-    for (id,route) in pure.iter().enumerate(){
-        for (pos,stop) in route.stops.iter().enumerate(){
-            at[stop.location().idx()].push((id as u32,pos as u32));
+        route.rebuild_event_days();
+        let id=routes.len() as u32;
+        for p in positions{
+            at[route.stops[p as usize].location().idx()].push((id,p));
         }
+        routes.push(route);
     }
-    (pure,at)
+    (routes,at)
 }
-fn reduced_events(tt:&ZeroCopyTimetable<'_>,t:TransportIdx,positions:&[u32])->Vec<u32>{
-    let events=tt.events_for_transport(t).expect("validated source timing profile");
-    let first=tt.transport_first_dep_offset()[t.idx()].seconds();
-    let mut result=Vec::with_capacity(positions.len()*2-2);
-    for (i,&p) in positions.iter().enumerate(){
-        if i>0{result.push(first.checked_add(events[p as usize*2-1].seconds()).expect("arrival offset"));}
-        if i+1<positions.len(){result.push(first.checked_add(events[p as usize*2].seconds()).expect("departure offset"));}
+
+// Exact service-start-day eligibility, indexed in original FIFO column order.
+fn calendar_columns(ids:&[u32],masks:&[TrafficDays],days:usize)->Vec<u64>{
+    let width=ids.len().div_ceil(64);
+    let mut result=vec![0u64;days*width];
+    for (column,&id) in ids.iter().enumerate(){
+        for (wi,&bits) in masks[id as usize].words.iter().enumerate(){
+            let mut bits=bits;
+            while bits!=0{
+                let day=wi*64+bits.trailing_zeros() as usize;
+                if day>=days{break;}
+                result[day*width+column/64]|=1u64<<(column%64);
+                bits&=bits-1;
+            }
+        }
+    }
+    result
+}
+
+// Shift retained start-day masks by each distinct retained event-day offset.
+fn retained_event_days(chain:&TransportChain,positions:usize,ids:&[u32],
+    masks:&[TrafficDays],days:usize)->Vec<u64>{
+    let mut calendar=TrafficDays::default();
+    for &id in ids{calendar.or_assign(&masks[id as usize]);}
+    let shifts=(0..positions*2-2).map(|slot|
+        (chain.event_offset(0,slot)/DAY) as usize).collect::<BTreeSet<_>>();
+    let max=shifts.iter().copied().max().unwrap_or(0);
+    let mut result=vec![0u64;(days+max).div_ceil(64)];
+    for shift in shifts{
+        for (wi,&word) in calendar.words.iter().enumerate(){
+            let out=wi+shift/64;
+            let bits=shift%64;
+            if out<result.len(){result[out]|=word<<bits;}
+            if bits!=0 && out+1<result.len(){result[out+1]|=word>>(64-bits);}
+        }
     }
     result
 }
@@ -2175,16 +2204,14 @@ fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,trans
                 let stops=write_slice(&mut out,&stops)?;
                 let mut chains=Vec::new();
                 for c in transports.chains(r) {
-                    if let Some(c)=c.retained_columns(&g.positions,|t|g.transports.binary_search(&t.0).is_ok()) {
-                        chains.push(CrChain{
-                            transports:write_slice(&mut out,&c.transports)?,
-                            first_departures:write_slice(&mut out,&c.first_departures)?,
-                            patterns:write_slice(&mut out,&c.patterns)?,
-                            offsets:write_slice(&mut out,&c.offsets)?,
-                            calendars:write_slice(&mut out,&c.calendars)?,
-                            event_days:write_slice(&mut out,&c.event_days)?,
-                            n_patterns:c.n_patterns as u64,
-                        });
+                    if let Some(mut c)=c.retained_columns(&g.positions,|t|g.transports.binary_search(&t.0).is_ok()) {
+                        let ids=c.transports.iter().map(|t|{
+                            let col=g.transports.binary_search(&t.0).expect("retained column");
+                            day_ids[&TrafficDays{words:g.service_days[col]}]
+                        }).collect::<Vec<_>>();
+                        c.event_days=IndexArray::owned(retained_event_days(&c,g.positions.len(),
+                            &ids,&day_masks,tt.header().day_count as usize));
+                        chains.push(write_chain(&mut out,&c)?);
                     }
                 }
                 ensure!(!chains.is_empty(),"empty compressed group");
@@ -2195,36 +2222,8 @@ fn write_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,trans
         cells.push(CrCell{full_routes,groups:write_slice(&mut out,&groups)?});
     }
     let cells=write_slice(&mut out,&cells)?;
-    // Compile all reduced trips into shared FIFO chains at preprocessing time,
-    // irrespective of their original route or cell. Keep the original group
-    // sections as provenance and a reference for the experimental cost guard.
-    // Only one reduced pattern's event rows need to be materialized at once.
-    let mut by_pattern=BTreeMap::<Vec<u32>,Vec<(TransportIdx,&[u32],u32)>>::new();
-    for fill in &level.fill{
-        for e in &fill.events{
-            let original=tt.stops_on(RouteIdx(e.route));
-            for g in &e.groups{
-                let key=g.positions.iter().map(|&p|original[p as usize].0).collect::<Vec<_>>();
-                by_pattern.entry(key).or_default().extend(g.transports.iter().zip(&g.service_days)
-                    .map(|(&t,&words)|(TransportIdx(t),g.positions.as_slice(),day_ids[&TrafficDays{words}])));
-            }
-        }
-    }
-    let mut pure=Vec::with_capacity(by_pattern.len());
-    for (key,trips) in by_pattern{
-        let stops=key.into_iter().map(super::timetable::PackedStop).collect::<Vec<_>>();
-        let rows=trips.into_iter().map(|(t,p,mask)|(t,reduced_events(tt,t,p),mask)).collect();
-        let chains=consolidate_retained_trips_with_days(tt,rows,&day_masks);
-        ensure!(!chains.is_empty(),"empty consolidated pure route");
-        let chain_desc=chains.iter().map(|(chain,ids)|Ok(CrPureChain{
-            chain:write_chain(&mut out,chain)?,
-            mask_ids:write_slice(&mut out,ids)?,
-        })).collect::<Result<Vec<_>>>()?;
-        pure.push(CrPureRoute{stops:write_slice(&mut out,&stops)?,chains:write_slice(&mut out,&chain_desc)?});
-    }
-    let pure_routes=write_slice(&mut out,&pure)?;
     let service_days=write_slice(&mut out,&day_masks)?;
-    let h=CrHeader{magic:CR_MAGIC,version:VERSION,metadata_digest:*blake3::hash(metadata).as_bytes(),file_size:out.stream_position()?,cells,pure_routes,service_days};
+    let h=CrHeader{magic:CR_MAGIC,version:VERSION,metadata_digest:*blake3::hash(metadata).as_bytes(),file_size:out.stream_position()?,cells,service_days};
     out.seek(SeekFrom::Start(0))?;out.write_all(bytemuck::bytes_of(&h))?;
     let file=out.into_inner().map_err(|e|e.into_error())?;file.sync_all()?;
     std::fs::rename(tmp,path)?;
@@ -2314,86 +2313,6 @@ fn map_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>)->Resul
     Ok(sparse)
 }
 
-// Load already-consolidated event-major arrays directly from the CR mmap.
-// The original group sections supply reconstruction provenance, not runtime
-// scan chains. Validate the exact transport partition and (at build time)
-// every retained event against the original timetable.
-fn map_pure_cr(path:&Path,metadata:&[u8],idx:&Index,tt:&ZeroCopyTimetable<'_>,
-    sparse:&[Option<SparseRoute>],verify_times:bool)
-    ->Result<(Vec<PureRoute>,Vec<Vec<(u32,u32)>>)>{
-    let file=std::fs::File::open(cr_path(path))?;
-    let bytes:Arc<Mmap>=Arc::new(unsafe{MmapOptions::new().map(&file)?});
-    let h:CrHeader=bytemuck::pod_read_unaligned(bytes.get(..std::mem::size_of::<CrHeader>()).context("truncated pure-route header")?);
-    ensure!(h.magic==CR_MAGIC && h.version==VERSION && h.file_size==bytes.len() as u64
-        && h.metadata_digest==*blake3::hash(metadata).as_bytes(),"stale pure-route binary");
-    let service_days=Arc::new(IndexArray::<TrafficDays>::mapped(Arc::clone(&bytes),h.service_days)?);
-    let cells=&idx.levels[0].cells;
-    let (mut routes,at)=regroup_pure_routes(sparse,cells,tt.coordinates().len());
-    let mut ids=routes.iter().enumerate().map(|(i,r)|
-        (r.stops.iter().map(|s|s.0).collect::<Vec<_>>(),i)).collect::<BTreeMap<_,_>>();
-    let descs=read_slice::<CrPureRoute>(&bytes,h.pure_routes)?;
-    ensure!(descs.len()==routes.len(),"consolidated route count mismatch");
-    for desc in descs{
-        let stops=read_slice::<super::timetable::PackedStop>(&bytes,desc.stops)?;
-        let key=stops.iter().map(|s|s.0).collect::<Vec<_>>();
-        let id=ids.remove(&key).context("unexpected or duplicate pure route")?;
-        let route=&mut routes[id];
-        let mut expected=BTreeMap::<(u32,u32),&[u32]>::new();
-        for member in &route.members{
-            let original=sparse[member.route.idx()].as_ref().unwrap();
-            let group=&original.groups[member.group];
-            for chain in &group.chains{
-                for &transport in chain.transports.iter(){
-                    let mask=original.group_mask_id(transport,member.group).context("missing provenance mask")?;
-                    ensure!(expected.insert((transport.0,mask),&group.positions[..]).is_none(),"duplicate pure transport/day provenance");
-                }
-            }
-        }
-        for desc in read_slice::<CrPureChain>(&bytes,desc.chains)?{
-            let c=&desc.chain;
-            let mask_ids=IndexArray::<u32>::mapped(Arc::clone(&bytes),desc.mask_ids)?;
-            let chain=TransportChain{
-                transports:IndexArray::mapped(Arc::clone(&bytes),c.transports)?,
-                first_departures:IndexArray::mapped(Arc::clone(&bytes),c.first_departures)?,
-                patterns:IndexArray::mapped(Arc::clone(&bytes),c.patterns)?,
-                offsets:IndexArray::mapped(Arc::clone(&bytes),c.offsets)?,
-                calendars:IndexArray::mapped(Arc::clone(&bytes),c.calendars)?,
-                event_days:IndexArray::mapped(Arc::clone(&bytes),c.event_days)?,
-                n_patterns:usize::try_from(c.n_patterns)?,
-            };
-            let n=chain.transports.len();
-            let slots=stops.len()*2-2;
-            ensure!(n>0 && chain.n_patterns>0 && chain.first_departures.len()==n
-                && chain.calendars.len()==n && chain.patterns.len()==n && mask_ids.len()==n
-                && mask_ids.iter().all(|&id|(id as usize)<service_days.len())
-                && chain.offsets.len()==slots.checked_mul(chain.n_patterns).context("pure event count overflow")?
-                && chain.patterns.iter().all(|&p|p<chain.n_patterns),"invalid consolidated chain dimensions");
-            let mut chain_cells=0u64;
-            for (col,&transport) in chain.transports.iter().enumerate(){
-                let positions=expected.remove(&(transport.0,mask_ids[col])).context("unexpected or duplicate consolidated transport/day mask")?;
-                ensure!(chain.calendars[col]==tt.transport_traffic_days()[transport.idx()],"consolidated calendar changed");
-                chain_cells|=1u64<<cells[tt.transport_route()[transport.idx()].idx()];
-                if verify_times{
-                    let events=reduced_events(tt,transport,positions);
-                    for (slot,&event) in events.iter().enumerate(){
-                        ensure!(chain.event_offset(col,slot)==i64::from(event),"consolidated event changed");
-                        if col>0{
-                            let prev=chain.event_offset(col-1,slot);
-                            ensure!(prev<=i64::from(event) && prev/DAY==i64::from(event)/DAY,
-                                "consolidated chain violates FIFO/day offsets");
-                        }
-                    }
-                }
-            }
-            route.chains.push(PureChain{transport:chain,cells:chain_cells,mask_ids,service_days:Arc::clone(&service_days)});
-        }
-        ensure!(expected.is_empty() && !route.chains.is_empty(),"missing consolidated transports");
-        route.rebuild_event_days();
-    }
-    ensure!(ids.is_empty(),"missing consolidated routes");
-    Ok((routes,at))
-}
-
 fn consolidation_costs(routes:&[PureRoute],n:usize)->(Vec<bool>,Vec<usize>){
     let mut shared=vec![false;n];
     // A reduced stop pattern on Tuesday and another on Saturday should
@@ -2408,7 +2327,7 @@ fn consolidation_costs(routes:&[PureRoute],n:usize)->(Vec<bool>,Vec<usize>){
             for m in &pure.members{shared[m.route.idx()]=true;}
         }else{
             chains[first.route.idx()].extend(pure.chains.iter()
-                .map(|c|(pure.stops.len(),&c.transport)));
+                .map(|c|(c.positions.len(),&c.transport)));
         }
     }
     let mut costs=vec![0usize;n];
@@ -2475,15 +2394,13 @@ impl QueryMask {
     pub(crate) fn pure_route(&self,id:usize)->&PureRoute{
         &self.pure_routes[id]
     }
-    pub(crate) fn chain_enabled(&self,id:usize,chain:&PureChain)->bool{
-        self.pure_enabled[id]&chain.cells!=0
+    pub(crate) fn enabled_chains(&self,id:usize,window:(i64,i64))->Vec<usize>{
+        if self.pure_enabled[id]==0{return Vec::new();}
+        self.pure_routes[id].chains.iter().enumerate()
+            .filter_map(|(i,c)|c.transport.has_event_days(window.0,window.1).then_some(i))
+            .collect()
     }
-    pub(crate) fn transport_enabled(&self,tt:&ZeroCopyTimetable<'_>,transport:TransportIdx)->bool{
-        self.restricted[tt.transport_route()[transport.idx()].idx()]
-    }
-    // Mark a pure route exactly once even if several of its stops were reached.
-    // The dedicated pure stop adjacency contains (new route ID, reduced
-    // position), never an original timetable route or stop position.
+    // Mark each original masked route once using original stop positions.
     pub(crate) fn mark_pure_at(&self,stop:usize,reverse:bool,
         window:(i64,i64),first:&mut [usize],touched:&mut Vec<usize>,
         mut diagnostic:Option<&mut DiagnosticMark>)->bool{
@@ -2687,10 +2604,7 @@ impl Index {
         for (c,f) in level.fill.iter().enumerate(){
             if !(f.complete||f.structural_coverage){full_cells|=1u64<<c;}
         }
-        // Pure routes replace (rather than accompany) original routes in
-        // inactive, certified cells. One pure route can contain trips from
-        // multiple original routes and from multiple partition cells.
-        // The enabled cell mask selects ONLY inactive-cell member chains.
+        // Masked original routes replace full scans in inactive certified cells.
         // Preserve original FIFO chains if fragmentation makes CR more expensive.
         // Expanded routes are a conservative superset, never a second copy.
         let mut expanded_routes=0;
@@ -2754,7 +2668,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     idx.validate(tt.route_transport_ranges().len())?;
     ensure!(idx.levels[0].endpoint_cutstops.iter().all(|&s|(s as usize)<tt.coordinates().len()),"invalid endpoint cut-stop location");
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
-    let (pure_routes,pure_at)=map_pure_cr(path,&metadata,&idx,tt,&idx.sparse,false)?;
+    let (pure_routes,pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt);
     let (shared,costs)=consolidation_costs(&pure_routes,tt.route_transport_ranges().len());
     let cost_guard=std::env::var("MHYPRAPTOR_CR_COST_GUARD").as_deref()!=Ok("0");
     idx.prefer_full=idx.sparse.iter().enumerate().map(|(r,s)|{
@@ -2765,7 +2679,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     }).collect();
     eprintln!("HypRAPTOR-cr consolidated cost guard={} expanded_candidates={} shared_origins={}",cost_guard,
         idx.prefer_full.iter().filter(|&&x|x).count(),shared.iter().filter(|&&x|x).count());
-    eprintln!("HypRAPTOR-cr rebuilt pure routes={} source_groups={} (independent route IDs)",
+    eprintln!("HypRAPTOR original masked routes={} retained position groups={}",
         pure_routes.len(),idx.sparse.iter().flatten().map(|r|r.groups.len()).sum::<usize>());
     idx.pure_routes=Arc::new(pure_routes);
     idx.pure_at=Arc::new(pure_at);
@@ -2792,8 +2706,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     Ok(Some(Arc::new(idx)))
 }
 
-// A strict test-only reference: replace ALL original full routes with ONE
-// globally regrouped pure route when their stop sequences agree. Retain every
+// A strict test-only reference: mask each original full route independently. Retain every
 // original stop, transport, timing column and calendar. Its RAPTOR labels must
 // exactly match unpartitioned RAPTOR in both directions.
 #[cfg(test)]
@@ -2821,23 +2734,7 @@ pub(crate) fn all_pure_routes_for_test(
             service_days:Arc::clone(&service_days),group_base:0
         }));
     }
-    let (mut pure_routes,pure_at)=regroup_pure_routes(&sparse,&vec![0;n],tt.coordinates().len());
-    for pure in &mut pure_routes{
-        let mut rows=Vec::new();
-        for member in &pure.members{
-            let group=&sparse[member.route.idx()].as_ref().unwrap().groups[member.group];
-            for chain in &group.chains{
-                for &transport in chain.transports.iter(){
-                    rows.push((transport,reduced_events(tt,transport,&group.positions),
-                        tt.transport_traffic_days()[transport.idx()].0));
-                }
-            }
-        }
-        pure.chains=consolidate_retained_trips_with_days(tt,rows,&service_days).into_iter()
-            .map(|(transport,ids)|PureChain{transport,cells:1,mask_ids:IndexArray::owned(ids),
-                service_days:Arc::clone(&service_days)}).collect();
-        pure.rebuild_event_days();
-    }
+    let (pure_routes,pure_at)=original_masked_routes(&sparse,&vec![0;n],tt);
     let count=pure_routes.len();
     QueryMask{
         routes:vec![false;n],restricted:vec![true;n],
@@ -2870,43 +2767,10 @@ mod tests {
     }
 
     #[test]
-    fn pure_cr_routes_regroup_identical_stop_sequences_across_origins(){
-        use super::super::timetable::*;
-        let a=PackedStop::new(LocationIdx(0),true,true,true,true).unwrap();
-        let b=PackedStop::new(LocationIdx(1),true,true,true,true).unwrap();
-        let build=||SparseRoute{
-            groups:vec![SparseGroup{
-                positions:IndexArray::owned(vec![0,1]),
-                stops:IndexArray::owned(vec![a,b]),
-                chains:Vec::new(),
-            }],
-            groups_at:Vec::new(),transport_group:Vec::new(),service_days:Arc::new(IndexArray::owned(Vec::new())),group_base:0,
-        };
-        let sparse=vec![Some(build()),Some(build())];
-        let (routes,at)=regroup_pure_routes(&sparse,&[0,1],2);
-        assert_eq!(routes.len(),1,"equal stop sequences form one pure route");
-        assert_eq!(routes[0].members.len(),2,"all original trip groups retained");
-        assert_eq!(routes[0].cells,0b11);
-        assert_eq!(at[0],vec![(0,0)]);
-        assert_eq!(at[1],vec![(0,1)]);
-    }
-    #[test]
-    fn pure_cr_does_not_group_differing_boarding_permissions(){
-        use super::super::timetable::*;
-        let a=PackedStop::new(LocationIdx(0),true,true,true,true).unwrap();
-        let b=PackedStop::new(LocationIdx(0),true,false,true,true).unwrap();
-        let last=PackedStop::new(LocationIdx(1),true,true,true,true).unwrap();
-        let build=|first|SparseRoute{
-            groups:vec![SparseGroup{
-                positions:IndexArray::owned(vec![0,1]),
-                stops:IndexArray::owned(vec![first,last]),
-                chains:Vec::new(),
-            }],
-            groups_at:Vec::new(),transport_group:Vec::new(),service_days:Arc::new(IndexArray::owned(Vec::new())),group_base:0,
-        };
-        let sparse=vec![Some(build(a)),Some(build(b))];
-        let (routes,_)=regroup_pure_routes(&sparse,&[0,1],2);
-        assert_eq!(routes.len(),2,"different permissions require distinct routes");
+    fn retained_calendar_columns_are_day_specific(){
+        let masks=[TrafficDays{words:[5,0,0,0,0,0,0,0]},
+                   TrafficDays{words:[2,0,0,0,0,0,0,0]}];
+        assert_eq!(calendar_columns(&[0,1,0],&masks,4),vec![5,2,5,0]);
     }
     #[test]
     fn footpath_is_a_zero_weight_vertex_in_both_stop_hyperedges() {

@@ -71,6 +71,7 @@ struct Header {
 /// An index column is either built in-memory (tests/offline compilation), or
 /// borrowed directly from the validated, immutable mapped companion file.
 /// All mmap sections are bounds-checked once at open, never copied per chain.
+#[derive(Clone)]
 pub(crate) enum IndexArray<T: Pod> {
     Owned(Vec<T>),
     Mapped {
