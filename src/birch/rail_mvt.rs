@@ -7,6 +7,30 @@ use std::collections::HashMap;
 const DETAIL_ZOOM: u8 = 12;
 const EXTENT: u32 = 4096;
 
+// Envelope of the supplied Great Britain polygon (WGS84). Include the
+// MVT buffer so that a tile adjacent to the envelope still draws its edges.
+pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
+    if z > 22 || x >= (1u32 << z) || y >= (1u32 << z) {
+        return false;
+    }
+    let n = 2_f64.powi(i32::from(z));
+    let tile_x = |lon: f64| (lon + 180.0) / 360.0 * n;
+    let tile_y = |lat: f64| {
+        (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) * n / 2.0
+    };
+    let margin = 64.0 / f64::from(EXTENT);
+    let x = f64::from(x);
+    let y = f64::from(y);
+    x + 1.0 + margin >= tile_x(-8.2619451)
+        && x - margin <= tile_x(2.8512064)
+        && y + 1.0 + margin >= tile_y(60.1961343)
+        && y - margin <= tile_y(49.2112376)
+}
+
+fn use_corridors(mode: Mode, z: u8, x: u32, y: u32) -> bool {
+    z < DETAIL_ZOOM || (matches!(mode, Mode::Rail) && intersects_great_britain(z, x, y))
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct Tile {
     #[prost(message, repeated, tag = "3")]
@@ -241,11 +265,24 @@ impl Mode {
 }
 
 // Both queries return WKB in tile coordinates, not pre-encoded MVT. Each
-// query uses its own spatial predicate; the raw branch excludes fully
-// segmented shapes only at overview zooms.
+// query uses its own spatial predicate. At detail zooms only National Rail
+// continues to use corridors; other feeds retain the original shape path.
 fn segment_sql(mode: Mode, z: u8) -> String {
     let predicate = mode.predicate("s");
-    let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
+    let (geom, spatial_filter, feed_filter) = if z < DETAIL_ZOOM {
+        let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
+        (
+            format!("s.{lod}"),
+            format!("s.{lod} && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)"),
+            "",
+        )
+    } else {
+        (
+            "ST_Transform(s.linestring,3857)".to_owned(),
+            "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)".to_owned(),
+            "AND s.onestop_feed_id = 'f-networkrail'",
+        )
+    };
     format!(
         r#"
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
@@ -254,11 +291,11 @@ SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
        s.text_color, s.route_label, s.stop_to_stop_generated, s.route_members::text AS route_members,
        ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
-           s.{geom},
+           {geom},
            ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2)) AS geom
 FROM gtfs.rail_map_corridors s
-WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
-  AND s.{geom} && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)
+WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate}) {feed_filter}
+  AND {spatial_filter}
 "#
     )
 }
@@ -410,8 +447,8 @@ pub(super) async fn build_tile(
         None
     };
     let mut encoder = Encoder::default();
-    if overview {
-        let sql = segment_sql(mode,z);
+    if use_corridors(mode, z, x, y) {
+        let sql = segment_sql(mode, z);
         // Only the internal Mode predicate is interpolated; tile values are bound.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(i32::from(z))
@@ -513,6 +550,25 @@ mod tests {
         assert_eq!(l.values.len(), 1);
         assert_eq!(l.features[1].tags, vec![0, 0]);
     }
+    #[test]
+    fn national_rail_detail_tiles_are_geographically_gated() {
+        // London, Edinburgh, and London at the maximum accepted zoom.
+        for (z, x, y) in [(12, 2046, 1362), (15, 16093, 10211), (22, 2095665, 1394716)] {
+            assert!(use_corridors(Mode::Rail, z, x, y));
+            assert!(!use_corridors(Mode::Local, z, x, y));
+        }
+        assert!(!use_corridors(Mode::Rail, 12, 2074, 1409));
+        assert!(!use_corridors(Mode::Rail, 22, 1 << 22, 0));
+        assert!(!intersects_great_britain(255, 0, 0));
+        assert!(use_corridors(Mode::Local, 11, 0, 0));
+        let detail = segment_sql(Mode::Rail, 12);
+        assert!(detail.contains("s.onestop_feed_id = 'f-networkrail'"));
+        assert!(detail.contains("ST_Transform(s.linestring,3857)"));
+        assert!(detail.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
+        assert!(!detail.contains("geom_z11"));
+        assert!(!segment_sql(Mode::Rail, 11).contains("f-networkrail"));
+    }
+
     #[test]
     fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
         for mode in [Mode::Rail, Mode::Local] {

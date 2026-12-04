@@ -657,11 +657,21 @@ struct Nodes {
 
 impl Nodes {
     fn root(&mut self, i: usize) -> usize {
-        if self.parents[i] != i {
-            let parent = self.parents[i];
-            self.parents[i] = self.root(parent);
+        // Joins choose the canonical station/virtual endpoint, not a root
+        // by rank. A large overlap component can therefore form a very deep
+        // parent chain. Find and compress it iteratively: stack use is O(1)
+        // and the canonical representative is unchanged.
+        let mut root = i;
+        while self.parents[root] != root {
+            root = self.parents[root];
         }
-        self.parents[i]
+        let mut current = i;
+        while self.parents[current] != current {
+            let parent = self.parents[current];
+            self.parents[current] = root;
+            current = parent;
+        }
+        root
     }
 
     fn join(&mut self, i: usize, j: usize) {
@@ -1071,6 +1081,41 @@ mod tests {
             opaque: false,
         }
     }
+    #[test]
+    fn deep_canonical_parent_chain_is_stack_safe() {
+        // A descending sequence of canonical virtual endpoints is allowed by
+        // join(). Exercise a chain much deeper than a small worker stack.
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let n = 200_000usize;
+                let mut nodes = Nodes {
+                    parents: (0..n).map(|i| i.saturating_sub(1)).collect(),
+                    endpoints: (0..n)
+                        .map(|i| Endpoint {
+                            node: format!("v{i:06}"),
+                            station: None,
+                        })
+                        .collect(),
+                };
+                assert_eq!(nodes.root(n - 1), 0);
+                assert!(nodes.parents.iter().all(|&p| p == 0));
+                assert_eq!(nodes.endpoint(n - 1).node, "v000000");
+                // Preserve the station identity preference and the refusal
+                // to join different real stations after path compression.
+                nodes.parents.extend([n, n + 1]);
+                nodes.endpoints.push(Endpoint::station("A"));
+                nodes.endpoints.push(Endpoint::station("B"));
+                nodes.join(n - 1, n);
+                assert_eq!(nodes.endpoint(n - 1).station.as_deref(), Some("A"));
+                nodes.join(n - 1, n + 1);
+                assert_eq!(nodes.endpoint(n + 1).station.as_deref(), Some("B"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn section_index_rejects_disjoint_diagonal_corridors() {
         let a = Path::new(vec![[0.0, 45.0], [1.0, 46.0]]).unwrap();

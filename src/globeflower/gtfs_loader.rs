@@ -57,9 +57,25 @@ impl GtfsLoader {
 
         info!("Loading rail shapes from database...");
 
+        // Offline graph generation still needs the exact source geometry.
+        // For National Rail, recover the active attempt from its corridors,
+        // rather than treating the map visibility flag as schedule eligibility.
+        use catenary::schema::gtfs::rail_map_corridors;
+        let networkrail_attempts: Vec<String> = rail_map_corridors::table
+            .filter(rail_map_corridors::onestop_feed_id.eq("f-networkrail"))
+            .filter(rail_map_corridors::allowed_spatial_query.eq(true))
+            .select(rail_map_corridors::attempt_id)
+            .distinct()
+            .load(&mut conn)?;
         let shape_results: Vec<Shape> = shapes::table
             .filter(shapes::route_type.eq_any(&rail_types))
-            .filter(shapes::allowed_spatial_query.eq(true))
+            .filter(
+                shapes::allowed_spatial_query.eq(true).or(
+                    shapes::onestop_feed_id
+                        .eq("f-networkrail")
+                        .and(shapes::attempt_id.eq_any(networkrail_attempts)),
+                ),
+            )
             .load(&mut conn)?;
 
         info!("Loaded {} shapes from database", shape_results.len());

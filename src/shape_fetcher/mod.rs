@@ -48,7 +48,10 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
 
     // Unified rail tiles include a 64-unit geometry buffer. Invalidate
     // neighboring tiles too, including wraparound at the antimeridian.
-    let buffered = matches!(category, Category::IntercityRailV2 | Category::LocalRailV2);
+    let buffered = matches!(
+        category,
+        Category::IntercityRailOriginal | Category::IntercityRailV2 | Category::LocalRailV2
+    );
     let last = (1u32 << zoom) - 1;
     let pad = u32::from(buffered);
     let left_x = nw_corner_tile.x().saturating_sub(pad);

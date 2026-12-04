@@ -375,6 +375,16 @@ pub async fn assign_production_tables(
                         .bind::<diesel::sql_types::Text, _>(&production_list_id)
                         .execute(conn).await?;
 
+                    // National Rail keeps shared corridors at detail zooms.
+                    // Suppress only shapes with proven corridor coverage. The
+                    // same function backfills already-active attempts.
+                    if is_this_feed_spatial_queriable && feed_id == "f-networkrail" {
+                        diesel::sql_query("SELECT gtfs.hide_networkrail_covered_shapes($1)")
+                            .bind::<diesel::sql_types::Text, _>(&production_list_id)
+                            .execute(conn)
+                            .await?;
+                    }
+
                     //update the stops to be queriable
                     let _ = diesel::update(
                         stops
