@@ -167,6 +167,7 @@ impl TransportChain {
 
 pub(crate) struct TransportIndex {
     pub(crate) routes: Vec<Vec<TransportChain>>,
+    pub(crate) dominance: std::sync::OnceLock<crate::routing_common::footpath_dominance::DominanceIndex>,
 }
 
 impl TransportIndex {
@@ -294,7 +295,7 @@ impl TransportIndex {
             }
             routes.push(chains);
         }
-        Self { routes }
+        Self { routes, dominance: std::sync::OnceLock::new() }
     }
 }
 
