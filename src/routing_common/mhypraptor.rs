@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const VERSION: u32 = 15;
@@ -2378,6 +2378,10 @@ pub(crate) struct QueryMask {
     pure_routes:Arc<Vec<PureRoute>>,
     pure_at:Arc<Vec<Vec<(u32,u32)>>>,
     pure_enabled:Vec<u64>,
+    // Query-local, direction-specific adjacency. Only visited stops are
+    // filtered, and each list is reused across rounds and profile anchors.
+    filtered_at:Option<[Vec<OnceLock<Vec<(u32,u32)>>>;2]>,
+    any_pure_enabled:bool,
     pub(crate) active_cells:u64,
     pub(crate) source_cells:u64,
     pub(crate) target_cells:u64,
@@ -2388,8 +2392,19 @@ pub(crate) struct QueryMask {
     pub(crate) footpath_policy:FootpathPolicy,
 }
 impl QueryMask {
-    pub(crate) fn pure_routes_at(&self,stop:usize)->&[(u32,u32)]{
-        &self.pure_at[stop]
+    pub(crate) fn pure_routes_at(&self,stop:usize,reverse:bool)->&[(u32,u32)]{
+        if !self.any_pure_enabled{return &[];}
+        let Some(cache)=&self.filtered_at else{return &self.pure_at[stop];};
+        cache[usize::from(reverse)][stop].get_or_init(||{
+            self.pure_at[stop].iter().copied().filter(|&(id,pos)|{
+                let id=id as usize;
+                if self.pure_enabled[id]==0{return false;}
+                let stops=&self.pure_routes[id].stops;
+                let pos=pos as usize;
+                if reverse{pos>0 && stops[pos].inbound()}
+                else{pos+1<stops.len() && stops[pos].outbound()}
+            }).collect()
+        }).as_slice()
     }
     pub(crate) fn pure_route(&self,id:usize)->&PureRoute{
         &self.pure_routes[id]
@@ -2405,7 +2420,7 @@ impl QueryMask {
         window:(i64,i64),first:&mut [usize],touched:&mut Vec<usize>,
         mut diagnostic:Option<&mut DiagnosticMark>)->bool{
         let mut any=false;
-        for &(id,pos) in self.pure_routes_at(stop){
+        for &(id,pos) in self.pure_routes_at(stop,reverse){
             let id=id as usize;
             if let Some(d)=diagnostic.as_deref_mut(){d.entries+=1;}
             if self.pure_enabled[id]==0{
@@ -2639,9 +2654,12 @@ impl Index {
                 q.access.len(),q.egress.len());
             return None;
         }
+        let any_pure_enabled=pure_enabled.iter().any(|&m|m!=0);
+        let filtered_at=(any_pure_enabled && std::env::var("MHYPRAPTOR_FILTERED_ADJACENCY").as_deref()==Ok("1"))
+            .then(||std::array::from_fn(|_|(0..self.pure_at.len()).map(|_|OnceLock::new()).collect()));
         Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),
             pure_routes:Arc::clone(&self.pure_routes),pure_at:Arc::clone(&self.pure_at),
-            pure_enabled,active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
+            pure_enabled,filtered_at,any_pure_enabled,active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
     }
 }
 
@@ -2740,6 +2758,8 @@ pub(crate) fn all_pure_routes_for_test(
         routes:vec![false;n],restricted:vec![true;n],
         sparse:Arc::new(sparse),pure_routes:Arc::new(pure_routes),
         pure_at:Arc::new(pure_at),pure_enabled:vec![1;count],
+        filtered_at:Some(std::array::from_fn(|_|(0..tt.coordinates().len()).map(|_|OnceLock::new()).collect())),
+        any_pure_enabled:count!=0,
         active_cells:0,source_cells:0,target_cells:0,expanded_routes:0,
         full_cells:0,
         full_masks:Arc::new(vec![(0,0);tt.coordinates().len()]),
