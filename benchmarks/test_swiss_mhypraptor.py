@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from datetime import date
+import zipfile
 from unittest.mock import patch
 
 import swiss_mhypraptor as benchmark
@@ -77,6 +79,7 @@ class ExperimentManifestTests(unittest.TestCase):
                  patch.object(benchmark, "OUT", out), \
                  patch.object(benchmark, "prepare_osm", prepare_osm), \
                  patch.object(benchmark, "download_snapshot", download_snapshot), \
+                 patch.object(benchmark, "generate_station_pairs", return_value=[]), \
                  patch.object(benchmark, "experiment_settings", return_value=settings) as effective, \
                  patch.dict(os.environ, {"BENCH_SERVICE_DATE": "2026-11-30"}, clear=True):
                 benchmark.prepare_inputs()
@@ -104,6 +107,43 @@ class ExperimentManifestTests(unittest.TestCase):
         self.assertEqual(result["original_stop_slots"], 100)
         self.assertEqual(result["original_fraction_in_endpoint_cells"], .9)
 
+
+class StationPairTests(unittest.TestCase):
+    def test_seeded_corpus_has_all_distance_bands_and_unique_pairs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "feed.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                stops = ["stop_id,stop_lat,stop_lon,parent_station"]
+                times = ["stop_id"]
+                for i in range(150):
+                    sid = str(i)
+                    stops.append(f"{sid},{46+i%10*.12},{6+i//10*.25},")
+                    times.append(sid)
+                for i in range(20):
+                    sid = f"near{i}"
+                    stops.append(f"{sid},{46+i%10*.12+.005},{6+i//10*.25},")
+                    times.append(sid)
+                z.writestr("stops.txt", "\n".join(stops))
+                z.writestr("stop_times.txt", "\n".join(times))
+            a = benchmark.generate_station_pairs(archive, date(2026,12,7), count=50)
+            b = benchmark.generate_station_pairs(archive, date(2026,12,7), count=50)
+            self.assertEqual(a,b)
+            self.assertEqual(len({tuple(sorted((p["origin"]["id"],p["destination"]["id"]))) for p in a}),50)
+            for band in set(p["distance_band"] for p in a):
+                self.assertEqual(sum(p["distance_band"]==band for p in a),10)
+            self.assertEqual(len(set(p["distance_band"] for p in a)),5)
+
+    def test_distance_report_uses_paired_ratios_and_counts_empty_results(self):
+        pairs = [{"name":"random-0000","distance_band":"0-5 km"}]
+        samples = [{"route":"random-0000","variant":v,"raptor_ms":ms,
+                    "stop_events_scanned":events,"journey_count":0}
+                   for v,ms,events in (("main",20,100),("mhypraptor",10,50),
+                                       ("same-engine-unpartitioned",15,100))]
+        row = benchmark.random_distance_report(samples,pairs,[])[0]
+        self.assertEqual(row["speedup"],2)
+        self.assertEqual(row["same_binary_speedup"],1.5)
+        self.assertEqual(row["event_ratio"],.5)
+        self.assertEqual(row["unreachable_baseline"],1)
 
 if __name__ == "__main__":
     unittest.main()
