@@ -1332,7 +1332,10 @@ fn unified_rail_meta(name: &str) -> HttpResponse {
         fields,
         name.into(),
         vec![format!(
-            "https://birchrailsegments.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
+             "https://birchrailsegments.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}",
+            "https://birchrailsegments1.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}",
+            "https://birchrailsegments2.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}",
+            "https://birchrailsegments3.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
         )],
         Some(0),
         Some(15),
