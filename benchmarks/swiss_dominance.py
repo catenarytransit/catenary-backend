@@ -47,7 +47,17 @@ AUTO_OSM_SOURCES = ("bbbike", "geofabrik")
 OSR_DATA = WORK / "osr-data"
 OSR_ID = "europe/switzerland"
 OSR = OSR_DATA / "regions" / OSR_ID
-VARIANTS = ("main", "dominance")
+VARIANTS = ("main", "single", "multi", "window", "blocks", "route-range", "calendar",
+            "ultra-inspired", "filtra-inspired", "combined")
+SPEEDS = tuple(float(s) for s in os.environ.get("BENCH_SPEEDS", "0.8,1.2,1.8").split(","))
+assert SPEEDS and len(set(SPEEDS)) == len(SPEEDS) and all(0.5 <= s <= 2.0 for s in SPEEDS)
+COUNTERS = ["footpaths_pruned_by_certificate","footpaths_pruned_by_multiple_witnesses","footpaths_pruned_by_window","footpath_blocks_skipped","footpath_edges_skipped_by_blocks","certificates_invalidated_by_speed","certificates_invalidated_by_realtime","route_prefix_events_skipped","route_suffix_events_skipped","transport_calendar_days_skipped","transport_columns_skipped_by_calendar","ultra_witness_prunes","filtra_witness_prunes","certificate_transport_probes"]
+WORK_COUNTERS = ("footpath_edges_examined", "stop_events_scanned", "routes_scanned",
+                 "transport_lookup_calls", "transport_lookup_probes", "active_transport_days",
+                 "labels_improved", "profile_journeys_rejected", *COUNTERS)
+
+def variants(speed):
+    return VARIANTS + (("legacy",) if speed == 1.2 and os.environ.get("BENCH_LEGACY", "1") == "1" else ())
 BASE_URL = os.environ.get("DATABASE_URL", "")
 BIN = ROOT / "target/release"
 
@@ -220,7 +230,8 @@ def database(mode):
 
 def env_for(mode):
     return dict(os.environ, DATABASE_URL=database(mode),
-                EDELWEISS_FOOTPATH_DOMINANCE="1" if mode == "dominance" else "0",
+                EDELWEISS_FOOTPATH_DOMINANCE="0",
+                BENCH_PREWARM_LEGACY="1" if any("legacy" in variants(s) for s in SPEEDS) else "0",
                 GENTIAN_BENCH_PACKED_OFFSETS="0",
                 MAPLE_SYRUP_V2_CONFIG=str(WORK / "v2.toml"))
 
@@ -422,13 +433,13 @@ class BenchmarkWorker:
                 env=env_for(self.mode), text=True, encoding="utf-8", bufsize=1)
             self.reader = threading.Thread(target=self._read_stdout, daemon=True)
             self.reader.start()
-            ready = self._receive(600)
+            ready = self._receive(1800)
             startup_wall_ms = (time.perf_counter_ns() - start) / 1e6
             assert ready.get("ready") is True, f"{self.mode}: missing readiness record"
-            enabled = self.mode == "dominance"
-            assert ready.get("dominance_enabled") is enabled
+            assert ready.get("dominance_enabled") is False
             preparation = ready["preparation"]
-            assert bool(preparation) == enabled
+            assert ready["pruning_preparation"]
+            assert bool(preparation) == any("legacy" in variants(s) for s in SPEEDS)
             for region in preparation:
                 assert region["original_edges"] - region["retained_edges"] == region["certificates"]
                 assert math.isfinite(region["preprocessing_ms"]) and region["preprocessing_ms"] >= 0
@@ -468,8 +479,10 @@ class BenchmarkWorker:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
-    def query(self, request, log_path):
-        payload = json.dumps(json.loads(request.read_text()), separators=(",", ":"))
+    def query(self, request, log_path, mode):
+        value = json.loads(request.read_text())
+        value["benchmarkPruningVariant"] = mode
+        payload = json.dumps(value, separators=(",", ":"))
         start = time.perf_counter_ns()
         self.process.stdin.write(payload + "\n")
         self.process.stdin.flush()
@@ -488,19 +501,17 @@ class BenchmarkWorker:
 
 @contextmanager
 def benchmark_workers():
-    with ExitStack() as stack:
-        workers = {mode: stack.enter_context(BenchmarkWorker(mode)) for mode in VARIANTS}
-        preparation = {mode: worker.startup for mode, worker in workers.items()}
-        dump(OUT / "startup-and-preprocessing.json", preparation)
-        assert sum(r["certificates"] for r in preparation["dominance"]["preparation"]) > 0, (
-            "no certificates constructed")
-        yield workers
+    # One persistent router means no duplicate OSR/timetable mappings or
+    # variant-specific cache warmup. Each JSONL request chooses its own variant.
+    with BenchmarkWorker("main") as worker:
+        dump(OUT / "startup-and-preprocessing.json", worker.startup)
+        yield worker
 
 
 def query(workers, mode, name, request, iteration):
     prefix = OUT / f"{name}-{mode}-{iteration}"
     timing_path = prefix.with_suffix(".timings.json")
-    record, wall = workers[mode].query(request, prefix.with_suffix(".log"))
+    record, wall = workers.query(request, prefix.with_suffix(".log"), mode)
     if "error" in record:
         if name.startswith("random-") and "is outside all" in record["error"]:
             raise SkipQuery(record["error"])
@@ -510,107 +521,142 @@ def query(workers, mode, name, request, iteration):
     dump(timing_path, timing)
     stats = response["debugOutput"]["raptor"]
     timing.update(route_scan_ms=stats.get("route_scan_ms", 0),
-                  walking_ms=stats.get("walking_ms", 0),
-                  footpath_edges_examined=stats.get("footpath_edges_examined", 0),
-                  labels_improved=stats.get("labels_improved", 0),
-                  transport_lookup_calls=stats.get("transport_lookup_calls", 0),
-                  routes_scanned=stats["routes_scanned"],
-                  stop_events_scanned=stats["stop_events_scanned"])
-    assert not stats.get("profile_budget_exhausted"), f"query budget exhausted: {prefix}"
+                  walking_ms=stats.get("walking_ms", 0))
+    for key in WORK_COUNTERS:
+        assert key in stats, f"{prefix}: missing instrumentation {key}"
+        timing[key] = stats[key]
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
+    request_value = json.loads(request.read_text())
     itineraries = response["itineraries"]
-    # Random pairs may legitimately have no transit itinerary at that time.
-    assert itineraries or name.startswith("random-"), f"{prefix}: no transit itineraries; inspect logs"
-    # Compare Pareto objectives, not volatile internal source attempt IDs.
-    signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
-    return signature, {"route": name, "group": group_of(name), "variant": mode, "round": iteration,
-                       "journey_count": len(itineraries), "request_wall_ms": wall, **timing}
+    # Compare all returned transit Pareto objectives and direct alternatives.
+    # No-route cases are legitimate at different transfer speeds.
+    signature = sorted({(kind, i["startTime"], i["endTime"], i["transfers"])
+                        for kind, entries in (("transit", itineraries), ("direct", response.get("direct", [])))
+                        for i in entries})
+    return signature, {"route": name, "group": group_of(name.split("-speed-")[0]),
+                       "speed": request_value["benchmarkTransferSpeed"],
+                       "direction": "arrive-by" if "arrival_unix_seconds" in request_value else "depart-after",
+                       "variant": mode, "round": iteration, "journey_count": len(itineraries),
+                       "budget_exhausted": bool(stats.get("profile_budget_exhausted")),
+                       "request_wall_ms": wall, **timing}
 
 def run_query_rounds(workers, name, request, rounds, rows, parity_errors):
-    baseline = None
-    # Rotate execution order each repetition to reduce systematic
-    # cache/thermal advantage. Round zero is excluded from timing.
-    for iteration in range(rounds + 1):
-        order = VARIANTS[iteration % len(VARIANTS):] + VARIANTS[:iteration % len(VARIANTS)]
-        for mode in order:
-            signature, sample = query(workers, mode, name, request, iteration)
-            if mode == "main" and baseline is None:
-                baseline = signature
-            if baseline is not None and signature != baseline:
-                parity_errors.append({"route": name, "round": iteration,
-                                      "expected": baseline, "actual": signature})
-            if iteration:
-                rows.append(sample)
-            dump(OUT / "samples.json", rows)
+    original = json.loads(request.read_text())
+    # Fixed cases exercise both directions. Alternating random cases by
+    # seeded ID avoids doubling an already large experimental matrix.
+    directions = (False, True) if not name.startswith("random-") else (int(name.split("-")[-1]) % 2 == 1,)
+    for speed in SPEEDS:
+        for reverse in directions:
+            value = dict(original, pedestrianSpeed=speed, benchmarkTransferSpeed=speed)
+            if reverse:
+                value["arrival_unix_seconds"] = value.pop("departure_unix_seconds")
+            label = f"{name}-speed-{round(speed*1000):04d}-{'arrive' if reverse else 'depart'}"
+            case_path = OUT / f"{label}-request.json"
+            dump(case_path, value)
+            modes = variants(speed)
+            reference = None
+            # Rotate execution order; always compare all variants, including
+            # ones preceding main in the current order. Warmup is unmeasured.
+            for iteration in range(rounds + 1):
+                offset = iteration % len(modes)
+                order = modes[offset:] + modes[:offset]
+                results = {}
+                for mode in order:
+                    signature, sample = query(workers, mode, label, case_path, iteration)
+                    results[mode] = (signature, sample)
+                    if sample["budget_exhausted"]:
+                        parity_errors.append({"route":label,"variant":mode,"round":iteration,"reason":"budget exhausted"})
+                    if iteration:
+                        rows.append(sample)
+                        with (OUT / "samples.jsonl").open("a") as log:
+                            log.write(json.dumps(sample, separators=(",", ":")) + "\n")
+                baseline = results["main"][0]
+                if reference is None:
+                    reference = baseline
+                for mode, (signature, sample) in results.items():
+                    if signature != reference:
+                        parity_errors.append({"route": label, "variant": mode, "round": iteration,
+                                              "expected": reference, "actual": signature})
+            dump(OUT / "parity-errors.json", parity_errors)
 
 def percentile(xs, p):
     return sorted(xs)[max(0, math.ceil(len(xs) * p) - 1)]
 
 def report(rows, builds, parity_errors):
+    from collections import defaultdict
+    fields = ["route", "group", "speed", "direction", "variant", "round", "journey_count",
+              "budget_exhausted", *TIMING_FIELDS, "request_wall_ms", "route_scan_ms", "walking_ms",
+              *WORK_COUNTERS]
     with (OUT / "samples.csv").open("w") as f:
-        fields = ["route", "group", "variant", "round", "journey_count", "raptor_ms", "query_total_ms",
-                  "request_wall_ms", "route_scan_ms", "walking_ms", "footpath_edges_examined",
-                  "routes_scanned", "stop_events_scanned", "labels_improved"]
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
     dump(OUT / "samples.json", rows)
     dump(OUT / "builds-and-sizes.json", builds)
     dump(OUT / "parity-errors.json", parity_errors)
-    names = list(dict.fromkeys(r["route"] for r in rows))
-    def med(name, variant, metric):
-        return statistics.median(r[metric] for r in rows if r["route"] == name and r["variant"] == variant)
+    paired = defaultdict(list)
+    for row in rows:
+        paired[(row["route"], row["variant"])].append(row)
+    invalid = {(e["route"], e["variant"]) for e in parity_errors}
+    invalid |= {(r["route"],r["variant"]) for r in rows if r["budget_exhausted"]}
+    def med(case, mode, metric):
+        return statistics.median(r[metric] for r in paired[(case, mode)])
     startup = json.loads((OUT / "startup-and-preprocessing.json").read_text())
-    preparation = startup["dominance"]["preparation"]
-    lines = ["## Footpath dominance benchmark", "",
-             "Same binary, timetable, index and database; main-equivalent flag off versus certificates on.",
-             "One persistent CLI per variant; all startup and certificate construction finish before readiness.",
-             "RAPTOR and query speedups use measured query timings only; round zero is excluded.",
-             f"One-time certificate preprocessing: {sum(r['preprocessing_ms'] for r in preparation)/1000:.3f}s",
-             f"Certificates: {sum(r['certificates'] for r in preparation):,}",
-             f"Retained footpaths: {sum(r['retained_edges'] for r in preparation):,} / {sum(r['original_edges'] for r in preparation):,}",
-             f"Worker startup wall (main/dominance): {startup['main']['startup_wall_ms']/1000:.3f}s / {startup['dominance']['startup_wall_ms']/1000:.3f}s", "",
-             f"**Pareto (start, end, transfers) mismatches vs main: {len(parity_errors)}** "
-             f"(over {len(names)} queries x rounds).", "",
-             "| Group | Queries | Geo-mean RAPTOR speedup | Geo-mean query speedup | Walking ms main/dominance (sum of medians) | Route scan ms main/dominance | Footpath edges main/dominance |",
-             "|---|---:|---:|---:|---:|---:|---:|"]
-    for group in ("urban", "intercity", "random", None):
-        subset = [n for n in names if group is None or next(r["group"] for r in rows if r["route"] == n) == group]
-        if not subset:
-            continue
-        sp = [statistics.geometric_mean(med(n, "main", m) / max(med(n, "dominance", m), 1e-3) for n in subset)
-              for m in ("raptor_ms", "query_total_ms")]
-        walk = [sum(med(n, v, "walking_ms") for n in subset) for v in VARIANTS]
-        scan = [sum(med(n, v, "route_scan_ms") for n in subset) for v in VARIANTS]
-        edges = [sum(med(n, v, "footpath_edges_examined") for n in subset) for v in VARIANTS]
-        lines.append(f"| {group or 'all'} | {len(subset)} | {sp[0]:.3f}x | {sp[1]:.3f}x | "
-                     f"{walk[0]:.0f}/{walk[1]:.0f} | {scan[0]:.0f}/{scan[1]:.0f} | {edges[0]:,.0f}/{edges[1]:,.0f} |")
-    lines += ["", "| Route | RAPTOR main | RAPTOR dominance | Speedup | Walking main/dominance | Footpath edges main/dominance |",
-              "|---|---:|---:|---:|---:|---:|"]
-    for n in names:
-        a, b = med(n, "main", "raptor_ms"), med(n, "dominance", "raptor_ms")
-        lines.append(f"| {n} | {a:.1f} | {b:.1f} | {a/max(b,1e-3):.2f}x | "
-                     f"{med(n,'main','walking_ms'):.1f}/{med(n,'dominance','walking_ms'):.1f} | "
-                     f"{med(n,'main','footpath_edges_examined'):,.0f}/{med(n,'dominance','footpath_edges_examined'):,.0f} |")
+    lines = ["## Query-time transfer speed and pruning benchmark", "",
+             "Same compiled timetable, index, router, database and query for paired variants.",
+             "Nominal stored transfer seconds scaled at query time; station/GTFS minima stay fixed.",
+             "Query-only timing; warmups and shared preprocessing excluded. Mismatched/incomplete pairs are excluded from speedups.",
+             f"**Parity or budget failures: {len(parity_errors)}**", "",
+             "### Shared files and one-time preparation", "",
+             "| File | Bytes | MiB |", "|---|---:|---:|"]
+    for name, build in builds.items():
+        for file, size in sorted(build.get("sizes", {}).items()):
+            lines.append(f"| {name}/{file} | {size:,} | {size/2**20:.3f} |")
+        total = sum(build.get("sizes", {}).values())
+        lines.append(f"| {name} total | {total:,} | {total/2**20:.3f} |")
+    lines.append("")
+    for region in startup["pruning_preparation"]:
+        lines.append(f"- {region['region']}: nominal gap index {region['gap_index_heap_bytes']:,} estimated heap bytes; {region['preprocessing_ms']/1000:.3f} s preprocessing. No new persisted pruning sidecar.")
+    for region in startup.get("preparation", []):
+        lines.append(f"- Legacy: {region['certificates']:,} certificates; {region['preprocessing_ms']/1000:.3f}s preprocessing.")
+    lines += [f"- Shared worker startup: {startup['startup_wall_ms']/1000:.3f}s", "",
+              "### Paired query results", "",
+              "| Speed m/s | Direction | Variant | Valid pairs | RAPTOR geo speedup | Query geo speedup | p50 RAPTOR ms | p95 RAPTOR ms | Footpath ratio | Stop event ratio |",
+              "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    summaries = []
+    for speed in SPEEDS:
+        for direction in ("depart-after", "arrive-by"):
+            all_cases = sorted({r["route"] for r in rows if r["speed"]==speed and r["direction"]==direction})
+            for mode in variants(speed):
+                cases = [c for c in all_cases if paired[(c, mode)] and paired[(c,"main")]
+                         and (c,mode) not in invalid and (c,"main") not in invalid
+                         and len(paired[(c,mode)])==len(paired[(c,"main")])]
+                if not cases: continue
+                geo = [statistics.geometric_mean(max(med(c,"main",metric),1e-3)/max(med(c,mode,metric),1e-3)
+                                                 for c in cases) for metric in ("raptor_ms","query_total_ms")]
+                times = [med(c,mode,"raptor_ms") for c in cases]
+                def ratio(metric):
+                    return sum(med(c,mode,metric) for c in cases)/max(1,sum(med(c,"main",metric) for c in cases))
+                row = dict(speed=speed, direction=direction, variant=mode, valid_pairs=len(cases),
+                           raptor_speedup=geo[0], query_speedup=geo[1], p50_raptor_ms=statistics.median(times),
+                           p95_raptor_ms=percentile(times,.95), footpath_ratio=ratio("footpath_edges_examined"),
+                           event_ratio=ratio("stop_events_scanned"),
+                           counters={metric:sum(med(c,mode,metric) for c in cases) for metric in WORK_COUNTERS})
+                summaries.append(row)
+                lines.append(f"| {speed:g} | {direction} | {mode} | {len(cases)} | {geo[0]:.3f}x | {geo[1]:.3f}x | {row['p50_raptor_ms']:.1f} | {row['p95_raptor_ms']:.1f} | {row['footpath_ratio']:.3f} | {row['event_ratio']:.3f} |")
+    dump(OUT / "variant-summary.json", summaries)
     if parity_errors:
-        lines += ["", "First mismatches:", ""]
-        seen = set()
-        for e in parity_errors:
-            if e["route"] in seen:
-                continue
-            seen.add(e["route"])
-            lines.append(f"- {e['route']}: main {e['expected']} vs dominance {e['actual']}")
-            if len(seen) >= 10:
-                break
+        lines += ["", "First failures:"] + [f"- {e['route']} / {e['variant']}: {e.get('reason','Pareto mismatch')}" for e in parity_errors[:20]]
     text = "\n".join(lines) + "\n"
     (OUT / "summary.md").write_text(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(text)
     print(text)
+    assert rows, "no measured queries"
+    assert not parity_errors, f"{len(parity_errors)} parity/budget failures"
 
-    assert not parity_errors, f"{len(parity_errors)} Pareto mismatches"
 
 def osm_candidates():
     requested = os.environ.get("BENCH_OSM_SOURCE", "auto")
@@ -810,6 +856,28 @@ def prepare_inputs():
                     "experiment": experiment, "rounds": rounds})
 
 
+def adopt_hypraptor_inputs():
+    """Use the actual shared HypRAPTOR snapshot, never a fresh provider download."""
+    manifest_path = OUT / "inputs.json"
+    original = json.loads(manifest_path.read_text())
+    dump(OUT / "hypraptor-inputs-original.json", original)
+    for name, field in (("switzerland.zip", "gtfs_sha256"),
+                        ("switzerland.osm.pbf", "pbf_sha256"),
+                        ("switzerland.checked.osm.pbf", "checked_pbf_sha256"),
+                        ("switzerland.boundary", "boundary_sha256"),
+                        ("switzerland.geojson", "boundary_geojson_sha256")):
+        if digest(WORK / name) != original[field]:
+            raise ValueError(f"HypRAPTOR snapshot hash mismatch: {name}")
+    if original["feed"] != FEED:
+        raise ValueError("wrong HypRAPTOR feed")
+    geometry = benchmark_geometry()
+    day = date.fromisoformat(os.environ.get("BENCH_SERVICE_DATE") or original["service_date"])
+    original.update(experiment=experiment_settings(), geometry=geometry, days=geometry["days"],
+                    service_date=day.isoformat(), first_utc_day=(day-date(1970,1,1)).days-geometry["pre_days"],
+                    rounds=int(os.environ.get("BENCH_ROUNDS", "2")),
+                    hypraptor_run_id=os.environ["HYP_RUN_ID"])
+    dump(manifest_path, original)
+
 def prepared_inputs():
     manifest = json.loads((OUT / "inputs.json").read_text())
     if manifest.get("experiment") != experiment_settings():
@@ -822,7 +890,7 @@ def prepared_inputs():
         if digest(WORK / name) != manifest[field]:
             raise ValueError(f"prepared input changed: {name}")
     source = manifest["osm_source"]
-    if (manifest["feed"] != FEED or source not in osm_candidates()
+    if (manifest["feed"] != FEED or (not manifest.get("hypraptor_run_id") and source not in osm_candidates())
             or OSM_SOURCES.get(source) != (manifest["boundary_url"], manifest["pbf_url"])):
         raise ValueError("prepared inputs do not match the Swiss benchmark")
     rounds = int(os.environ.get("BENCH_ROUNDS", "5"))
@@ -908,9 +976,13 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--prepare-inputs", action="store_true")
     modes.add_argument("--use-prepared-inputs", action="store_true")
+    modes.add_argument("--adopt-hypraptor-inputs", action="store_true")
     args = parser.parse_args()
     if args.prepare_inputs:
         prepare_inputs()
+        return
+    if args.adopt_hypraptor_inputs:
+        adopt_hypraptor_inputs()
         return
     if not BASE_URL:
         raise ValueError("DATABASE_URL is required")
@@ -957,8 +1029,8 @@ def main():
                 except SkipQuery as reason:
                     random_skipped += 1
                     print(f"Skipping {name}: {reason}", flush=True)
-                    rows[:] = [r for r in rows if r["route"] != name]
-                    parity_errors[:] = [e for e in parity_errors if e["route"] != name]
+                    rows[:] = [r for r in rows if not r["route"].startswith(name+"-speed-")]
+                    parity_errors[:] = [e for e in parity_errors if not e["route"].startswith(name+"-speed-")]
                     continue
                 random_done += name.startswith("random-")
         print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions)", flush=True)

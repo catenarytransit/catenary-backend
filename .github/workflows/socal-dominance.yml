@@ -8,7 +8,11 @@ on:
       rounds:
         description: Measured repetitions per route and variant (1-20)
         type: string
-        default: '5'
+        default: '2'
+      speeds:
+        description: 'JSON array of query-time transfer speeds (m/s)'
+        type: string
+        default: '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]'
       service_date:
         description: 'Pacific local date YYYY-MM-DD (empty: next weekday)'
         type: string
@@ -23,10 +27,16 @@ concurrency:
 
 jobs:
   benchmark:
+    name: Benchmark ${{ matrix.speed }} m/s
+    strategy:
+      fail-fast: false
+      matrix:
+        speed: ${{ fromJSON(inputs.speeds || '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: '60'
+      BENCH_SPEEDS: ${{ matrix.speed }}
       SOCAL_PBF_URL: https://geo2day.com/north_america/us/california/socal.pbf
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
@@ -38,7 +48,7 @@ jobs:
       EDELWEISS_ENABLE_REALTIME_SOURCE_SYNC: '0'
       EDELWEISS_ALLOW_ROUTING_INDEX_REBUILD: '0'
       PYTHONUNBUFFERED: '1'
-      BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+      BENCH_ROUNDS: ${{ inputs.rounds || '2' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
     services:
       postgres:
@@ -100,6 +110,7 @@ jobs:
           cargo build --release --bin maple --bin gentian --bin edelweiss --bin osr_worker
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
+          cargo test --release --lib routing_common::pruning_experiment
           cargo test --release --lib routing_common::footpath_dominance
           cargo test --release --lib same_trip_dominance_preserves_point_frontiers
           cargo test --release --lib routing_common::routing_index
@@ -119,7 +130,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: socal-dominance
+          name: socal-dominance-${{ matrix.speed }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

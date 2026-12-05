@@ -45,9 +45,11 @@ def main():
     with bench.benchmark_workers() as workers:
         for index,(name,a,b,t) in enumerate(requests):
             path=bench.OUT/f"{name}-request.json"
-            bench.dump(path,{"from":{"lat":a[0],"lon":a[1]},"to":{"lat":b[0],"lon":b[1]},"departure_unix_seconds":t,"access":[],"egress":[],"direct_walk_seconds":None,"pedestrianSpeed":[0.8,1.2,1.8][index%3]})
+            bench.dump(path,{"from":{"lat":a[0],"lon":a[1]},"to":{"lat":b[0],"lon":b[1]},"departure_unix_seconds":t,"access":[],"egress":[],"direct_walk_seconds":None})
             bench.run_query_rounds(workers,name,path,rounds,samples,errors)
-    bench.report(samples,{},errors)
+    sizes = {p.name:p.stat().st_size for p in Path("compiled/routing").glob("southern-california.*") if p.is_file()}
+    assert sizes.get("southern-california.bin", 0) > 0 and sizes.get("southern-california.routing-index.bin", 0) > 0
+    bench.report(samples,{"main":{"sizes":sizes}},errors)
 
 if __name__=="__main__":
     main()
