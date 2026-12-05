@@ -1048,6 +1048,7 @@ def main():
         dump(OUT / "builds-and-sizes.json", builds)
         rows = []
         parity_errors = []
+        regression_status = {}
         random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
         random_done = random_skipped = 0
         with benchmark_workers() as workers:
@@ -1056,6 +1057,12 @@ def main():
                     break
                 try:
                     run_query_rounds(workers, name, request, rounds, rows, parity_errors)
+                    if name in {"random-018", "random-808"} and 1.2 in SPEEDS:
+                        label = f"{name}-speed-1200-depart"
+                        failures = [e for e in parity_errors if e['route'] == label]
+                        regression_status[name] = {"request": json.loads(request.read_text()), "failures": failures}
+                        print(f"Swiss dominance regression {label}: {len(failures)} failures", flush=True)
+                        dump(OUT / "swiss-regression-status.json", regression_status)
                 except SkipQuery as reason:
                     random_skipped += 1
                     print(f"Skipping {name}: {reason}", flush=True)
@@ -1065,6 +1072,9 @@ def main():
                 random_done += name.startswith("random-")
         print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions)", flush=True)
         assert random_done == random_target, "insufficient random queries"
+        if 1.2 in SPEEDS and random_target >= 1000:
+            missing = {"random-018", "random-808"} - regression_status.keys()
+            assert not missing, f"Swiss regression cases not measured: {sorted(missing)}"
         report(rows, builds, parity_errors)
     finally:
         server.terminate()
