@@ -511,7 +511,7 @@ pub async fn shapes_coach_meta(req: HttpRequest) -> impl Responder {
         get_shapes_fields(),
         String::from("shapes_coach"),
         vec![String::from(
-            "https://birch.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
+            "https://birchcoachtiles.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
         )],
         None,
         Some(15),
@@ -538,7 +538,7 @@ pub async fn coach_stops_meta(req: HttpRequest) -> impl Responder {
         get_stops_fields(),
         String::from("coachstops"),
         vec![String::from(
-            "https://birch_stops_tiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
+            "https://birchcoachtiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
         )],
         None,
         Some(15),
