@@ -511,7 +511,7 @@ pub async fn shapes_coach_meta(req: HttpRequest) -> impl Responder {
         get_shapes_fields(),
         String::from("shapes_coach"),
         vec![String::from(
-            "https://birch.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
+            "https://birchcoachtiles.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
         )],
         None,
         Some(15),
@@ -538,7 +538,7 @@ pub async fn coach_stops_meta(req: HttpRequest) -> impl Responder {
         get_stops_fields(),
         String::from("coachstops"),
         vec![String::from(
-            "https://birch_stops_tiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
+            "https://birchcoachtiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
         )],
         None,
         Some(15),
@@ -1237,6 +1237,28 @@ pub async fn rail_shapes_unprocessed_meta() -> impl Responder {
 mod rail_segment_api_tests {
     use super::*;
 
+    #[actix_web::test]
+    async fn unified_rail_tilejson_advertises_four_tile_hosts() {
+        for name in ["shapes_intercity_rail_v2", "shapes_local_rail_v2"] {
+            let response = unified_rail_meta(name);
+            assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+            let body = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            let tilejson: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let expected: Vec<String> = [
+                "birchrailsegments",
+                "birchrailsegments1",
+                "birchrailsegments2",
+                "birchrailsegments3",
+            ]
+            .iter()
+            .map(|host| format!("https://{host}.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"))
+            .collect();
+            assert_eq!(tilejson["tiles"], serde_json::json!(expected));
+        }
+    }
+
     #[test]
     fn legacy_intercity_tiles_include_national_rail_only_in_gb() {
         let gb = build_shapes_query(12, 2046, 1362, 0.00001, "route_type = 2");
@@ -1331,12 +1353,12 @@ fn unified_rail_meta(name: &str) -> HttpResponse {
     serve_tilejson(
         fields,
         name.into(),
-        vec![format!(
-             "https://birchrailsegments.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}",
-            "https://birchrailsegments1.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}",
-            "https://birchrailsegments2.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}",
-            "https://birchrailsegments3.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
-        )],
+        vec![
+            format!("https://birchrailsegments.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+            format!("https://birchrailsegments1.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+            format!("https://birchrailsegments2.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+            format!("https://birchrailsegments3.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+        ],
         Some(0),
         Some(15),
         300,
