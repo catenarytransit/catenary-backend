@@ -380,7 +380,7 @@ impl NigiriRaptor {
             self.transports.dominance.get_or_init(||
                 crate::routing_common::footpath_dominance::DominanceIndex::build(tt));
         }
-        if pruning::config().gap() && self.realtime.is_none() {
+        if (pruning::config().gap() || self.use_footpath_dominance) && self.realtime.is_none() {
             self.transports.pruning_gaps.get_or_init(|| pruning::GapIndex::build(tt));
         }
         let start = Instant::now();
@@ -830,42 +830,43 @@ impl NigiriRaptor {
         let prune = self.early_prune;
         let cfg = pruning::config();
         let transports = Arc::clone(&self.transports);
-        let dominance = (self.use_footpath_dominance && self.realtime.is_none())
+        // A static same-vehicle proof is a candidate, not permission to erase
+        // a stop label. PING exports intermediate rows to the opposite search,
+        // and a forward boarding proof does not certify reverse ready states.
+        // Only bounded forward PONG may suppress a candidate, after checking
+        // that every replacement is actually marked in this round.
+        let guarded = self.bounds_last_k_ != 0 && !self.reverse && self.realtime.is_none();
+        let dominance = (guarded && self.use_footpath_dominance)
             .then(|| transports.dominance.get().expect("dominance initialized before point search"));
-        // Dynamic witness pruning is PONG-only: leave the PING rows intact
-        // for cross-direction bounds. No schedule certificate survives a
-        // realtime publication until an overlay-aware proof is implemented.
         let dynamic = self.bounds_last_k_ != 0 && (cfg.gap() || cfg.event());
-        // Resolve the exact cached graph once per transfer phase. A missing
-        // speed/window or any realtime publication uses the original graph.
         let view=self.speed_views.clone();
-        let custom=view.as_ref().and_then(|v|match cfg.variant {
+        // FILTRA has its own two-ride proof and window checks. Hybrid starts
+        // from this graph, never from the unconditional same-vehicle mask.
+        let filtra = view.as_ref().and_then(|v| {
+            if cfg.wants_filtra() && self.filtra_point_valid { v.filtra.as_ref() } else { None }
+        });
+        let candidate_view = if guarded { view.as_ref().and_then(|v|match cfg.variant {
             Variant::ParametricLegacy=>Some((&v.single,Variant::ParametricLegacy)),
             Variant::PrecomputedMulti=>Some((&v.multi,Variant::PrecomputedMulti)),
-            Variant::ParametricFiltra if self.filtra_point_valid=>v.filtra.as_ref().map(|x|(x,Variant::ParametricFiltra)),
-            Variant::Hybrid|Variant::AllPrecomputed if self.filtra_point_valid=>v.hybrid.as_ref().map(|x|(x,Variant::Hybrid)),
+            Variant::Hybrid|Variant::AllPrecomputed if self.filtra_point_valid=>
+                v.hybrid.as_ref().map(|x|(x,Variant::Hybrid)),
             Variant::Hybrid|Variant::AllPrecomputed=>Some((&v.multi,Variant::PrecomputedMulti)),
             _=>None,
-        });
+        }) } else { None };
         let froms = self.prev_station_mark_.indices();
         for from in froms {
             let tmp = self.tmp_[from];
             if tmp == self.invalid() { continue; }
             let full = if self.reverse { tt.footpaths_to(LocationIdx(from as u32)) }
                 else { tt.footpaths_from(LocationIdx(from as u32)) };
-            let paths = if let Some((index,variant))=custom {
+            let paths = if let Some(index)=filtra {
                 let paths=index.paths(LocationIdx(from as u32),self.reverse);
-                let avoided=full.len().saturating_sub(paths.len()) as u64;
-                match variant {
-                    Variant::ParametricLegacy=>self.stats_.precomputed_single_edges_avoided+=avoided,
-                    Variant::PrecomputedMulti=>self.stats_.precomputed_multi_edges_avoided+=avoided,
-                    Variant::ParametricFiltra=>self.stats_.filtra_edges_avoided+=avoided,
-                    Variant::Hybrid=>self.stats_.hybrid_edges_avoided+=avoided,
-                    _=>{}
-                }
+                self.stats_.filtra_edges_avoided+=full.len().saturating_sub(paths.len()) as u64;
                 paths
-            } else if let Some(index)=dominance { index.paths(LocationIdx(from as u32),self.reverse) } else { full };
-            if dominance.is_some() { self.stats_.footpaths_pruned_by_certificate += full.len().saturating_sub(paths.len()) as u64; }
+            } else { full };
+            let candidates = candidate_view.map(|(index,variant)|
+                (index.paths(LocationIdx(from as u32),false),variant))
+                .or_else(||dominance.map(|index|(index.paths(LocationIdx(from as u32),false),Variant::Legacy)));
             'blocks: for block in paths.chunks(16) {
                 if cfg.blocks() && self.bounds_last_k_ != 0 {
                     let min_lb = block.iter().map(|fp|self.lb_[fp.target().idx()]).min().unwrap_or(u32::MAX);
@@ -884,6 +885,34 @@ impl NigiriRaptor {
                     let (a,b) = if self.reverse {(to,from)} else {(from,to)};
                     let Some(duration) = self.transfer_duration(tt,a,b,walk) else {continue;};
                     let ready=shift_delta(tmp,duration,self.reverse);
+                    // A retained witness can itself have been rejected by a
+                    // destination bound. In that case B must still be relaxed.
+                    // Preserve endpoint labels and require actual ready labels
+                    // for every boardable occurrence (including repeat visits).
+                    if let Some((retained,variant))=candidates {
+                        if self.dist_to_end_[to]==u32::MAX && self.dist_to_start_[to]==u32::MAX
+                            && better(ready,self.best_[to],self.reverse)
+                            && self.reachable(k,to,ready) && self.within_bounds(tt,k,to,ready)
+                            && !retained_has_edge(retained,fp)
+                        {
+                            let mode=if matches!(variant,Variant::Legacy|Variant::ParametricLegacy) {
+                                Variant::Single
+                            } else { Variant::Multi };
+                            let (skip,invalid,probes)=self.transfer_witness(tt,k,from,fp,retained,ready,mode);
+                            self.stats_.certificates_invalidated_by_speed+=invalid;
+                            self.stats_.certificate_transport_probes+=probes;
+                            if skip {
+                                match variant {
+                                    Variant::Legacy=>self.stats_.footpaths_pruned_by_certificate+=1,
+                                    Variant::ParametricLegacy=>self.stats_.precomputed_single_edges_avoided+=1,
+                                    Variant::PrecomputedMulti=>self.stats_.precomputed_multi_edges_avoided+=1,
+                                    Variant::Hybrid=>self.stats_.hybrid_edges_avoided+=1,
+                                    _=>{}
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if dynamic && self.realtime.is_some() {
                         self.stats_.certificates_invalidated_by_realtime += 1;
                     } else if dynamic && better(ready,self.best_[to],self.reverse) &&
@@ -908,6 +937,14 @@ impl NigiriRaptor {
             }
         }
     }
+}
+
+// Rows retain the timetable's duration order. Restrict the equality scan to
+// the tied duration group; target order within that group is not assumed.
+fn retained_has_edge(row: &[crate::routing_common::timetable::PackedFootpath],
+    edge: crate::routing_common::timetable::PackedFootpath) -> bool {
+    let first=row.partition_point(|p|p.seconds()<edge.seconds());
+    row[first..].iter().take_while(|p|p.seconds()==edge.seconds()).any(|p|*p==edge)
 }
 
 /// Nigiri within_bounds compensates for the station change already in the
@@ -1524,7 +1561,20 @@ mod parallel_tests {
             let a = baseline.execute_point(&tt, &q, anchor, q.max_boardings, limit).unwrap();
             let b = reduced.execute_point(&tt, &q, anchor, q.max_boardings, limit).unwrap();
             assert_eq!(frontier(&a), frontier(&b), "reverse={reverse}");
+            // Unbounded PING/point search must never suppress an intermediate
+            // label using a same-vehicle boarding certificate.
+            assert_eq!(reduced.stats_.footpaths_pruned_by_certificate, 0);
         }
+    }
+
+    #[test]
+    fn retained_candidate_lookup_handles_equal_costs() {
+        let a=PackedFootpath::new(LocationIdx(3),60).unwrap();
+        let b=PackedFootpath::new(LocationIdx(1),60).unwrap();
+        let c=PackedFootpath::new(LocationIdx(2),90).unwrap();
+        assert!(retained_has_edge(&[a,b,c],b));
+        assert!(!retained_has_edge(&[a,c],b));
+        assert!(retained_has_edge(&[a,c],c));
     }
 
     #[test]

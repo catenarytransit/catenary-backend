@@ -5,7 +5,8 @@
 //! If W(S,B)-W(S,A) >= max_t(dep_t(B)-dep_t(A)), every feasible boarding
 //! via B can be replaced by A, with unchanged downstream event times.
 //! The original graph is retained for reconstruction, optimistic bounds,
-//! and realtime fallback. Both search directions use the same reduced graph.
+//! and realtime fallback. The reduced graph is a candidate index only;
+//! forward bounded PONG must validate actual marked replacement labels.
 use crate::routing_common::nigiri_raptor::transfer_duration;
 use crate::routing_common::timetable::{LocationIdx, PackedFootpath, RouteIdx, TransportIdx, ZeroCopyTimetable};
 use std::collections::{HashMap, HashSet};
