@@ -117,6 +117,9 @@ jobs:
           cargo test --release --lib routing_common::pruning_experiment
           cargo test --release --lib routing_common::footpath_dominance
           cargo test --release --lib same_trip_dominance_preserves_point_frontiers
+          cargo test --release --lib guarded_dominance_requires_marked_ready_witness
+          cargo test --release --lib retained_candidate_lookup_handles_equal_costs
+          cargo test --release --lib routing_common::filtra_sidecar
           cargo test --release --lib routing_common::routing_index
       - name: Prepare and compile shared SoCal timetable
         run: |

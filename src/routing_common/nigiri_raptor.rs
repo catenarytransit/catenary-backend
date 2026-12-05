@@ -1568,6 +1568,27 @@ mod parallel_tests {
     }
 
     #[test]
+    fn guarded_dominance_requires_marked_ready_witness() {
+        let bytes=network(3,128).encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let topo=LowerBoundTopology::build(&tt);
+        topo.transports.pruning_gaps.get_or_init(||pruning::GapIndex::build(&tt));
+        let q=query(128);
+        let mut state=NigiriRaptor::new(&tt,&q,false,Some(&topo)).unwrap();
+        let a=PackedFootpath::new(LocationIdx(1),60).unwrap();
+        let b=PackedFootpath::new(LocationIdx(2),600).unwrap();
+        // A can replace B on all routes, but only if A is actually marked
+        // with a sufficiently early label in this boarding round.
+        state.round_times_[1][1]=100;
+        assert!(!state.transfer_witness(&tt,1,0,b,&[a],600,Variant::Single).0);
+        state.station_mark_.set(1);
+        state.round_times_[1][1]=599;
+        assert!(!state.transfer_witness(&tt,1,0,b,&[a],600,Variant::Single).0);
+        state.round_times_[1][1]=100;
+        assert!(state.transfer_witness(&tt,1,0,b,&[a],600,Variant::Single).0);
+    }
+
+    #[test]
     fn retained_candidate_lookup_handles_equal_costs() {
         let a=PackedFootpath::new(LocationIdx(3),60).unwrap();
         let b=PackedFootpath::new(LocationIdx(1),60).unwrap();
