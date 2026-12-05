@@ -47,11 +47,11 @@ AUTO_OSM_SOURCES = ("bbbike", "geofabrik")
 OSR_DATA = WORK / "osr-data"
 OSR_ID = "europe/switzerland"
 OSR = OSR_DATA / "regions" / OSR_ID
-VARIANTS = ("main", "single", "multi", "window", "blocks", "route-range", "calendar",
-            "ultra-inspired", "filtra-inspired", "combined")
+VARIANTS = ("main", "parametric-legacy", "precomputed-multi", "parametric-filtra", "route-position", "active-columns", "hybrid", "all-precomputed")
 SPEEDS = tuple(float(s) for s in os.environ.get("BENCH_SPEEDS", "0.8,1.2,1.8").split(","))
 assert SPEEDS and len(set(SPEEDS)) == len(SPEEDS) and all(0.5 <= s <= 2.0 for s in SPEEDS)
 COUNTERS = ["footpaths_pruned_by_certificate","footpaths_pruned_by_multiple_witnesses","footpaths_pruned_by_window","footpath_blocks_skipped","footpath_edges_skipped_by_blocks","certificates_invalidated_by_speed","certificates_invalidated_by_realtime","route_prefix_events_skipped","route_suffix_events_skipped","transport_calendar_days_skipped","transport_columns_skipped_by_calendar","ultra_witness_prunes","filtra_witness_prunes","certificate_transport_probes"]
+COUNTERS += ["precomputed_single_edges_avoided","precomputed_multi_edges_avoided","filtra_edges_avoided","hybrid_edges_avoided","precomputed_graph_points","filtra_graph_points","filtra_window_fallbacks","precomputed_speed_fallbacks","precomputed_realtime_fallbacks","filtra_mode_fallbacks","route_occurrences_marked","active_column_mask_probes","active_columns_skipped"]
 WORK_COUNTERS = ("footpath_edges_examined", "stop_events_scanned", "routes_scanned",
                  "transport_lookup_calls", "transport_lookup_probes", "active_transport_days",
                  "labels_improved", "profile_journeys_rejected", *COUNTERS)
@@ -231,6 +231,7 @@ def database(mode):
 def env_for(mode):
     return dict(os.environ, DATABASE_URL=database(mode),
                 EDELWEISS_FOOTPATH_DOMINANCE="0",
+                BENCH_PRECOMPUTED_SPEEDS=",".join(map(str,SPEEDS)),
                 BENCH_PREWARM_LEGACY="1" if any("legacy" in variants(s) for s in SPEEDS) else "0",
                 GENTIAN_BENCH_PACKED_OFFSETS="0",
                 MAPLE_SYRUP_V2_CONFIG=str(WORK / "v2.toml"))
@@ -364,12 +365,14 @@ def random_queries(day):
     made = 0
     # Candidates; the main loop stops after `count` usable ones. Feed stops
     # outside the compiled Swiss region are skipped there (SkipQuery).
+    seen = set()
     while made < count * 5:
         a, b = rng.sample(stops, 2)
         km = haversine_km(a, b)
         minute = rng.randrange(6 * 60, 20 * 60)
-        if not 3 <= km <= 120:
+        if not 3 <= km <= 120 or (a,b,minute) in seen:
             continue
+        seen.add((a,b,minute))
         name = f"random-{made:03d}"
         request = {"from": {"lat": a[0], "lon": a[1]}, "to": {"lat": b[0], "lon": b[1]},
                    "departure_unix_seconds": int((midnight + timedelta(minutes=minute)).timestamp()),
@@ -433,12 +436,13 @@ class BenchmarkWorker:
                 env=env_for(self.mode), text=True, encoding="utf-8", bufsize=1)
             self.reader = threading.Thread(target=self._read_stdout, daemon=True)
             self.reader.start()
-            ready = self._receive(1800)
+            ready = self._receive(14400)
             startup_wall_ms = (time.perf_counter_ns() - start) / 1e6
             assert ready.get("ready") is True, f"{self.mode}: missing readiness record"
             assert ready.get("dominance_enabled") is False
             preparation = ready["preparation"]
             assert ready["pruning_preparation"]
+            assert ready["precomputed_preparation"]
             assert bool(preparation) == any("legacy" in variants(s) for s in SPEEDS)
             for region in preparation:
                 assert region["original_edges"] - region["retained_edges"] == region["certificates"]
@@ -499,6 +503,15 @@ class BenchmarkWorker:
         return record, wall
 
 
+def configure_filtra_window(day, zone):
+    midnight = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo(zone))
+    # PING may look back/forward five days and advance its cursor six days.
+    # Restrict certificates to the exact covered interval; fallback otherwise.
+    before = int(os.environ.get("BENCH_FILTRA_PRE_DAYS", "1"))
+    after = int(os.environ.get("BENCH_FILTRA_POST_DAYS", "2"))
+    os.environ["BENCH_FILTRA_FROM"] = str(int((midnight-timedelta(days=before)).timestamp()))
+    os.environ["BENCH_FILTRA_TO"] = str(int((midnight+timedelta(days=after)).timestamp()))
+
 @contextmanager
 def benchmark_workers():
     # One persistent router means no duplicate OSR/timetable mappings or
@@ -548,7 +561,8 @@ def run_query_rounds(workers, name, request, rounds, rows, parity_errors):
     directions = (False, True) if not name.startswith("random-") else (int(name.split("-")[-1]) % 2 == 1,)
     for speed in SPEEDS:
         for reverse in directions:
-            value = dict(original, pedestrianSpeed=speed, benchmarkTransferSpeed=speed)
+            value = dict(original, pedestrianSpeed=speed, benchmarkTransferSpeed=speed,
+                         max_journey_duration_seconds=12*3600, search_window_seconds=3600)
             if reverse:
                 value["arrival_unix_seconds"] = value.pop("departure_unix_seconds")
             label = f"{name}-speed-{round(speed*1000):04d}-{'arrive' if reverse else 'depart'}"
@@ -559,8 +573,8 @@ def run_query_rounds(workers, name, request, rounds, rows, parity_errors):
             # Rotate execution order; always compare all variants, including
             # ones preceding main in the current order. Warmup is unmeasured.
             for iteration in range(rounds + 1):
-                offset = iteration % len(modes)
-                order = modes[offset:] + modes[:offset]
+                order = list(modes)
+                random.Random(f"{label}:{iteration}").shuffle(order)
                 results = {}
                 for mode in order:
                     signature, sample = query(workers, mode, label, case_path, iteration)
@@ -618,6 +632,11 @@ def report(rows, builds, parity_errors):
     lines.append("")
     for region in startup["pruning_preparation"]:
         lines.append(f"- {region['region']}: nominal gap index {region['gap_index_heap_bytes']:,} estimated heap bytes; {region['preprocessing_ms']/1000:.3f} s preprocessing. No new persisted pruning sidecar.")
+    for region in startup["precomputed_preparation"]:
+        lines.append(f"- {region['region']}: active-column masks {region['active_column_heap_bytes']:,} bytes, {region['active_column_preprocessing_ms']/1000:.3f}s")
+        for v in region["views"]:
+            lines.append(f"- {v['speed_mm_s']/1000:g} m/s: {v['original_edges']:,} original edges; single {v['single_edges']:,}; multi {v['multi_edges']:,}; FILTRA {v['filtra_edges']}; hybrid {v['hybrid_edges']}; coverage {v['coverage_heap_bytes']:,} bytes; FILTRA {v['filtra_ms']/1000:.3f}s; customization {v['customization_ms']/1000:.3f}s")
+            lines.append(f"  - RAM adjacency bytes (single/multi/FILTRA/hybrid): {v['single_heap_bytes']}/{v['multi_heap_bytes']}/{v['filtra_heap_bytes']}/{v['hybrid_heap_bytes']}")
     for region in startup.get("preparation", []):
         lines.append(f"- Legacy: {region['certificates']:,} certificates; {region['preprocessing_ms']/1000:.3f}s preprocessing.")
     lines += [f"- Shared worker startup: {startup['startup_wall_ms']/1000:.3f}s", "",
@@ -1020,6 +1039,7 @@ def main():
         parity_errors = []
         random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
         random_done = random_skipped = 0
+        configure_filtra_window(day, "Europe/Zurich")
         with benchmark_workers() as workers:
             for name, request in queries(day):
                 if name.startswith("random-") and random_done >= random_target:

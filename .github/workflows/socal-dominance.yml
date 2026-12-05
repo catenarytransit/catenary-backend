@@ -9,6 +9,10 @@ on:
         description: Measured repetitions per route and variant (1-20)
         type: string
         default: '2'
+      random_queries:
+        description: Seeded random station-to-station pairs per speed
+        type: string
+        default: '1000'
       speeds:
         description: 'JSON array of query-time transfer speeds (m/s)'
         type: string
@@ -35,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      BENCH_RANDOM_QUERIES: '60'
+      BENCH_RANDOM_QUERIES: ${{ inputs.random_queries || '1000' }}
       BENCH_SPEEDS: ${{ matrix.speed }}
       SOCAL_PBF_URL: https://geo2day.com/north_america/us/california/socal.pbf
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary

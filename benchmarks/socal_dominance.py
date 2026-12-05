@@ -42,6 +42,7 @@ def main():
             requests.append((f"random-{len(requests)-len(fixed):03d}",a,b,int((midnight+timedelta(minutes=rng.randrange(360,1200))).timestamp())))
     assert len(requests)==count+len(fixed)
     samples,errors=[],[]
+    bench.configure_filtra_window(day, "America/Los_Angeles")
     with bench.benchmark_workers() as workers:
         for index,(name,a,b,t) in enumerate(requests):
             path=bench.OUT/f"{name}-request.json"
