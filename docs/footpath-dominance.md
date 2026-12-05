@@ -122,3 +122,32 @@ The compiler canonicalizes the integer transfer-speed key to the lower endpoint 
 FILTRA already used Rayon; the dedicated `FILTRA_THREADS` pool now uses one scratch arena per worker and dynamically assigns batches of sixteen sources. Default is at most eight logical CPUs. CI uses four, reports compiler wall time, and keeps the bitwise union deterministic. No per-speed parallel nesting is needed.
 
 `BENCH_FILTRA_ONLY=1` runs a fresh worker comparing main and persisted FILTRA without constructing the occurrence coverage, single/multi/hybrid adjacency or active-column masks. Both workflows include a separate 1.2 m/s low-memory job. The raw timetable, lower bounds, transfer semantics and fail-open guards remain unchanged. The benchmark reports route marking, route scan setup, route scan, merge and walking times separately; timing is per round, not per event. The full Swiss 1.2 m/s suite runs the two seeded regression cases before its remaining random cases, preserving the same sample identities and failing immediately if either differs.
+
+## Production flexible transfer speeds and sidecar discovery
+
+HTTP (including streaming and pagination) and normal CLI requests install the
+request-local transfer duration scope. `pedestrianSpeed` retains the 0.3–10 m/s
+API range, rounded to integer mm/s for intermediate walks. Nominal stored
+seconds are scaled conservatively; fixed station/GTFS minima stay fixed.
+This uses the existing candidate graph, not new edges beyond Gentian's
+candidate horizon or unrounded OSR distances. FILTRA is independent of speed.
+
+For recurring Gentian builds, set e.g. `GENTIAN_FILTRA_SPEEDS_MM_S=800,1200,1500`
+or repeat `--filtra-speed-mm-s`. Without explicit UTC endpoints the window is
+yesterday 00:00 UTC through three days after today's 00:00 UTC, clamped to
+the compiled horizon. No configured speeds means no FILTRA work. Use the same
+options with `--precompute-filtra`. Speeds are processed sequentially.
+
+Edelweiss discovers sidecars adjacent to each timetable at startup, checks
+fingerprint, checksum, exact speed and dates, and loads standalone adjacency
+only. It defaults to three views per region, prioritizing speeds nearest
+1.2 m/s; set `EDELWEISS_FILTRA_MAX_VIEWS=0..16` to change the cap or
+`EDELWEISS_ENABLE_FILTRA=0` to disable pruning. One window per speed is loaded.
+Unprepared speeds (including unmaterialized aliases), out-of-window searches,
+restricted modes, realtime, and missing/invalid sidecars use the full graph
+at the requested speed. Restart after deploying new sidecars. The cap is a
+view count, not a byte budget; continental RSS and realtime parity need testing.
+
+Both CI matrices include 0.73, 1.19 and 1.37 m/s. The parametric-filtra
+variant uses the normal request path; the standalone job requires production
+sidecar discovery to load its views before running paired parity checks.

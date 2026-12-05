@@ -360,6 +360,18 @@ fn run_query_observed(
     observer: &mut dyn FnMut(serde_json::Value) -> Result<()>,
     v2: bool,
 ) -> Result<(serde_json::Value, QueryTimings)> {
+    // Install one scope for HTTP, streaming, pagination, CLI and production
+    // benchmark requests. Explicit experiment controls retain their own scope.
+    use catenary::routing_common::pruning_experiment as pruning;
+    if !pruning::config().active {
+        let filtra = request.timetable_view
+            && std::env::var("EDELWEISS_ENABLE_FILTRA").as_deref() != Ok("0");
+        let config = pruning::Config::production(request.pedestrian_speed.unwrap_or(1.2), filtra)?;
+        return pruning::scoped(config, || run_query_observed(
+            router, request, url, osr, streaming, emit_chateau_metrics,
+            emit_routing_metrics, country, cancelled, observer, v2,
+        ));
+    }
     let query_start = Instant::now();
     request.page.validate()?;
     let key = query_key(&request)?;
@@ -1191,6 +1203,18 @@ async fn main() -> Result<()> {
             }
         }
     }
+    // Only persisted standalone views are prepared in production.
+    if !args.benchmark_stdin && args.realtime_probe_file.is_none()
+        && std::env::var("EDELWEISS_ENABLE_FILTRA").as_deref() != Ok("0")
+    {
+        let max_views = match std::env::var("EDELWEISS_FILTRA_MAX_VIEWS") {
+            Ok(value) => value.parse::<usize>().context("invalid EDELWEISS_FILTRA_MAX_VIEWS")?,
+            Err(std::env::VarError::NotPresent) => 3,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(max_views <= 16, "EDELWEISS_FILTRA_MAX_VIEWS must be 0..=16");
+        router.prepare_production_filtra(max_views)?;
+    }
     // Every startup scan/check is complete. Advise once before CLI queries or
     // HTTP traffic can fault the useful working set back in.
     advise_startup_mappings(&router, &osr, mmap_advice);
@@ -1241,6 +1265,11 @@ async fn main() -> Result<()> {
                     (Err(std::env::VarError::NotPresent),Err(std::env::VarError::NotPresent))=>None,
                     _=>anyhow::bail!("BENCH_FILTRA_FROM and BENCH_FILTRA_TO must be provided together"),
                 };
+                if std::env::var("BENCH_FILTRA_ONLY").as_deref() == Ok("1") {
+                    let loaded = router.prepare_production_filtra(speeds.len())?;
+                    anyhow::ensure!(loaded == speeds.len() * router.transit.len(),
+                        "production FILTRA discovery did not load every benchmark view");
+                }
                 router.prepare_precomputed_pruning(&speeds,window)?
             }else{serde_json::json!([])};
             let stdin = std::io::stdin();
@@ -1265,8 +1294,16 @@ async fn main() -> Result<()> {
                     let request: Request=serde_json::from_value(value)?;
                     if let Some(config)=config {
                         anyhow::ensure!(request.timetable_view,"pruning experiment requires timetable view");
-                        catenary::routing_common::pruning_experiment::scoped(config,||
-                            run_query(&router,request,database_url.as_deref(),&osr))
+                        // Exercise real pedestrianSpeed parsing for this variant.
+                        if config.variant == catenary::routing_common::pruning_experiment::Variant::ParametricFiltra {
+                            let actual = catenary::routing_common::pruning_experiment::Config::production(
+                                request.pedestrian_speed.unwrap_or(1.2), true)?;
+                            anyhow::ensure!(actual.speed_mm_s == config.speed_mm_s, "benchmark speed differs from pedestrianSpeed");
+                            run_query(&router,request,database_url.as_deref(),&osr)
+                        } else {
+                            catenary::routing_common::pruning_experiment::scoped(config,||
+                                run_query(&router,request,database_url.as_deref(),&osr))
+                        }
                     } else { run_query(&router,request,database_url.as_deref(),&osr) }
                 })();
                 let record = match result {

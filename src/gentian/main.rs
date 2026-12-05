@@ -110,7 +110,7 @@ struct Args {
     precompute_filtra: Option<PathBuf>,
 
     /// Exact transfer speed in mm/s; repeat for several speeds.
-    #[arg(long, value_name="MM_PER_S")]
+    #[arg(long, value_name="MM_PER_S", env="GENTIAN_FILTRA_SPEEDS_MM_S", value_delimiter=',')]
     filtra_speed_mm_s: Vec<u32>,
 
     /// Inclusive start of FILTRA's prepared UTC interval.
@@ -227,11 +227,19 @@ fn main() -> Result<()> {
         }
     }
 
+    let mut filtra_speeds = args.filtra_speed_mm_s.clone();
+    filtra_speeds.sort_unstable();
+    filtra_speeds.dedup();
+    ensure!(filtra_speeds.iter().all(|s|(500..=2000).contains(s)),
+        "FILTRA speeds must be between 500 and 2000 mm/s");
+    ensure!(args.filtra_from_unix.is_some() == args.filtra_to_unix.is_some(),
+        "specify both FILTRA window endpoints or neither");
+    let today = Utc::now().timestamp().div_euclid(86_400) * 86_400;
+    let from = args.filtra_from_unix.unwrap_or(today - 86_400);
+    let to = args.filtra_to_unix.unwrap_or(today + 3 * 86_400);
     let publish_filtra = |path: &Path| -> Result<()> {
-        ensure!(!args.filtra_speed_mm_s.is_empty(),"--filtra-speed-mm-s is required");
-        let from=args.filtra_from_unix.context("--filtra-from-unix is required")?;
-        let to=args.filtra_to_unix.context("--filtra-to-unix is required")?;
-        for &speed in &args.filtra_speed_mm_s {
+        ensure!(!filtra_speeds.is_empty(),"--filtra-speed-mm-s or GENTIAN_FILTRA_SPEEDS_MM_S is required");
+        for &speed in &filtra_speeds {
             let output=catenary::routing_common::filtra_sidecar::build_for_timetable(path,speed,from,to)?;
             println!("Published FILTRA sidecar {}",output.display());
         }
@@ -242,8 +250,7 @@ fn main() -> Result<()> {
     }
     if !args.filtra_speed_mm_s.is_empty() || args.filtra_from_unix.is_some() || args.filtra_to_unix.is_some() {
         ensure!(args.build,"FILTRA options require --build or --precompute-filtra");
-        ensure!(!args.filtra_speed_mm_s.is_empty() && args.filtra_from_unix.is_some() && args.filtra_to_unix.is_some(),
-            "all three FILTRA options are required");
+        ensure!(!filtra_speeds.is_empty(),"FILTRA speeds are required");
     }
     if let Some(path) = args.precompute_routing_index.as_deref() {
         let output = catenary::routing_common::routing_index::build_for_timetable(path)?;
