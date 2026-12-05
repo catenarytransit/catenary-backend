@@ -30,6 +30,20 @@ pub struct RaptorStats {
     /// RT shortcut edges examined during lower-bound Dijkstra.
     pub realtime_lower_bound_edges_examined: u64,
     pub footpath_edges_examined: u64,
+    pub footpaths_pruned_by_certificate: u64,
+    pub footpaths_pruned_by_multiple_witnesses: u64,
+    pub footpaths_pruned_by_window: u64,
+    pub footpath_blocks_skipped: u64,
+    pub footpath_edges_skipped_by_blocks: u64,
+    pub certificates_invalidated_by_speed: u64,
+    pub certificates_invalidated_by_realtime: u64,
+    pub route_prefix_events_skipped: u64,
+    pub route_suffix_events_skipped: u64,
+    pub transport_calendar_days_skipped: u64,
+    pub transport_columns_skipped_by_calendar: u64,
+    pub ultra_witness_prunes: u64,
+    pub filtra_witness_prunes: u64,
+    pub certificate_transport_probes: u64,
     pub walking_heap_pushes: u64,
     pub labels_improved: u64,
     pub labels_dominated: u64,
@@ -270,7 +284,7 @@ fn relax_walks_from(
                 break;
             }
             let to = edge.target().idx();
-            let seconds = edge.seconds();
+            let seconds = edge.query_seconds();
             if seconds == 0 {
                 continue;
             }

@@ -284,7 +284,7 @@ fn best_transfer(
                     false,
                     next_midnight,
                 )?;
-                let walking = fp.seconds();
+                let walking = fp.query_seconds();
                 // Preserve directed GTFS restrictions in addition to the
                 // upstream arr + footpath_duration <= dep feasibility check.
                 if let Some(change) = change_seconds(tt, from, to) {

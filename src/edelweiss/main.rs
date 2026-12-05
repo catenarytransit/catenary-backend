@@ -1227,11 +1227,10 @@ async fn main() -> Result<()> {
         web::block(move || -> Result<()> {
             use std::io::{BufRead, Write};
             let enabled = std::env::var("EDELWEISS_FOOTPATH_DOMINANCE").as_deref() == Ok("1");
-            let preparation = if enabled {
+            let preparation = if enabled || std::env::var("BENCH_PREWARM_LEGACY").as_deref()==Ok("1") {
                 router.prepare_footpath_dominance()?
-            } else {
-                Vec::new()
-            };
+            } else { Vec::new() };
+            let pruning_preparation=router.prepare_pruning_experiment()?;
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
@@ -1239,13 +1238,23 @@ async fn main() -> Result<()> {
                 "ready": true,
                 "dominance_enabled": enabled,
                 "preparation": preparation,
+                "pruning_preparation": pruning_preparation,
             }))?;
             output.flush()?;
             for line in stdin.lock().lines() {
                 let line = line?;
                 let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
-                    let request: Request = serde_json::from_str(&line)?;
-                    run_query(&router, request, database_url.as_deref(), &osr)
+                    let value: serde_json::Value = serde_json::from_str(&line)?;
+                    let config = value.get("benchmarkPruningVariant").and_then(|v|v.as_str())
+                        .map(|variant| catenary::routing_common::pruning_experiment::Config::parse(
+                            variant,value.get("benchmarkTransferSpeed").and_then(|v|v.as_f64()).unwrap_or(1.2)))
+                        .transpose()?;
+                    let request: Request=serde_json::from_value(value)?;
+                    if let Some(config)=config {
+                        anyhow::ensure!(request.timetable_view,"pruning experiment requires timetable view");
+                        catenary::routing_common::pruning_experiment::scoped(config,||
+                            run_query(&router,request,database_url.as_deref(),&osr))
+                    } else { run_query(&router,request,database_url.as_deref(),&osr) }
                 })();
                 let record = match result {
                     Ok((response, timings)) => serde_json::json!({

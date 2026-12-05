@@ -10,6 +10,7 @@ use crate::routing_common::timetable::{DayIdx, Delta, LocationIdx, RouteIdx, Zer
 use crate::routing_common::transport_index::TransportIndex;
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+use crate::routing_common::pruning_experiment::{self as pruning, Variant};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -206,8 +207,9 @@ impl NigiriRaptor {
             stats_: stats,
             route_workers,
             early_prune: true,
-            use_footpath_dominance: realtime.is_none()
-                && std::env::var("EDELWEISS_FOOTPATH_DOMINANCE").as_deref() == Ok("1"),
+            use_footpath_dominance: realtime.is_none() && if pruning::config().active {
+                pruning::config().variant == Variant::Legacy
+            } else { std::env::var("EDELWEISS_FOOTPATH_DOMINANCE").as_deref() == Ok("1") },
             route_buffers: Vec::new(),
             realtime,
         })
@@ -353,6 +355,9 @@ impl NigiriRaptor {
         if self.use_footpath_dominance && self.realtime.is_none() {
             self.transports.dominance.get_or_init(||
                 crate::routing_common::footpath_dominance::DominanceIndex::build(tt));
+        }
+        if pruning::config().gap() && self.realtime.is_none() {
+            self.transports.pruning_gaps.get_or_init(|| pruning::GapIndex::build(tt));
         }
         let start = Instant::now();
         for k in 1..=max_boardings {
@@ -563,10 +568,11 @@ impl NigiriRaptor {
         }
         // The immutable snapshot includes the previous round, station marks,
         // calendars and pruning bounds. No label/bound changes until the join.
+        let pruning_config = pruning::config();
         self.route_buffers[..workers]
             .par_iter_mut()
             .enumerate()
-            .for_each(|(worker, buffer)| {
+            .for_each(|(worker, buffer)| pruning::scoped(pruning_config, || {
                 buffer.reset(scan.reverse);
                 let RouteBuffer {
                     arrivals,
@@ -582,7 +588,7 @@ impl NigiriRaptor {
                         arrivals[loc] = best(time, arrivals[loc], scan.reverse);
                     });
                 }
-            });
+            }));
         let merge = Instant::now();
         for buffer in &self.route_buffers[..workers] {
             for &loc in &buffer.touched {
@@ -655,56 +661,189 @@ impl NigiriRaptor {
             }
         }
     }
+    /// A replacement is an actual ready label marked for the next route scan,
+    /// never merely another candidate which may itself be removed. This keeps
+    /// certificates acyclic and distinguishes repeated visits by occurrence.
+    fn transfer_witness(&self, tt: &ZeroCopyTimetable<'_>, k: usize,
+        from: usize, fp: crate::routing_common::timetable::PackedFootpath,
+        paths: &[crate::routing_common::timetable::PackedFootpath], ready: DeltaTime,
+        mode: Variant) -> (bool, u64, u64) {
+        let b = fp.target();
+        let reverse = self.reverse;
+        let gap_mode = matches!(mode, Variant::Single | Variant::Multi | Variant::Combined);
+        let gaps = if gap_mode { self.transports.pruning_gaps.get() } else { None };
+        if gap_mode && gaps.is_none() { return (false,0,0); }
+        let candidates: Vec<_> = paths.iter().take(16).copied().filter(|a| {
+            a.target() != b && a.target().idx() != from &&
+                self.station_mark_.test(a.target().idx()) &&
+                self.round_times_[k][a.target().idx()] != self.invalid()
+        }).collect();
+        if gap_mode && candidates.is_empty() { return (false,0,0); }
+        let mut common = (1u32 << candidates.len())-1;
+        let mut invalid_speed = 0;
+        let mut probes = 0;
+        let mut occurrences = 0;
+        for &route in tt.routes_at(b) {
+            if !crate::routing_common::mode_filter::allows_route(tt,route,self.allowed_modes) { continue; }
+            let stops = tt.stops_on(route);
+            for (j,stop) in stops.iter().enumerate() {
+                if stop.location()!=b || !(if reverse { stop.inbound() && j>0 }
+                    else { stop.outbound() && j+1<stops.len() }) { continue; }
+                occurrences += 1;
+                // Bound work; failure to finish a proof always retains the edge.
+                if occurrences > 32 { return (false,invalid_speed,probes); }
+                if gap_mode {
+                    let mut mask = 0u32;
+                    for (ci,a) in candidates.iter().enumerate() {
+                        for (i,earlier) in stops.iter().enumerate() {
+                            if earlier.location()!=a.target() ||
+                                !(if reverse { i>j && earlier.inbound() && (!stop.wheelchair_in() || earlier.wheelchair_in()) }
+                                  else { i<j && earlier.outbound() && (!stop.wheelchair_out() || earlier.wheelchair_out()) }) { continue; }
+                            let Some(gap) = gaps.and_then(|g|g.gap(route,i,j,reverse)) else { continue; };
+                            let ar = self.round_times_[k][a.target().idx()];
+                            let saving = if reverse { i64::from(ar)-i64::from(ready) } else { i64::from(ready)-i64::from(ar) };
+                            if saving >= 0 && saving as u64 >= gap { mask |= 1<<ci; break; }
+                            // Instrument nominal witnesses invalidated by the requested transfer cost.
+                            let (sa,ta,sb,tb) = if reverse {(a.target().idx(),from,b.idx(),from)}
+                                else {(from,a.target().idx(),from,b.idx())};
+                            if let (Some(na),Some(nb))=(transfer_duration(tt,sa,ta,a.seconds()),transfer_duration(tt,sb,tb,fp.seconds())) {
+                                if nb.checked_sub(na).is_some_and(|v|u64::from(v)>=gap) && pruning::config().speed_mm_s!=1200 {
+                                    invalid_speed += 1;
+                                }
+                            }
+                        }
+                    }
+                    if mask==0 { return (false,invalid_speed,probes); }
+                    common &= mask;
+                    if mode==Variant::Single && common==0 { return (false,invalid_speed,probes); }
+                    continue;
+                }
+                let slot = if reverse { j*2-1 } else { j*2 };
+                for chain in self.transports.chains(route) {
+                    let mut stats = RaptorStats::default();
+                    let selected = chain.select(tt,slot,self.to_unix(ready),reverse,
+                        self.to_unix(self.time_at_dest_[k]),0,&mut stats);
+                    probes += stats.transport_lookup_probes;
+                    if probes > 2048 { return (false,invalid_speed,probes); }
+                    let Some(selected)=selected else { continue; };
+                    let Some(events)=tt.events_for_transport(selected.transport) else { return (false,invalid_speed,probes); };
+                    let first = self.base_ + selected.start_day as i64*86_400
+                        + i64::from(tt.transport_first_dep_offset()[selected.transport.idx()].seconds());
+                    if mode==Variant::Window {
+                        let covered = stops.iter().enumerate().any(|(i,a)| {
+                            if !(if reverse { i>j && a.inbound() && (!stop.wheelchair_in() || a.wheelchair_in()) }
+                                else { i<j && a.outbound() && (!stop.wheelchair_out() || a.wheelchair_out()) }) { return false; }
+                            let loc=a.location().idx();
+                            if !candidates.iter().any(|x|x.target()==a.location()) {return false;}
+                            let event=first+i64::from(events[if reverse {i*2-1} else {i*2}].seconds());
+                            !better(event,self.to_unix(self.round_times_[k][loc]),reverse)
+                        });
+                        if !covered { return (false,invalid_speed,probes); }
+                    } else {
+                        // ULTRA-inspired two-ride witness: the current round
+                        // already reaches EVERY alighting state of the next
+                        // FIFO vehicle no later, with one fewer boarding.
+                        // FILTRA also permits separate ready and egress witnesses.
+                        for (i,a) in stops.iter().enumerate() {
+                            if !(if reverse { i<j && a.outbound() } else { i>j && a.inbound() }) {continue;}
+                            let loc=a.location().idx();
+                            let event=first+i64::from(events[if reverse {i*2} else {i*2-1}].seconds());
+                            let Ok(t)=i32::try_from(event-self.base_) else {return (false,invalid_speed,probes);};
+                            if self.tmp_[loc]!=self.invalid() && !better(t,self.tmp_[loc],reverse) {continue;}
+                            if mode!=Variant::Filtra || !self.state_witness(tt,k,loc,t) {
+                                return (false,invalid_speed,probes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (occurrences!=0,invalid_speed,probes)
+    }
+
+    /// State-aware witness: arbitrary egress must be covered independently
+    /// from boarding-ready states. Check reflexive and every one-hop edge.
+    fn state_witness(&self, tt: &ZeroCopyTimetable<'_>, k: usize, loc: usize, t: DeltaTime) -> bool {
+        let reverse=self.reverse;
+        let egress=self.dist_to_end_[loc];
+        if egress!=u32::MAX && !better(self.time_at_dest_[k],shift_delta(t,egress,reverse),reverse) {
+            // Retain equality and any candidate that could improve egress.
+            return false;
+        }
+        let ready_covered=|to:usize,d:u32| self.station_mark_.test(to) &&
+            better(self.round_times_[k][to],shift_delta(t,d,reverse),reverse);
+        if let Some(d)=self.transfer_duration(tt,loc,loc,0) {
+            if !ready_covered(loc,d) {return false;}
+        }
+        let paths=if reverse {tt.footpaths_to(LocationIdx(loc as u32))} else {tt.footpaths_from(LocationIdx(loc as u32))};
+        if paths.len()>64 {return false;}
+        for fp in paths {
+            let to=fp.target().idx();
+            let (a,b)=if reverse {(to,loc)} else {(loc,to)};
+            if let Some(d)=self.transfer_duration(tt,a,b,fp.query_seconds()) {
+                if !ready_covered(to,d) {return false;}
+            }
+        }
+        true
+    }
+
     fn update_footpaths(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
         let prune = self.early_prune;
-        // Clone the Arc rather than borrowing self across update_ready calls.
+        let cfg = pruning::config();
         let transports = Arc::clone(&self.transports);
         let dominance = (self.use_footpath_dominance && self.realtime.is_none())
             .then(|| transports.dominance.get().expect("dominance initialized before point search"));
-        for from in self.prev_station_mark_.indices() {
+        // Dynamic witness pruning is PONG-only: leave the PING rows intact
+        // for cross-direction bounds. No schedule certificate survives a
+        // realtime publication until an overlay-aware proof is implemented.
+        let dynamic = self.bounds_last_k_ != 0 && (cfg.gap() || cfg.event());
+        let froms = self.prev_station_mark_.indices();
+        for from in froms {
             let tmp = self.tmp_[from];
-            if tmp == self.invalid() {
-                continue;
-            }
-            let paths = if let Some(index) = dominance {
-                index.paths(LocationIdx(from as u32), self.reverse)
-            } else if self.reverse {
-                tt.footpaths_to(LocationIdx(from as u32))
-            } else {
-                tt.footpaths_from(LocationIdx(from as u32))
-            };
-            for fp in paths {
-                // Early pruning: footpaths are stored sorted by ascending walk
-                // time (validated on load), and every effective transfer
-                // duration is >= the raw walk time. Once even the raw walk
-                // cannot beat the destination bound for this round, neither
-                // this edge nor any later (longer) one can pass `reachable()`
-                // in `update_ready`, so the rest of the list is skipped.
-                //
-                // Also applied in the PING pass. There `update_ready` retains
-                // round labels before destination pruning (for the pong
-                // bounds), so skipping only drops labels strictly worse than
-                // `time_at_dest_[k]`. Those feed bound rows >= k, used only by
-                // pongs with >= k boardings whose anchor (a ping destination
-                // time) is no worse than that bound; every pong label is no
-                // worse than its anchor, so it is rejected at such a stop with
-                // or without the dropped label. Pong results are unchanged.
-                if prune
-                    && better(
-                        self.time_at_dest_[k],
-                        shift_delta(tmp, fp.seconds(), self.reverse),
-                        self.reverse,
-                    )
-                {
-                    break;
+            if tmp == self.invalid() { continue; }
+            let full = if self.reverse { tt.footpaths_to(LocationIdx(from as u32)) }
+                else { tt.footpaths_from(LocationIdx(from as u32)) };
+            let paths = if let Some(index)=dominance { index.paths(LocationIdx(from as u32),self.reverse) } else { full };
+            if dominance.is_some() { self.stats_.footpaths_pruned_by_certificate += full.len().saturating_sub(paths.len()) as u64; }
+            'blocks: for block in paths.chunks(16) {
+                if cfg.blocks() && self.bounds_last_k_ != 0 {
+                    let min_lb = block.iter().map(|fp|self.lb_[fp.target().idx()]).min().unwrap_or(u32::MAX);
+                    if min_lb==u32::MAX || better(self.time_at_dest_[k],
+                        shift_delta(tmp,block[0].query_seconds().saturating_add(min_lb),self.reverse),self.reverse) {
+                        self.stats_.footpath_blocks_skipped += 1;
+                        self.stats_.footpath_edges_skipped_by_blocks += block.len() as u64;
+                        continue;
+                    }
                 }
-                self.stats_.footpath_edges_examined += 1;
-                let to = fp.target().idx();
-                let (a, b) = if self.reverse { (to, from) } else { (from, to) };
-                let Some(duration) = self.transfer_duration(tt, a, b, fp.seconds()) else {
-                    continue;
-                };
-                self.update_ready(tt, k, to, shift_delta(tmp, duration, self.reverse));
+                for &fp in block {
+                    let walk = fp.query_seconds();
+                    if prune && better(self.time_at_dest_[k],shift_delta(tmp,walk,self.reverse),self.reverse) {break 'blocks;}
+                    self.stats_.footpath_edges_examined += 1;
+                    let to = fp.target().idx();
+                    let (a,b) = if self.reverse {(to,from)} else {(from,to)};
+                    let Some(duration) = self.transfer_duration(tt,a,b,walk) else {continue;};
+                    let ready=shift_delta(tmp,duration,self.reverse);
+                    if dynamic && self.realtime.is_some() {
+                        self.stats_.certificates_invalidated_by_realtime += 1;
+                    } else if dynamic && better(ready,self.best_[to],self.reverse) &&
+                        self.reachable(k,to,ready) && self.within_bounds(tt,k,to,ready) {
+                        let (skip,invalid,probes)=self.transfer_witness(tt,k,from,fp,paths,ready,cfg.variant);
+                        self.stats_.certificates_invalidated_by_speed += invalid;
+                        self.stats_.certificate_transport_probes += probes;
+                        if skip {
+                            match cfg.variant {
+                                Variant::Single => self.stats_.footpaths_pruned_by_certificate += 1,
+                                Variant::Multi | Variant::Combined => self.stats_.footpaths_pruned_by_multiple_witnesses += 1,
+                                Variant::Window => self.stats_.footpaths_pruned_by_window += 1,
+                                Variant::Ultra => self.stats_.ultra_witness_prunes += 1,
+                                Variant::Filtra => self.stats_.filtra_witness_prunes += 1,
+                                _=>{}
+                            }
+                            continue;
+                        }
+                    }
+                    self.update_ready(tt,k,to,ready);
+                }
             }
         }
     }
@@ -779,9 +918,25 @@ impl RouteScan<'_> {
         // Gentian coalesces FIFO chains under a public route. Each chain is
         // an independent Nigiri loader route for transport selection.
         let transports = self.transports;
+        let pos_at = |step: usize| if self.reverse { stops.len()-1-step } else { step };
+        let (start_step, end_step) = if pruning::config().range() {
+            let start = (0..stops.len()).find(|&step| {
+                let p = pos_at(step); let stop = stops[p]; let loc = stop.location().idx();
+                (if self.reverse { stop.inbound() && p > 0 } else { stop.outbound() && p+1 < stops.len() })
+                    && self.marked.test(loc) && self.previous[loc] != if self.reverse { NEG_INF } else { INF }
+            }).unwrap_or(stops.len());
+            let end = (start..stops.len()).rfind(|&step| {
+                let p = pos_at(step); let stop = stops[p];
+                (if self.reverse { stop.outbound() && p+1 < stops.len() } else { stop.inbound() && p>0 })
+                    && self.lower_bounds[stop.location().idx()] != u32::MAX
+            }).map_or(start, |step| step+1);
+            stats.route_prefix_events_skipped += (start * transports.chains(route).len()) as u64;
+            stats.route_suffix_events_skipped += ((stops.len()-end)*transports.chains(route).len()) as u64;
+            (start,end)
+        } else { (0,stops.len()) };
         for chain in transports.chains(route) {
             let mut onboard: Option<(DeltaTime, &[Delta])> = None;
-            for step in 0..stops.len() {
+            for step in start_step..end_step {
                 let pos = if self.reverse {
                     stops.len() - step - 1
                 } else {
@@ -919,6 +1074,10 @@ impl RouteBuffer {
         to.transport_days_tested += from.transport_days_tested;
         to.active_transport_days += from.active_transport_days;
         to.transport_bound_prunes += from.transport_bound_prunes;
+        to.route_prefix_events_skipped += from.route_prefix_events_skipped;
+        to.route_suffix_events_skipped += from.route_suffix_events_skipped;
+        to.transport_calendar_days_skipped += from.transport_calendar_days_skipped;
+        to.transport_columns_skipped_by_calendar += from.transport_columns_skipped_by_calendar;
     }
 }
 
