@@ -8,7 +8,11 @@ on:
       rounds:
         description: Measured repetitions per route and variant (1-20)
         type: string
-        default: '5'
+        default: '2'
+      speeds:
+        description: 'JSON array of query-time transfer speeds (m/s)'
+        type: string
+        default: '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]'
       service_date:
         description: 'Swiss local date YYYY-MM-DD (empty: next weekday)'
         type: string
@@ -20,29 +24,54 @@ on:
           - production
           - paper-style
         default: production
-      osm_source:
-        description: 'OSM provider (auto tries BBBike, then Geofabrik; rejects incomplete inputs)'
-        type: choice
-        options:
-          - auto
-          - bbbike
-          - geofabrik
-          - sosm
-        default: auto
+      hypraptor_run_id:
+        description: 'HypRAPTOR run with swiss-inputs artifact (empty: latest unexpired snapshot)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: swiss-dominance-${{ github.ref }}-${{ inputs.geometry || 'production' }}
   cancel-in-progress: true
 
 jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    outputs:
+      run_id: ${{ steps.source.outputs.run_id }}
+    steps:
+      - id: source
+        name: Select one exact shared HypRAPTOR snapshot for all speeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.hypraptor_run_id || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$REQUESTED_RUN" ]; then
+            [[ "$REQUESTED_RUN" =~ ^[0-9]+$ ]]
+            run_id="$REQUESTED_RUN"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts?name=swiss-inputs" | jq -e '.artifacts | any(.name == "swiss-inputs" and .expired == false)' >/dev/null
+          else
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=swiss-inputs&per_page=100" | jq -r '[.artifacts[] | select(.name == "swiss-inputs" and .expired == false and .workflow_run.head_branch == "experiment/swiss-mhypraptor")] | sort_by(.created_at) | last | .workflow_run.id // empty')
+            if [ -z "$run_id" ]; then echo 'No unexpired HypRAPTOR swiss-inputs artifact; supply a run ID or rerun the HypRAPTOR prepare job.' >&2; exit 1; fi
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Shared HypRAPTOR run: $run_id"
   benchmark:
+    needs: snapshot
+    name: Benchmark ${{ matrix.speed }} m/s
+    strategy:
+      fail-fast: false
+      matrix:
+        speed: ${{ fromJSON(inputs.speeds || '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: '60'
+      BENCH_SPEEDS: ${{ matrix.speed }}
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
@@ -52,10 +81,10 @@ jobs:
       EDELWEISS_ENABLE_REALTIME_ROUTING: '0'
       EDELWEISS_ENABLE_REALTIME_SOURCE_SYNC: '0'
       EDELWEISS_ALLOW_ROUTING_INDEX_REBUILD: '0'
-      BENCH_OSM_SOURCE: ${{ inputs.osm_source || 'auto' }}
+      HYP_RUN_ID: ${{ needs.snapshot.outputs.run_id }}
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
       PYTHONUNBUFFERED: '1'
-      BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+      BENCH_ROUNDS: ${{ inputs.rounds || '2' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
     services:
       postgres:
@@ -90,8 +119,16 @@ jobs:
           python-version: '3.12'
       - name: Install benchmark helpers
         run: python3 -m pip install 'osmium==4.3.2'
-      - name: Prepare and verify shared Swiss benchmark inputs
-        run: python3 benchmarks/swiss_dominance.py --prepare-inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: swiss-inputs
+          run-id: ${{ needs.snapshot.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/hyp-inputs
+      - name: Adopt exact HypRAPTOR GTFS, OSM and checked boundary
+        run: |
+          tar -xf "$RUNNER_TEMP/hyp-inputs/swiss-inputs.tar"
+          python3 benchmarks/swiss_dominance.py --adopt-hypraptor-inputs
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -119,6 +156,7 @@ jobs:
           cargo build --release --bin maple --bin gentian --bin edelweiss --bin osr_worker
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
+          cargo test --release --lib routing_common::pruning_experiment
           cargo test --release --lib routing_common::footpath_dominance
           cargo test --release --lib same_trip_dominance_preserves_point_frontiers
           cargo test --release --lib routing_common::routing_index
@@ -128,7 +166,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swiss-dominance
+          name: swiss-dominance-${{ matrix.speed }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

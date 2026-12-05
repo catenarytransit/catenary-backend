@@ -41,3 +41,60 @@ request wall time includes JSONL IPC but not startup. Any lazy construction
 during a measured request fails the benchmark. Exact returned
 (startTime,endTime,transfers) sets and query budget completion remain hard gates;
 timings are observations, not a required speedup.
+
+
+## Query-time pruning matrix
+
+The JSONL benchmark accepts **benchmarkPruningVariant** and
+**benchmarkTransferSpeed** (m/s, 0.5–2.0) per request. All variants, including
+main, use the same intermediate transfer duration model. This is an
+experimental scaling of stored nominal OSR seconds (1.2 m/s reference),
+rounded up to integer seconds; fixed station/GTFS minimum times and
+prohibitions remain in force. It does not infer path distances or invent
+transfers outside Gentian's existing candidate graph. The production HTTP
+request semantics remain unchanged. Lower bounds are conservatively weakened
+for faster speeds. The same model is used in PONG, reconstruction and
+validation. The original fixed-speed PR variant (legacy) is measured only at
+1.2 m/s.
+
+- single: same retained, actually marked ready stop covers every boarding
+  occurrence, using speed-independent maximum adjacent event-gap prefix sums.
+- multi: different retained ready stops can witness different occurrences.
+- window: checks actual earliest/latest eligible vehicle in each FIFO chain,
+  including service day and repeated stop occurrence.
+- blocks: groups of 16 duration-sorted edges, skip when the admissible
+  block lower bound is strictly outside the destination bound.
+- route-range: skips impossible scan prefix and suffix per FIFO chain.
+- calendar: jumps directly to the next active event day using calendar words;
+  retains exact per-transport calendar and realtime suppression checks.
+- ultra-inspired: query-local two-ride witness; the previous boarding round
+  already reaches each alighting state of a candidate next trip.
+- filtra-inspired: same candidate search, plus distinct earlier ready-state
+  and destination-egress witnesses, inspired by PR #324. No assumption of
+  egress closure. Both are bounded conservative subsets of the corresponding
+  shortcut algorithms, not implementations of their complete preprocessing.
+- combined: multi + blocks + route-range + calendar. Event-specific witness
+  scans remain separately measured to avoid stacking costly checks by default.
+
+The schedule-dependent dynamic rules only prune during PONG and only in the
+absence of a realtime snapshot. They use actual marked replacement labels,
+not a chain of mutually suppressed edges. Realtime queries retain all edges;
+route range, calendar and bound checks use the pinned graph and exact
+suppression checks. Extending witness checks to realtime requires actual
+run identities, stop occurrences, and updated departure/arrival times
+from the pinned snapshot. The benchmark is static-only; parity is not a proof.
+
+Both workflows run seven speed jobs by default (0.5/0.8/1.0/1.2/1.5/1.8/2.0),
+60 random pairs and the fixed cases. Fixed cases test both directions;
+random directions alternate by ID. Each job compiles once and uses one
+persistent router across all variants. SoCal input hashes may differ between
+speed jobs because the source feed is live; paired comparisons within a job
+share the exact same data. Swiss jobs select a single unexpired
+swiss-inputs artifact from the HypRAPTOR workflow, verify all five source
+hashes and use that same GTFS and checked PBF. If the artifact has expired,
+rerun HypRAPTOR's preparation; there is no silent fresh-extract fallback.
+Reports list all timetable and sidecar file sizes in bytes and MiB, estimate
+the in-memory gap index, separate preprocessing from timed queries, and retain
+raw response/timing/diagnostic records and per-variant speedups. Parity and
+budget exhaustion fail CI; incomplete/mismatching pairs are excluded from
+speedup calculations. Production flag remains opt-in.
