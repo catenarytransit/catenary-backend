@@ -650,7 +650,7 @@ def report(rows, builds, parity_errors):
         lines.append(f"- {region['region']}: active-column masks {region['active_column_heap_bytes']:,} bytes, {region['active_column_preprocessing_ms']/1000:.3f}s")
         for v in region["views"]:
             lines.append(f"- {v['speed_mm_s']/1000:g} m/s: {v['original_edges']:,} original edges; single {v['single_edges']:,}; multi {v['multi_edges']:,}; FILTRA {v['filtra_edges']}; hybrid {v['hybrid_edges']}; coverage {v['coverage_heap_bytes']:,} bytes; Gentian FILTRA {v['filtra_ms']/1000:.3f}s; sidecar {v['filtra_sidecar_bytes']:,} bytes, load {v['filtra_load_ms']/1000:.3f}s, materialize {v['filtra_materialize_ms']/1000:.3f}s; customization {v['customization_ms']/1000:.3f}s")
-            lines.append(f"  - Exact rounded-cost speed interval (mm/s): {v.get(\'filtra_speed_interval\')}")
+            lines.append(f"  - Exact rounded-cost speed interval (mm/s): {v.get('filtra_speed_interval')}")
             lines.append(f"  - RAM adjacency bytes (single/multi/FILTRA/hybrid): {v['single_heap_bytes']}/{v['multi_heap_bytes']}/{v['filtra_heap_bytes']}/{v['hybrid_heap_bytes']}")
     for region in startup.get("preparation", []):
         lines.append(f"- Legacy: {region['certificates']:,} certificates; {region['preprocessing_ms']/1000:.3f}s preprocessing.")
@@ -683,7 +683,7 @@ def report(rows, builds, parity_errors):
     lines += ["", "### Route profiling (sum of per-case medians, ms)", "", "| Speed | Direction | Variant | Mark | Scan | Setup (in scan) | Merge (in scan) | Walk |", "|---:|---|---|---:|---:|---:|---:|---:|"]
     for row in summaries:
         prof=row["route_profile_ms"]
-        lines.append(f"| {row[\'speed\']:g} | {row[\'direction\']} | {row[\'variant\']} | " + " | ".join(f"{v:.1f}" for v in prof.values()) + " |")
+        lines.append(f"| {row['speed']:g} | {row['direction']} | {row['variant']} | " + " | ".join(f"{v:.1f}" for v in prof.values()) + " |")
     dump(OUT / "variant-summary.json", summaries)
     if parity_errors:
         lines += ["", "First failures:"] + [f"- {e['route']} / {e['variant']}: {e.get('reason','Pareto mismatch')}" for e in parity_errors[:20]]

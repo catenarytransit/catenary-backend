@@ -1267,6 +1267,7 @@ fn parse_linestring_geojson(raw: &str) -> Option<Vec<Point>> {
 #[cfg(test)]
 mod simplifier_tests {
     use super::*;
+    use crate::loom_graph::LineOcc;
     #[test]
     fn alternative_shape_edges_become_single_canonical_station_pair() {
         let mut graph = Graph::default();
