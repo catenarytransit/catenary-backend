@@ -422,7 +422,7 @@ impl NigiriRaptor {
             // Derive this per round (including retained profile labels),
             // not from the requested date or the initial PING anchor:
             // PONG reverses direction and can cross midnight.
-            let pure_window=self.route_mask.as_ref().and_then(|_|{
+            let pure_window=self.route_mask.as_ref().filter(|m|m.has_pure_routes()).and_then(|_|{
                 let ready=marked.iter().copied().filter(|&stop|stop!=self.target)
                     .map(|stop|self.round_times_[k-1][stop])
                     .filter(|&time|time!=self.invalid())
@@ -603,21 +603,22 @@ impl NigiriRaptor {
             .sum();
         // Resolve each marked route's eligible lanes once per round, before
         // work estimation and either serial or parallel scan.
-        let enabled:Vec<Vec<usize>>=pure_routes.iter().map(|&id|{
+        let mut pure_work=0usize;
+        let enabled:Vec<Vec<(usize,usize)>>=pure_routes.iter().map(|&id|{
             match (self.route_mask.as_ref(),pure_window){
-                (Some(mask),Some(window))=>mask.enabled_chains(id,window),
+                (Some(mask),Some(window))=>{
+                    let route=mask.pure_route(id);
+                    mask.enabled_chains(id,window).into_iter().filter_map(|c|{
+                        let lane=&route.chains[c];
+                        let first=lane.first_step(self.compressed_first[id],route.stops.len(),self.reverse);
+                        if first>=lane.positions.len(){return None;}
+                        pure_work=pure_work.saturating_add(lane.positions.len()-first);
+                        Some((c,first))
+                    }).collect()
+                },
                 _=>Vec::new(),
             }
         }).collect();
-        let pure_work=self.route_mask.as_ref().map_or(0,|mask|{
-            pure_routes.iter().zip(&enabled).map(|(&id,chains)|{
-                let route=mask.pure_route(id);
-                chains.iter().map(|&c|{
-                    let lane=&route.chains[c];
-                    lane.positions.len()-lane.first_step(self.compressed_first[id],route.stops.len(),self.reverse)
-                }).sum::<usize>()
-            }).sum::<usize>()
-        });
         let parallel = workers > 1 && tasks >= workers * 8
             && work.saturating_add(pure_work) >= 32_768;
         let scan = RouteScan {
@@ -913,7 +914,7 @@ impl RouteScan<'_> {
     /// Scan one original route, with separate onboard labels for its retained
     /// position-pattern lanes. Each lane preserves its original FIFO order.
     fn update_pure_route(
-        &self,tt:&ZeroCopyTimetable<'_>,id:usize,enabled:&[usize],stats:&mut RaptorStats,
+        &self,tt:&ZeroCopyTimetable<'_>,id:usize,enabled:&[(usize,usize)],stats:&mut RaptorStats,
         mut emit:impl FnMut(usize,DeltaTime),
     ){
         let Some(mask)=self.route_mask else{return;};
@@ -926,19 +927,18 @@ impl RouteScan<'_> {
         stats.routes_scanned+=1;
         stats.mhypraptor_groups_considered+=pure.chains.len() as u64;
         let scanned_before=stats.stop_events_scanned;
-        let stops=&pure.stops[..];
-        for &lane in enabled{
+        for &(lane,first_step) in enabled{
             let pure_chain=&pure.chains[lane];
             let chain=&pure_chain.transport;
-            let len=pure_chain.positions.len();
-            let first_step=pure_chain.first_step(first_step,stops.len(),self.reverse);
+            let stops=&pure_chain.stops;
+            let len=stops.len();
             if first_step>=len{continue;}
             stats.mhypraptor_groups_scanned+=1;
             if before.is_some(){chains+=1;}
             let mut onboard:Option<(DeltaTime,usize)>=None;
                 for step in first_step..len{
                     let pos=if self.reverse{len-step-1}else{step};
-                    let stop=stops[pure_chain.positions[pos] as usize];
+                    let stop=stops[pos];
                     let loc=stop.location().idx();
                     stats.stop_events_scanned+=1;
                     if before.is_some(){if onboard.is_some(){onboard_slots+=1;}else{before_boarding+=1;}}

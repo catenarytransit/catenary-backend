@@ -145,5 +145,27 @@ class StationPairTests(unittest.TestCase):
         self.assertEqual(row["event_ratio"],.5)
         self.assertEqual(row["unreachable_baseline"],1)
 
+    def test_random_outside_region_discards_partial_pair_and_continues(self):
+        pairs = [{"name":f"random-{i:04d}","distance_band":"0-5 km","distance_km":2,
+                  "origin":{"id":"a"},"destination":{"id":"b"}} for i in range(2)]
+        def query(mode, name, request, iteration, partition_enabled=True):
+            if name == pairs[0]["name"] and mode == "mhypraptor":
+                raise benchmark.OutsideTransitRegion("outside")
+            variant = mode if partition_enabled else "same-engine-unpartitioned"
+            return [], {"route":name,"variant":variant,"raptor_ms":10,
+                        "journey_count":0,"stop_events_scanned":1}
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            (out / "station-pairs.json").write_text(json.dumps(pairs))
+            with patch.object(benchmark,"OUT",out), \
+                 patch.object(benchmark,"random_queries",return_value=iter((p,None) for p in pairs)), \
+                 patch.object(benchmark,"query",side_effect=query), \
+                 patch.dict(os.environ,{},clear=True):
+                self.assertEqual(benchmark.benchmark_random_pairs(),[])
+            samples=json.loads((out / "random-samples.json").read_text())
+            self.assertEqual(len(samples),3)
+            self.assertTrue(all(r["route"]==pairs[1]["name"] for r in samples))
+            self.assertEqual(len(json.loads((out / "random-skipped.json").read_text())),1)
+
 if __name__ == "__main__":
     unittest.main()

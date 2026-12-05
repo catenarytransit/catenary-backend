@@ -509,8 +509,14 @@ def queries(day):
         dump(path, request)
         yield name, path
 
-def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mode=None):
+class OutsideTransitRegion(RuntimeError):
+    """An explicit native endpoint coverage rejection, not a routing failure."""
+
+
+def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mode=None,
+          query_mode=None):
     label = ("diagnostic-" + diagnostic_mode if diagnostic_mode is not None else
+             "same-engine-retained-routes" if query_mode == "retained-routes" else
              mode if partition_enabled else "same-engine-unpartitioned")
     prefix = OUT / f"{name}-{label}-{iteration}"
     timing_path = prefix.with_suffix(".timings.json")
@@ -519,7 +525,7 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
     env = env_for(mode)
     env.pop("EDELWEISS_MHYPRAPTOR_INDEX", None)
     env["MHYPRAPTOR_DIAGNOSTICS"] = "1" if diagnostic_mode is not None else "0"
-    env["MHYPRAPTOR_QUERY_MODE"] = diagnostic_mode or "cr"
+    env["MHYPRAPTOR_QUERY_MODE"] = diagnostic_mode or query_mode or "cr"
     if mode == "mhypraptor" and (partition_enabled or diagnostic_mode is not None):
         env["EDELWEISS_MHYPRAPTOR_INDEX"] = str(WORK / mode / "switzerland.mhypraptor.json")
     cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
@@ -532,6 +538,10 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
     if p.returncode != 0:
         # Do not hide the native error inside a downloadable artifact.
         print(f"Query {prefix.name} exited {p.returncode}:\n{log[-12000:]}", file=sys.stderr, flush=True)
+        if name.startswith("random-") and re.search(
+                r"^Error: (?:origin|destination|source) is outside all compiled transit regions\s*$",
+                log, re.MULTILINE):
+            raise OutsideTransitRegion(f"{prefix}: endpoint outside compiled transit regions")
         raise RuntimeError(f"{prefix} failed with exit {p.returncode}")
     assert "precompiled routing index mapped" in log, f"routing index not mapped: {prefix}"
     response = json.loads(prefix.with_suffix(".response.json").read_text())
@@ -723,31 +733,41 @@ def random_distance_report(samples, pairs, errors):
     return result
 
 def benchmark_random_pairs():
-    samples, errors = [], []
+    samples, errors, skipped = [], [], []
     pairs = json.loads((OUT / "station-pairs.json").read_text())
     # One measured execution per variant per pair; rotate all three variants.
     variants = ("main","mhypraptor","same-engine-unpartitioned")
     for i,(pair,request) in enumerate(random_queries()):
         name = pair["name"]
-        signatures = {}
-        for variant in variants[i%3:]+variants[:i%3]:
-            sig,row = query("main" if variant=="main" else "mhypraptor",
-                            name,request,1,partition_enabled=variant!="same-engine-unpartitioned")
-            signatures[variant] = sig
-            row.update(distance_km=pair["distance_km"],distance_band=pair["distance_band"],
-                       origin_id=pair["origin"]["id"],destination_id=pair["destination"]["id"])
-            samples.append(row)
-        for variant in variants[1:]:
-            if signatures[variant] != signatures["main"]:
-                errors.append({"route":name,"variant":variant,
-                               "expected":signatures["main"],"actual":signatures[variant]})
+        signatures, pair_samples = {}, []
+        try:
+            for variant in variants[i%3:]+variants[:i%3]:
+                sig,row = query("main" if variant=="main" else "mhypraptor",
+                                name,request,1,partition_enabled=variant!="same-engine-unpartitioned")
+                signatures[variant] = sig
+                row.update(distance_km=pair["distance_km"],distance_band=pair["distance_band"],
+                           origin_id=pair["origin"]["id"],destination_id=pair["destination"]["id"])
+                pair_samples.append(row)
+        except OutsideTransitRegion as error:
+            skipped.append({"route":name,"variant":variant,"distance_band":pair["distance_band"],
+                            "origin":pair["origin"],"destination":pair["destination"],"error":str(error)})
+            dump(OUT / "random-skipped.json", skipped)
+        else:
+            samples.extend(pair_samples)
+            for variant in variants[1:]:
+                if signatures[variant] != signatures["main"]:
+                    errors.append({"route":name,"variant":variant,
+                                   "expected":signatures["main"],"actual":signatures[variant]})
         if i%25==0 or i==len(pairs)-1:
             dump(OUT / "random-samples.json",samples)
             dump(OUT / "random-parity-errors.json",errors)
             dump(OUT / "random-distance-stats.json",random_distance_report(samples,pairs,errors))
-            print(f"Random corpus: {i+1}/{len(pairs)} pairs; {len(errors)} mismatches",flush=True)
+            print(f"Random corpus: {i+1}/{len(pairs)} attempted; {len(samples)//3} paired; {len(skipped)} outside region; {len(errors)} mismatches",flush=True)
+    dump(OUT / "random-skipped.json", skipped)
+    assert samples, "No in-region random station pairs completed"
     stats = random_distance_report(samples,pairs,errors)
     lines = ["## Random station pairs: geographic distance", "",
+             f"Attempted {len(pairs)}; completed {len(samples)//3}; skipped {len(skipped)} outside compiled transit regions.", "",
              "| Distance | Pairs | Main median ms | CR median ms | Main p95 ms | CR p95 ms | Speedup | Same binary | Event ratio | Unreachable | Mismatched pairs |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in stats:
@@ -1161,6 +1181,7 @@ def main():
         dump(OUT / "builds-and-sizes.json", builds)
         rows = []
         ablation = []
+        route_mask_control = []
         parity_errors = []
         expected = {}
         for name, request in queries(day):
@@ -1188,6 +1209,14 @@ def main():
                 if iteration:
                     ablation.append(sample)
                 dump(OUT / "same-engine-unpartitioned.json", ablation)
+                sig, sample = query("mhypraptor", name, request, iteration,
+                                    query_mode="retained-routes")
+                if sig != baseline:
+                    parity_errors.append({"route": name, "variant": sample["variant"], "round": iteration,
+                                          "expected": baseline, "actual": sig})
+                if iteration:
+                    route_mask_control.append(sample)
+                dump(OUT / "same-engine-retained-routes.json", route_mask_control)
             expected[name] = baseline
         report(rows, builds, parity_errors)
         summary_path = OUT / "summary.md"
@@ -1204,6 +1233,28 @@ def main():
             / med(n, "mhypraptor", "raptor_ms") for n in names)
         control_events = sum(med(n, "mhypraptor", "stop_events_scanned") for n in names) / max(1, sum(
             statistics.median(r["stop_events_scanned"] for r in ablation if r["route"] == n) for n in names))
+        route_mask_speedup = statistics.geometric_mean(
+            statistics.median(r["raptor_ms"] for r in ablation if r["route"] == n)
+            / statistics.median(r["raptor_ms"] for r in route_mask_control if r["route"] == n)
+            for n in names)
+        route_mask_events = sum(statistics.median(r["stop_events_scanned"] for r in route_mask_control if r["route"] == n)
+                                for n in names) / max(1, sum(
+            statistics.median(r["stop_events_scanned"] for r in ablation if r["route"] == n) for n in names))
+        route_mask_lines = ["## Same-engine original FIFO kernel with retained-route mask", "",
+                            f"Geometric RAPTOR speedup vs unpartitioned: {route_mask_speedup:.3f}x; event ratio: {route_mask_events:.3f}", "",
+                            "| Route | Unpartitioned median ms | Route mask median ms | CR median ms |",
+                            "|---|---:|---:|---:|"]
+        for name in names:
+            a = statistics.median(r["raptor_ms"] for r in ablation if r["route"] == name)
+            b = statistics.median(r["raptor_ms"] for r in route_mask_control if r["route"] == name)
+            route_mask_lines.append(f"| {name} | {a:.3f} | {b:.3f} | {med(name,'mhypraptor','raptor_ms'):.3f} |")
+        route_mask_summary = "\n".join(route_mask_lines)+"\n"
+        print(route_mask_summary, flush=True)
+        with (OUT / "summary.md").open("a") as summary:
+            summary.write("\n"+route_mask_summary)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                summary.write("\n"+route_mask_summary)
         activation = ["| Route | Active cells / total | Restricted routes | Groups scanned / considered |",
                       "|---|---:|---:|---:|"]
         for name in names:
@@ -1229,6 +1280,7 @@ def main():
         print(f"Acceptance: RAPTOR geometric speedup {speedup:.3f}x; stop-event scan ratio {event_ratio:.3f}", flush=True)
         dump(OUT / "acceptance.json", {"speedup": speedup, "event_ratio": event_ratio,
             "same_binary_speedup": control_speedup, "same_binary_event_ratio": control_events,
+            "route_mask_speedup": route_mask_speedup, "route_mask_event_ratio": route_mask_events,
             "parity_mismatches": len(parity_errors), "passed": not parity_errors and event_ratio < .95 and speedup > 1.0})
         # Collect diagnostics even when a measured performance gate fails.
         # Never include diagnostic timing in the acceptance measurements.
