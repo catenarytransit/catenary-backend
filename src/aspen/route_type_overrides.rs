@@ -10,7 +10,7 @@ pub fn apply_route_type_overrides(
         if vehicle_pos.trip.is_none() {
             if let Some(vehicle_info) = vehicle_pos.vehicle.as_ref() {
                 if let Some(vehicle_id) = &vehicle_info.id {
-                    match vehicle_id.contains("-") {
+                    match vehicle_id.contains('-') {
                         true => {
                             let split = vehicle_id.split('-').collect::<Vec<&str>>();
 
