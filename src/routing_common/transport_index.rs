@@ -221,6 +221,19 @@ impl TransportChain {
                 stats.active_transport_days += 1;
                 let n = self.transports.len();
                 let column = |pos: usize| if reverse { n - pos - 1 } else { pos };
+                // Every FIFO column at this slot has the same UTC-day offset.
+                // Reject empty retained service-day rows before any timing probes.
+                let eligible_row=if let Some(words)=eligible{
+                    let width=n.div_ceil(64);
+                    let service_day=day-self.event_offset(0,slot)/DAY;
+                    let row=usize::try_from(service_day).ok()
+                        .and_then(|d|d.checked_mul(width))
+                        .and_then(|start|words.get(start..start+width));
+                    match row{
+                        Some(row) if row.iter().any(|&w|w!=0)=>Some(row),
+                        _=>{day+=if reverse{-1}else{1};continue;}
+                    }
+                }else{None};
                 let mut first = 0;
                 if day == first_day {
                     let mut hi = n;
@@ -240,17 +253,6 @@ impl TransportChain {
                         }
                     }
                 }
-                let eligible_row=if let Some(words)=eligible{
-                    let width=n.div_ceil(64);
-                    let service_day=day-self.event_offset(0,slot)/DAY;
-                    let row=usize::try_from(service_day).ok()
-                        .and_then(|d|d.checked_mul(width))
-                        .and_then(|start|words.get(start..start+width));
-                    match row{
-                        Some(row) if row.iter().any(|&w|w!=0)=>Some(row),
-                        _=>{day+=if reverse{-1}else{1};continue;}
-                    }
-                }else{None};
                 let mut pos=first;
                 while pos<n {
                     if let Some(row)=eligible_row{
