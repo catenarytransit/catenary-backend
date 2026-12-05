@@ -1,0 +1,146 @@
+name: Switzerland FILTRA footpath reduction
+
+on:
+  push:
+    branches: [exp/filtra]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Measured repetitions per route and variant (1-20)
+        type: string
+        default: '5'
+      service_date:
+        description: 'Swiss local date YYYY-MM-DD (empty: next weekday)'
+        type: string
+        default: ''
+      geometry:
+        description: "Production transfer graph or paper-style 7-day / 200m control"
+        type: choice
+        options:
+          - production
+          - paper-style
+        default: production
+      window_hours:
+        description: "FILTRA source-departure window, from 03:00 local on the service date"
+        type: string
+        default: '36'
+      osm_source:
+        description: 'OSM provider (auto tries BBBike, then Geofabrik; rejects incomplete inputs)'
+        type: choice
+        options:
+          - auto
+          - bbbike
+          - geofabrik
+          - sosm
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swiss-filtra-${{ github.ref }}-${{ inputs.geometry || 'production' }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        # witness: walk arrivals are egress witnesses (assumes egress offsets
+        # closed under footpaths). The strict mode (--no-egress-witness)
+        # stays available in the binary but is not benchmarked.
+        egress: [witness]
+    env:
+      FILTRA_EGRESS_WITNESS: ${{ matrix.egress == 'witness' && '1' || '0' }}
+      FILTRA_WINDOW_HOURS: ${{ inputs.window_hours || '36' }}
+      BENCH_RANDOM_QUERIES: '60'
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      EDELWEISS_ENABLE_REALTIME_ROUTING: '0'
+      EDELWEISS_ENABLE_REALTIME_SOURCE_SYNC: '0'
+      EDELWEISS_ALLOW_ROUTING_INDEX_REBUILD: '0'
+      BENCH_OSM_SOURCE: ${{ inputs.osm_source || 'auto' }}
+      BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
+      PYTHONUNBUFFERED: '1'
+      BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+      BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      # Avoid initializing the repository's unused pfaedle gitlink.
+      - name: Checkout exact benchmark revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/catenarytransit/catenary-backend.git
+          git remote add fork "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth 1 fork "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: catenary-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install benchmark helpers
+        run: python3 -m pip install 'osmium==4.3.2'
+      - name: Prepare and verify shared Swiss benchmark inputs
+        run: python3 benchmarks/swiss_filtra.py --prepare-inputs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: swiss-filtra-gcc14
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            src/osm_manager -> target
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq gdb
+          if ! command -v diesel >/dev/null 2>&1; then
+            cargo install diesel_cli --no-default-features --features postgres --locked
+          fi
+      - name: Build release binaries and test FILTRA
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/experimental-revision.txt
+          git -C catenary-atlas rev-parse HEAD > benchmark-results/atlas-revision.txt
+          lscpu > benchmark-results/runner-cpu.txt
+          free -h > benchmark-results/runner-memory.txt
+          df -h > benchmark-results/runner-disk.txt
+          cargo build --release --bin maple --bin gentian --bin edelweiss --bin osr_worker --bin filtra
+          cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
+          bash src/osm_manager/build_matched_extractor.sh
+          cargo test --release --lib routing_common::filtra
+          cargo test --release --lib routing_common::routing_index
+      - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, run FILTRA and benchmark
+        run: python3 benchmarks/swiss_filtra.py --use-prepared-inputs
+      - name: Upload raw timings, journeys, sizes and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiss-filtra-${{ matrix.egress }}
+          path: benchmark-results/
+          if-no-files-found: warn
+          retention-days: 14
