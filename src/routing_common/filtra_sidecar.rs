@@ -36,6 +36,38 @@ fn path_for(path:&Path,speed:u32,from:i64,to:i64)->PathBuf {
     path.with_extension(format!("filtra-v1-{speed}-{from}-{to}.bin"))
 }
 
+/// Filenames are discovery hints only. Loading verifies the full graph
+/// fingerprint, speed, window, edge count and checksum.
+fn parse_name(stem: &str, name: &str) -> Option<(u32,i64,i64)> {
+    let suffix = name.strip_prefix(stem)?.strip_prefix(".filtra-v1-")?.strip_suffix(".bin")?;
+    let mut parts = suffix.split('-');
+    let speed = parts.next()?.parse().ok()?;
+    let from = parts.next()?.parse().ok()?;
+    let to = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || validate(speed,from,to).is_err() { return None; }
+    Some((speed,from,to))
+}
+pub(crate) fn discover(path: &Path, tt: &ZeroCopyTimetable<'_>, now: i64) -> Result<Vec<(u32,i64,i64)>> {
+    let stem = path.file_stem().and_then(|s|s.to_str()).context("invalid timetable filename")?;
+    let parent = path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let Ok(entry) = entry else { continue; };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some((speed,from,to)) = parse_name(stem,name) else { continue; };
+        if clamp_window(tt,from,to) == Some((from,to)) {
+            candidates.push((speed,from,to));
+        }
+    }
+    // Prefer nominal/nearby speeds, then a current window. One window per speed.
+    candidates.sort_unstable_by_key(|&(speed,from,to)| (
+        speed.abs_diff(1200),speed,!(from <= now && now < to),
+        from.abs_diff(now),std::cmp::Reverse(to)));
+    candidates.dedup();
+    Ok(candidates)
+}
+
 fn encode(result:&FiltraResult, fingerprint:[u8;32], speed:u32, from:i64,to:i64, build_us:u64)->Vec<u8> {
     let n=result.keep.len();
     let mut bytes=Vec::with_capacity(HEADER+n.div_ceil(8)+CHECKSUM);
@@ -167,6 +199,17 @@ pub(crate) fn load_for_timetable(path:&Path,tt:&ZeroCopyTimetable<'_>,fingerprin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discover_only_matching_final_sidecar_names() {
+        assert_eq!(parse_name("swiss","swiss.filtra-v1-730-100-200.bin"),Some((730,100,200)));
+        for invalid in ["other.filtra-v1-730-100-200.bin",
+            "swiss.filtra-v1-730-100-200.bin.building",
+            "swiss.filtra-v1-2001-100-200.bin",
+            "swiss.filtra-v1-730-200-100.bin",
+            "swiss.filtra-v1-730-100-200-300.bin"] {
+            assert_eq!(parse_name("swiss",invalid),None);
+        }
+    }
     #[test]
     fn exact_cost_interval_covers_only_equal_rounded_costs() {
         use crate::routing_common::pruning_experiment::walk_seconds_at;

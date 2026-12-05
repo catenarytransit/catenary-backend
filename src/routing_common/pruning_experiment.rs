@@ -1,5 +1,5 @@
-//! Benchmark-only pruning configuration. No global speed change, no file rewrite.
-//! The synchronous JSONL request owns this scope; Rayon workers explicitly inherit it.
+//! Request-local transfer costs and experimental pruning configuration.
+//! Synchronous HTTP/CLI/JSONL requests own the scope; Rayon workers explicitly inherit it.
 use std::cell::Cell;
 use crate::routing_common::timetable::{RouteIdx, TransportIdx, ZeroCopyTimetable};
 use std::collections::HashSet;
@@ -9,6 +9,16 @@ pub enum Variant { Main, Single, Multi, Window, Blocks, Range, Calendar, Ultra, 
 #[derive(Clone, Copy, Debug)]
 pub struct Config { pub variant: Variant, pub speed_mm_s: u32, pub active: bool }
 impl Config {
+    /// Support the existing HTTP range independently of FILTRA availability.
+    pub fn production(speed: f32, filtra: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(speed.is_finite() && (0.3..=10.0).contains(&speed),
+            "pedestrianSpeed must be between 0.3 and 10.0 m/s");
+        Ok(Self {
+            variant: if filtra { Variant::ParametricFiltra } else { Variant::Main },
+            speed_mm_s: (f64::from(speed) * 1000.0).round() as u32,
+            active: true,
+        })
+    }
     pub fn parse(variant: &str, speed: f64) -> anyhow::Result<Self> {
         anyhow::ensure!(speed.is_finite() && (0.5..=2.0).contains(&speed), "benchmark transfer speed outside 0.5..=2.0");
         let variant = match variant {
@@ -122,5 +132,28 @@ mod tests {
         assert_eq!(walk_seconds(101),101);
         scoped(Config::parse("main",0.5).unwrap(), || { assert_eq!(walk_seconds(101),243); assert_eq!(lower_bound(101),101); });
         assert!(Config::parse("legacy",1.8).is_err());
+    }
+}
+
+#[cfg(test)]
+mod production_speed_tests {
+    use super::*;
+    #[test]
+    fn arbitrary_production_speeds_and_scope_restore() {
+        for (speed,key,expected) in [(0.3,300,400),(0.73,730,165),
+            (1.19,1190,101),(1.37,1370,88),(10.0,10000,12)] {
+            let cfg = Config::production(speed,true).unwrap();
+            assert_eq!(cfg.speed_mm_s,key);
+            assert_eq!(cfg.variant,Variant::ParametricFiltra);
+            scoped(cfg, || {
+                assert_eq!(walk_seconds(100),expected);
+                scoped(Config::production(1.2,false).unwrap(), || assert_eq!(walk_seconds(100),100));
+                assert_eq!(walk_seconds(100),expected);
+            });
+            assert_eq!(walk_seconds(100),100);
+        }
+        assert!(Config::production(f32::NAN,true).is_err());
+        assert!(Config::production(0.29,true).is_err());
+        assert!(Config::production(10.1,true).is_err());
     }
 }

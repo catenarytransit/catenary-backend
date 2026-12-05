@@ -269,6 +269,48 @@ pub struct FootpathDominancePreparation {
 }
 
 impl Router {
+    /// Discover bounded persisted views, never build FILTRA or multi-witness
+    /// coverage online. Invalid/missing artifacts leave the full graph intact.
+    pub fn prepare_production_filtra(&self, max_views: usize) -> Result<usize> {
+        if max_views == 0 { return Ok(0); }
+        let now = chrono::Utc::now().timestamp();
+        let mut total = 0;
+        for region in &self.transit {
+            let tt = region.timetable.view()?;
+            let candidates = match crate::routing_common::filtra_sidecar::discover(&region.timetable_path,&tt,now) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    eprintln!("FILTRA discovery unavailable for {}: {error:#}",region.id);
+                    continue;
+                }
+            };
+            if candidates.is_empty() { continue; }
+            let fingerprint = region.timetable.content_fingerprint();
+            let transports = region.lower_bound_topology.transport_index();
+            let prep = transports.precomputed_pruning.get_or_init(
+                crate::routing_common::precomputed_pruning::Precomputed::filtra_only);
+            let mut loaded = std::collections::HashSet::new();
+            for (speed,from,to) in candidates {
+                if loaded.len() >= max_views { break; }
+                if loaded.contains(&speed) { continue; }
+                let result = crate::routing_common::filtra_sidecar::load_for_timetable(
+                    &region.timetable_path,&tt,fingerprint,speed,from,to)
+                    .and_then(|persisted| prep.prepare(&tt,speed,
+                        Some(crate::routing_common::precomputed_pruning::Window{from,to}),Some(persisted)));
+                match result {
+                    Ok(view) => {
+                        eprintln!("FILTRA loaded for {} at {} mm/s [{}, {}): {}",
+                            region.id,speed,from,to,view.report);
+                        loaded.insert(speed);
+                    }
+                    Err(error) => eprintln!("FILTRA unavailable for {} at {} mm/s: {error:#}; using full graph if no valid view",region.id,speed),
+                }
+            }
+            total += loaded.len();
+        }
+        Ok(total)
+    }
+
     /// Materialize the exact same OnceLock used by the static RAPTOR engine.
     /// Call before the benchmark readiness handshake; server startup remains unchanged.
     pub fn prepare_footpath_dominance(&self) -> Result<Vec<FootpathDominancePreparation>> {

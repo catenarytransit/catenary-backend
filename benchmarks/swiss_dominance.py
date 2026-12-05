@@ -48,7 +48,7 @@ OSR_DATA = WORK / "osr-data"
 OSR_ID = "europe/switzerland"
 OSR = OSR_DATA / "regions" / OSR_ID
 VARIANTS = ("main", "parametric-legacy", "precomputed-multi", "parametric-filtra", "route-position", "active-columns", "hybrid", "all-precomputed")
-SPEEDS = tuple(float(s) for s in os.environ.get("BENCH_SPEEDS", "0.8,1.2,1.8").split(","))
+SPEEDS = tuple(float(s) for s in os.environ.get("BENCH_SPEEDS", "0.73,0.8,1.19,1.2,1.37,1.8").split(","))
 assert SPEEDS and len(set(SPEEDS)) == len(SPEEDS) and all(0.5 <= s <= 2.0 for s in SPEEDS)
 COUNTERS = ["footpaths_pruned_by_certificate","footpaths_pruned_by_multiple_witnesses","footpaths_pruned_by_window","footpath_blocks_skipped","footpath_edges_skipped_by_blocks","certificates_invalidated_by_speed","certificates_invalidated_by_realtime","route_prefix_events_skipped","route_suffix_events_skipped","transport_calendar_days_skipped","transport_columns_skipped_by_calendar","ultra_witness_prunes","filtra_witness_prunes","certificate_transport_probes"]
 COUNTERS += ["precomputed_single_edges_avoided","precomputed_multi_edges_avoided","filtra_edges_avoided","hybrid_edges_avoided","precomputed_graph_points","filtra_graph_points","filtra_window_fallbacks","precomputed_speed_fallbacks","precomputed_realtime_fallbacks","filtra_mode_fallbacks","route_occurrences_marked","active_column_mask_probes","active_columns_skipped"]
