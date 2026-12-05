@@ -105,6 +105,7 @@ jobs:
       REQUESTED_FACTORS: ${{ inputs.partition_cells || 'matrix' }}
       REQUESTED_WEIGHT: ${{ inputs.vertex_weight || 'stop-events' }}
       REQUESTED_EPSILON: ${{ inputs.partition_epsilon || '0.20' }}
+      REQUESTED_POLICY: ${{ inputs.footpath_policy || 'off' }}
       REQUESTED_AFFINITY: ${{ inputs.station_affinity || '1' }}
     steps:
       - uses: actions/checkout@v4
@@ -125,13 +126,13 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, math
-          cases = json.loads('[{"name":"direct8-events","factors":"8","weight":"stop-events","epsilon":"0.20","affinity":"1"},{"name":"recursive4-events","factors":"2,2","weight":"stop-events","epsilon":"0.30","affinity":"1"},{"name":"recursive8-events","factors":"2,2,2","weight":"stop-events","epsilon":"0.30","affinity":"1"},{"name":"recursive16-events","factors":"2,2,2,2","weight":"stop-events","epsilon":"0.30","affinity":"1"},{"name":"recursive8-fifo-slots","factors":"2,2,2","weight":"fifo-slots","epsilon":"0.30","affinity":"1"},{"name":"recursive16-fifo-slots","factors":"2,2,2,2","weight":"fifo-slots","epsilon":"0.30","affinity":"1"},{"name":"recursive8-fifo-lookup","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1"},{"name":"recursive16-fifo-lookup","factors":"2,2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1"},{"name":"recursive8-trip-instances","factors":"2,2,2","weight":"trip-instances","epsilon":"0.30","affinity":"1"},{"name":"recursive8-stops","factors":"2,2,2","weight":"stops","epsilon":"0.30","affinity":"1"},{"name":"direct8-events-e30","factors":"8","weight":"stop-events","epsilon":"0.30","affinity":"1"}]')
+          cases = json.loads('[{"name":"recursive8-fifo-control","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"0","policy":"off"},{"name":"recursive8-fifo-adjacency","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"1","policy":"off"},{"name":"recursive8-fifo-transfer","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"0","policy":"prune"},{"name":"recursive8-fifo-combined","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"1","policy":"prune"},{"name":"direct8-events-control","factors":"8","weight":"stop-events","epsilon":"0.20","affinity":"1","adjacency":"0","policy":"off"},{"name":"direct8-events-combined","factors":"8","weight":"stop-events","epsilon":"0.20","affinity":"1","adjacency":"1","policy":"prune"}]')
           if os.environ["REQUESTED_FACTORS"] != "matrix":
               factors = [int(v) for v in os.environ["REQUESTED_FACTORS"].split(",")]
               assert 1 <= len(factors) <= 6 and all(v >= 2 for v in factors) and math.prod(factors) <= 64
               cases = [dict(name="custom", factors=",".join(map(str,factors)),
                             weight=os.environ["REQUESTED_WEIGHT"], epsilon=os.environ["REQUESTED_EPSILON"],
-                            affinity=os.environ["REQUESTED_AFFINITY"])]
+                            affinity=os.environ["REQUESTED_AFFINITY"], adjacency="1", policy=os.environ["REQUESTED_POLICY"])]
           else:
               # Change affinity across the entire matrix, not just one case.
               for case in cases:
@@ -147,7 +148,7 @@ jobs:
           # Explicit paths keep transient provider files, build caches and DB
           # state out of the snapshot artifact.
           tar -cf "$RUNNER_TEMP/swiss-inputs.tar" benchmark-results/inputs.json \
-            benchmark-results/osm-integrity.json benchmark-results/osm-source-attempts.json \
+            benchmark-results/station-pairs.json benchmark-results/osm-integrity.json benchmark-results/osm-source-attempts.json \
             temp/swiss-raptor/switzerland.zip temp/swiss-raptor/switzerland.osm.pbf \
             temp/swiss-raptor/switzerland.checked.osm.pbf temp/swiss-raptor/switzerland.boundary \
             temp/swiss-raptor/switzerland.geojson
@@ -200,7 +201,8 @@ jobs:
       # The pinned flow refinement assumes positive node weights. Keep the
       # verified preset without flow for zero-weight footpath vertices.
       MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
-      MHYPRAPTOR_FOOTPATH_POLICY: ${{ inputs.footpath_policy || 'off' }}
+      MHYPRAPTOR_FOOTPATH_POLICY: ${{ matrix.policy }}
+      MHYPRAPTOR_FILTERED_ADJACENCY: ${{ matrix.adjacency }}
       PYTHONUNBUFFERED: '1'
       BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
