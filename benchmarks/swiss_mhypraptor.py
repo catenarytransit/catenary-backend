@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import random
 import shutil
 import tempfile
 import statistics
@@ -291,6 +292,7 @@ def experiment_settings():
         "partition_footpath_meters": footpath_limit,
         "backbone_km": nonnegative_number("MHYPRAPTOR_BACKBONE_KM", "0"),
         "footpath_policy": policy,
+        "filtered_adjacency": os.environ.get("MHYPRAPTOR_FILTERED_ADJACENCY", "0") == "1",
         "fill_budget_seconds": int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")),
         "cell_workers": positive_integer("MHYPRAPTOR_CELL_WORKERS", "2"),
         "fill_variant": os.environ.get("MHYPRAPTOR_FILL_VARIANT", "incident"),
@@ -389,6 +391,82 @@ URBAN = {
     "geneve-cornavin--geneva-carouge", "bern-hb--bern-wankdorf",
     "basel-sbb--basel-bad", "lausanne-gare--lausanne-ouchy",
 }
+
+DISTANCE_BANDS = ((0, 5), (5, 20), (20, 50), (50, 100), (100, float("inf")))
+RANDOM_SEED = 20261205
+
+def distance_km(a, b):
+    lat1, lat2 = math.radians(a["lat"]), math.radians(b["lat"])
+    dlat = lat2 - lat1
+    dlon = math.radians(b["lon"] - a["lon"])
+    h = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
+    return 12742 * math.asin(math.sqrt(min(1, max(0, h))))
+
+def distance_band(km):
+    return next(f"{lo}-{hi} km" if math.isfinite(hi) else f"{lo}+ km"
+                for lo, hi in DISTANCE_BANDS if lo <= km < hi)
+
+def generate_station_pairs(archive, day, count=1000):
+    # Collapse platforms onto their GTFS parent station where available.
+    # Only stops served by trips are candidates; retain unparented bus stops.
+    import io
+    with zipfile.ZipFile(archive) as z:
+        def records(name):
+            return csv.DictReader(io.TextIOWrapper(z.open(name), encoding="utf-8-sig"))
+        stops = {r["stop_id"]: r for r in records("stops.txt")}
+        served = {r["stop_id"] for r in records("stop_times.txt")}
+    stations = {}
+    for sid in sorted(served):
+        if sid not in stops:
+            continue
+        row = stops[sid]
+        parent = row.get("parent_station") or sid
+        root = stops.get(parent, row)
+        try:
+            lat, lon = float(root["stop_lat"]), float(root["stop_lon"])
+        except (ValueError, KeyError):
+            continue
+        if not (45.7 <= lat <= 48 and 5.8 <= lon <= 10.7):
+            continue
+        stations[parent] = {"id": parent, "lat": lat, "lon": lon}
+    pool = [stations[k] for k in sorted(stations)]
+    rng = random.Random(RANDOM_SEED)
+    buckets = [[] for _ in DISTANCE_BANDS]
+    quotas = [count//5 + (i < count%5) for i in range(5)]
+    seen = set()
+    stamp = int(datetime(day.year, day.month, day.day, 8, tzinfo=ZoneInfo("Europe/Zurich")).timestamp())
+    for _ in range(2_000_000):
+        if all(len(b) == q for b,q in zip(buckets,quotas)):
+            break
+        a,b = rng.sample(pool,2)
+        key = tuple(sorted((a["id"],b["id"])))
+        if key in seen:
+            continue
+        km = distance_km(a,b)
+        if km == 0:
+            continue
+        i = next(i for i,(lo,hi) in enumerate(DISTANCE_BANDS) if lo <= km < hi)
+        if len(buckets[i]) >= quotas[i]:
+            continue
+        seen.add(key)
+        buckets[i].append({"origin":a,"destination":b,"distance_km":km,
+                           "distance_band":distance_band(km),"departure_unix_seconds":stamp})
+    pairs = [p for bucket in buckets for p in bucket]
+    assert len(pairs) == count, "Could not populate all random distance strata"
+    rng.shuffle(pairs)
+    for i,p in enumerate(pairs):
+        p["name"] = f"random-{i:04d}"
+    return pairs
+
+def random_queries():
+    for pair in json.loads((OUT / "station-pairs.json").read_text()):
+        request = {"from": {k:pair["origin"][k] for k in ("lat","lon")},
+                   "to": {k:pair["destination"][k] for k in ("lat","lon")},
+                   "departure_unix_seconds":pair["departure_unix_seconds"],
+                   "access":[],"egress":[],"direct_walk_seconds":None}
+        path = OUT / (pair["name"] + "-request.json")
+        dump(path, request)
+        yield pair, path
 
 def queries(day):
     landmarks = {x["id"]: x for x in json.loads((ROOT / "benchmarks/swiss_landmarks.json").read_text())}
@@ -492,7 +570,8 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
     itineraries = response["itineraries"]
-    assert itineraries, f"{prefix}: no transit itineraries; inspect logs"
+    if not name.startswith("random-"):
+        assert itineraries, f"{prefix}: no transit itineraries; inspect logs"
     # Compare Pareto objectives, not volatile internal source attempt IDs.
     signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
     sample = {"route": name, "group": "urban" if name in URBAN else "intercity", "variant": label, "round": iteration,
@@ -610,6 +689,77 @@ def report(rows, builds, parity_errors):
             f.write(text)
     print(text)
     dump(OUT / "parity-errors.json", parity_errors)
+
+def random_distance_report(samples, pairs, errors):
+    # Paired per-query timing ratios; never pool preprocessing or CLI startup.
+    by_name = {}
+    for row in samples:
+        by_name.setdefault(row["route"], {})[row["variant"]] = row
+    groups = {}
+    for pair in pairs:
+        group = groups.setdefault(pair["distance_band"], [])
+        matched = by_name.get(pair["name"], {})
+        if all(k in matched for k in ("main","mhypraptor","same-engine-unpartitioned")):
+            group.append(matched)
+    result = []
+    for band, rows in groups.items():
+        if not rows:
+            continue
+        def vals(variant, metric):
+            return [r[variant][metric] for r in rows]
+        def ratio(a,b):
+            ratios = [r[a]["raptor_ms"]/r[b]["raptor_ms"] for r in rows
+                      if r[a]["raptor_ms"] > 0 and r[b]["raptor_ms"] > 0]
+            return statistics.geometric_mean(ratios) if ratios else None
+        base, exp = vals("main","raptor_ms"), vals("mhypraptor","raptor_ms")
+        result.append({"distance_band":band,"pairs":len(rows),
+            "main_median_ms":statistics.median(base),"experimental_median_ms":statistics.median(exp),
+            "main_p95_ms":percentile(base,.95),"experimental_p95_ms":percentile(exp,.95),
+            "speedup":ratio("main","mhypraptor"),
+            "same_binary_speedup":ratio("same-engine-unpartitioned","mhypraptor"),
+            "event_ratio":sum(vals("mhypraptor","stop_events_scanned"))/max(1,sum(vals("main","stop_events_scanned"))),
+            "unreachable_baseline":sum(r["main"]["journey_count"]==0 for r in rows),
+            "parity_mismatches":len({e["route"] for e in errors if e["route"] in {p["name"] for p in pairs if p["distance_band"]==band}})})
+    return result
+
+def benchmark_random_pairs():
+    samples, errors = [], []
+    pairs = json.loads((OUT / "station-pairs.json").read_text())
+    # One measured execution per variant per pair; rotate all three variants.
+    variants = ("main","mhypraptor","same-engine-unpartitioned")
+    for i,(pair,request) in enumerate(random_queries()):
+        name = pair["name"]
+        signatures = {}
+        for variant in variants[i%3:]+variants[:i%3]:
+            sig,row = query("main" if variant=="main" else "mhypraptor",
+                            name,request,1,partition_enabled=variant!="same-engine-unpartitioned")
+            signatures[variant] = sig
+            row.update(distance_km=pair["distance_km"],distance_band=pair["distance_band"],
+                       origin_id=pair["origin"]["id"],destination_id=pair["destination"]["id"])
+            samples.append(row)
+        for variant in variants[1:]:
+            if signatures[variant] != signatures["main"]:
+                errors.append({"route":name,"variant":variant,
+                               "expected":signatures["main"],"actual":signatures[variant]})
+        if i%25==0 or i==len(pairs)-1:
+            dump(OUT / "random-samples.json",samples)
+            dump(OUT / "random-parity-errors.json",errors)
+            dump(OUT / "random-distance-stats.json",random_distance_report(samples,pairs,errors))
+            print(f"Random corpus: {i+1}/{len(pairs)} pairs; {len(errors)} mismatches",flush=True)
+    stats = random_distance_report(samples,pairs,errors)
+    lines = ["## Random station pairs: geographic distance", "",
+             "| Distance | Pairs | Main median ms | CR median ms | Main p95 ms | CR p95 ms | Speedup | Same binary | Event ratio | Unreachable | Mismatched pairs |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in stats:
+        lines.append("| {distance_band} | {pairs} | {main_median_ms:.2f} | {experimental_median_ms:.2f} | {main_p95_ms:.2f} | {experimental_p95_ms:.2f} | {speedup:.3f} | {same_binary_speedup:.3f} | {event_ratio:.3f} | {unreachable_baseline} | {parity_mismatches} |".format(**row))
+    summary = "\n".join(lines)+"\n"
+    print(summary,flush=True)
+    with (OUT / "summary.md").open("a") as f:
+        f.write("\n"+summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+            f.write("\n"+summary)
+    return errors
 
 def osm_candidates():
     requested = os.environ.get("BENCH_OSM_SOURCE", "auto")
@@ -803,7 +953,9 @@ def prepare_inputs():
     osm_inputs = prepare_osm()
     archive = WORK / "switzerland.zip"
     snapshot = download_snapshot(ATLAS, archive)
-    dump(manifest, {"feed": FEED, **snapshot, **osm_inputs,
+    pairs = generate_station_pairs(archive, day)
+    dump(OUT / "station-pairs.json", pairs)
+    dump(manifest, {"station_pairs_sha256": digest(OUT / "station-pairs.json"), "feed": FEED, **snapshot, **osm_inputs,
                     "service_date": day.isoformat(), "first_utc_day": first_day,
                     "days": geometry["days"], "geometry":geometry,
                     "experiment": experiment, "rounds": rounds})
@@ -821,6 +973,8 @@ def prepared_inputs(*, shared=False):
                         ("switzerland.geojson", "boundary_geojson_sha256")):
         if digest(WORK / name) != manifest[field]:
             raise ValueError(f"prepared input changed: {name}")
+    if digest(OUT / "station-pairs.json") != manifest["station_pairs_sha256"]:
+        raise ValueError("prepared station-pair corpus changed")
     source = manifest["osm_source"]
     if (manifest["feed"] != FEED or source not in osm_candidates()
             or OSM_SOURCES.get(source) != (manifest["boundary_url"], manifest["pbf_url"])):
@@ -1081,6 +1235,8 @@ def main():
         if os.environ.get("BENCH_QUERY_DIAGNOSTICS", "0") == "1":
             errors = diagnostic_queries(day, fill["levels"][-1]["cells"], expected)
             assert not errors, "detailed diagnostic passes failed; inspect diagnostic-errors.json"
+        random_errors = benchmark_random_pairs()
+        assert not random_errors, "Random station-pair Pareto parity failed; inspect artifact"
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
         assert event_ratio < 0.95, "HypRAPTOR did not reduce actual stop-event scans by 5%"
         assert speedup > 1.0, "HypRAPTOR remains slower than main"
