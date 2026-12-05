@@ -57,6 +57,8 @@ WORK_COUNTERS = ("footpath_edges_examined", "stop_events_scanned", "routes_scann
                  "labels_improved", "profile_journeys_rejected", *COUNTERS)
 
 def variants(speed):
+    if os.environ.get("BENCH_FILTRA_ONLY") == "1":
+        return ("main", "parametric-filtra")
     return VARIANTS + (("legacy",) if speed == 1.2 and os.environ.get("BENCH_LEGACY", "1") == "1" else ())
 BASE_URL = os.environ.get("DATABASE_URL", "")
 BIN = ROOT / "target/release"
@@ -543,7 +545,10 @@ def query(workers, mode, name, request, iteration):
     dump(timing_path, timing)
     stats = response["debugOutput"]["raptor"]
     timing.update(route_scan_ms=stats.get("route_scan_ms", 0),
-                  walking_ms=stats.get("walking_ms", 0))
+                  walking_ms=stats.get("walking_ms", 0),
+                  route_mark_ms=stats.get("route_mark_ms", 0),
+                  route_scan_setup_ms=stats.get("route_scan_setup_ms", 0),
+                  route_scan_merge_ms=stats.get("route_scan_merge_ms", 0))
     for key in WORK_COUNTERS:
         assert key in stats, f"{prefix}: missing instrumentation {key}"
         timing[key] = stats[key]
@@ -609,7 +614,7 @@ def percentile(xs, p):
 def report(rows, builds, parity_errors):
     from collections import defaultdict
     fields = ["route", "group", "speed", "direction", "variant", "round", "journey_count",
-              "budget_exhausted", *TIMING_FIELDS, "request_wall_ms", "route_scan_ms", "walking_ms",
+              "budget_exhausted", *TIMING_FIELDS, "request_wall_ms", "route_scan_ms", "walking_ms", "route_mark_ms", "route_scan_setup_ms", "route_scan_merge_ms",
               *WORK_COUNTERS]
     with (OUT / "samples.csv").open("w") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -645,6 +650,7 @@ def report(rows, builds, parity_errors):
         lines.append(f"- {region['region']}: active-column masks {region['active_column_heap_bytes']:,} bytes, {region['active_column_preprocessing_ms']/1000:.3f}s")
         for v in region["views"]:
             lines.append(f"- {v['speed_mm_s']/1000:g} m/s: {v['original_edges']:,} original edges; single {v['single_edges']:,}; multi {v['multi_edges']:,}; FILTRA {v['filtra_edges']}; hybrid {v['hybrid_edges']}; coverage {v['coverage_heap_bytes']:,} bytes; Gentian FILTRA {v['filtra_ms']/1000:.3f}s; sidecar {v['filtra_sidecar_bytes']:,} bytes, load {v['filtra_load_ms']/1000:.3f}s, materialize {v['filtra_materialize_ms']/1000:.3f}s; customization {v['customization_ms']/1000:.3f}s")
+            lines.append(f"  - Exact rounded-cost speed interval (mm/s): {v.get(\'filtra_speed_interval\')}")
             lines.append(f"  - RAM adjacency bytes (single/multi/FILTRA/hybrid): {v['single_heap_bytes']}/{v['multi_heap_bytes']}/{v['filtra_heap_bytes']}/{v['hybrid_heap_bytes']}")
     for region in startup.get("preparation", []):
         lines.append(f"- Legacy: {region['certificates']:,} certificates; {region['preprocessing_ms']/1000:.3f}s preprocessing.")
@@ -670,9 +676,14 @@ def report(rows, builds, parity_errors):
                            raptor_speedup=geo[0], query_speedup=geo[1], p50_raptor_ms=statistics.median(times),
                            p95_raptor_ms=percentile(times,.95), footpath_ratio=ratio("footpath_edges_examined"),
                            event_ratio=ratio("stop_events_scanned"),
-                           counters={metric:sum(med(c,mode,metric) for c in cases) for metric in WORK_COUNTERS})
+                           counters={metric:sum(med(c,mode,metric) for c in cases) for metric in WORK_COUNTERS},
+                           route_profile_ms={metric:sum(med(c,mode,metric) for c in cases) for metric in ("route_mark_ms","route_scan_ms","route_scan_setup_ms","route_scan_merge_ms","walking_ms")})
                 summaries.append(row)
                 lines.append(f"| {speed:g} | {direction} | {mode} | {len(cases)} | {geo[0]:.3f}x | {geo[1]:.3f}x | {row['p50_raptor_ms']:.1f} | {row['p95_raptor_ms']:.1f} | {row['footpath_ratio']:.3f} | {row['event_ratio']:.3f} |")
+    lines += ["", "### Route profiling (sum of per-case medians, ms)", "", "| Speed | Direction | Variant | Mark | Scan | Setup (in scan) | Merge (in scan) | Walk |", "|---:|---|---|---:|---:|---:|---:|---:|"]
+    for row in summaries:
+        prof=row["route_profile_ms"]
+        lines.append(f"| {row[\'speed\']:g} | {row[\'direction\']} | {row[\'variant\']} | " + " | ".join(f"{v:.1f}" for v in prof.values()) + " |")
     dump(OUT / "variant-summary.json", summaries)
     if parity_errors:
         lines += ["", "First failures:"] + [f"- {e['route']} / {e['variant']}: {e.get('reason','Pareto mismatch')}" for e in parity_errors[:20]]
@@ -1052,11 +1063,29 @@ def main():
         random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
         random_done = random_skipped = 0
         with benchmark_workers() as workers:
+            early = {}
+            if 1.2 in SPEEDS and random_target >= 1000:
+                targets = {"random-018", "random-808"}
+                for name, request in random_queries(day):
+                    if name not in targets:
+                        continue
+                    run_query_rounds(workers, name, request, rounds, rows, parity_errors)
+                    label = f"{name}-speed-1200-depart"
+                    failures = [e for e in parity_errors if e["route"] == label]
+                    regression_status[name] = {"request": json.loads(request.read_text()), "failures": failures}
+                    print(f"Swiss dominance regression {label}: {len(failures)} failures", flush=True)
+                    dump(OUT / "swiss-regression-status.json", regression_status)
+                    assert not failures, f"Swiss regression failed: {label}"
+                    early[name] = True
+                    if targets == early.keys():
+                        break
+                assert targets == early.keys(), "missing Swiss regression requests"
             for name, request in queries(day):
                 if name.startswith("random-") and random_done >= random_target:
                     break
                 try:
-                    run_query_rounds(workers, name, request, rounds, rows, parity_errors)
+                    if name not in early:
+                        run_query_rounds(workers, name, request, rounds, rows, parity_errors)
                     if name in {"random-018", "random-808"} and 1.2 in SPEEDS:
                         label = f"{name}-speed-1200-depart"
                         failures = [e for e in parity_errors if e['route'] == label]

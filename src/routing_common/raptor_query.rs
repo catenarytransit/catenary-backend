@@ -62,6 +62,8 @@ pub struct RaptorStats {
     pub labels_dominated: u64,
     pub round_copy_bytes: u64,
     pub route_scan_ms: f64,
+    pub route_mark_ms: f64,
+    pub route_scan_setup_ms: f64,
     /// Rounds whose routes were scanned concurrently (PONG remains ordered).
     pub parallel_route_scan_rounds: u64,
     /// Largest number of route-scan workers used by this query; zero if serial.

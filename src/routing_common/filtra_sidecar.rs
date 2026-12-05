@@ -15,6 +15,8 @@ pub(crate) struct Persisted {
     pub result: FiltraResult,
     pub build_ms: f64,
     pub bytes: usize,
+    pub speed_from: u32,
+    pub speed_to: u32,
 }
 
 pub(crate) fn clamp_window(tt:&ZeroCopyTimetable<'_>, from:i64,to:i64)->Option<(i64,i64)> {
@@ -77,7 +79,30 @@ fn decode(bytes:&[u8],fingerprint:[u8;32],speed:u32,from:i64,to:i64,n:usize)->Re
         },
         build_ms:read(52) as f64/1000.0,
         bytes:bytes.len(),
+        speed_from:speed, speed_to:speed,
     })
+}
+
+/// A certificate can cover an integer-speed interval when *all* rounded
+/// raw walk costs are identical. Fixed transfer rules then give the same
+/// effective costs and the entire two-round search is invariant.
+/// No interpolation or monotonicity of the set of optimal edges is assumed.
+fn equivalent_interval(raws: impl IntoIterator<Item=u32>, speed:u32)->(u32,u32) {
+    let (mut lo,mut hi)=(500u64,2000u64);
+    for raw in raws {
+        let n=u64::from(raw)*1200;
+        if n==0 {continue;}
+        let q=n.div_ceil(u64::from(speed));
+        lo=lo.max(n.div_ceil(q));
+        if q>1 {hi=hi.min((n-1)/(q-1));}
+        if lo==hi {break;}
+    }
+    debug_assert!(lo<=u64::from(speed) && u64::from(speed)<=hi);
+    (lo as u32,hi as u32)
+}
+
+fn timetable_interval(tt:&ZeroCopyTimetable<'_>, speed:u32)->(u32,u32) {
+    equivalent_interval(tt.footpaths_out().iter().map(|p|p.seconds()),speed)
 }
 
 /// Explicit compiler step. No database, OSR, or online router is involved.
@@ -87,6 +112,8 @@ pub fn build_for_timetable(path:&Path,speed:u32,from:i64,to:i64)->Result<PathBuf
     let tt=mapped.view()?;
     let (from,to)=clamp_window(&tt,from,to).context("FILTRA window outside timetable")?;
     let fingerprint=mapped.content_fingerprint();
+    let (speed,speed_to)=timetable_interval(&tt,speed);
+    eprintln!("FILTRA exact-cost speed certificate: [{speed}, {speed_to}] mm/s");
     let dest=path_for(path,speed,from,to);
     // Reuse only a fully verified artifact; corrupt/stale files are rebuilt.
     if load(path,fingerprint,tt.footpaths_out().len(),speed,from,to).is_ok() {
@@ -125,9 +152,37 @@ pub(crate) fn load(path:&Path,fingerprint:[u8;32],n:usize,speed:u32,from:i64,to:
     decode(&fs::read(&path)?,fingerprint,speed,from,to,n)
 }
 
+/// Validate the requested speed against the pinned graph before reusing a
+/// canonical exact-speed artifact. Old exact-key artifacts remain readable.
+pub(crate) fn load_for_timetable(path:&Path,tt:&ZeroCopyTimetable<'_>,fingerprint:[u8;32],speed:u32,from:i64,to:i64)->Result<Persisted> {
+    validate(speed,from,to)?;
+    let (lo,hi)=timetable_interval(tt,speed);
+    let mut p=load(path,fingerprint,tt.footpaths_out().len(),lo,from,to)
+        .or_else(|_|load(path,fingerprint,tt.footpaths_out().len(),speed,from,to))?;
+    p.speed_from=lo;
+    p.speed_to=hi;
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_cost_interval_covers_only_equal_rounded_costs() {
+        use crate::routing_common::pruning_experiment::walk_seconds_at;
+        for raw in [0,1,2,17,101,600,65535] {
+            for speed in [500,501,800,1200,1201,1800,2000] {
+                let (lo,hi)=equivalent_interval([raw],speed);
+                for s in 500..=2000 {
+                    assert_eq!((lo..=hi).contains(&s),walk_seconds_at(raw,s)==walk_seconds_at(raw,speed));
+                }
+            }
+        }
+        let (lo,hi)=equivalent_interval([1,2,17,101],1200);
+        for s in lo..=hi {
+            assert!([1,2,17,101].iter().all(|&r|walk_seconds_at(r,s)==walk_seconds_at(r,1200)));
+        }
+    }
     #[test]
     fn filtra_sidecar_rejects_wrong_identity_and_corruption() {
         let result=FiltraResult{keep:vec![true,false,true,false,false,false,false,true,true],searches:21,trip_instances:8};

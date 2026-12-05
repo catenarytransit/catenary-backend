@@ -27,20 +27,26 @@ permissions:
 
 concurrency:
   group: socal-dominance-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   benchmark:
-    name: Benchmark ${{ matrix.speed }} m/s
+    name: Benchmark ${{ matrix.speed }} m/s (${{ matrix.profile }})
     strategy:
       fail-fast: false
       matrix:
         speed: ${{ fromJSON(inputs.speeds || '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]') }}
+        profile: [matrix]
+        include:
+          - speed: '1.2'
+            profile: filtra-only
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: ${{ inputs.random_queries || '1000' }}
       BENCH_SPEEDS: ${{ matrix.speed }}
+      BENCH_FILTRA_ONLY: ${{ matrix.profile == 'filtra-only' && '1' || '0' }}
+      FILTRA_THREADS: '4'
       SOCAL_PBF_URL: https://geo2day.com/north_america/us/california/socal.pbf
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
@@ -137,7 +143,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: socal-dominance-${{ matrix.speed }}
+          name: socal-dominance-${{ matrix.speed }}-${{ matrix.profile }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14
