@@ -43,6 +43,7 @@ def main():
     assert len(requests)==count+len(fixed)
     samples,errors=[],[]
     bench.configure_filtra_window(day, "America/Los_Angeles")
+    bench.prepare_persisted_filtra(Path("compiled/routing/southern-california.bin").resolve())
     with bench.benchmark_workers() as workers:
         for index,(name,a,b,t) in enumerate(requests):
             path=bench.OUT/f"{name}-request.json"

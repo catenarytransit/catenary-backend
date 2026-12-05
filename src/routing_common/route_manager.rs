@@ -67,6 +67,7 @@ pub struct TransitRegion {
     geometry: Vec<geo::Geometry<f64>>,
     countries: Vec<String>,
     pub timetable: MappedTimetable,
+    timetable_path: PathBuf,
     /// Immutable, region-wide RAM realtime snapshot. A query pins one Arc
     /// before RAPTOR/PONG scanning; replacement cannot change its view.
     pub realtime: RwLock<Option<Arc<RegionRealtimeSnapshot>>>,
@@ -325,15 +326,31 @@ impl Router {
                 }
             }
             let calendar_ms=calendar_start.elapsed().as_secs_f64()*1000.0;
-            let window=window.map(|(from,to)| crate::routing_common::precomputed_pruning::Window {
-                from:from.max(i64::from(tt.header().first_utc_day)*86_400),
-                to:to.min((i64::from(tt.header().first_utc_day)+i64::from(tt.header().day_count))*86_400)
-            }).filter(|w|w.from<w.to);
+            let window=window.and_then(|(from,to)|crate::routing_common::filtra_sidecar::clamp_window(&tt,from,to))
+                .map(|(from,to)|crate::routing_common::precomputed_pruning::Window{from,to});
+            let fingerprint=window.map(|_|region.timetable.content_fingerprint());
             let mut views=Vec::new();
             for &speed in speeds {
                 eprintln!("precomputed pruning: preparing {} at {} mm/s (FILTRA window {:?})",region.id,speed,window);
-                let v=prep.prepare(&tt,speed,window)?;
-                views.push(v.report.clone());
+                let load_start=Instant::now();
+                let persisted=if let (Some(w),Some(fingerprint))=(window,fingerprint) {
+                    match crate::routing_common::filtra_sidecar::load(&region.timetable_path,fingerprint,
+                        tt.footpaths_out().len(),speed,w.from,w.to) {
+                        Ok(p)=>Some(p),
+                        Err(error)=>{
+                            if std::env::var("BENCH_REQUIRE_PERSISTED_FILTRA").as_deref()==Ok("1") {
+                                return Err(error.context(format!("required FILTRA sidecar for {} at {speed}",region.id)));
+                            }
+                            eprintln!("FILTRA unavailable for {} at {speed}: {error:#}; using base graph",region.id);
+                            None
+                        }
+                    }
+                } else {None};
+                let load_ms=load_start.elapsed().as_secs_f64()*1000.0;
+                let v=prep.prepare(&tt,speed,window,persisted)?;
+                let mut report=v.report.clone();
+                report["filtra_load_ms"]=serde_json::json!(load_ms);
+                views.push(report);
             }
             rows.push(serde_json::json!({"region":region.id,"preparation_ms":start.elapsed().as_secs_f64()*1000.0,
                 "active_column_heap_bytes":mask_bytes,"active_column_chains":chains,"active_column_preprocessing_ms":calendar_ms,
@@ -572,6 +589,7 @@ impl Router {
                 geometry: geometries,
                 countries: region.countries.clone(),
                 timetable,
+                timetable_path: path,
                 realtime: RwLock::new(None),
                 metadata,
                 lower_bound_topology,

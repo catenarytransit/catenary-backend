@@ -2,7 +2,7 @@
 //! adjacency at an exact transfer speed. Never mutate the source timetable.
 //! Speed keys, finite FILTRA coverage, mode restrictions and absence of RT
 //! are explicit validity conditions, rather than assumptions in a hot loop.
-use crate::routing_common::filtra::{self, FiltraOptions};
+use crate::routing_common::filtra_sidecar::Persisted;
 use crate::routing_common::footpath_dominance::max_gap;
 use crate::routing_common::nigiri_raptor::transfer_duration;
 use crate::routing_common::pruning_experiment::walk_seconds_at;
@@ -13,7 +13,6 @@ use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
 const CANDIDATES: usize = 48;
-const DAY: i64 = 86_400;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Occurrence {
@@ -239,7 +238,7 @@ impl Precomputed {
     pub(crate) fn get(&self,speed:u32)->Option<Arc<SpeedViews>> {
         self.views.lock().unwrap().get(&speed).cloned()
     }
-    pub(crate) fn prepare(&self, tt:&ZeroCopyTimetable<'_>, speed:u32, window:Option<Window>)->anyhow::Result<Arc<SpeedViews>> {
+    pub(crate) fn prepare(&self, tt:&ZeroCopyTimetable<'_>, speed:u32, window:Option<Window>, persisted:Option<Persisted>)->anyhow::Result<Arc<SpeedViews>> {
         if let Some(v)=self.get(speed) {
             anyhow::ensure!(v.window==window,"speed already prepared for a different FILTRA window");
             return Ok(v);
@@ -252,14 +251,14 @@ impl Precomputed {
         let multi=Adjacency::from_mask(tt,&multi)?;
         let customize_ms=start.elapsed().as_secs_f64()*1000.0;
         let mut filtra_keep=None;
-        let (filtra,hybrid,filtra_ms,hybrid_ms,searches,instances,invalid_hybrid)=if let Some(w)=window {
-            anyhow::ensure!(w.from<w.to && w.to-w.from<=14*DAY,"FILTRA window must be at most 14 days");
+        // Never run FILTRA's two-round search in Edelweiss. A missing or
+        // invalid compiler artifact leaves FILTRA unavailable for this speed.
+        let (filtra,hybrid,filtra_ms,filtra_materialize_ms,sidecar_bytes,hybrid_ms,searches,instances,invalid_hybrid)=if let Some(persisted)=persisted {
+            anyhow::ensure!(window.is_some(),"persisted FILTRA requires a window");
             let start=Instant::now();
-            let result=filtra::compute_at_speed(*tt,&FiltraOptions{
-                from_unix:w.from,to_unix:w.to,horizon_seconds:0,egress_witness:false,
-            },speed);
+            let result=persisted.result;
             let filtra=Adjacency::from_mask(tt,&result.keep)?;
-            let filtra_ms=start.elapsed().as_secs_f64()*1000.0;
+            let filtra_materialize_ms=start.elapsed().as_secs_f64()*1000.0;
             let start=Instant::now();
             // Do NOT intersect two independently pruned graphs: specialize
             // the same-vehicle proofs only against FILTRA's surviving edges.
@@ -267,8 +266,8 @@ impl Precomputed {
             let hybrid=Adjacency::from_mask(tt,&mask)?;
             let hybrid_ms=start.elapsed().as_secs_f64()*1000.0;
             filtra_keep=Some(result.keep);
-            (Some(filtra),Some(hybrid),filtra_ms,hybrid_ms,result.searches,result.trip_instances,invalid)
-        } else {(None,None,0.0,0.0,0,0,0)};
+            (Some(filtra),Some(hybrid),persisted.build_ms,filtra_materialize_ms,persisted.bytes,hybrid_ms,result.searches,result.trip_instances,invalid)
+        } else {(None,None,0.0,0.0,0,0.0,0,0,0)};
         let (proofs,groups,witnesses)=self.coverage.counts();
         let report=serde_json::json!({
             "speed_mm_s":speed, "original_edges":self.coverage.original,
@@ -279,7 +278,7 @@ impl Precomputed {
             "multi_edges":multi.retained(),"multi_heap_bytes":multi.bytes(),"multi_uncovered":invalid_multi,
             "filtra_edges":filtra.as_ref().map(Adjacency::retained),"filtra_heap_bytes":filtra.as_ref().map(Adjacency::bytes),
             "filtra_mask_estimated_bytes":filtra_keep.as_ref().map(|v|v.capacity()*std::mem::size_of::<bool>()),
-            "filtra_ms":filtra_ms,"filtra_searches":searches,"filtra_trip_instances":instances,
+            "filtra_ms":filtra_ms,"filtra_materialize_ms":filtra_materialize_ms,"filtra_sidecar_bytes":sidecar_bytes,"filtra_searches":searches,"filtra_trip_instances":instances,
             "filtra_from":window.map(|w|w.from),"filtra_to":window.map(|w|w.to),
             "hybrid_edges":hybrid.as_ref().map(Adjacency::retained),"hybrid_heap_bytes":hybrid.as_ref().map(Adjacency::bytes),
             "hybrid_ms":hybrid_ms,"hybrid_uncovered":invalid_hybrid
