@@ -162,7 +162,7 @@ pub(crate) struct Index {
     #[serde(skip)]
     pure_routes:Arc<Vec<PureRoute>>,
     #[serde(skip)]
-    pure_at:Arc<Vec<Vec<(u32,u32)>>>,
+    pure_at:Arc<DirectionalOccurrences>,
     #[serde(skip)]
     endpoint_masks: Arc<Vec<(u64,u64)>>,
     #[serde(skip)]
@@ -2049,7 +2049,9 @@ pub(crate) struct PureMember {
 }
 pub(crate) struct PureChain {
     pub(crate) transport:TransportChain,
-    pub(crate) positions:Vec<u32>,
+    // All FIFO lanes of one retained pattern share the same contiguous arrays.
+    pub(crate) positions:Arc<[u32]>,
+    pub(crate) stops:Arc<[super::timetable::PackedStop]>,
     pub(crate) eligible_columns:Vec<u64>,
     mask_ids:IndexArray<u32>,
     service_days:Arc<IndexArray<TrafficDays>>,
@@ -2084,14 +2086,39 @@ impl PureRoute{
         }
     }
 }
+// Contiguous, direction-specific stop incidence. Store scan steps rather than
+// original positions so marking does not dereference route geometry.
+#[derive(Default)]
+struct DirectionalOccurrences {
+    offsets: [Vec<usize>;2],
+    entries: [Vec<(u32,u32)>;2],
+}
+impl DirectionalOccurrences {
+    fn from_lists(lists:[Vec<Vec<(u32,u32)>>;2])->Self {
+        let mut result=Self::default();
+        for (direction,stops) in lists.into_iter().enumerate(){
+            result.offsets[direction].push(0);
+            for list in stops{
+                result.entries[direction].extend(list);
+                result.offsets[direction].push(result.entries[direction].len());
+            }
+        }
+        result
+    }
+    fn len(&self)->usize{self.offsets[0].len().saturating_sub(1)}
+    fn at(&self,stop:usize,reverse:bool)->&[(u32,u32)]{
+        let d=usize::from(reverse);
+        &self.entries[d][self.offsets[d][stop]..self.offsets[d][stop+1]]
+    }
+}
 // One task per original route, with lanes that are subsequences of original
 // FIFO chains. Different retained position patterns must have separate
 // onboard labels: an earlier trip may lack a later trip's alighting event.
 fn original_masked_routes(
     sparse:&[Option<SparseRoute>],cells:&[u8],tt:&ZeroCopyTimetable<'_>,
-)->(Vec<PureRoute>,Vec<Vec<(u32,u32)>>){
+)->(Vec<PureRoute>,DirectionalOccurrences){
     let mut routes=Vec::new();
-    let mut at=vec![Vec::new();tt.coordinates().len()];
+    let mut at:[Vec<Vec<(u32,u32)>>;2]=std::array::from_fn(|_|vec![Vec::new();tt.coordinates().len()]);
     for (r,original) in sparse.iter().enumerate(){
         let Some(original)=original else{continue;};
         let stops=tt.stops_on(RouteIdx(r as u32)).to_vec();
@@ -2101,23 +2128,29 @@ fn original_masked_routes(
         for (g,group) in original.groups.iter().enumerate(){
             route.members.push(PureMember{route:RouteIdx(r as u32),group:g,cell:cells[r]});
             positions.extend(group.positions.iter().copied());
+            let shared_positions:Arc<[u32]>=Arc::from(group.positions.to_vec());
+            let shared_stops:Arc<[super::timetable::PackedStop]>=Arc::from(group.stops.to_vec());
             for chain in &group.chains{
                 let ids=chain.transports.iter().map(|&t|
                     original.group_mask_id(t,g).expect("validated retained mask")).collect::<Vec<_>>();
                 let eligible_columns=calendar_columns(&ids,&original.service_days,tt.header().day_count as usize);
                 route.chains.push(PureChain{transport:chain.clone(),
-                    positions:group.positions.to_vec(),eligible_columns,
+                    positions:Arc::clone(&shared_positions),stops:Arc::clone(&shared_stops),eligible_columns,
                     mask_ids:IndexArray::owned(ids),service_days:Arc::clone(&original.service_days)});
             }
         }
         route.rebuild_event_days();
         let id=routes.len() as u32;
         for p in positions{
-            at[route.stops[p as usize].location().idx()].push((id,p));
+            let pos=p as usize;
+            let stop=route.stops[pos];
+            let loc=stop.location().idx();
+            if pos+1<route.stops.len() && stop.outbound(){at[0][loc].push((id,p));}
+            if pos>0 && stop.inbound(){at[1][loc].push((id,(route.stops.len()-pos-1) as u32));}
         }
         routes.push(route);
     }
-    (routes,at)
+    (routes,DirectionalOccurrences::from_lists(at))
 }
 
 // Exact service-start-day eligibility, indexed in original FIFO column order.
@@ -2376,7 +2409,7 @@ pub(crate) struct QueryMask {
     restricted:Vec<bool>,
     sparse:Arc<Vec<Option<SparseRoute>>>,
     pure_routes:Arc<Vec<PureRoute>>,
-    pure_at:Arc<Vec<Vec<(u32,u32)>>>,
+    pure_at:Arc<DirectionalOccurrences>,
     pure_enabled:Vec<u64>,
     // Query-local, direction-specific adjacency. Only visited stops are
     // filtered, and each list is reused across rounds and profile anchors.
@@ -2394,16 +2427,10 @@ pub(crate) struct QueryMask {
 impl QueryMask {
     pub(crate) fn pure_routes_at(&self,stop:usize,reverse:bool)->&[(u32,u32)]{
         if !self.any_pure_enabled{return &[];}
-        let Some(cache)=&self.filtered_at else{return &self.pure_at[stop];};
+        let entries=self.pure_at.at(stop,reverse);
+        let Some(cache)=&self.filtered_at else{return entries;};
         cache[usize::from(reverse)][stop].get_or_init(||{
-            self.pure_at[stop].iter().copied().filter(|&(id,pos)|{
-                let id=id as usize;
-                if self.pure_enabled[id]==0{return false;}
-                let stops=&self.pure_routes[id].stops;
-                let pos=pos as usize;
-                if reverse{pos>0 && stops[pos].inbound()}
-                else{pos+1<stops.len() && stops[pos].outbound()}
-            }).collect()
+            entries.iter().copied().filter(|&(id,_)|self.pure_enabled[id as usize]!=0).collect()
         }).as_slice()
     }
     pub(crate) fn pure_route(&self,id:usize)->&PureRoute{
@@ -2420,28 +2447,21 @@ impl QueryMask {
         window:(i64,i64),first:&mut [usize],touched:&mut Vec<usize>,
         mut diagnostic:Option<&mut DiagnosticMark>)->bool{
         let mut any=false;
-        for &(id,pos) in self.pure_routes_at(stop,reverse){
+        for &(id,step) in self.pure_routes_at(stop,reverse){
             let id=id as usize;
             if let Some(d)=diagnostic.as_deref_mut(){d.entries+=1;}
             if self.pure_enabled[id]==0{
                 if let Some(d)=diagnostic.as_deref_mut(){d.partition_rejected+=1;}
                 continue;
             }
-            let pure=&self.pure_routes[id];
-            if !event_days_intersect(&pure.event_days,window.0,window.1){
-                if let Some(d)=diagnostic.as_deref_mut(){d.calendar_rejected+=1;}
-                continue;
-            }
-            let stops=&pure.stops;
-            let pos=pos as usize;
-            let board=if reverse{pos>0 && stops[pos].inbound()}
-                else{pos+1<stops.len() && stops[pos].outbound()};
-            if !board{
-                if let Some(d)=diagnostic.as_deref_mut(){d.direction_rejected+=1;}
-                continue;
-            }
-            let step=if reverse{stops.len()-pos-1}else{pos};
+            // The boarding window is constant for the entire round. Once
+            // marked, the route has already passed its calendar test.
+            let step=step as usize;
             if first[id]==usize::MAX{
+                if !event_days_intersect(&self.pure_routes[id].event_days,window.0,window.1){
+                    if let Some(d)=diagnostic.as_deref_mut(){d.calendar_rejected+=1;}
+                    continue;
+                }
                 touched.push(id);
                 if let Some(d)=diagnostic.as_deref_mut(){d.new_marks+=1;}
             }else if let Some(d)=diagnostic.as_deref_mut(){d.duplicates+=1;}
@@ -2456,7 +2476,8 @@ impl QueryMask {
         let cells=if self.expanded_routes>0{u64::MAX}else{self.full_cells};
         eligible_at(self.full_masks[loc],self.retained_masks[loc],cells,reverse)
     }
-    pub(crate) fn group_count(&self)->usize{self.pure_routes.len()}
+    pub(crate) fn has_pure_routes(&self)->bool{self.any_pure_enabled}
+    pub(crate) fn group_count(&self)->usize{if self.any_pure_enabled{self.pure_routes.len()}else{0}}
     pub(crate) fn restricted_routes(&self)->u64 {
         self.restricted.iter().filter(|&&v|v).count() as u64
     }
@@ -2636,10 +2657,13 @@ impl Index {
             }
         }
         if mode=="mask-only"{routes.fill(true);restricted.fill(false);expanded_routes=0;}
-        let mut pure_enabled=vec![0u64;self.pure_routes.len()];
-        for (id,pure) in self.pure_routes.iter().enumerate(){
-            pure_enabled[id]=pure.members.iter().filter(|m|restricted[m.route.idx()])
-                .fold(0u64,|bits,m|bits|(1u64<<m.cell));
+        let mut pure_enabled=Vec::new();
+        if restricted.iter().any(|&keep|keep){
+            pure_enabled.resize(self.pure_routes.len(),0u64);
+            for (id,pure) in self.pure_routes.iter().enumerate(){
+                pure_enabled[id]=pure.members.iter().filter(|m|restricted[m.route.idx()])
+                    .fold(0u64,|bits,m|bits|(1u64<<m.cell));
+            }
         }
         if mode!="mask-only" && routes.iter().all(|&v|v) && pure_enabled.iter().all(|&m|m==0) {
             // An unrestricted scan is faster without the mask branch. This is
@@ -2659,7 +2683,7 @@ impl Index {
             .then(||std::array::from_fn(|_|(0..self.pure_at.len()).map(|_|OnceLock::new()).collect()));
         Some(QueryMask{routes,restricted,sparse:Arc::clone(&self.sparse),
             pure_routes:Arc::clone(&self.pure_routes),pure_at:Arc::clone(&self.pure_at),
-            pure_enabled,filtered_at,any_pure_enabled,active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:self.footpath_policy})
+            pure_enabled,filtered_at,any_pure_enabled,active_cells:active.count_ones() as u64,source_cells:src.count_ones() as u64,target_cells:dst.count_ones() as u64,expanded_routes,full_cells,full_masks:Arc::clone(&self.endpoint_masks),retained_masks:Arc::clone(&self.retained_masks),footpath_policy:if mode=="retained-routes" || mode=="mask-only"{FootpathPolicy::Off}else{self.footpath_policy}})
     }
 }
 
