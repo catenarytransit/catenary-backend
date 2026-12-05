@@ -10,6 +10,10 @@ const CUT_EPSILON: f64 = 0.5;
 // Spatial partition size in degrees; matching uses metric halos per section.
 const PARTITION_DEGREES: f64 = 0.5;
 const SECTION_LENGTH_M: f64 = 2_000.0;
+// Bounds are per connected overlap component, not per feed. A component that
+// exceeds either limit is emitted without partial geometric consolidation.
+const MAX_CUTS_PER_PATH: usize = 512;
+const MAX_COMPONENT_CUT_WORK: usize = 4_000_000;
 
 #[derive(Clone)]
 struct IndexedBox {
@@ -596,7 +600,9 @@ struct Cut {
     endpoint: Endpoint,
 }
 
-fn add_cut(cuts: &mut Vec<Cut>, measure: f64, endpoint: Endpoint) -> bool {
+// Return the actual stored cut (including its canonical measure) only when
+// the destination changed. Station promotions must also be propagated.
+fn add_cut(cuts: &mut Vec<Cut>, measure: f64, endpoint: Endpoint) -> Option<Cut> {
     let i = cuts.partition_point(|c| c.measure < measure - CUT_EPSILON);
     if let Some(c) = cuts
         .get_mut(i)
@@ -604,50 +610,176 @@ fn add_cut(cuts: &mut Vec<Cut>, measure: f64, endpoint: Endpoint) -> bool {
     {
         if c.endpoint.station.is_none() && endpoint.station.is_some() {
             c.endpoint = endpoint;
-            return true;
+            return Some(c.clone());
         }
-        return false;
+        return None;
     }
     let i = cuts.partition_point(|c| c.measure < measure);
-    cuts.insert(i, Cut { measure, endpoint });
-    true
+    let cut = Cut { measure, endpoint };
+    cuts.insert(i, cut.clone());
+    Some(cut)
 }
 
-fn propagate(
-    source: &[Cut],
-    dest: &mut Vec<Cut>,
-    from: &Path,
+fn project_cut(
+    measure: f64,
+    point: Point,
     to: &Path,
     f0: f64,
     f1: f64,
     t0: f64,
     t1: f64,
     tolerance: f64,
-) -> bool {
-    let mut changed = false;
-    let start = source.partition_point(|c| c.measure < f0.min(f1) - CUT_EPSILON);
-    let end = source.partition_point(|c| c.measure <= f0.max(f1) + CUT_EPSILON);
-    for cut in &source[start..end] {
-        // The endpoints of an overlap are exact correspondence anchors.
-        let m = if (cut.measure - f0).abs() <= CUT_EPSILON {
-            Some(t0)
-        } else if (cut.measure - f1).abs() <= CUT_EPSILON {
-            Some(t1)
-        } else {
-            to.nearest(
-                from.point(cut.measure),
-                tolerance,
-                t0.min(t1),
-                t0.max(t1),
-                None,
-            )
+) -> Option<f64> {
+    if (measure - f0).abs() <= CUT_EPSILON {
+        Some(t0)
+    } else if (measure - f1).abs() <= CUT_EPSILON {
+        Some(t1)
+    } else {
+        to.nearest(point, tolerance, t0.min(t1), t0.max(t1), None)
             .map(|p| p.measure)
-        };
-        if let Some(m) = m {
-            changed |= add_cut(dest, m, cut.endpoint.clone());
+    }
+}
+
+// Each queued event represents a new cut or a station promotion. Previously
+// processed cuts are not cloned and reprojected merely because a different
+// cut was added to the same path.
+fn propagate_component(
+    members: &[usize],
+    overlaps: &[usize],
+    incident: &[Vec<usize>],
+    common: &[Overlap],
+    paths: &[Path],
+    cuts: &mut [Vec<Cut>],
+    tolerance: f64,
+    max_cuts: usize,
+    max_work: usize,
+) -> Result<usize, (usize, &'static str)> {
+    use std::collections::VecDeque;
+    // Seed all overlap endpoints before scheduling propagation. Check the
+    // per-path bound even during initialization, before allocating a queue.
+    for &k in overlaps {
+        let o = &common[k];
+        for (i, m) in [(o.a, o.a0), (o.a, o.a1), (o.b, o.b0), (o.b, o.b1)] {
+            add_cut(&mut cuts[i], m, Endpoint::virtual_at(paths[i].point(m)));
+            if cuts[i].len() > max_cuts {
+                return Err((0, "initial cut limit"));
+            }
         }
     }
-    changed
+    let mut queue = VecDeque::new();
+    for &i in members {
+        // Even a very large component must not allocate an unbounded event
+        // queue before the work budget starts.
+        if queue.len().saturating_add(cuts[i].len()) > max_work {
+            return Err((0, "initial event limit"));
+        }
+        queue.extend(cuts[i].iter().cloned().map(|c| (i, c)));
+    }
+    let mut work = 0usize;
+    while let Some((i, event)) = queue.pop_front() {
+        let point = paths[i].point(event.measure);
+        for &k in &incident[i] {
+            // Count all examined incident edges, including rejected ranges.
+            if work >= max_work {
+                return Err((work, "propagation work limit"));
+            }
+            work += 1;
+            let o = &common[k];
+            let (j, f0, f1, t0, t1) = if o.a == i {
+                (o.b, o.a0, o.a1, o.b0, o.b1)
+            } else {
+                (o.a, o.b0, o.b1, o.a0, o.a1)
+            };
+            if event.measure < f0.min(f1) - CUT_EPSILON
+                || event.measure > f0.max(f1) + CUT_EPSILON
+            {
+                continue;
+            }
+            if let Some(m) = project_cut(event.measure, point, &paths[j], f0, f1, t0, t1, tolerance) {
+                if let Some(cut) = add_cut(&mut cuts[j], m, event.endpoint.clone()) {
+                    if cuts[j].len() > max_cuts {
+                        return Err((work, "propagated cut limit"));
+                    }
+                    queue.push_back((j, cut));
+                }
+            }
+        }
+    }
+    Ok(work)
+}
+
+// Discover overlap-connected components using adjacency lists. If closure
+// exceeds a budget, discard *all* cuts of that component, so no partially
+// aligned pieces can enter endpoint grouping. Other components still merge.
+fn propagate_cuts(
+    common: &mut Vec<Overlap>,
+    paths: &[Path],
+    cuts: &mut [Vec<Cut>],
+    tolerance: f64,
+    max_cuts: usize,
+    max_work: usize,
+) {
+    let started = std::time::Instant::now();
+    let mut incident = vec![Vec::new(); paths.len()];
+    for (k, o) in common.iter().enumerate() {
+        incident[o.a].push(k);
+        incident[o.b].push(k);
+    }
+    let mut visited = vec![false; paths.len()];
+    let mut components = 0usize;
+    let mut fallback_paths = 0usize;
+    let mut total_work = 0usize;
+    for root in 0..paths.len() {
+        if visited[root] || incident[root].is_empty() {
+            continue;
+        }
+        components += 1;
+        let mut members = vec![root];
+        let mut overlaps = Vec::new();
+        visited[root] = true;
+        let mut pos = 0;
+        while pos < members.len() {
+            let i = members[pos];
+            pos += 1;
+            for &k in &incident[i] {
+                let o = &common[k];
+                let j = if o.a == i {
+                    overlaps.push(k);
+                    o.b
+                } else {
+                    o.a
+                };
+                if !visited[j] {
+                    visited[j] = true;
+                    members.push(j);
+                }
+            }
+        }
+        // Keep overlap anchor insertion deterministic in original discovery order.
+        overlaps.sort_unstable();
+        match propagate_component(
+            &members, &overlaps, &incident, common, paths, cuts,
+            tolerance, max_cuts, max_work,
+        ) {
+            Ok(work) => total_work = total_work.saturating_add(work),
+            Err((work, reason)) => {
+                total_work = total_work.saturating_add(work);
+                fallback_paths += members.len();
+                eprintln!(
+                    "Rail graph cut propagation fallback: reason={reason} paths={} overlaps={} work={work}; retaining original edges",
+                    members.len(), overlaps.len()
+                );
+                for i in members {
+                    cuts[i].clear();
+                }
+            }
+        }
+    }
+    common.retain(|o| !cuts[o.a].is_empty() && !cuts[o.b].is_empty());
+    eprintln!(
+        "Rail graph cuts: components={components} work={total_work} cuts={} fallback_paths={fallback_paths} overlaps={} elapsed={:.2}s",
+        cuts.iter().map(Vec::len).sum::<usize>(), common.len(), started.elapsed().as_secs_f64()
+    );
 }
 
 struct Nodes {
@@ -797,7 +929,17 @@ pub fn consolidate_routes(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
     consolidate_impl(input, tolerance, true)
 }
 
-fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<Edge> {
+fn consolidate_impl(input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<Edge> {
+    consolidate_impl_with_limits(input, tolerance, route_first, MAX_CUTS_PER_PATH, MAX_COMPONENT_CUT_WORK)
+}
+
+fn consolidate_impl_with_limits(
+    mut input: Vec<Edge>,
+    tolerance: f64,
+    route_first: bool,
+    max_cuts: usize,
+    max_work: usize,
+) -> Vec<Edge> {
     for e in &mut input {
         e.normalize();
     }
@@ -905,40 +1047,8 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
             ]
         })
         .collect();
-    for o in &common {
-        for (i, m) in [(o.a, o.a0), (o.a, o.a1), (o.b, o.b0), (o.b, o.b1)] {
-            add_cut(&mut cuts[i], m, Endpoint::virtual_at(paths[i].point(m)));
-        }
-    }
-    // Worklist: only revisit overlaps incident to a changed path, until
-    // all cut correspondences stabilize (add_cut coalesces sub-metre cuts).
-    let mut incident = vec![Vec::new(); paths.len()];
-    for (k,o) in common.iter().enumerate() {
-        incident[o.a].push(k);
-        incident[o.b].push(k);
-    }
-    let mut queue: std::collections::VecDeque<_> = (0..common.len()).collect();
-    let mut queued = vec![true; common.len()];
-    while let Some(k) = queue.pop_front() {
-        queued[k] = false;
-        let o = &common[k];
-        let a = cuts[o.a].clone();
-        let b = cuts[o.b].clone();
-        let changed_b = propagate(&a,&mut cuts[o.b],&paths[o.a],&paths[o.b],
-            o.a0,o.a1,o.b0,o.b1,tolerance);
-        let changed_a = propagate(&b,&mut cuts[o.a],&paths[o.b],&paths[o.a],
-            o.b0,o.b1,o.a0,o.a1,tolerance);
-        for (path,changed) in [(o.a,changed_a),(o.b,changed_b)] {
-            if changed {
-                for &next in &incident[path] {
-                    if !queued[next] { queued[next] = true; queue.push_back(next); }
-                }
-            }
-        }
-    }
-    for c in &mut cuts {
-        c.sort_by(|a, b| a.measure.total_cmp(&b.measure));
-    }
+    propagate_cuts(&mut common, &paths, &mut cuts, tolerance, max_cuts, max_work);
+    let join_started = std::time::Instant::now();
     let mut offsets = Vec::new();
     let mut endpoints = Vec::new();
     for c in &cuts {
@@ -958,25 +1068,12 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
         }
     }
     for o in &common {
-        for (i, c) in cuts[o.a].iter().enumerate() {
-            if c.measure < o.a0 - CUT_EPSILON || c.measure > o.a1 + CUT_EPSILON {
-                continue;
-            }
-            let m = if (c.measure - o.a0).abs() <= CUT_EPSILON {
-                Some(o.b0)
-            } else if (c.measure - o.a1).abs() <= CUT_EPSILON {
-                Some(o.b1)
-            } else {
-                paths[o.b]
-                    .nearest(
-                        paths[o.a].point(c.measure),
-                        tolerance,
-                        o.b0.min(o.b1),
-                        o.b0.max(o.b1),
-                        None,
-                    )
-                    .map(|p| p.measure)
-            };
+        let start = cuts[o.a].partition_point(|c| c.measure < o.a0 - CUT_EPSILON);
+        let end = cuts[o.a].partition_point(|c| c.measure <= o.a1 + CUT_EPSILON);
+        for (offset, c) in cuts[o.a][start..end].iter().enumerate() {
+            let i = start + offset;
+            let m = project_cut(c.measure, paths[o.a].point(c.measure), &paths[o.b],
+                o.a0, o.a1, o.b0, o.b1, tolerance);
             if let Some(m) = m {
                 let j = cuts[o.b].partition_point(|c| c.measure < m - CUT_EPSILON);
                 if cuts[o.b]
@@ -988,8 +1085,17 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
             }
         }
     }
+    eprintln!("Rail graph node joins: nodes={} elapsed={:.2}s",
+        nodes.endpoints.len(), join_started.elapsed().as_secs_f64());
+    let grouping_started = std::time::Instant::now();
     let mut pieces = Vec::new();
     for (i, e) in edges.into_iter().enumerate() {
+        if cuts[i].is_empty() {
+            // The entire overlap component fell back. Preserve the exact
+            // normalized source edge and all route/source memberships.
+            opaque.push(e);
+            continue;
+        }
         for (j, pair) in cuts[i].windows(2).enumerate() {
             if pair[1].measure - pair[0].measure < 0.001 {
                 continue;
@@ -1040,6 +1146,8 @@ fn consolidate_impl(mut input: Vec<Edge>, tolerance: f64, route_first: bool) -> 
     }
     opaque.extend(groups.into_values().flatten().map(|(e, _)| e));
     opaque.sort_by_key(Edge::id);
+    eprintln!("Rail graph grouping: output={} elapsed={:.2}s",
+        opaque.len(), grouping_started.elapsed().as_secs_f64());
     opaque
 }
 
@@ -1081,6 +1189,46 @@ mod tests {
             opaque: false,
         }
     }
+    #[test]
+    fn propagation_budget_retains_original_edges_and_unrelated_merges() {
+        let a = edge("a", "A", "B", vec![[0.0, 0.0], [0.01, 0.0]]);
+        let b = edge("b", "A", "B", vec![[0.0, 0.0], [0.005, 0.0], [0.01, 0.0]]);
+        let c = edge("c", "C", "D", vec![[1.0, 0.0], [1.01, 0.0]]);
+        let d = edge("d", "C", "D", vec![[1.0, 0.0], [1.01, 0.0]]);
+        let original = [a.id(), b.id()];
+        let out = consolidate_impl_with_limits(vec![a, b, c, d], 20.0, false, 512, 0);
+        assert_eq!(out.len(), 3);
+        for id in original {
+            assert!(out.iter().any(|e| e.id() == id));
+        }
+        let merged = out.iter().find(|e| e.routes.contains("c")).unwrap();
+        assert_eq!(merged.routes, BTreeSet::from(["c".to_owned(), "d".to_owned()]));
+        assert_eq!(merged.source_shape_ids, merged.routes);
+    }
+
+    #[test]
+    fn incremental_propagation_moves_station_cut_across_multiple_overlaps() {
+        let paths: Vec<_> = (0..3)
+            .map(|_| Path::new(vec![[0.0, 0.0], [0.01, 0.0]]).unwrap())
+            .collect();
+        let length = paths[0].length();
+        let mut cuts: Vec<_> = paths.iter().map(|p| vec![
+            Cut { measure: 0.0, endpoint: Endpoint::station("A") },
+            Cut { measure: p.length(), endpoint: Endpoint::station("B") },
+        ]).collect();
+        add_cut(&mut cuts[0], length * 0.5, Endpoint::station("middle"));
+        let mut common = vec![
+            Overlap { a: 0, b: 1, a0: 0.0, a1: length, b0: length, b1: 0.0 },
+            Overlap { a: 1, b: 2, a0: 0.0, a1: length, b0: 0.0, b1: length },
+        ];
+        propagate_cuts(&mut common, &paths, &mut cuts, 20.0, 32, 100);
+        assert_eq!(common.len(), 2);
+        assert!(cuts.iter().all(|c| c.iter().any(|c| {
+            (c.measure - length * 0.5).abs() <= CUT_EPSILON
+                && c.endpoint.station.as_deref() == Some("middle")
+        })));
+    }
+
     #[test]
     fn deep_canonical_parent_chain_is_stack_safe() {
         // A descending sequence of canonical virtual endpoints is allowed by
