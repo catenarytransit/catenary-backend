@@ -431,10 +431,10 @@ fn visit_legs(
         } else {
             (other, location)
         };
-        let Some(duration) = transfer_duration(tt, from, to, fp.seconds()) else {
+        let Some(duration) = transfer_duration(tt, from, to, fp.query_seconds()) else {
             continue;
         };
-        if try_transfer(from, to, other, fp.seconds(), duration) {
+        if try_transfer(from, to, other, fp.query_seconds(), duration) {
             return true;
         }
     }

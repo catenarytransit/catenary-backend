@@ -1,0 +1,185 @@
+name: Switzerland dominance footpath reduction
+
+on:
+  push:
+    branches: [experiment/footpath-dominance-certificates]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Measured repetitions per route and variant (1-20)
+        type: string
+        default: '2'
+      random_queries:
+        description: Seeded random station-to-station pairs per speed
+        type: string
+        default: '1000'
+      speeds:
+        description: 'JSON array of query-time transfer speeds (m/s)'
+        type: string
+        default: '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]'
+      service_date:
+        description: 'Swiss local date YYYY-MM-DD (empty: next weekday)'
+        type: string
+        default: ''
+      geometry:
+        description: "Production transfer graph or paper-style 7-day / 200m control"
+        type: choice
+        options:
+          - production
+          - paper-style
+        default: production
+      hypraptor_run_id:
+        description: 'HypRAPTOR run with swiss-inputs artifact (empty: latest unexpired snapshot)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: swiss-dominance-${{ github.ref }}-${{ github.sha }}-${{ inputs.geometry || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    outputs:
+      run_id: ${{ steps.source.outputs.run_id }}
+    steps:
+      - id: source
+        name: Select one exact shared HypRAPTOR snapshot for all speeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.hypraptor_run_id || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$REQUESTED_RUN" ]; then
+            [[ "$REQUESTED_RUN" =~ ^[0-9]+$ ]]
+            run_id="$REQUESTED_RUN"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts?name=swiss-inputs" | jq -e '.artifacts | any(.name == "swiss-inputs" and .expired == false)' >/dev/null
+          else
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=swiss-inputs&per_page=100" | jq -r '[.artifacts[] | select(.name == "swiss-inputs" and .expired == false and .workflow_run.head_branch == "experiment/swiss-mhypraptor")] | sort_by(.created_at) | last | .workflow_run.id // empty')
+            if [ -z "$run_id" ]; then echo 'No unexpired HypRAPTOR swiss-inputs artifact; supply a run ID or rerun the HypRAPTOR prepare job.' >&2; exit 1; fi
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Shared HypRAPTOR run: $run_id"
+  benchmark:
+    needs: snapshot
+    name: Benchmark ${{ matrix.speed }} m/s (${{ matrix.profile }})
+    strategy:
+      fail-fast: false
+      matrix:
+        speed: ${{ fromJSON(inputs.speeds || '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]') }}
+        profile: [matrix]
+        include:
+          - speed: '1.2'
+            profile: filtra-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BENCH_RANDOM_QUERIES: ${{ inputs.random_queries || '1000' }}
+      BENCH_SPEEDS: ${{ matrix.speed }}
+      BENCH_FILTRA_ONLY: ${{ matrix.profile == 'filtra-only' && '1' || '0' }}
+      FILTRA_THREADS: '4'
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      EDELWEISS_ENABLE_REALTIME_ROUTING: '0'
+      EDELWEISS_ENABLE_REALTIME_SOURCE_SYNC: '0'
+      EDELWEISS_ALLOW_ROUTING_INDEX_REBUILD: '0'
+      HYP_RUN_ID: ${{ needs.snapshot.outputs.run_id }}
+      BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
+      PYTHONUNBUFFERED: '1'
+      BENCH_ROUNDS: ${{ inputs.rounds || '2' }}
+      BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      # Avoid initializing the repository's unused pfaedle gitlink.
+      - name: Checkout exact benchmark revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/catenarytransit/catenary-backend.git
+          git remote add fork "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth 1 fork "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: catenary-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install benchmark helpers
+        run: python3 -m pip install 'osmium==4.3.2'
+      - uses: actions/download-artifact@v4
+        with:
+          name: swiss-inputs
+          run-id: ${{ needs.snapshot.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/hyp-inputs
+      - name: Adopt exact HypRAPTOR GTFS, OSM and checked boundary
+        run: |
+          tar -xf "$RUNNER_TEMP/hyp-inputs/swiss-inputs.tar"
+          python3 benchmarks/swiss_dominance.py --adopt-hypraptor-inputs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: swiss-dominance-gcc14
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            src/osm_manager -> target
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq gdb
+          if ! command -v diesel >/dev/null 2>&1; then
+            cargo install diesel_cli --no-default-features --features postgres --locked
+          fi
+      - name: Build release binaries and test dominance
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/experimental-revision.txt
+          git -C catenary-atlas rev-parse HEAD > benchmark-results/atlas-revision.txt
+          lscpu > benchmark-results/runner-cpu.txt
+          free -h > benchmark-results/runner-memory.txt
+          df -h > benchmark-results/runner-disk.txt
+          cargo build --release --bin maple --bin gentian --bin edelweiss --bin osr_worker
+          cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
+          bash src/osm_manager/build_matched_extractor.sh
+          cargo test --release --lib routing_common::pruning_experiment
+          cargo test --release --lib routing_common::footpath_dominance
+          cargo test --release --lib same_trip_dominance_preserves_point_frontiers
+          cargo test --release --lib guarded_dominance_requires_marked_ready_witness
+          cargo test --release --lib retained_candidate_lookup_handles_equal_costs
+          cargo test --release --lib routing_common::filtra_sidecar
+          cargo test --release --lib routing_common::routing_index
+      - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, run dominance and benchmark
+        run: python3 benchmarks/swiss_dominance.py --use-prepared-inputs
+      - name: Upload raw timings, journeys, sizes and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiss-dominance-${{ matrix.speed }}-${{ matrix.profile }}
+          path: benchmark-results/
+          if-no-files-found: warn
+          retention-days: 14

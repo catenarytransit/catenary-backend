@@ -42,3 +42,11 @@ pub(crate) mod transport_index;
 
 pub mod native_osr;
 pub mod osr_graph_identity;
+
+pub(crate) mod footpath_dominance;
+
+pub mod pruning_experiment;
+
+pub(crate) mod filtra;
+pub mod filtra_sidecar;
+pub(crate) mod precomputed_pruning;

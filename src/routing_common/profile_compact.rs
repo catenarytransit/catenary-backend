@@ -605,7 +605,7 @@ fn lower_bounds_with_realtime(
     topology
         .stations
         .iter()
-        .map(|&station| dist[station])
+        .map(|&station| crate::routing_common::pruning_experiment::lower_bound(dist[station]))
         .collect()
 }
 
@@ -1625,7 +1625,7 @@ impl ProfileSearchState {
                     tt.footpaths_from(LocationIdx(from as u32))
                 };
                 for fp in paths {
-                    let seconds = fp.seconds();
+                    let seconds = fp.query_seconds();
                     let at = if reverse {
                         t.saturating_sub(i64::from(seconds))
                     } else {

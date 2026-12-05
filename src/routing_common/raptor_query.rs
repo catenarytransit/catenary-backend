@@ -30,11 +30,40 @@ pub struct RaptorStats {
     /// RT shortcut edges examined during lower-bound Dijkstra.
     pub realtime_lower_bound_edges_examined: u64,
     pub footpath_edges_examined: u64,
+    pub precomputed_single_edges_avoided: u64,
+    pub precomputed_multi_edges_avoided: u64,
+    pub filtra_edges_avoided: u64,
+    pub hybrid_edges_avoided: u64,
+    pub precomputed_graph_points: u64,
+    pub filtra_graph_points: u64,
+    pub filtra_window_fallbacks: u64,
+    pub precomputed_speed_fallbacks: u64,
+    pub precomputed_realtime_fallbacks: u64,
+    pub filtra_mode_fallbacks: u64,
+    pub route_occurrences_marked: u64,
+    pub active_column_mask_probes: u64,
+    pub active_columns_skipped: u64,
+    pub footpaths_pruned_by_certificate: u64,
+    pub footpaths_pruned_by_multiple_witnesses: u64,
+    pub footpaths_pruned_by_window: u64,
+    pub footpath_blocks_skipped: u64,
+    pub footpath_edges_skipped_by_blocks: u64,
+    pub certificates_invalidated_by_speed: u64,
+    pub certificates_invalidated_by_realtime: u64,
+    pub route_prefix_events_skipped: u64,
+    pub route_suffix_events_skipped: u64,
+    pub transport_calendar_days_skipped: u64,
+    pub transport_columns_skipped_by_calendar: u64,
+    pub ultra_witness_prunes: u64,
+    pub filtra_witness_prunes: u64,
+    pub certificate_transport_probes: u64,
     pub walking_heap_pushes: u64,
     pub labels_improved: u64,
     pub labels_dominated: u64,
     pub round_copy_bytes: u64,
     pub route_scan_ms: f64,
+    pub route_mark_ms: f64,
+    pub route_scan_setup_ms: f64,
     /// Rounds whose routes were scanned concurrently (PONG remains ordered).
     pub parallel_route_scan_rounds: u64,
     /// Largest number of route-scan workers used by this query; zero if serial.
@@ -270,7 +299,7 @@ fn relax_walks_from(
                 break;
             }
             let to = edge.target().idx();
-            let seconds = edge.seconds();
+            let seconds = edge.query_seconds();
             if seconds == 0 {
                 continue;
             }

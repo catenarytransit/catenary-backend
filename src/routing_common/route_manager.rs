@@ -67,6 +67,7 @@ pub struct TransitRegion {
     geometry: Vec<geo::Geometry<f64>>,
     countries: Vec<String>,
     pub timetable: MappedTimetable,
+    timetable_path: PathBuf,
     /// Immutable, region-wide RAM realtime snapshot. A query pins one Arc
     /// before RAPTOR/PONG scanning; replacement cannot change its view.
     pub realtime: RwLock<Option<Arc<RegionRealtimeSnapshot>>>,
@@ -257,7 +258,111 @@ fn require_same_transit_region<'a>(
     Ok(origin)
 }
 
+/// Offline benchmark initialization metrics, never charged to a query.
+#[derive(Debug, Serialize)]
+pub struct FootpathDominancePreparation {
+    pub region: String,
+    pub original_edges: usize,
+    pub retained_edges: usize,
+    pub certificates: usize,
+    pub preprocessing_ms: f64,
+}
+
 impl Router {
+    /// Materialize the exact same OnceLock used by the static RAPTOR engine.
+    /// Call before the benchmark readiness handshake; server startup remains unchanged.
+    pub fn prepare_footpath_dominance(&self) -> Result<Vec<FootpathDominancePreparation>> {
+        let mut prepared = Vec::with_capacity(self.transit.len());
+        for region in &self.transit {
+            let tt = region.timetable.view()?;
+            let transports = region.lower_bound_topology.transport_index();
+            let start = Instant::now();
+            let index = transports.dominance.get_or_init(||
+                crate::routing_common::footpath_dominance::DominanceIndex::build(&tt));
+            let preprocessing_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let original_edges = tt.footpaths_out().len();
+            prepared.push(FootpathDominancePreparation {
+                region: region.id.clone(),
+                original_edges,
+                retained_edges: original_edges - index.certificates.len(),
+                certificates: index.certificates.len(),
+                preprocessing_ms,
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Prewarm the nominal, speed-independent gap index before benchmark readiness.
+    pub fn prepare_pruning_experiment(&self) -> Result<serde_json::Value> {
+        let mut rows = Vec::new();
+        for region in &self.transit {
+            let tt = region.timetable.view()?;
+            let transports = region.lower_bound_topology.transport_index();
+            let start = Instant::now();
+            let gaps = transports.pruning_gaps.get_or_init(||
+                crate::routing_common::pruning_experiment::GapIndex::build(&tt));
+            rows.push(serde_json::json!({"region": region.id, "gap_index_heap_bytes": gaps.heap_bytes(),
+                "preprocessing_ms": start.elapsed().as_secs_f64()*1000.0}));
+        }
+        Ok(serde_json::json!(rows))
+    }
+
+    /// Prepare all expensive structures before the JSONL readiness handshake.
+    /// Exact speed and FILTRA time interval are supplied by the benchmark.
+    pub fn prepare_precomputed_pruning(&self, speeds:&[u32], window:Option<(i64,i64)>) -> Result<serde_json::Value> {
+        let mut rows=Vec::new();
+        for region in &self.transit {
+            let tt=region.timetable.view()?;
+            let transports=region.lower_bound_topology.transport_index();
+            let start=Instant::now();
+            let filtra_only=std::env::var("BENCH_FILTRA_ONLY").as_deref()==Ok("1");
+            let prep=transports.precomputed_pruning.get_or_init(||if filtra_only {
+                crate::routing_common::precomputed_pruning::Precomputed::filtra_only()
+            } else {crate::routing_common::precomputed_pruning::Precomputed::build(&tt)});
+            let calendar_start=Instant::now();
+            let mut mask_bytes=0usize;
+            let mut chains=0usize;
+            for route in &transports.routes {
+                if filtra_only {break;}
+                for chain in route {
+                    mask_bytes+=chain.prepare_active_columns(&tt).bytes();
+                    chains+=1;
+                }
+            }
+            let calendar_ms=calendar_start.elapsed().as_secs_f64()*1000.0;
+            let window=window.and_then(|(from,to)|crate::routing_common::filtra_sidecar::clamp_window(&tt,from,to))
+                .map(|(from,to)|crate::routing_common::precomputed_pruning::Window{from,to});
+            let fingerprint=window.map(|_|region.timetable.content_fingerprint());
+            let mut views=Vec::new();
+            for &speed in speeds {
+                eprintln!("precomputed pruning: preparing {} at {} mm/s (FILTRA window {:?})",region.id,speed,window);
+                let load_start=Instant::now();
+                let persisted=if let (Some(w),Some(fingerprint))=(window,fingerprint) {
+                    match crate::routing_common::filtra_sidecar::load_for_timetable(&region.timetable_path,&tt,fingerprint,
+                        speed,w.from,w.to) {
+                        Ok(p)=>Some(p),
+                        Err(error)=>{
+                            if std::env::var("BENCH_REQUIRE_PERSISTED_FILTRA").as_deref()==Ok("1") {
+                                return Err(error.context(format!("required FILTRA sidecar for {} at {speed}",region.id)));
+                            }
+                            eprintln!("FILTRA unavailable for {} at {speed}: {error:#}; using base graph",region.id);
+                            None
+                        }
+                    }
+                } else {None};
+                let load_ms=load_start.elapsed().as_secs_f64()*1000.0;
+                let v=prep.prepare(&tt,speed,window,persisted)?;
+                let mut report=v.report.clone();
+                report["filtra_load_ms"]=serde_json::json!(load_ms);
+                views.push(report);
+            }
+            rows.push(serde_json::json!({"region":region.id,"preparation_ms":start.elapsed().as_secs_f64()*1000.0,
+                "active_column_heap_bytes":mask_bytes,"active_column_chains":chains,"active_column_preprocessing_ms":calendar_ms,
+                "views":views}));
+        }
+        Ok(serde_json::json!(rows))
+    }
+
     pub fn street_region_ids(&self) -> impl Iterator<Item = &str> {
         self.streets.iter().map(|region| region.id.as_str())
     }
@@ -488,6 +593,7 @@ impl Router {
                 geometry: geometries,
                 countries: region.countries.clone(),
                 timetable,
+                timetable_path: path,
                 realtime: RwLock::new(None),
                 metadata,
                 lower_bound_topology,
