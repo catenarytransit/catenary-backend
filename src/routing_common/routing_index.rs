@@ -479,6 +479,7 @@ pub(crate) fn load(
                 n_patterns: descriptor.n_patterns as usize,
                 calendars: IndexArray::mapped(Arc::clone(&bytes), descriptor.calendars)?,
                 event_days: IndexArray::mapped(Arc::clone(&bytes), descriptor.event_days)?,
+                    active_columns: std::sync::OnceLock::new(),
             });
         }
         routes.push(chains);
@@ -504,7 +505,7 @@ pub(crate) fn load(
         maximum: h.importance_maximum,
     };
     Ok(LowerBoundTopology {
-        transports: Arc::new(TransportIndex { routes, dominance: std::sync::OnceLock::new(), pruning_gaps: std::sync::OnceLock::new() }),
+        transports: Arc::new(TransportIndex { routes, dominance: std::sync::OnceLock::new(), pruning_gaps: std::sync::OnceLock::new(), precomputed_pruning: std::sync::OnceLock::new() }),
         forward: read_graph(&bytes, h.forward_offsets, h.forward_edges, n)?,
         reverse: read_graph(&bytes, h.reverse_offsets, h.reverse_edges, n)?,
         stations,

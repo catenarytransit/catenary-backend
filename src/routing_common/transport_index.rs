@@ -30,9 +30,74 @@ pub(crate) struct TransportChain {
     /// Union of service calendars shifted to all days on which a vehicle runs.
     /// This can extend past the last start day for overnight vehicles.
     pub(crate) event_days: IndexArray<u64>,
+    pub(crate) active_columns: std::sync::OnceLock<ActiveColumns>,
 }
 
+/// Exact service-day eligibility, transposed from the transport calendars.
+/// Same-day-offset vectors are an invariant of every FIFO chain. Uniform
+/// calendars share a single bitfield, avoiding a large mask for singleton chains.
+pub(crate) enum ActiveColumns {
+    Uniform(BitfieldIdx),
+    Words { stride:usize, days:usize, bits:Vec<u64> },
+    Fallback,
+}
+impl ActiveColumns {
+    fn build(chain:&TransportChain,tt:&ZeroCopyTimetable<'_>)->Self {
+        let n=chain.transports.len();
+        if n==0 {return Self::Fallback;}
+        if chain.calendars.iter().all(|&c|c==chain.calendars[0]) {
+            return Self::Uniform(chain.calendars[0]);
+        }
+        let days=tt.header().day_count as usize;
+        let stride=n.div_ceil(64);
+        // Bound experimental memory for unusual, very large chains.
+        let Some(words)=days.checked_mul(stride).filter(|&v|v<=1_000_000) else {return Self::Fallback;};
+        let mut bits=vec![0u64;words];
+        for (col,&calendar) in chain.calendars.iter().enumerate() {
+            for (wi,&word) in tt.bitfields()[calendar.idx()].words.iter().enumerate() {
+                let mut mask=word;
+                while mask!=0 {
+                    let day=wi*64+mask.trailing_zeros() as usize;
+                    if day<days {bits[day*stride+col/64]|=1u64<<(col%64);}
+                    mask &= mask-1;
+                }
+            }
+        }
+        Self::Words{stride,days,bits}
+    }
+    pub(crate) fn bytes(&self)->usize {
+        match self {Self::Words{bits,..}=>bits.capacity()*8,_=>0}
+    }
+    fn next(&self, tt:&ZeroCopyTimetable<'_>, day:usize, n:usize, pos:usize, reverse:bool)->Option<usize> {
+        if pos>=n {return None;}
+        match self {
+            Self::Uniform(calendar)=>tt.bitfields()[calendar.idx()].test(day).then_some(pos),
+            Self::Fallback=>Some(pos),
+            Self::Words{stride,days,bits}=>{
+                if day>=*days {return None;}
+                let row=&bits[day*stride..(day+1)*stride];
+                let col=if reverse {n-1-pos}else{pos};
+                let mut w=col/64;
+                let mut word=row[w] & if reverse {u64::MAX>>(63-col%64)} else {u64::MAX<<(col%64)};
+                loop {
+                    if word!=0 {
+                        let col=w*64+if reverse {63-word.leading_zeros() as usize}else{word.trailing_zeros() as usize};
+                        if col>=n {return None;}
+                        return Some(if reverse {n-1-col}else{col});
+                    }
+                    if reverse {
+                        if w==0 {return None;} w-=1;
+                    }else {w+=1;if w>=*stride{return None;}}
+                    word=row[w];
+                }
+            }
+        }
+    }
+}
 impl TransportChain {
+    pub(crate) fn prepare_active_columns(&self,tt:&ZeroCopyTimetable<'_>)->&ActiveColumns {
+        self.active_columns.get_or_init(||ActiveColumns::build(self,tt))
+    }
     /// Find the next active event-day word without testing empty days one by one.
     fn next_active_day(&self, day: i64, reverse: bool) -> Option<i64> {
         let max = i64::try_from(self.event_days.len().checked_mul(64)?.checked_sub(1)?).ok()?;
@@ -114,7 +179,9 @@ impl TransportChain {
         }
         let last_day = (limit - base).div_euclid(DAY);
         let mut day = first_day;
-        let skip_calendar = crate::routing_common::pruning_experiment::config().calendar();
+        let cfg = crate::routing_common::pruning_experiment::config();
+        let skip_calendar = cfg.calendar();
+        let exact_columns = if cfg.active_columns() { self.active_columns.get() } else { None };
         while if reverse {
             day >= last_day
         } else {
@@ -160,9 +227,22 @@ impl TransportChain {
                         }
                     }
                 }
-                for pos in first..n {
+                let mut pos=first;
+                while pos<n {
+                    if let Some(mask)=exact_columns {
+                        // All columns in a chain have the same event day
+                        // offset at this slot, including overnight services.
+                        let sd=day-self.event_offset(0,slot)/DAY;
+                        let next=if sd<0 || sd>=i64::from(tt.header().day_count) {None}
+                            else {mask.next(tt,sd as usize,n,pos,reverse)};
+                        stats.active_column_mask_probes+=1;
+                        stats.active_columns_skipped += next.unwrap_or(n).saturating_sub(pos) as u64;
+                        let Some(next)=next else {break;};
+                        pos=next;
+                    }
                     stats.transport_lookup_probes += 1;
                     let col = column(pos);
+                    pos+=1;
                     let offset = self.event_offset(col, slot);
                     let event = base + day * DAY + offset % DAY;
                     if if reverse {
@@ -199,6 +279,7 @@ pub(crate) struct TransportIndex {
     pub(crate) routes: Vec<Vec<TransportChain>>,
     pub(crate) dominance: std::sync::OnceLock<crate::routing_common::footpath_dominance::DominanceIndex>,
     pub(crate) pruning_gaps: std::sync::OnceLock<crate::routing_common::pruning_experiment::GapIndex>,
+    pub(crate) precomputed_pruning: std::sync::OnceLock<crate::routing_common::precomputed_pruning::Precomputed>,
 }
 
 impl TransportIndex {
@@ -322,11 +403,12 @@ impl TransportIndex {
                     n_patterns,
                     calendars: IndexArray::owned(calendars),
                     event_days: IndexArray::owned(event_days),
+                    active_columns: std::sync::OnceLock::new(),
                 });
             }
             routes.push(chains);
         }
-        Self { routes, dominance: std::sync::OnceLock::new(), pruning_gaps: std::sync::OnceLock::new() }
+        Self { routes, dominance: std::sync::OnceLock::new(), pruning_gaps: std::sync::OnceLock::new(), precomputed_pruning: std::sync::OnceLock::new() }
     }
 }
 

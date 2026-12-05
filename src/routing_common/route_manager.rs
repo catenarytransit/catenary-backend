@@ -306,6 +306,42 @@ impl Router {
         Ok(serde_json::json!(rows))
     }
 
+    /// Prepare all expensive structures before the JSONL readiness handshake.
+    /// Exact speed and FILTRA time interval are supplied by the benchmark.
+    pub fn prepare_precomputed_pruning(&self, speeds:&[u32], window:Option<(i64,i64)>) -> Result<serde_json::Value> {
+        let mut rows=Vec::new();
+        for region in &self.transit {
+            let tt=region.timetable.view()?;
+            let transports=region.lower_bound_topology.transport_index();
+            let start=Instant::now();
+            let prep=transports.precomputed_pruning.get_or_init(||crate::routing_common::precomputed_pruning::Precomputed::build(&tt));
+            let calendar_start=Instant::now();
+            let mut mask_bytes=0usize;
+            let mut chains=0usize;
+            for route in &transports.routes {
+                for chain in route {
+                    mask_bytes+=chain.prepare_active_columns(&tt).bytes();
+                    chains+=1;
+                }
+            }
+            let calendar_ms=calendar_start.elapsed().as_secs_f64()*1000.0;
+            let window=window.map(|(from,to)| crate::routing_common::precomputed_pruning::Window {
+                from:from.max(i64::from(tt.header().first_utc_day)*86_400),
+                to:to.min((i64::from(tt.header().first_utc_day)+i64::from(tt.header().day_count))*86_400)
+            }).filter(|w|w.from<w.to);
+            let mut views=Vec::new();
+            for &speed in speeds {
+                eprintln!("precomputed pruning: preparing {} at {} mm/s (FILTRA window {:?})",region.id,speed,window);
+                let v=prep.prepare(&tt,speed,window)?;
+                views.push(v.report.clone());
+            }
+            rows.push(serde_json::json!({"region":region.id,"preparation_ms":start.elapsed().as_secs_f64()*1000.0,
+                "active_column_heap_bytes":mask_bytes,"active_column_chains":chains,"active_column_preprocessing_ms":calendar_ms,
+                "views":views}));
+        }
+        Ok(serde_json::json!(rows))
+    }
+
     pub fn street_region_ids(&self) -> impl Iterator<Item = &str> {
         self.streets.iter().map(|region| region.id.as_str())
     }

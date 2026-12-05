@@ -89,6 +89,9 @@ pub(crate) struct NigiriRaptor {
     station_mark_: Marks,
     prev_station_mark_: Marks,
     route_mark_: Marks,
+    route_start_: Vec<usize>,
+    speed_views: Option<Arc<crate::routing_common::precomputed_pruning::SpeedViews>>,
+    filtra_point_valid: bool,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
     pub(crate) allowed_modes: u16,
@@ -192,6 +195,11 @@ impl NigiriRaptor {
             station_mark_: Marks::new(n),
             prev_station_mark_: Marks::new(n),
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
+            route_start_: vec![0;tt.route_transport_ranges().len()],
+            speed_views: if realtime.is_none() && pruning::config().precomputed_graph() {
+                topology.transport_index().precomputed_pruning.get().and_then(|p|p.get(pruning::config().speed_mm_s))
+            } else {None},
+            filtra_point_valid:false,
             reverse,
             target,
             allowed_modes: q.allowed_modes,
@@ -336,6 +344,22 @@ impl NigiriRaptor {
         } else {
             0
         };
+        let cfg=pruning::config();
+        self.filtra_point_valid=false;
+        if cfg.precomputed_graph() {
+            if self.realtime.is_some() { self.stats_.precomputed_realtime_fallbacks+=1; }
+            else if let Some(v)=&self.speed_views {
+                debug_assert_eq!(v.speed,cfg.speed_mm_s);
+                self.stats_.precomputed_graph_points+=1;
+                if cfg.wants_filtra() {
+                    if self.allowed_modes!=u16::MAX {self.stats_.filtra_mode_fallbacks+=1;}
+                    else if v.window.is_some_and(|w|w.contains(anchor,worst_time_at_dest)) && v.filtra.is_some() {
+                        self.filtra_point_valid=true;
+                        self.stats_.filtra_graph_points+=1;
+                    } else { self.stats_.filtra_window_fallbacks+=1; }
+                }
+            } else { self.stats_.precomputed_speed_fallbacks+=1; }
+        }
         self.next_start_time();
         let starts = if self.reverse { &q.egress } else { &q.access };
         for ep in starts {
@@ -371,6 +395,20 @@ impl NigiriRaptor {
             let mut any_marked = false;
             for &stop in &marked {
                 if stop == self.target {
+                    continue;
+                }
+                if cfg.positions() && let Some(p)=self.transports.precomputed_pruning.get() {
+                    for occ in p.occurrences.at(LocationIdx(stop as u32)) {
+                        if !(if self.reverse {occ.reverse}else{occ.forward}) ||
+                            !crate::routing_common::mode_filter::allows_route(tt,occ.route,self.allowed_modes) {continue;}
+                        let r=occ.route.idx();
+                        let step=if self.reverse {tt.stops_on(occ.route).len()-1-occ.position as usize}else{occ.position as usize};
+                        if !self.route_mark_.test(r) {self.route_start_[r]=step;}
+                        else {self.route_start_[r]=self.route_start_[r].min(step);}
+                        any_marked=true;
+                        self.route_mark_.set(r);
+                        self.stats_.route_occurrences_marked+=1;
+                    }
                     continue;
                 }
                 for &route in tt.routes_at(LocationIdx(stop as u32)) {
@@ -540,6 +578,7 @@ impl NigiriRaptor {
             base: self.base_,
             previous: &self.round_times_[k - 1],
             marked: &self.prev_station_mark_,
+            route_starts: (pruning::config().positions() && self.transports.precomputed_pruning.get().is_some()).then_some(&self.route_start_[..]),
             lower_bounds: &self.lb_,
             destination_bound: self.time_at_dest_[k],
             ping_bounds: self
@@ -797,13 +836,35 @@ impl NigiriRaptor {
         // for cross-direction bounds. No schedule certificate survives a
         // realtime publication until an overlay-aware proof is implemented.
         let dynamic = self.bounds_last_k_ != 0 && (cfg.gap() || cfg.event());
+        // Resolve the exact cached graph once per transfer phase. A missing
+        // speed/window or any realtime publication uses the original graph.
+        let view=self.speed_views.clone();
+        let custom=view.as_ref().and_then(|v|match cfg.variant {
+            Variant::ParametricLegacy=>Some((&v.single,Variant::ParametricLegacy)),
+            Variant::PrecomputedMulti=>Some((&v.multi,Variant::PrecomputedMulti)),
+            Variant::ParametricFiltra if self.filtra_point_valid=>v.filtra.as_ref().map(|x|(x,Variant::ParametricFiltra)),
+            Variant::Hybrid|Variant::AllPrecomputed if self.filtra_point_valid=>v.hybrid.as_ref().map(|x|(x,Variant::Hybrid)),
+            Variant::Hybrid|Variant::AllPrecomputed=>Some((&v.multi,Variant::PrecomputedMulti)),
+            _=>None,
+        });
         let froms = self.prev_station_mark_.indices();
         for from in froms {
             let tmp = self.tmp_[from];
             if tmp == self.invalid() { continue; }
             let full = if self.reverse { tt.footpaths_to(LocationIdx(from as u32)) }
                 else { tt.footpaths_from(LocationIdx(from as u32)) };
-            let paths = if let Some(index)=dominance { index.paths(LocationIdx(from as u32),self.reverse) } else { full };
+            let paths = if let Some((index,variant))=custom {
+                let paths=index.paths(LocationIdx(from as u32),self.reverse);
+                let avoided=full.len().saturating_sub(paths.len()) as u64;
+                match variant {
+                    Variant::ParametricLegacy=>self.stats_.precomputed_single_edges_avoided+=avoided,
+                    Variant::PrecomputedMulti=>self.stats_.precomputed_multi_edges_avoided+=avoided,
+                    Variant::ParametricFiltra=>self.stats_.filtra_edges_avoided+=avoided,
+                    Variant::Hybrid=>self.stats_.hybrid_edges_avoided+=avoided,
+                    _=>{}
+                }
+                paths
+            } else if let Some(index)=dominance { index.paths(LocationIdx(from as u32),self.reverse) } else { full };
             if dominance.is_some() { self.stats_.footpaths_pruned_by_certificate += full.len().saturating_sub(paths.len()) as u64; }
             'blocks: for block in paths.chunks(16) {
                 if cfg.blocks() && self.bounds_last_k_ != 0 {
@@ -898,6 +959,7 @@ struct RouteScan<'a> {
     base: i64,
     previous: &'a [DeltaTime],
     marked: &'a Marks,
+    route_starts: Option<&'a [usize]>,
     lower_bounds: &'a [u32],
     destination_bound: DeltaTime,
     ping_bounds: Option<&'a [DeltaTime]>,
@@ -919,7 +981,11 @@ impl RouteScan<'_> {
         // an independent Nigiri loader route for transport selection.
         let transports = self.transports;
         let pos_at = |step: usize| if self.reverse { stops.len()-1-step } else { step };
-        let (start_step, end_step) = if pruning::config().range() {
+        let (start_step, end_step) = if let Some(starts)=self.route_starts {
+            let start=starts[route.idx()];
+            stats.route_prefix_events_skipped+=(start*transports.chains(route).len()) as u64;
+            (start,stops.len())
+        } else if pruning::config().range() {
             let start = (0..stops.len()).find(|&step| {
                 let p = pos_at(step); let stop = stops[p]; let loc = stop.location().idx();
                 (if self.reverse { stop.inbound() && p > 0 } else { stop.outbound() && p+1 < stops.len() })
@@ -1074,6 +1140,8 @@ impl RouteBuffer {
         to.transport_days_tested += from.transport_days_tested;
         to.active_transport_days += from.active_transport_days;
         to.transport_bound_prunes += from.transport_bound_prunes;
+        to.active_column_mask_probes+=from.active_column_mask_probes;
+        to.active_columns_skipped+=from.active_columns_skipped;
         to.route_prefix_events_skipped += from.route_prefix_events_skipped;
         to.route_suffix_events_skipped += from.route_suffix_events_skipped;
         to.transport_calendar_days_skipped += from.transport_calendar_days_skipped;
