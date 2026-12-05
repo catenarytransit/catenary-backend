@@ -102,3 +102,14 @@ speedup calculations. Production flag remains opt-in.
 ## Preprocessing experiment v2
 
 Seven new variants use exact integer speed keys. The original graph is never rewritten. Same-vehicle occurrence coverage is precomputed across all timing profiles, then customized outside measured queries. FILTRA uses the original PR #324 two-round search in strict egress mode with explicit speed passed to every worker. Its finite time window is checked per point search; any unsupported window or filtered modes falls back. Hybrid applies multi-witness proofs only to surviving FILTRA edges, not an independent mask intersection. All schedule-dependent views fail open with realtime. Route positions include repeated occurrences; exact service-day column masks preserve realtime suppression. The benchmark uses 1000 random station pairs per speed in both regions and seeded shuffled execution order. FILTRA coverage defaults to one day before and two days after the requested day; benchmark journeys are capped at 12 hours and initial search window is one hour. Point searches outside the prepared window fall back, counted separately. The exact speed certificates do not interpolate FILTRA decisions across speeds. Preparation time and memory are reported separately from query timing.
+
+## Persisted FILTRA (v1)
+
+Gentian can publish a bit-packed FILTRA mask for each exact integer speed and UTC interval, either as part of the normal build (add the three FILTRA options) or against an existing timetable:
+
+```sh
+gentian --precompute-filtra compiled/routing/switzerland.bin \\
+  --filtra-speed-mm-s 1200 --filtra-from-unix 1796428800 --filtra-to-unix 1796688000
+```
+
+Repeat the speed option for additional speed keys. The interval is clamped to the compiled service horizon and limited to fourteen days. A sidecar is written atomically next to the timetable; its name contains the speed and clamped window. The format includes the complete pinned timetable BLAKE3 fingerprint, exact speed and window, edge count, compiler statistics and checksum. Deploy the sidecar with its matching timetable. Edelweiss never performs the expensive two-round FILTRA search; a missing, invalid, or incompatible sidecar falls back to the base graph. The benchmark sets BENCH_REQUIRE_PERSISTED_FILTRA=1 to reject missing sidecars. Real-time/mode/window fallbacks still apply. Both benchmark runners build sidecars with Gentian before starting the query worker and report compiler time, sidecar bytes, loader time and materialization separately. These are exact-speed masks, not interpolated or parametric certificates. Bump the sidecar version when the FILTRA proof or transfer-cost model changes.

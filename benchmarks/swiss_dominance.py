@@ -232,6 +232,7 @@ def env_for(mode):
     return dict(os.environ, DATABASE_URL=database(mode),
                 EDELWEISS_FOOTPATH_DOMINANCE="0",
                 BENCH_PRECOMPUTED_SPEEDS=",".join(map(str,SPEEDS)),
+                BENCH_REQUIRE_PERSISTED_FILTRA="1",
                 BENCH_PREWARM_LEGACY="1" if any("legacy" in variants(s) for s in SPEEDS) else "0",
                 GENTIAN_BENCH_PACKED_OFFSETS="0",
                 MAPLE_SYRUP_V2_CONFIG=str(WORK / "v2.toml"))
@@ -512,6 +513,14 @@ def configure_filtra_window(day, zone):
     os.environ["BENCH_FILTRA_FROM"] = str(int((midnight-timedelta(days=before)).timestamp()))
     os.environ["BENCH_FILTRA_TO"] = str(int((midnight+timedelta(days=after)).timestamp()))
 
+def prepare_persisted_filtra(timetable):
+    cmd = [binaries("main") / "gentian", "--precompute-filtra", timetable,
+           "--filtra-from-unix", os.environ["BENCH_FILTRA_FROM"],
+           "--filtra-to-unix", os.environ["BENCH_FILTRA_TO"]]
+    for speed in SPEEDS:
+        cmd.extend(["--filtra-speed-mm-s", str(round(speed * 1000))])
+    run(cmd, "filtra.log", timeout=7200)
+
 @contextmanager
 def benchmark_workers():
     # One persistent router means no duplicate OSR/timetable mappings or
@@ -631,11 +640,11 @@ def report(rows, builds, parity_errors):
         lines.append(f"| {name} total | {total:,} | {total/2**20:.3f} |")
     lines.append("")
     for region in startup["pruning_preparation"]:
-        lines.append(f"- {region['region']}: nominal gap index {region['gap_index_heap_bytes']:,} estimated heap bytes; {region['preprocessing_ms']/1000:.3f} s preprocessing. No new persisted pruning sidecar.")
+        lines.append(f"- {region['region']}: nominal gap index {region['gap_index_heap_bytes']:,} estimated heap bytes; {region['preprocessing_ms']/1000:.3f} s preprocessing.")
     for region in startup["precomputed_preparation"]:
         lines.append(f"- {region['region']}: active-column masks {region['active_column_heap_bytes']:,} bytes, {region['active_column_preprocessing_ms']/1000:.3f}s")
         for v in region["views"]:
-            lines.append(f"- {v['speed_mm_s']/1000:g} m/s: {v['original_edges']:,} original edges; single {v['single_edges']:,}; multi {v['multi_edges']:,}; FILTRA {v['filtra_edges']}; hybrid {v['hybrid_edges']}; coverage {v['coverage_heap_bytes']:,} bytes; FILTRA {v['filtra_ms']/1000:.3f}s; customization {v['customization_ms']/1000:.3f}s")
+            lines.append(f"- {v['speed_mm_s']/1000:g} m/s: {v['original_edges']:,} original edges; single {v['single_edges']:,}; multi {v['multi_edges']:,}; FILTRA {v['filtra_edges']}; hybrid {v['hybrid_edges']}; coverage {v['coverage_heap_bytes']:,} bytes; Gentian FILTRA {v['filtra_ms']/1000:.3f}s; sidecar {v['filtra_sidecar_bytes']:,} bytes, load {v['filtra_load_ms']/1000:.3f}s, materialize {v['filtra_materialize_ms']/1000:.3f}s; customization {v['customization_ms']/1000:.3f}s")
             lines.append(f"  - RAM adjacency bytes (single/multi/FILTRA/hybrid): {v['single_heap_bytes']}/{v['multi_heap_bytes']}/{v['filtra_heap_bytes']}/{v['hybrid_heap_bytes']}")
     for region in startup.get("preparation", []):
         lines.append(f"- Legacy: {region['certificates']:,} certificates; {region['preprocessing_ms']/1000:.3f}s preprocessing.")
@@ -1033,13 +1042,14 @@ def main():
         patch_atlas("http://127.0.0.1:8765/switzerland.zip")
         builds = {}
         builds["main"] = compile_mode("main", first_day)
+        configure_filtra_window(day, "Europe/Zurich")
+        prepare_persisted_filtra(WORK / "main" / "switzerland.bin")
         builds["main"]["sizes"] = sizes("main")
         dump(OUT / "builds-and-sizes.json", builds)
         rows = []
         parity_errors = []
         random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
         random_done = random_skipped = 0
-        configure_filtra_window(day, "Europe/Zurich")
         with benchmark_workers() as workers:
             for name, request in queries(day):
                 if name.startswith("random-") and random_done >= random_target:

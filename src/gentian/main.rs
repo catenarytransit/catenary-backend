@@ -105,6 +105,22 @@ struct Args {
     #[arg(long, value_name = "TIMETABLE_PATH", conflicts_with_all = ["region", "sources", "build", "list_chateaux", "list_timetable_sizes", "inspect_timetable", "output"])]
     precompute_routing_index: Option<PathBuf>,
 
+    /// Publish exact-speed FILTRA sidecars for an existing compiled timetable.
+    #[arg(long, value_name="TIMETABLE_PATH", conflicts_with_all=["region","sources","build","inspect_timetable","precompute_routing_index","output","list_timetable_sizes"])]
+    precompute_filtra: Option<PathBuf>,
+
+    /// Exact transfer speed in mm/s; repeat for several speeds.
+    #[arg(long, value_name="MM_PER_S")]
+    filtra_speed_mm_s: Vec<u32>,
+
+    /// Inclusive start of FILTRA's prepared UTC interval.
+    #[arg(long)]
+    filtra_from_unix: Option<i64>,
+
+    /// Exclusive end of FILTRA's prepared UTC interval.
+    #[arg(long)]
+    filtra_to_unix: Option<i64>,
+
     /// Override the configured timetable directory when listing file sizes.
     #[arg(long, requires = "list_timetable_sizes")]
     data_dir: Option<PathBuf>,
@@ -211,6 +227,24 @@ fn main() -> Result<()> {
         }
     }
 
+    let publish_filtra = |path: &Path| -> Result<()> {
+        ensure!(!args.filtra_speed_mm_s.is_empty(),"--filtra-speed-mm-s is required");
+        let from=args.filtra_from_unix.context("--filtra-from-unix is required")?;
+        let to=args.filtra_to_unix.context("--filtra-to-unix is required")?;
+        for &speed in &args.filtra_speed_mm_s {
+            let output=catenary::routing_common::filtra_sidecar::build_for_timetable(path,speed,from,to)?;
+            println!("Published FILTRA sidecar {}",output.display());
+        }
+        Ok(())
+    };
+    if let Some(path)=args.precompute_filtra.as_deref() {
+        return publish_filtra(path);
+    }
+    if !args.filtra_speed_mm_s.is_empty() || args.filtra_from_unix.is_some() || args.filtra_to_unix.is_some() {
+        ensure!(args.build,"FILTRA options require --build or --precompute-filtra");
+        ensure!(!args.filtra_speed_mm_s.is_empty() && args.filtra_from_unix.is_some() && args.filtra_to_unix.is_some(),
+            "all three FILTRA options are required");
+    }
     if let Some(path) = args.precompute_routing_index.as_deref() {
         let output = catenary::routing_common::routing_index::build_for_timetable(path)?;
         println!("Published precomputed routing index {}", output.display());
@@ -337,6 +371,7 @@ fn main() -> Result<()> {
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
         )?;
+        if !args.filtra_speed_mm_s.is_empty() { publish_filtra(&output)?; }
         return file_sizes::print_published(&selection.id, &output);
     }
     let output = match args.output.as_deref().filter(|p| !p.as_os_str().is_empty()) {
