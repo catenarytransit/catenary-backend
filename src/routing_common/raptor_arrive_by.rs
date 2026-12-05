@@ -113,7 +113,7 @@ fn relax_reverse_walks(
                 break;
             }
             let from = edge.target().idx();
-            let seconds = edge.seconds();
+            let seconds = edge.query_seconds();
             if seconds == 0 {
                 continue;
             }

@@ -141,7 +141,7 @@ fn fastest_direct(tt: &ZeroCopyTimetable<'_>, q: &Query, reverse: bool) -> Optio
             if !targets.contains_key(&path.target().0) {
                 continue;
             }
-            let distance = distance.saturating_add(path.seconds());
+            let distance = distance.saturating_add(path.query_seconds());
             let old = distances.entry(path.target().0).or_insert(u32::MAX);
             if distance < *old {
                 *old = distance;
@@ -605,8 +605,8 @@ fn alternative_walks(tt: &ZeroCopyTimetable<'_>, stop: u32, outgoing: bool) -> H
     for path in paths {
         walks
             .entry(path.target().0)
-            .and_modify(|d| *d = (*d).min(path.seconds()))
-            .or_insert(path.seconds());
+            .and_modify(|d| *d = (*d).min(path.query_seconds()))
+            .or_insert(path.query_seconds());
     }
     walks
 }

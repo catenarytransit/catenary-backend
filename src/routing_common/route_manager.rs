@@ -291,6 +291,21 @@ impl Router {
         Ok(prepared)
     }
 
+    /// Prewarm the nominal, speed-independent gap index before benchmark readiness.
+    pub fn prepare_pruning_experiment(&self) -> Result<serde_json::Value> {
+        let mut rows = Vec::new();
+        for region in &self.transit {
+            let tt = region.timetable.view()?;
+            let transports = region.lower_bound_topology.transport_index();
+            let start = Instant::now();
+            let gaps = transports.pruning_gaps.get_or_init(||
+                crate::routing_common::pruning_experiment::GapIndex::build(&tt));
+            rows.push(serde_json::json!({"region": region.id, "gap_index_heap_bytes": gaps.heap_bytes(),
+                "preprocessing_ms": start.elapsed().as_secs_f64()*1000.0}));
+        }
+        Ok(serde_json::json!(rows))
+    }
+
     pub fn street_region_ids(&self) -> impl Iterator<Item = &str> {
         self.streets.iter().map(|region| region.id.as_str())
     }

@@ -272,7 +272,7 @@ pub(super) fn valid_journey_with_realtime(
                         || tt
                             .footpaths_from(LocationIdx(from_stop))
                             .iter()
-                            .any(|f| f.target().0 == to_stop && f.seconds() == seconds))
+                            .any(|f| f.target().0 == to_stop && f.query_seconds() == seconds))
                 {
                     return false;
                 }

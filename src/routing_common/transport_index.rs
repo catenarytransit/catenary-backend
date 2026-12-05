@@ -33,6 +33,23 @@ pub(crate) struct TransportChain {
 }
 
 impl TransportChain {
+    /// Find the next active event-day word without testing empty days one by one.
+    fn next_active_day(&self, day: i64, reverse: bool) -> Option<i64> {
+        let max = i64::try_from(self.event_days.len().checked_mul(64)?.checked_sub(1)?).ok()?;
+        let mut at = if reverse { day.min(max) } else { day.max(0) };
+        while (0..=max).contains(&at) {
+            let bit = at as usize % 64;
+            let word = *self.event_days.get(at as usize / 64)?;
+            let mask = if reverse { u64::MAX >> (63-bit) } else { u64::MAX << bit };
+            let set = word & mask;
+            if set != 0 {
+                let found = if reverse { 63-set.leading_zeros() } else { set.trailing_zeros() };
+                return Some((at/64)*64+i64::from(found));
+            }
+            at = if reverse { (at/64)*64-1 } else { (at/64+1)*64 };
+        }
+        None
+    }
     fn event_offset(&self, column: usize, slot: usize) -> i64 {
         i64::from(self.first_departures[column])
             + i64::from(self.offsets[slot * self.n_patterns + self.patterns[column]])
@@ -97,11 +114,24 @@ impl TransportChain {
         }
         let last_day = (limit - base).div_euclid(DAY);
         let mut day = first_day;
+        let skip_calendar = crate::routing_common::pruning_experiment::config().calendar();
         while if reverse {
             day >= last_day
         } else {
             day <= last_day
         } {
+            if skip_calendar {
+                let Some(next) = self.next_active_day(day, reverse) else {
+                    stats.transport_calendar_days_skipped += day.abs_diff(last_day)+1;
+                    break;
+                };
+                if (reverse && next < last_day) || (!reverse && next > last_day) {
+                    stats.transport_calendar_days_skipped += day.abs_diff(last_day)+1;
+                    break;
+                }
+                stats.transport_calendar_days_skipped += day.abs_diff(next);
+                day = next;
+            }
             stats.transport_days_tested += 1;
             let active = day >= 0
                 && self
@@ -147,11 +177,11 @@ impl TransportChain {
                     if start_day < 0 || start_day >= i64::from(tt.header().day_count) {
                         continue;
                     }
-                    if !tt.bitfields()[self.calendars[col].idx()].test(start_day as usize)
-                        || !allow(self.transports[col], start_day as usize)
-                    {
+                    if !tt.bitfields()[self.calendars[col].idx()].test(start_day as usize) {
+                        if skip_calendar { stats.transport_columns_skipped_by_calendar += 1; }
                         continue;
                     }
+                    if !allow(self.transports[col], start_day as usize) { continue; }
                     return Some(SelectedTransport {
                         transport: self.transports[col],
                         start_day: start_day as usize,
@@ -168,6 +198,7 @@ impl TransportChain {
 pub(crate) struct TransportIndex {
     pub(crate) routes: Vec<Vec<TransportChain>>,
     pub(crate) dominance: std::sync::OnceLock<crate::routing_common::footpath_dominance::DominanceIndex>,
+    pub(crate) pruning_gaps: std::sync::OnceLock<crate::routing_common::pruning_experiment::GapIndex>,
 }
 
 impl TransportIndex {
@@ -295,7 +326,7 @@ impl TransportIndex {
             }
             routes.push(chains);
         }
-        Self { routes, dominance: std::sync::OnceLock::new() }
+        Self { routes, dominance: std::sync::OnceLock::new(), pruning_gaps: std::sync::OnceLock::new() }
     }
 }
 
