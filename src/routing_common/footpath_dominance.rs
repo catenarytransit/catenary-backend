@@ -56,7 +56,7 @@ pub(crate) struct DominanceIndex {
 
 type GapCache = HashMap<(RouteIdx, usize, usize), Option<u32>>;
 
-fn max_gap(tt: &ZeroCopyTimetable<'_>, route: RouteIdx, a: usize, b: usize) -> Option<u32> {
+pub(crate) fn max_gap(tt: &ZeroCopyTimetable<'_>, route: RouteIdx, a: usize, b: usize) -> Option<u32> {
     let range = tt.route_transport_ranges()[route.idx()];
     let mut max = None;
     let mut seen = HashSet::new();

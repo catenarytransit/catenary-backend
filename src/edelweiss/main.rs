@@ -1231,6 +1231,18 @@ async fn main() -> Result<()> {
                 router.prepare_footpath_dominance()?
             } else { Vec::new() };
             let pruning_preparation=router.prepare_pruning_experiment()?;
+            let precomputed_preparation=if let Ok(speeds)=std::env::var("BENCH_PRECOMPUTED_SPEEDS") {
+                let speeds=speeds.split(',').map(|s| -> Result<u32> {
+                    let v=s.parse::<f64>()?;
+                    Ok(catenary::routing_common::pruning_experiment::Config::parse("main",v)?.speed_mm_s)
+                }).collect::<Result<Vec<_>>>()?;
+                let window=match (std::env::var("BENCH_FILTRA_FROM"),std::env::var("BENCH_FILTRA_TO")) {
+                    (Ok(a),Ok(b))=>Some((a.parse::<i64>()?,b.parse::<i64>()?)),
+                    (Err(std::env::VarError::NotPresent),Err(std::env::VarError::NotPresent))=>None,
+                    _=>anyhow::bail!("BENCH_FILTRA_FROM and BENCH_FILTRA_TO must be provided together"),
+                };
+                router.prepare_precomputed_pruning(&speeds,window)?
+            }else{serde_json::json!([])};
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
@@ -1239,6 +1251,7 @@ async fn main() -> Result<()> {
                 "dominance_enabled": enabled,
                 "preparation": preparation,
                 "pruning_preparation": pruning_preparation,
+                "precomputed_preparation": precomputed_preparation,
             }))?;
             output.flush()?;
             for line in stdin.lock().lines() {

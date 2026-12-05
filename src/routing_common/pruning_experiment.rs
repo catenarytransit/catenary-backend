@@ -5,7 +5,7 @@ use crate::routing_common::timetable::{RouteIdx, TransportIdx, ZeroCopyTimetable
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Variant { Main, Single, Multi, Window, Blocks, Range, Calendar, Ultra, Filtra, Combined, Legacy }
+pub enum Variant { Main, Single, Multi, Window, Blocks, Range, Calendar, Ultra, Filtra, Combined, Legacy, ParametricLegacy, PrecomputedMulti, ParametricFiltra, RoutePosition, ActiveColumns, Hybrid, AllPrecomputed }
 #[derive(Clone, Copy, Debug)]
 pub struct Config { pub variant: Variant, pub speed_mm_s: u32, pub active: bool }
 impl Config {
@@ -16,12 +16,24 @@ impl Config {
             "window" => Variant::Window, "blocks" => Variant::Blocks, "route-range" => Variant::Range,
             "calendar" => Variant::Calendar, "ultra-inspired" => Variant::Ultra,
             "filtra-inspired" => Variant::Filtra, "combined" => Variant::Combined,
-            "legacy" => Variant::Legacy, _ => anyhow::bail!("unknown pruning variant: {variant}"),
+            "legacy" => Variant::Legacy,
+            "parametric-legacy" => Variant::ParametricLegacy,
+            "precomputed-multi" => Variant::PrecomputedMulti,
+            "parametric-filtra" => Variant::ParametricFiltra,
+            "route-position" => Variant::RoutePosition,
+            "active-columns" => Variant::ActiveColumns,
+            "hybrid" => Variant::Hybrid,
+            "all-precomputed" => Variant::AllPrecomputed,
+            _ => anyhow::bail!("unknown pruning variant: {variant}"),
         };
         let speed_mm_s = (speed * 1000.0).round() as u32;
         anyhow::ensure!(variant != Variant::Legacy || speed_mm_s == 1200, "legacy graph is only valid at nominal speed");
         Ok(Self { variant, speed_mm_s, active: true })
     }
+    pub fn positions(self) -> bool { matches!(self.variant, Variant::RoutePosition | Variant::AllPrecomputed) }
+    pub fn active_columns(self) -> bool { matches!(self.variant, Variant::ActiveColumns | Variant::AllPrecomputed) }
+    pub fn precomputed_graph(self) -> bool { matches!(self.variant, Variant::ParametricLegacy | Variant::PrecomputedMulti | Variant::ParametricFiltra | Variant::Hybrid | Variant::AllPrecomputed) }
+    pub fn wants_filtra(self) -> bool { matches!(self.variant, Variant::ParametricFiltra | Variant::Hybrid | Variant::AllPrecomputed) }
     pub fn blocks(self) -> bool { matches!(self.variant, Variant::Blocks | Variant::Combined) }
     pub fn range(self) -> bool { matches!(self.variant, Variant::Range | Variant::Combined) }
     pub fn calendar(self) -> bool { matches!(self.variant, Variant::Calendar | Variant::Combined) }
@@ -41,8 +53,10 @@ pub fn scoped<T>(cfg: Config, f: impl FnOnce() -> T) -> T {
 /// v5 stores integer nominal seconds, not distance or speed-independent OSR
 /// path components. This is an explicitly experimental duration multiplier.
 pub(crate) fn walk_seconds(raw: u32) -> u32 {
-    let speed = config().speed_mm_s;
-    (u64::from(raw) * 1200).div_ceil(u64::from(speed)).min(u64::from(u32::MAX)) as u32
+    walk_seconds_at(raw, config().speed_mm_s)
+}
+pub(crate) fn walk_seconds_at(raw: u32, speed_mm_s: u32) -> u32 {
+    (u64::from(raw) * 1200).div_ceil(u64::from(speed_mm_s)).min(u64::from(u32::MAX)) as u32
 }
 /// A lower bound from the nominal graph remains optimistic after slowing.
 /// For faster walking, scaling the *whole* nominal shortest-path bound down
