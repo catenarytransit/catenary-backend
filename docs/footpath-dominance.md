@@ -14,11 +14,11 @@ departure(B)-departure(A) <= effective_walk(S,B)-effective_walk(S,A).
 Effective costs include station and pair-specific GTFS transfer minima and
 prohibitions. Because the same vehicle is boarded upstream, its downstream
 alighting times, permissions, destinations and further transfer opportunities
-are unchanged. Witnesses are retained, never recursively suppressed.
+are unchanged. Witnesses are retained, never recursively suppressed. A certificate is only a candidate: the bounded forward PONG scan rechecks all occurrences against actual marked ready labels. PING, reverse searches, and endpoint labels retain the base graph. Hybrid uses FILTRA as the base graph and guards additional same-vehicle removals.
 
 This is a conservative sufficient condition, not FILTRA; no downstream
-replacement, cross-route witness or egress-closure assumption. Both search
-directions use the same retained graph. Full graph remains for reconstruction
+replacement, cross-route witness or egress-closure assumption. The reverse
+adjacency is not used to suppress ready labels. Full graph remains for reconstruction
 and admissible lower bounds. Runtime enablement is static-only; do not enable
 in production until PING/PONG Pareto parity is validated.
 
