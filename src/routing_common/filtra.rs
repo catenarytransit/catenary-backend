@@ -678,9 +678,23 @@ pub(crate) fn compute_at_speed(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, 
     let searches = AtomicU64::new(0);
     let done = AtomicUsize::new(0);
     let started = std::time::Instant::now();
-    (0..locations).into_par_iter().for_each_init(
-        || Search::new(locations, net.lines.len()),
-        |s, source| {
+    // One reusable scratch arena per worker, rather than per Rayon split.
+    // Dynamic batches balance dense hubs against empty sources without
+    // multiplying scratch memory. The network and union bitset are shared.
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = std::env::var("FILTRA_THREADS").ok()
+        .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
+        .unwrap_or(available.min(8)).min(available).max(1);
+    let next = AtomicUsize::new(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+        .expect("FILTRA worker pool");
+    eprintln!("FILTRA: {workers} workers, 16-source dynamic batches");
+    pool.install(|| (0..workers).into_par_iter().for_each(|_| {
+        let mut s = Search::new(locations, net.lines.len());
+        loop {
+            let first = next.fetch_add(16, Ordering::Relaxed);
+            if first >= locations { break; }
+            for source in first..(first+16).min(locations) {
             let mut departures: Vec<i32> = Vec::new();
             for &(l, p) in net.lines_at(source) {
                 let line = &net.lines[l as usize];
@@ -713,8 +727,9 @@ pub(crate) fn compute_at_speed(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, 
                     started.elapsed().as_secs_f64()
                 );
             }
-        },
-    );
+            }
+        }
+    }));
     let total = tt.footpaths_out().len();
     FiltraResult {
         keep: (0..total)

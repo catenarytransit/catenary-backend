@@ -315,11 +315,15 @@ impl Router {
             let tt=region.timetable.view()?;
             let transports=region.lower_bound_topology.transport_index();
             let start=Instant::now();
-            let prep=transports.precomputed_pruning.get_or_init(||crate::routing_common::precomputed_pruning::Precomputed::build(&tt));
+            let filtra_only=std::env::var("BENCH_FILTRA_ONLY").as_deref()==Ok("1");
+            let prep=transports.precomputed_pruning.get_or_init(||if filtra_only {
+                crate::routing_common::precomputed_pruning::Precomputed::filtra_only()
+            } else {crate::routing_common::precomputed_pruning::Precomputed::build(&tt)});
             let calendar_start=Instant::now();
             let mut mask_bytes=0usize;
             let mut chains=0usize;
             for route in &transports.routes {
+                if filtra_only {break;}
                 for chain in route {
                     mask_bytes+=chain.prepare_active_columns(&tt).bytes();
                     chains+=1;
@@ -334,8 +338,8 @@ impl Router {
                 eprintln!("precomputed pruning: preparing {} at {} mm/s (FILTRA window {:?})",region.id,speed,window);
                 let load_start=Instant::now();
                 let persisted=if let (Some(w),Some(fingerprint))=(window,fingerprint) {
-                    match crate::routing_common::filtra_sidecar::load(&region.timetable_path,fingerprint,
-                        tt.footpaths_out().len(),speed,w.from,w.to) {
+                    match crate::routing_common::filtra_sidecar::load_for_timetable(&region.timetable_path,&tt,fingerprint,
+                        speed,w.from,w.to) {
                         Ok(p)=>Some(p),
                         Err(error)=>{
                             if std::env::var("BENCH_REQUIRE_PERSISTED_FILTRA").as_deref()==Ok("1") {

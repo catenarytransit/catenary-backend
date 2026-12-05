@@ -38,8 +38,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: swiss-dominance-${{ github.ref }}-${{ inputs.geometry || 'production' }}
-  cancel-in-progress: true
+  group: swiss-dominance-${{ github.ref }}-${{ github.sha }}-${{ inputs.geometry || 'production' }}
+  cancel-in-progress: false
 
 jobs:
   snapshot:
@@ -66,16 +66,22 @@ jobs:
           echo "Shared HypRAPTOR run: $run_id"
   benchmark:
     needs: snapshot
-    name: Benchmark ${{ matrix.speed }} m/s
+    name: Benchmark ${{ matrix.speed }} m/s (${{ matrix.profile }})
     strategy:
       fail-fast: false
       matrix:
         speed: ${{ fromJSON(inputs.speeds || '["0.5","0.8","1.0","1.2","1.5","1.8","2.0"]') }}
+        profile: [matrix]
+        include:
+          - speed: '1.2'
+            profile: filtra-only
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: ${{ inputs.random_queries || '1000' }}
       BENCH_SPEEDS: ${{ matrix.speed }}
+      BENCH_FILTRA_ONLY: ${{ matrix.profile == 'filtra-only' && '1' || '0' }}
+      FILTRA_THREADS: '4'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
@@ -173,7 +179,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swiss-dominance-${{ matrix.speed }}
+          name: swiss-dominance-${{ matrix.speed }}-${{ matrix.profile }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

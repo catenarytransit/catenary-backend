@@ -178,6 +178,8 @@ fn accumulate_stats(total: &mut RaptorStats, one: RaptorStats) {
     total.labels_dominated += one.labels_dominated;
     total.round_copy_bytes += one.round_copy_bytes;
     total.route_scan_ms += one.route_scan_ms;
+    total.route_mark_ms += one.route_mark_ms;
+    total.route_scan_setup_ms += one.route_scan_setup_ms;
     total.parallel_route_scan_rounds += one.parallel_route_scan_rounds;
     total.route_scan_workers = total.route_scan_workers.max(one.route_scan_workers);
     total.route_scan_merge_ms += one.route_scan_merge_ms;

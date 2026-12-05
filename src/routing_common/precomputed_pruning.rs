@@ -212,8 +212,8 @@ impl Window {
 
 pub(crate) struct SpeedViews {
     pub speed: u32,
-    pub single: Adjacency,
-    pub multi: Adjacency,
+    pub single: Option<Adjacency>,
+    pub multi: Option<Adjacency>,
     pub filtra: Option<Adjacency>,
     pub hybrid: Option<Adjacency>,
     pub window: Option<Window>,
@@ -223,8 +223,8 @@ pub(crate) struct SpeedViews {
     pub report: serde_json::Value,
 }
 pub(crate) struct Precomputed {
-    pub occurrences: OccurrenceIndex,
-    coverage: Coverage,
+    pub occurrences: Option<OccurrenceIndex>,
+    coverage: Option<Coverage>,
     views: Mutex<HashMap<u32,Arc<SpeedViews>>>,
     pub preparation_ms: f64,
 }
@@ -233,7 +233,10 @@ impl Precomputed {
         let start=Instant::now();
         let occurrences=OccurrenceIndex::build(tt);
         let coverage=Coverage::build(tt,&occurrences);
-        Self {occurrences,coverage,views:Mutex::new(HashMap::new()),preparation_ms:start.elapsed().as_secs_f64()*1000.0}
+        Self {occurrences:Some(occurrences),coverage:Some(coverage),views:Mutex::new(HashMap::new()),preparation_ms:start.elapsed().as_secs_f64()*1000.0}
+    }
+    pub(crate) fn filtra_only()->Self {
+        Self {occurrences:None,coverage:None,views:Mutex::new(HashMap::new()),preparation_ms:0.0}
     }
     pub(crate) fn get(&self,speed:u32)->Option<Arc<SpeedViews>> {
         self.views.lock().unwrap().get(&speed).cloned()
@@ -244,38 +247,43 @@ impl Precomputed {
             return Ok(v);
         }
         let start=Instant::now();
-        let costs=Coverage::costs(tt,speed);
-        let (single,invalid_single)=self.coverage.customize(tt,&costs,vec![true;self.coverage.original],false);
-        let (multi,invalid_multi)=self.coverage.customize(tt,&costs,vec![true;self.coverage.original],true);
-        let single=Adjacency::from_mask(tt,&single)?;
-        let multi=Adjacency::from_mask(tt,&multi)?;
+        let costs=self.coverage.as_ref().map(|_|Coverage::costs(tt,speed));
+        let (single,multi,invalid_single,invalid_multi)=if let (Some(coverage),Some(costs))=(&self.coverage,&costs) {
+            let (single,a)=coverage.customize(tt,costs,vec![true;coverage.original],false);
+            let (multi,b)=coverage.customize(tt,costs,vec![true;coverage.original],true);
+            (Some(Adjacency::from_mask(tt,&single)?),Some(Adjacency::from_mask(tt,&multi)?),a,b)
+        } else {(None,None,0,0)};
         let customize_ms=start.elapsed().as_secs_f64()*1000.0;
         let mut filtra_keep=None;
+        let mut speed_interval=None;
         // Never run FILTRA's two-round search in Edelweiss. A missing or
         // invalid compiler artifact leaves FILTRA unavailable for this speed.
         let (filtra,hybrid,filtra_ms,filtra_materialize_ms,sidecar_bytes,hybrid_ms,searches,instances,invalid_hybrid)=if let Some(persisted)=persisted {
             anyhow::ensure!(window.is_some(),"persisted FILTRA requires a window");
             let start=Instant::now();
+            speed_interval=Some((persisted.speed_from,persisted.speed_to));
             let result=persisted.result;
             let filtra=Adjacency::from_mask(tt,&result.keep)?;
             let filtra_materialize_ms=start.elapsed().as_secs_f64()*1000.0;
             let start=Instant::now();
             // Do NOT intersect two independently pruned graphs: specialize
             // the same-vehicle proofs only against FILTRA's surviving edges.
-            let (mask,invalid)=self.coverage.customize(tt,&costs,result.keep.clone(),true);
-            let hybrid=Adjacency::from_mask(tt,&mask)?;
+            let (hybrid,invalid)=if let (Some(coverage),Some(costs))=(&self.coverage,&costs) {
+                let (mask,invalid)=coverage.customize(tt,costs,result.keep.clone(),true);
+                (Some(Adjacency::from_mask(tt,&mask)?),invalid)
+            } else {(None,0)};
             let hybrid_ms=start.elapsed().as_secs_f64()*1000.0;
-            filtra_keep=Some(result.keep);
-            (Some(filtra),Some(hybrid),persisted.build_ms,filtra_materialize_ms,persisted.bytes,hybrid_ms,result.searches,result.trip_instances,invalid)
+            if self.coverage.is_some() {filtra_keep=Some(result.keep);}
+            (Some(filtra),hybrid,persisted.build_ms,filtra_materialize_ms,persisted.bytes,hybrid_ms,result.searches,result.trip_instances,invalid)
         } else {(None,None,0.0,0.0,0,0.0,0,0,0)};
-        let (proofs,groups,witnesses)=self.coverage.counts();
+        let (proofs,groups,witnesses)=self.coverage.as_ref().map_or((0,0,0),Coverage::counts);
         let report=serde_json::json!({
-            "speed_mm_s":speed, "original_edges":self.coverage.original,
+            "speed_mm_s":speed, "original_edges":tt.footpaths_out().len(), "filtra_speed_interval":speed_interval,
             "proofs":proofs,"occurrence_groups":groups,"witnesses":witnesses,
-            "coverage_heap_bytes":self.coverage.bytes(),"occurrence_heap_bytes":self.occurrences.bytes(),
+            "coverage_heap_bytes":self.coverage.as_ref().map_or(0,Coverage::bytes),"occurrence_heap_bytes":self.occurrences.as_ref().map_or(0,OccurrenceIndex::bytes),
             "coverage_preprocessing_ms":self.preparation_ms,"customization_ms":customize_ms,
-            "single_edges":single.retained(),"single_heap_bytes":single.bytes(),"single_uncovered":invalid_single,
-            "multi_edges":multi.retained(),"multi_heap_bytes":multi.bytes(),"multi_uncovered":invalid_multi,
+            "single_edges":single.as_ref().map_or(0,Adjacency::retained),"single_heap_bytes":single.as_ref().map_or(0,Adjacency::bytes),"single_uncovered":invalid_single,
+            "multi_edges":multi.as_ref().map_or(0,Adjacency::retained),"multi_heap_bytes":multi.as_ref().map_or(0,Adjacency::bytes),"multi_uncovered":invalid_multi,
             "filtra_edges":filtra.as_ref().map(Adjacency::retained),"filtra_heap_bytes":filtra.as_ref().map(Adjacency::bytes),
             "filtra_mask_estimated_bytes":filtra_keep.as_ref().map(|v|v.capacity()*std::mem::size_of::<bool>()),
             "filtra_ms":filtra_ms,"filtra_materialize_ms":filtra_materialize_ms,"filtra_sidecar_bytes":sidecar_bytes,"filtra_searches":searches,"filtra_trip_instances":instances,

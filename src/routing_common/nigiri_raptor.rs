@@ -391,14 +391,16 @@ impl NigiriRaptor {
             }
             self.update_time_at_dest(k, self.best_[self.target]);
             self.route_mark_.clear();
+            let mark_started=Instant::now();
             let marked = self.station_mark_.indices();
+            let occurrences=if cfg.positions() {self.transports.precomputed_pruning.get().and_then(|p|p.occurrences.as_ref())} else {None};
             let mut any_marked = false;
             for &stop in &marked {
                 if stop == self.target {
                     continue;
                 }
-                if cfg.positions() && let Some(p)=self.transports.precomputed_pruning.get() {
-                    for occ in p.occurrences.at(LocationIdx(stop as u32)) {
+                if let Some(occurrences)=occurrences {
+                    for occ in occurrences.at(LocationIdx(stop as u32)) {
                         if !(if self.reverse {occ.reverse}else{occ.forward}) ||
                             !crate::routing_common::mode_filter::allows_route(tt,occ.route,self.allowed_modes) {continue;}
                         let r=occ.route.idx();
@@ -423,6 +425,7 @@ impl NigiriRaptor {
                     self.route_mark_.set(route.idx());
                 }
             }
+            self.stats_.route_mark_ms+=mark_started.elapsed().as_secs_f64()*1000.0;
             if !any_marked
                 && self.realtime.as_ref().is_none_or(|rt| {
                     !marked.iter().any(|&stop| {
@@ -556,6 +559,7 @@ impl NigiriRaptor {
     }
 
     fn scan_routes(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
+        let setup_started=Instant::now();
         let routes = self.route_mark_.indices();
         // Limit memory and scheduling overhead. Each worker keeps one i32 per
         // stop, reset/merged only at touched stops, and shares all input labels.
@@ -578,7 +582,7 @@ impl NigiriRaptor {
             base: self.base_,
             previous: &self.round_times_[k - 1],
             marked: &self.prev_station_mark_,
-            route_starts: (pruning::config().positions() && self.transports.precomputed_pruning.get().is_some()).then_some(&self.route_start_[..]),
+            route_starts: (pruning::config().positions() && self.transports.precomputed_pruning.get().is_some_and(|p|p.occurrences.is_some())).then_some(&self.route_start_[..]),
             lower_bounds: &self.lb_,
             destination_bound: self.time_at_dest_[k],
             ping_bounds: self
@@ -589,6 +593,7 @@ impl NigiriRaptor {
             transfer_sensitive: &self.transfer_sensitive,
             realtime: self.realtime.as_deref(),
         };
+        self.stats_.route_scan_setup_ms+=setup_started.elapsed().as_secs_f64()*1000.0;
         if !parallel {
             let tmp = &mut self.tmp_;
             let marks = &mut self.station_mark_;
@@ -846,11 +851,11 @@ impl NigiriRaptor {
             if cfg.wants_filtra() && self.filtra_point_valid { v.filtra.as_ref() } else { None }
         });
         let candidate_view = if guarded { view.as_ref().and_then(|v|match cfg.variant {
-            Variant::ParametricLegacy=>Some((&v.single,Variant::ParametricLegacy)),
-            Variant::PrecomputedMulti=>Some((&v.multi,Variant::PrecomputedMulti)),
+            Variant::ParametricLegacy=>v.single.as_ref().map(|x|(x,Variant::ParametricLegacy)),
+            Variant::PrecomputedMulti=>v.multi.as_ref().map(|x|(x,Variant::PrecomputedMulti)),
             Variant::Hybrid|Variant::AllPrecomputed if self.filtra_point_valid=>
                 v.hybrid.as_ref().map(|x|(x,Variant::Hybrid)),
-            Variant::Hybrid|Variant::AllPrecomputed=>Some((&v.multi,Variant::PrecomputedMulti)),
+            Variant::Hybrid|Variant::AllPrecomputed=>v.multi.as_ref().map(|x|(x,Variant::PrecomputedMulti)),
             _=>None,
         }) } else { None };
         let froms = self.prev_station_mark_.indices();
