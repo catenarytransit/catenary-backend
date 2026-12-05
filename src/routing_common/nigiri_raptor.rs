@@ -827,6 +827,20 @@ impl NigiriRaptor {
                         }
                     }
                 }
+                // A raw walk is a lower bound on the effective transfer
+                // duration. In PONG, a dominated ready label cannot improve
+                // any later boarding or the reconstruction bounds. Keep PING
+                // unchanged because it records labels before bound pruning.
+                if self.bounds_last_k_ != 0
+                    && self.route_mask.as_ref().is_some_and(|mask|
+                        mask.footpath_policy == super::mhypraptor::FootpathPolicy::Prune)
+                    && self.stats_.detailed.is_none()
+                    && !better(shift_delta(tmp, fp.seconds(), self.reverse),
+                               self.best_[to], self.reverse)
+                {
+                    self.stats_.mhypraptor_footpaths_pruned += 1;
+                    continue;
+                }
                 let (a, b) = if self.reverse { (to, from) } else { (from, to) };
                 let Some(duration) = self.transfer_duration(tt, a, b, fp.seconds()) else {
                     continue;
