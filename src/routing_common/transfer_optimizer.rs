@@ -149,8 +149,10 @@ fn ride(leg: &Leg) -> Option<Ride> {
 fn change_seconds(tt: &ZeroCopyTimetable<'_>, from: u32, to: u32) -> Option<u32> {
     let a = from as usize;
     let b = to as usize;
-    let from_change = *tt.location_transfer_seconds().get(a)?;
-    let to_change = *tt.location_transfer_seconds().get(b)?;
+    let from_change =
+        tt.scale_station_change_seconds(*tt.location_transfer_seconds().get(a)?);
+    let to_change =
+        tt.scale_station_change_seconds(*tt.location_transfer_seconds().get(b)?);
     let rule = tt.station_transfer_rule(LocationIdx(from), LocationIdx(to));
     if rule.is_some_and(|r| r.prohibited()) {
         return None;

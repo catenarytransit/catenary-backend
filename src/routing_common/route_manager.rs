@@ -651,6 +651,7 @@ impl Router {
             egress,
             direct_walk_seconds,
             u16::MAX,
+            1.2,
         )
     }
 
@@ -662,8 +663,11 @@ impl Router {
         egress: Vec<WalkingEndpoint>,
         direct_walk_seconds: Option<u32>,
         allowed_modes: u16,
+        pedestrian_speed: f32,
     ) -> Result<RoutingResponse> {
-        let tt = self.timetable_for(&selection.transit_region)?;
+        let tt = self
+            .timetable_for(&selection.transit_region)?
+            .with_pedestrian_speed(pedestrian_speed);
         let (journeys, raptor_stats) = raptor_query::route_with_stats(
             &tt,
             &Query {
@@ -730,6 +734,7 @@ impl Router {
             arrive_by,
             options,
             u16::MAX,
+            1.2,
             control,
             observer,
         )
@@ -745,10 +750,13 @@ impl Router {
         arrive_by: bool,
         options: ProfileOptions,
         allowed_modes: u16,
+        pedestrian_speed: f32,
         control: &pong::PongControl<'_>,
         observer: &mut pong::PongObserver<'_>,
     ) -> Result<RoutingResponse> {
-        let tt = self.timetable_for(&selection.transit_region)?;
+        let tt = self
+            .timetable_for(&selection.transit_region)?
+            .with_pedestrian_speed(pedestrian_speed);
         let precomputed = self
             .transit
             .iter()
@@ -795,6 +803,7 @@ impl Router {
             egress,
             direct_walk_seconds,
             u16::MAX,
+            1.2,
         )
     }
 
@@ -806,8 +815,11 @@ impl Router {
         egress: Vec<WalkingEndpoint>,
         direct_walk_seconds: Option<u32>,
         allowed_modes: u16,
+        pedestrian_speed: f32,
     ) -> Result<RoutingResponse> {
-        let tt = self.timetable_for(&selection.transit_region)?;
+        let tt = self
+            .timetable_for(&selection.transit_region)?
+            .with_pedestrian_speed(pedestrian_speed);
         let (journeys, raptor_stats) = raptor_arrive_by::route_arrive_by_with_stats(
             &tt,
             &Query {
