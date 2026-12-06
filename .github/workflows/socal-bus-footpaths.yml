@@ -2,7 +2,7 @@ name: Southern California Gentian bus footpath pruning
 
 on:
   push:
-    branches: [experiment/gentian-bus-footpath-pruning]
+    branches: [experiment/gentian-bus-footpath-pruning, fix/gentian-post-sort-performance]
   workflow_dispatch:
     inputs:
       rounds:
@@ -115,7 +115,7 @@ jobs:
           cargo build --release --bin maple --bin gentian --bin edelweiss --bin osr_worker
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
-          cargo test --release --bin gentian bus_footpath_pruning
+          cargo test --release --bin gentian
       - name: Import shared SoCal feeds and compile both timetables
         run: |
           set -euo pipefail
