@@ -75,8 +75,8 @@ fn can_alight(tt: &ZeroCopyTimetable<'_>, label: Label, stop: usize, arrival: i6
     if rule.is_some_and(|r| r.prohibited()) {
         return false;
     }
-    let change = tt.location_transfer_seconds()[stop]
-        .max(tt.location_transfer_seconds()[next_stop])
+    let change = tt.station_change_seconds(stop)
+        .max(tt.station_change_seconds(next_stop))
         .max(rule.map_or(0, |r| r.min_seconds));
     arrival + i64::from(change) <= next_departure
 }
@@ -165,8 +165,8 @@ fn alighting_deadline(tt: &ZeroCopyTimetable<'_>, label: Label, stop: usize) -> 
     if rule.is_some_and(|r| r.prohibited()) {
         return None;
     }
-    let change = tt.location_transfer_seconds()[stop]
-        .max(tt.location_transfer_seconds()[next_stop])
+    let change = tt.station_change_seconds(stop)
+        .max(tt.station_change_seconds(next_stop))
         .max(rule.map_or(0, |r| r.min_seconds));
     Some(label.time.min(next_departure - i64::from(change)))
 }

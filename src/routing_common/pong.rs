@@ -596,7 +596,7 @@ pub(crate) fn route_pong_observed(
 fn alternative_walks(tt: &ZeroCopyTimetable<'_>, stop: u32, outgoing: bool) -> HashMap<u32, u32> {
     // lookup_footpath with kExact: a reflexive connection includes the
     // station change time; a non-reflexive connection uses its footpath.
-    let mut walks = HashMap::from([(stop, tt.location_transfer_seconds()[stop as usize])]);
+    let mut walks = HashMap::from([(stop, tt.station_change_seconds(stop as usize))]);
     let paths = if outgoing {
         tt.footpaths_from(LocationIdx(stop))
     } else {
@@ -617,8 +617,8 @@ fn change_time(tt: &ZeroCopyTimetable<'_>, from: u32, to: u32) -> Option<u32> {
         return None;
     }
     Some(
-        tt.location_transfer_seconds()[from as usize]
-            .max(tt.location_transfer_seconds()[to as usize])
+        tt.station_change_seconds(from as usize)
+            .max(tt.station_change_seconds(to as usize))
             .max(rule.map_or(0, |r| r.min_seconds)),
     )
 }
@@ -2004,6 +2004,68 @@ mod tests {
             );
             assert!(!stats.profile_budget_exhausted);
         }
+    }
+
+    #[test]
+    fn slow_pedestrians_need_more_interchange_time_in_both_directions() {
+        use crate::routing_common::nigiri_raptor::transfer_duration;
+
+        let mut owned = competing_trains(false);
+        // Five minutes between vehicles. Large origin/destination change
+        // times must not be charged to the first/last ride.
+        owned.location_transfer_seconds.fill(120);
+        owned.location_transfer_seconds[0] = 600;
+        owned.location_transfer_seconds[2] = 600;
+        let bytes = owned.encode().unwrap();
+        let nominal = ZeroCopyTimetable::new(&bytes).unwrap();
+        for (speed, expected, connects) in [
+            (1.2, 120, true),
+            (1.19, 120, true),
+            (1.0, 120, true),
+            (0.73, 165, true),
+            (0.5, 240, true),
+            (0.3, 400, false),
+        ] {
+            let tt = nominal.with_pedestrian_speed(speed);
+            assert_eq!(transfer_duration(&tt, 1, 1, 0), Some(expected));
+            for reverse in [false, true] {
+                let base = 20_000_i64 * 86_400;
+                let q = Query {
+                    allowed_modes: u16::MAX,
+                    departure_unix_seconds: base + if reverse { 9 * 3600 } else { 8 * 3600 },
+                    access: vec![WalkingEndpoint {
+                        stop: LocationIdx(0),
+                        seconds: 0,
+                    }],
+                    egress: vec![WalkingEndpoint {
+                        stop: LocationIdx(2),
+                        seconds: 0,
+                    }],
+                    direct_walk_seconds: None,
+                    max_boardings: 3,
+                    max_duration_seconds: 4 * 86_400,
+                };
+                let (journeys, _) = route_pong_with_stats_precomputed(
+                    &tt,
+                    &q,
+                    ProfileOptions {
+                        min_itineraries: 1,
+                        ..ProfileOptions::default()
+                    },
+                    reverse,
+                    None,
+                )
+                .unwrap();
+                assert!(journeys.iter().any(|j| j.boardings == 1));
+                assert_eq!(
+                    journeys.iter().any(|j| j.boardings == 2),
+                    connects,
+                    "speed={speed} reverse={reverse}"
+                );
+                assert!(journeys.iter().all(|j| valid_journey(&tt, &q, j)));
+            }
+        }
+        assert_eq!(nominal.station_change_seconds(1), 120);
     }
 
     #[test]

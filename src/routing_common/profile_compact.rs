@@ -669,8 +669,8 @@ fn change_seconds(tt: &ZeroCopyTimetable<'_>, from: usize, to: usize) -> Option<
         return None;
     }
     Some(
-        tt.location_transfer_seconds()[from]
-            .max(tt.location_transfer_seconds()[to])
+        tt.station_change_seconds(from)
+            .max(tt.station_change_seconds(to))
             .max(rule.map_or(0, |x| x.min_seconds)),
     )
 }
@@ -685,7 +685,7 @@ fn change_seconds_for_search(
     // static transfer path is a direct time-array lookup, not a binary search
     // over every country's transfer rules for each relaxed edge.
     if !sensitive[from] || !sensitive[to] {
-        Some(tt.location_transfer_seconds()[from].max(tt.location_transfer_seconds()[to]))
+        Some(tt.station_change_seconds(from).max(tt.station_change_seconds(to)))
     } else {
         change_seconds(tt, from, to)
     }

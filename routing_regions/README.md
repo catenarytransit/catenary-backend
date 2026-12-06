@@ -121,6 +121,10 @@ rules into a sparse, directed station-transfer table:
 - Default change time is 120 seconds after transit alighting (MOTIS default);
   the first boarding from street access is not charged this interchange time.
 - Explicit same-stop minimums can override that default.
+- Requests with `pedestrianSpeed` below 1.0 m/s increase per-location change
+  times by `ceil(seconds / pedestrianSpeed)` (e.g. 120 seconds becomes 240
+  at 0.5 m/s). At or above 1.0 m/s, times are unchanged. Explicit directed
+  pair minimums remain hard floors; physical transfer footpaths are unchanged.
 - Explicit directed stop-pair minimums apply between vehicle alighting and
   subsequent boarding; they do not artificially lengthen physical OSR walks.
 - `transfer_type=3` forbids a stop-pair interchange at boarding, even if a
