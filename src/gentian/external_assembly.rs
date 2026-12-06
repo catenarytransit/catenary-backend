@@ -17,6 +17,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const FAN_IN: usize = 16;
 // Caps quadratic worst-case first-fit chain partitioning on highly
@@ -221,6 +222,11 @@ impl ScheduleRuns {
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
         let mut processed = 0u64;
+        let mut assembled = 0u64;
+        let started = Instant::now();
+        let mut last_log = started;
+        eprintln!("Gentian assembly: consuming final sorted run schedules={} bytes={}",
+            self.count, fs::metadata(path)?.len());
         while let Some(schedule) = read_record(&mut input, self.limit)? {
             let size = charge(&schedule);
             ensure!(
@@ -231,8 +237,16 @@ impl ScheduleRuns {
                 || batch_bytes > self.limit / 2 - size
                 || batch.len() >= MAX_BATCH_RECORDS;
             if boundary {
+                let batch_len = batch.len() as u64;
                 on_batch(std::mem::take(&mut batch))?;
+                assembled += batch_len;
                 batch_bytes = 0;
+                if last_log.elapsed() >= Duration::from_secs(5) {
+                    eprintln!("Gentian assembly: assembled={}/{} ({:.1}%) decoded={} elapsed_ms={}",
+                        assembled, self.count, 100.0 * assembled as f64 / self.count.max(1) as f64,
+                        processed, started.elapsed().as_millis());
+                    last_log = Instant::now();
+                }
             }
             batch_bytes += size;
             batch.push(schedule);
@@ -243,8 +257,13 @@ impl ScheduleRuns {
             "external sort lost or duplicated schedules"
         );
         if !batch.is_empty() {
+            let batch_len = batch.len() as u64;
             on_batch(batch)?;
+            assembled += batch_len;
         }
+        ensure!(assembled == self.count, "external assembly lost schedules");
+        eprintln!("Gentian assembly: consumed all {} schedules elapsed_ms={}",
+            assembled, started.elapsed().as_millis());
         Ok(())
     }
 }
