@@ -44,6 +44,10 @@ struct Args {
     /// Write per-phase query timings as JSON; only available with --query.
     #[arg(long, requires = "query")]
     query_timings: Option<PathBuf>,
+    /// Benchmark-only JSON-lines CLI: keep one router/OSR instance alive and
+    /// emit a readiness record after all static preprocessing is finished.
+    #[arg(long, conflicts_with_all = ["query", "realtime_probe_file"])]
+    benchmark_stdin: bool,
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
     /// Maximum concurrent in-process street searches across all requests.
@@ -356,6 +360,18 @@ fn run_query_observed(
     observer: &mut dyn FnMut(serde_json::Value) -> Result<()>,
     v2: bool,
 ) -> Result<(serde_json::Value, QueryTimings)> {
+    // Install one scope for HTTP, streaming, pagination, CLI and production
+    // benchmark requests. Explicit experiment controls retain their own scope.
+    use catenary::routing_common::pruning_experiment as pruning;
+    if !pruning::config().active {
+        let filtra = request.timetable_view
+            && std::env::var("EDELWEISS_ENABLE_FILTRA").as_deref() != Ok("0");
+        let config = pruning::Config::production(request.pedestrian_speed.unwrap_or(1.2), filtra)?;
+        return pruning::scoped(config, || run_query_observed(
+            router, request, url, osr, streaming, emit_chateau_metrics,
+            emit_routing_metrics, country, cancelled, observer, v2,
+        ));
+    }
     let query_start = Instant::now();
     request.page.validate()?;
     let key = query_key(&request)?;
@@ -1187,6 +1203,18 @@ async fn main() -> Result<()> {
             }
         }
     }
+    // Only persisted standalone views are prepared in production.
+    if !args.benchmark_stdin && args.realtime_probe_file.is_none()
+        && std::env::var("EDELWEISS_ENABLE_FILTRA").as_deref() != Ok("0")
+    {
+        let max_views = match std::env::var("EDELWEISS_FILTRA_MAX_VIEWS") {
+            Ok(value) => value.parse::<usize>().context("invalid EDELWEISS_FILTRA_MAX_VIEWS")?,
+            Err(std::env::VarError::NotPresent) => 3,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(max_views <= 16, "EDELWEISS_FILTRA_MAX_VIEWS must be 0..=16");
+        router.prepare_production_filtra(max_views)?;
+    }
     // Every startup scan/check is complete. Advise once before CLI queries or
     // HTTP traffic can fault the useful working set back in.
     advise_startup_mappings(&router, &osr, mmap_advice);
@@ -1214,6 +1242,55 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("writing realtime probe report {}", path.display()))?;
         }
         println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    if args.benchmark_stdin {
+        // Like the single-query CLI, run synchronous PostgreSQL work on the
+        // blocking pool, not the Actix runtime. One request is in flight at
+        // a time; the immutable router/OSR and certificate cache are reused.
+        web::block(move || -> Result<()> {
+            use std::io::{BufRead, Write};
+            let preparation = router.prepare_production_filtra(16)?;
+            anyhow::ensure!(!preparation.is_empty() && preparation.iter().all(|r| r["views"].as_array().is_some_and(|v| !v.is_empty())),
+                "benchmark requires persisted FILTRA views");
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            writeln!(output, "{}", serde_json::json!({
+                "ready": true,
+                "precomputed_preparation": preparation,
+            }))?;
+            output.flush()?;
+            for line in stdin.lock().lines() {
+                let line = line?;
+                let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
+                    let value: serde_json::Value = serde_json::from_str(&line)?;
+                    let variant = value.get("benchmarkPruningVariant").and_then(|v|v.as_str()).unwrap_or("parametric-filtra").to_owned();
+                    let request: Request=serde_json::from_value(value)?;
+                    anyhow::ensure!(request.timetable_view,"FILTRA benchmark requires timetable view");
+                    let config = catenary::routing_common::pruning_experiment::Config::parse(
+                        &variant, f64::from(request.pedestrian_speed.unwrap_or(1.2)))?;
+                    if config.wants_filtra() {
+                        // Exercise the production HTTP/CLI transfer-speed scope.
+                        run_query(&router,request,database_url.as_deref(),&osr)
+                    } else {
+                        catenary::routing_common::pruning_experiment::scoped(config,||
+                            run_query(&router,request,database_url.as_deref(),&osr))
+                    }
+                })();
+                let record = match result {
+                    Ok((response, timings)) => serde_json::json!({
+                        "response": response, "timings": timings,
+                    }),
+                    Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+                };
+                writeln!(output, "{record}")?;
+                output.flush()?;
+            }
+            Ok(())
+        })
+        .await
+        .context("benchmark CLI worker failed")??;
         return Ok(());
     }
     if let Some(path) = args.query {

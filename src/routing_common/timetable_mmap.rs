@@ -46,6 +46,11 @@ impl MappedTimetable {
         })
     }
 
+    /// Hash the pinned mmap, not the path (which may have been replaced).
+    pub(crate) fn content_fingerprint(&self) -> [u8;32] {
+        *blake3::hash(&self.bytes).as_bytes()
+    }
+
     pub fn view(&self) -> std::result::Result<ZeroCopyTimetable<'_>, FormatError> {
         Ok(ZeroCopyTimetable::from_validated_header(
             &self.bytes,

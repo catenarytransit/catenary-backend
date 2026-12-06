@@ -30,6 +30,12 @@ pub struct RaptorStats {
     /// RT shortcut edges examined during lower-bound Dijkstra.
     pub realtime_lower_bound_edges_examined: u64,
     pub footpath_edges_examined: u64,
+    pub filtra_edges_avoided: u64,
+    pub filtra_graph_points: u64,
+    pub filtra_window_fallbacks: u64,
+    pub precomputed_speed_fallbacks: u64,
+    pub precomputed_realtime_fallbacks: u64,
+    pub filtra_mode_fallbacks: u64,
     pub walking_heap_pushes: u64,
     pub labels_improved: u64,
     pub labels_dominated: u64,
@@ -270,7 +276,7 @@ fn relax_walks_from(
                 break;
             }
             let to = edge.target().idx();
-            let seconds = edge.seconds();
+            let seconds = edge.query_seconds();
             if seconds == 0 {
                 continue;
             }

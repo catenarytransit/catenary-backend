@@ -10,6 +10,7 @@ use crate::routing_common::timetable::{DayIdx, Delta, LocationIdx, RouteIdx, Zer
 use crate::routing_common::transport_index::TransportIndex;
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+use crate::routing_common::pruning_experiment as pruning;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -88,6 +89,8 @@ pub(crate) struct NigiriRaptor {
     station_mark_: Marks,
     prev_station_mark_: Marks,
     route_mark_: Marks,
+    filtra_views: Vec<Arc<crate::routing_common::precomputed_pruning::SpeedViews>>,
+    filtra_view: Option<Arc<crate::routing_common::precomputed_pruning::SpeedViews>>,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
     pub(crate) allowed_modes: u16,
@@ -189,6 +192,11 @@ impl NigiriRaptor {
             station_mark_: Marks::new(n),
             prev_station_mark_: Marks::new(n),
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
+            filtra_views: if realtime.is_none() && pruning::config().wants_filtra() {
+                topology.transport_index().precomputed_pruning.get()
+                    .map(|p| p.get(pruning::config().speed_mm_s)).unwrap_or_default()
+            } else { Vec::new() },
+            filtra_view: None,
             reverse,
             target,
             allowed_modes: q.allowed_modes,
@@ -330,6 +338,23 @@ impl NigiriRaptor {
         } else {
             0
         };
+        self.filtra_view = None;
+        if pruning::config().wants_filtra() {
+            if self.realtime.is_some() {
+                self.stats_.precomputed_realtime_fallbacks += 1;
+            } else if self.allowed_modes != u16::MAX {
+                self.stats_.filtra_mode_fallbacks += 1;
+            } else if self.filtra_views.is_empty() {
+                self.stats_.precomputed_speed_fallbacks += 1;
+            } else if let Some(view) = self.filtra_views.iter()
+                .filter(|v| v.window.contains(anchor, worst_time_at_dest))
+                .min_by_key(|v| v.filtra.retained()) {
+                self.filtra_view = Some(Arc::clone(view));
+                self.stats_.filtra_graph_points += 1;
+            } else {
+                self.stats_.filtra_window_fallbacks += 1;
+            }
+        }
         self.next_start_time();
         let starts = if self.reverse { &q.egress } else { &q.access };
         for ep in starts {
@@ -553,10 +578,11 @@ impl NigiriRaptor {
         }
         // The immutable snapshot includes the previous round, station marks,
         // calendars and pruning bounds. No label/bound changes until the join.
+        let pruning_config = pruning::config();
         self.route_buffers[..workers]
             .par_iter_mut()
             .enumerate()
-            .for_each(|(worker, buffer)| {
+            .for_each(|(worker, buffer)| pruning::scoped(pruning_config, || {
                 buffer.reset(scan.reverse);
                 let RouteBuffer {
                     arrivals,
@@ -572,7 +598,7 @@ impl NigiriRaptor {
                         arrivals[loc] = best(time, arrivals[loc], scan.reverse);
                     });
                 }
-            });
+            }));
         let merge = Instant::now();
         for buffer in &self.route_buffers[..workers] {
             for &loc in &buffer.touched {
@@ -647,48 +673,26 @@ impl NigiriRaptor {
     }
     fn update_footpaths(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
         let prune = self.early_prune;
+        let view = self.filtra_view.clone();
         for from in self.prev_station_mark_.indices() {
             let tmp = self.tmp_[from];
-            if tmp == self.invalid() {
-                continue;
-            }
-            let paths = if self.reverse {
-                tt.footpaths_to(LocationIdx(from as u32))
-            } else {
-                tt.footpaths_from(LocationIdx(from as u32))
-            };
+            if tmp == self.invalid() { continue; }
+            let full = if self.reverse { tt.footpaths_to(LocationIdx(from as u32)) }
+                else { tt.footpaths_from(LocationIdx(from as u32)) };
+            let paths = if let Some(view) = &view {
+                let paths = view.filtra.paths(LocationIdx(from as u32), self.reverse);
+                self.stats_.filtra_edges_avoided += full.len().saturating_sub(paths.len()) as u64;
+                paths
+            } else { full };
             for fp in paths {
-                // Early pruning: footpaths are stored sorted by ascending walk
-                // time (validated on load), and every effective transfer
-                // duration is >= the raw walk time. Once even the raw walk
-                // cannot beat the destination bound for this round, neither
-                // this edge nor any later (longer) one can pass `reachable()`
-                // in `update_ready`, so the rest of the list is skipped.
-                //
-                // Also applied in the PING pass. There `update_ready` retains
-                // round labels before destination pruning (for the pong
-                // bounds), so skipping only drops labels strictly worse than
-                // `time_at_dest_[k]`. Those feed bound rows >= k, used only by
-                // pongs with >= k boardings whose anchor (a ping destination
-                // time) is no worse than that bound; every pong label is no
-                // worse than its anchor, so it is rejected at such a stop with
-                // or without the dropped label. Pong results are unchanged.
-                if prune
-                    && better(
-                        self.time_at_dest_[k],
-                        shift_delta(tmp, fp.seconds(), self.reverse),
-                        self.reverse,
-                    )
-                {
-                    break;
-                }
+                // Costs remain monotone in the original duration-sorted row.
+                let walk = fp.query_seconds();
+                if prune && better(self.time_at_dest_[k], shift_delta(tmp, walk, self.reverse), self.reverse) { break; }
                 self.stats_.footpath_edges_examined += 1;
                 let to = fp.target().idx();
-                let (a, b) = if self.reverse { (to, from) } else { (from, to) };
-                let Some(duration) = self.transfer_duration(tt, a, b, fp.seconds()) else {
-                    continue;
-                };
-                self.update_ready(tt, k, to, shift_delta(tmp, duration, self.reverse));
+                let (a,b) = if self.reverse { (to,from) } else { (from,to) };
+                let Some(duration) = self.transfer_duration(tt,a,b,walk) else { continue; };
+                self.update_ready(tt,k,to,shift_delta(tmp,duration,self.reverse));
             }
         }
     }

@@ -166,6 +166,7 @@ impl TransportChain {
 }
 
 pub(crate) struct TransportIndex {
+    pub(crate) precomputed_pruning: std::sync::OnceLock<crate::routing_common::precomputed_pruning::Precomputed>,
     pub(crate) routes: Vec<Vec<TransportChain>>,
 }
 
@@ -294,7 +295,7 @@ impl TransportIndex {
             }
             routes.push(chains);
         }
-        Self { routes }
+        Self { routes, precomputed_pruning: std::sync::OnceLock::new() }
     }
 }
 
