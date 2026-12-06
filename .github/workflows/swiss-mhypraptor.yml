@@ -319,6 +319,10 @@ jobs:
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
           cargo test --release --bin gentian externally_assembled_routes_preserve_overtaking_and_stop_index
+          cargo test --release --bin gentian bus_footpath_pruning::tests
+          cargo test --release --bin gentian footpaths::tests
+          cargo test --release --bin gentian transfer_rules::tests
+          cargo test --release --bin gentian bus_transfer_distance_is_opt_in_and_positive
           cargo test --release --lib routing_common::mhypraptor
           cargo test --release --lib independent_pure_routes_match_all_original_routes_in_both_directions
           cargo test --release --lib consolidated_fifo_handles_unsorted_ids_overtaking_and_overnight

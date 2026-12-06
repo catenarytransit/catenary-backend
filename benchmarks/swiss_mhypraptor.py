@@ -240,11 +240,21 @@ def table_counts(mode):
 
 def benchmark_geometry():
     profile = os.environ.get("BENCH_GEOMETRY", "production")
+    # Gentian's approximate pruning and bus-only OSR limit are common to every
+    # routing variant. Keep these graph-changing settings in the input manifest.
+    bus_policy = {"max_bus_transfer_meters": 500, "prune_redundant_bus_footpaths": True}
     if profile == "production":
-        return {"profile": profile, "days":35, "candidate_meters":1200, "max_seconds":900, "pre_days":7}
+        return {"profile": profile, "days":35, "candidate_meters":1200, "max_seconds":900, "pre_days":7, **bus_policy}
     if profile == "paper-style":
-        return {"profile": profile, "days":7, "candidate_meters":200, "max_seconds":200, "pre_days":1}
+        return {"profile": profile, "days":7, "candidate_meters":200, "max_seconds":200, "pre_days":1, **bus_policy}
     raise ValueError(f"unknown benchmark geometry: {profile}")
+
+
+def gentian_bus_args(geometry):
+    args = ["--max-bus-transfer-meters", str(geometry["max_bus_transfer_meters"])]
+    if geometry["prune_redundant_bus_footpaths"]:
+        args.append("--prune-redundant-bus-footpaths")
+    return args
 
 
 def experiment_settings():
@@ -370,7 +380,7 @@ def compile_mode(mode, first_day, *, gentian_mode=None):
          "--first-utc-day", first_day, "--day-count", str(geometry["days"]),
          "--osr-dir", OSR, "--max-seconds", str(geometry["max_seconds"]), "--candidate-meters", str(geometry["candidate_meters"]),
          "--schedule-memory-mib", "128", "--scratch-dir", WORK / "scratch",
-         "--build", "--output", dest], f"{mode}-gentian.log", env=env, timeout=7200)
+         *gentian_bus_args(geometry), "--build", "--output", dest], f"{mode}-gentian.log", env=env, timeout=7200)
     compile_seconds = time.perf_counter() - started
     info = json.loads(subprocess.check_output([gentian, "--inspect-timetable", dest], text=True))
     assert info["route_count"] > 0 and {x["feed_id"] for x in info["sources"]} == {FEED}
@@ -379,6 +389,8 @@ def compile_mode(mode, first_day, *, gentian_mode=None):
     result = {"ingest_seconds": ingestion, "compile_seconds": compile_seconds,
               "database_bytes": counts["database_bytes"],
               "gentian_variant": gentian_mode,
+              "gentian_bus_policy": {key: geometry[key] for key in
+                                     ("max_bus_transfer_meters", "prune_redundant_bus_footpaths")},
               "gentian_revision": revision_file.read_text().strip() if revision_file.exists() else None}
     return result
 

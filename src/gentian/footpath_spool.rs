@@ -45,7 +45,10 @@ pub(super) struct DiskFootpaths {
 
 impl FootpathSpool {
     pub fn create(root: &Path, locations: usize) -> Result<Self> {
-        ensure!(u32::try_from(locations).is_ok(), "too many footpath locations");
+        ensure!(
+            u32::try_from(locations).is_ok(),
+            "too many footpath locations"
+        );
         fs::create_dir_all(root)
             .with_context(|| format!("creating footpath scratch directory {}", root.display()))?;
         let path = root.join(format!("gentian-footpaths-{}.bin", uuid::Uuid::new_v4()));
@@ -71,9 +74,8 @@ impl FootpathSpool {
             "too many footpath rows"
         );
         ensure!(
-            row.windows(2).all(|pair| {
-                (pair[0].1, pair[0].0) < (pair[1].1, pair[1].0)
-            }),
+            row.windows(2)
+                .all(|pair| { (pair[0].1, pair[0].0) < (pair[1].1, pair[1].0) }),
             "footpath row must be sorted by duration then destination"
         );
         let count = self
@@ -81,7 +83,10 @@ impl FootpathSpool {
             .checked_add(u32::try_from(row.len())?)
             .context("footpath index exceeds u32; aborting before out-of-memory growth")?;
         for &(to, seconds) in row {
-            ensure!((to as usize) < self.locations, "invalid footpath destination");
+            ensure!(
+                (to as usize) < self.locations,
+                "invalid footpath destination"
+            );
             ensure!(seconds != 0, "nonpositive footpath duration");
             self.writer.write_all(&to.to_le_bytes())?;
             self.writer.write_all(&seconds.to_le_bytes())?;
