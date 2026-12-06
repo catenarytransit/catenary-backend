@@ -1727,7 +1727,7 @@ fn write_fragmentation_diagnostics(output:&Path,tt:&ZeroCopyTimetable<'_>,
         let mut origins=r.members.iter().map(|m|m.route.0).collect::<Vec<_>>();
         origins.sort_unstable();origins.dedup();
         pure_origins.push(serde_json::json!({"id":id,"origins":origins,"cells":format!("{:#x}",r.cells),
-            "stops":r.stops.len(),"chains":r.chains.len()}));
+            "stops":r.stop_count,"chains":r.chains.len()}));
         for chain in &r.chains{
             *columns.entry(chain.transport.transports.len()).or_default()+=1;
             let mut mask=TrafficDays::default();
