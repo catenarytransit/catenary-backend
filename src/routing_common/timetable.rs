@@ -508,7 +508,7 @@ macro_rules! columns {
             }
         }
         #[derive(Clone, Copy)]
-        pub struct ZeroCopyTimetable<'a> { b: &'a [u8], h: TimetableHeader }
+        pub struct ZeroCopyTimetable<'a> { b: &'a [u8], h: TimetableHeader, station_change_scale: f64 }
         impl<'a> ZeroCopyTimetable<'a> {
             pub fn new(b: &'a [u8]) -> Result<Self, FormatError> {
                 if b.len() < std::mem::size_of::<TimetableHeader>() {
@@ -520,7 +520,7 @@ macro_rules! columns {
                 if h.version != VERSION { return Err(FormatError::Version); }
                 if h.day_count as usize > MAX_DAYS { return Err(FormatError::Layout); }
                 $(view::<$ty>(b, h.$name)?;)*
-                let tt = Self { b, h };
+                let tt = Self { b, h, station_change_scale: 1.0 };
                 tt.validate()?;
                 Ok(tt)
             }
@@ -538,7 +538,7 @@ macro_rules! columns {
                 if h.version != VERSION { return Err(FormatError::Version); }
                 if h.day_count as usize > MAX_DAYS { return Err(FormatError::Layout); }
                 $(view::<$ty>(b, h.$name)?;)*
-                let tt = Self { b, h };
+                let tt = Self { b, h, station_change_scale: 1.0 };
                 tt.validate_fast_shape()?;
                 Ok(tt)
             }
@@ -555,7 +555,7 @@ macro_rules! columns {
                 bytes: &'a [u8],
                 header: ValidatedTimetableHeader,
             ) -> Self {
-                Self { b: bytes, h: header.0 }
+                Self { b: bytes, h: header.0, station_change_scale: 1.0 }
             }
 
             $(pub fn $name(&self) -> &'a [$ty] {
@@ -833,6 +833,32 @@ fn csr(o: &[u32], n: usize, rows: usize) -> Result<(), FormatError> {
     Ok(())
 }
 impl ZeroCopyTimetable<'_> {
+    /// Query-local station change policy. Below 1 m/s, allow proportionally
+    /// more time to change vehicles; never shorten the published minimum.
+    /// This view shares the immutable mmap and does not modify OSR walks.
+    pub fn with_pedestrian_speed(mut self, speed: f32) -> Self {
+        self.station_change_scale = if speed.is_finite() && speed > 0.0 && speed < 1.0 {
+            1.0 / f64::from(speed)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    #[inline]
+    pub(crate) fn scale_station_change_seconds(&self, seconds: u32) -> u32 {
+        if self.station_change_scale == 1.0 {
+            seconds
+        } else {
+            (f64::from(seconds) * self.station_change_scale).ceil() as u32
+        }
+    }
+
+    #[inline]
+    pub(crate) fn station_change_seconds(&self, stop: usize) -> u32 {
+        self.scale_station_change_seconds(self.location_transfer_seconds()[stop])
+    }
+
     /// Sparse, sorted stop-pair interchange constraints. Unlisted stop pairs
     /// inherit the timetable's per-location minimum transfer times.
     pub fn station_transfer_rule(
