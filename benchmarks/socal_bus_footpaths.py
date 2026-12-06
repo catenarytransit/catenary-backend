@@ -213,20 +213,20 @@ def report(requests, results, builds, rounds):
             a=[x[f"baseline_{metric}"] for x in subset]
             b=[x[f"pruned_{metric}"] for x in subset]
             out[metric]={"baseline_median":statistics.median(a),"pruned_median":statistics.median(b),
-                         "baseline_p95":bench.percentile(a,95),"pruned_p95":bench.percentile(b,95),
+                         "baseline_p95":bench.percentile(a,0.95),"pruned_p95":bench.percentile(b,0.95),
                          "aggregate_speedup":sum(a)/sum(b) if sum(b)>0 else None}
             ratios=[x/y for x,y in zip(a,b) if x>0 and y>0]
             out[metric]["geometric_speedup"]=math.exp(statistics.mean(map(math.log,ratios))) if ratios else None
         return out
+    bench.dump(OUT/"paired-queries.json",rows)
+    bench.dump(OUT/"pareto-changes.json",regressions)
+    bench.dump(OUT/"excluded-queries.json",errors)
     summary={"builds":builds,"total_requests":len(requests),"excluded":len(errors),
              "all":summarize(rows),
              "distance":{f"{lo}-{hi}km":summarize([r for r in rows if lo<=r["distance_km"]<hi])
                          for lo,hi in [(0,3),(3,10),(10,30),(30,60),(60,121)]},
              "direction":{d:summarize([r for r in rows if r["direction"]==d]) for d in ("depart","arrive")}}
     bench.dump(OUT/"paired-summary.json",summary)
-    bench.dump(OUT/"paired-queries.json",rows)
-    bench.dump(OUT/"pareto-changes.json",regressions)
-    bench.dump(OUT/"excluded-queries.json",errors)
     assert rows, "No valid paired queries"
     before,after=builds["baseline"]["footpaths"],builds["pruned"]["footpaths"]
     lines=["## Gentian bus footpath pruning",
