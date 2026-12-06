@@ -1196,6 +1196,7 @@ pub fn build(
     osr_dir: &Path,
     max_seconds: u32,
     candidate_meters: f64,
+    max_bus_transfer_meters: Option<u32>,
     output: &Path,
     scratch_dir: Option<&Path>,
     schedule_memory_mib: usize,
@@ -1276,6 +1277,9 @@ pub fn build(
     } else {
         None
     };
+    let bus_limit = max_bus_transfer_meters.map(|meters| {
+        super::footpaths::BusTransferLimit::from_timetable(&tt, meters)
+    });
     let stage = Instant::now();
     eprintln!("Gentian: spilling timetable columns");
     let spilled = tt.spill_for_osr(scratch_root)?;
@@ -1288,6 +1292,7 @@ pub fn build(
         &platform_metadata,
         max_seconds,
         candidate_meters,
+        bus_limit.as_ref(),
         scratch_root,
     )?;
     // compute() owns the router and both native match stores. All have
@@ -1297,7 +1302,7 @@ pub fn build(
     // parent/child beelines that can jump over tracks or between OSR levels.
     // Preserve exact directed closure while spilling each completed source row.
     let closed_transfers =
-        super::footpaths::bounded_closure(&raw_transfers, max_seconds, scratch_root)?;
+        super::footpaths::bounded_closure(&raw_transfers, max_seconds, scratch_root, bus_limit.as_ref().map(|limit| (limit, tt.coordinates.as_slice())))?;
     eprintln!(
         "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
         raw_transfers.edge_count(),
