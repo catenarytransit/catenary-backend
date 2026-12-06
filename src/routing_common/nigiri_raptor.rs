@@ -610,7 +610,7 @@ impl NigiriRaptor {
                     let route=mask.pure_route(id);
                     mask.enabled_chains(id,window).into_iter().filter_map(|c|{
                         let lane=&route.chains[c];
-                        let first=lane.first_step(self.compressed_first[id],route.stops.len(),self.reverse);
+                        let first=lane.first_step(self.compressed_first[id],route.stop_count,self.reverse);
                         if first>=lane.positions.len(){return None;}
                         pure_work=pure_work.saturating_add(lane.positions.len()-first);
                         Some((c,first))
@@ -1392,7 +1392,7 @@ mod parallel_tests {
             let mut normal=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
             let mut pure=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
             let mask=super::super::mhypraptor::all_pure_routes_for_test(
-                &tt,&pure.transports,native_calendar);
+                &tt,&pure.transports,native_calendar,false);
             assert_eq!(mask.group_count(),tt.route_transport_ranges().len(),
                 "original routes must not be regrouped");
             pure.compressed_first=vec![usize::MAX;mask.group_count()];
@@ -1422,6 +1422,38 @@ mod parallel_tests {
                 }
             }
         }
+        }
+    }
+
+    #[test]
+    fn native_sparse_lanes_match_compact_scan_across_days_and_directions() {
+        let bytes=network(2,128).encode().unwrap();
+        let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+        let q=query(128);
+        for reverse in [false,true] {
+            for day in [0,1,2] {
+                for calendar in [false,true] {
+                    let make=|native_calendar| {
+                        let mut r=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
+                        let mask=super::super::mhypraptor::all_pure_routes_for_test(
+                            &tt,&r.transports,native_calendar,true);
+                        r.compressed_first=vec![usize::MAX;mask.group_count()];
+                        r.route_mask=Some(mask);
+                        r
+                    };
+                    let mut compact=make(None);
+                    let mut native=make(Some(calendar));
+                    let anchor=q.departure_unix_seconds+day*86_400+
+                        if reverse{5*3600}else{0};
+                    let limit=step_limit(anchor,reverse);
+                    let a=compact.execute_point(&tt,&q,anchor,3,limit).unwrap();
+                    let b=native.execute_point(&tt,&q,anchor,3,limit).unwrap();
+                    assert_eq!(frontier(&a),frontier(&b),"reverse={reverse} day={day} calendar={calendar}");
+                    assert_eq!(compact.best_,native.best_);
+                    assert_eq!(compact.round_times_,native.round_times_);
+                    assert!(native.stats_.mhypraptor_native_stop_events>0);
+                }
+            }
         }
     }
 

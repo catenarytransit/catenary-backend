@@ -530,7 +530,9 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
     env = env_for(mode)
     env.pop("EDELWEISS_MHYPRAPTOR_INDEX", None)
     env["MHYPRAPTOR_DIAGNOSTICS"] = "1" if diagnostic_mode is not None else "0"
-    env["MHYPRAPTOR_QUERY_MODE"] = diagnostic_mode or query_mode or os.environ.get("BENCH_QUERY_MODE", "cr")
+    env["MHYPRAPTOR_QUERY_MODE"] = (diagnostic_mode or query_mode or os.environ.get("BENCH_QUERY_MODE", "cr")
+                                    if mode == "mhypraptor" and (partition_enabled or diagnostic_mode is not None)
+                                    else "unrestricted")
     if mode == "mhypraptor" and (partition_enabled or diagnostic_mode is not None):
         env["EDELWEISS_MHYPRAPTOR_INDEX"] = str(WORK / mode / "switzerland.mhypraptor.json")
     cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
@@ -1296,10 +1298,47 @@ def main():
             "parity_mismatches": len(parity_errors), "passed": not parity_errors and (control_case or (event_ratio < .95 and speedup >= 1.05 and control_speedup > 1.0))})
         # Collect diagnostics even when a measured performance gate fails.
         # Never include diagnostic timing in the acceptance measurements.
+        diagnostic_errors = []
         if os.environ.get("BENCH_QUERY_DIAGNOSTICS", "0") == "1":
-            errors = diagnostic_queries(day, fill["levels"][-1]["cells"], expected)
-            assert not errors, "detailed diagnostic passes failed; inspect diagnostic-errors.json"
+            diagnostic_errors = diagnostic_queries(day, fill["levels"][-1]["cells"], expected)
         random_errors = benchmark_random_pairs()
+        # Record the final correctness gate AFTER random and diagnostic runs.
+        # A failed experimental variant must still publish its measurements.
+        random_rows = json.loads((OUT / "random-samples.json").read_text())
+        paired = {}
+        for row in random_rows:
+            paired.setdefault(row["route"], {})[row["variant"]] = row
+        paired = [v for v in paired.values()
+                  if all(k in v for k in ("main","mhypraptor","same-engine-unpartitioned"))]
+        long_pairs = [v for v in paired if v["main"]["distance_km"] >= 20]
+        short_pairs = [v for v in paired if v["main"]["distance_km"] < 20]
+        def scan_ratio(group):
+            if not group:
+                return None
+            return sum(v["mhypraptor"]["stop_events_scanned"] for v in group) / max(
+                1, sum(v["same-engine-unpartitioned"]["stop_events_scanned"] for v in group))
+        def p95_ratio(group):
+            if not group:
+                return None
+            return percentile([v["mhypraptor"]["raptor_ms"] for v in group], .95) / max(
+                1e-9, percentile([v["same-engine-unpartitioned"]["raptor_ms"] for v in group], .95))
+        long_events = scan_ratio(long_pairs)
+        short_p95, all_p95 = p95_ratio(short_pairs), p95_ratio(paired)
+        # Allow 5% latency noise on fresh CI runners; preserve the raw ratios
+        # for human review. These are additional merge-candidate criteria.
+        distance_gate = (long_events is not None and long_events <= .85
+                         and short_p95 is not None and short_p95 <= 1.05
+                         and all_p95 is not None and all_p95 <= 1.05)
+        acceptance = json.loads((OUT / "acceptance.json").read_text())
+        correct = not (parity_errors or random_errors or diagnostic_errors)
+        acceptance.update(random_pairs=len(paired), random_parity_mismatches=len(random_errors),
+                          diagnostic_mismatches=len(diagnostic_errors), medium_long_event_ratio=long_events,
+                          short_p95_ratio=short_p95, all_p95_ratio=all_p95, distance_gate=distance_gate,
+                          passed=correct and (control_case or acceptance["passed"]),
+                          merge_candidate=correct and not control_case and acceptance["passed"] and distance_gate)
+        dump(OUT / "acceptance.json", acceptance)
+        print("Final A-H acceptance: " + json.dumps(acceptance), flush=True)
+        assert not diagnostic_errors, "detailed diagnostic passes failed; inspect diagnostic-errors.json"
         assert not random_errors, "Random station-pair Pareto parity failed; inspect artifact"
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
         # A is the unpartitioned control; it should not be required to prune.
