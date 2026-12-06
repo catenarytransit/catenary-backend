@@ -168,7 +168,7 @@ impl NigiriRaptor {
         let mask_started = Instant::now();
         let detailed=std::env::var("MHYPRAPTOR_DIAGNOSTICS").as_deref()==Ok("1");
         let query_mode=std::env::var("MHYPRAPTOR_QUERY_MODE").unwrap_or_else(|_|"cr".into());
-        ensure!(matches!(query_mode.as_str(),"cr"|"unrestricted"|"retained-routes"|"mask-only"),
+        ensure!(matches!(query_mode.as_str(),"cr"|"unrestricted"|"retained-routes"|"mask-only"|"native"|"native-calendar"),
             "invalid MHYPRAPTOR_QUERY_MODE");
         if detailed{
             stats.detailed=Some(Box::new(DetailedRaptorDiagnostics::default()));
@@ -929,6 +929,26 @@ impl RouteScan<'_> {
         let scanned_before=stats.stop_events_scanned;
         for &(lane,first_step) in enabled{
             let pure_chain=&pure.chains[lane];
+            if let Some(native) = &pure_chain.native {
+                let route = pure.members[0].route;
+                let chain = &self.transports.chains(route)[native.chain];
+                let stops = tt.stops_on(route);
+                let first = *pure_chain.positions.first().unwrap() as usize;
+                let last = *pure_chain.positions.last().unwrap() as usize;
+                let eligible = (!native.calendar_columns.is_empty()).then_some(native.calendar_columns.as_slice());
+                let native_before = stats.stop_events_scanned;
+                stats.mhypraptor_groups_scanned += 1;
+                if before.is_some() { chains += 1; }
+                self.scan_fifo_lane(tt, stops, chain,
+                    native.positions.iter(self.compressed_first[id], self.reverse),
+                    first, last, eligible, true, before.is_some(),
+                    &mut onboard_slots, &mut before_boarding, &mut attempts, stats, &mut emit,
+                    |_, day, col| if pure_chain.native_active_on(native, col, day) {
+                        LookupEligibility::Allowed
+                    } else { LookupEligibility::RetainedCalendar });
+                stats.mhypraptor_native_stop_events += stats.stop_events_scanned - native_before;
+                continue;
+            }
             let chain=&pure_chain.transport;
             let stops=&pure_chain.stops;
             let len=stops.len();
@@ -1020,17 +1040,41 @@ impl RouteScan<'_> {
         let transports = self.transports;
         for chain in transports.chains(route) {
             let len=stops.len();
+            self.scan_fifo_lane(tt, stops, chain,
+                (0..len).map(|step| if self.reverse {len-step-1}else{step}),
+                0, len.saturating_sub(1), None, false, before.is_some(),
+                &mut onboard_slots, &mut before_boarding, &mut attempts, stats, &mut emit,
+                |_,_,_| LookupEligibility::Allowed);
+        }
+        stats.record_diagnostic_scan(route.0,false,before,transports.chains(route).len() as u64,
+            onboard_slots,before_boarding,attempts);
+    }
+
+    // One monomorphized FIFO kernel for the dense and retained-position
+    // iterators. Use original stop positions, timing slots and transport IDs.
+    // Retained lanes still have separate onboard state and original-column
+    // service-day eligibility; never union position masks across lanes.
+    #[inline]
+    fn scan_fifo_lane(
+        &self, tt: &ZeroCopyTimetable<'_>,
+        stops: &[crate::routing_common::timetable::PackedStop],
+        chain: &crate::routing_common::transport_index::TransportChain,
+        positions: impl Iterator<Item=usize>, first_pos: usize, last_pos: usize,
+        eligible: Option<&[u64]>, masked: bool, detailed: bool,
+        onboard_slots: &mut u64, before_boarding: &mut u64, attempts: &mut u64,
+        stats: &mut RaptorStats, emit: &mut impl FnMut(usize,DeltaTime),
+        allow: impl Fn(crate::routing_common::timetable::TransportIdx,usize,usize)->LookupEligibility,
+    ) {
             let mut onboard:Option<(DeltaTime,&[Delta])>=None;
-            for step in 0..len {
-                let pos=if self.reverse {len-step-1}else{step};
+            for pos in positions {
                 let stop=stops[pos];
                 let loc = stop.location().idx();
                 stats.stop_events_scanned += 1;
-                if before.is_some(){if onboard.is_some(){onboard_slots+=1;}else{before_boarding+=1;}}
+                if detailed { if onboard.is_some(){*onboard_slots+=1;}else{*before_boarding+=1;} }
                 let finish = if self.reverse {
-                    stop.outbound() && pos + 1 < stops.len()
+                    stop.outbound() && pos < last_pos
                 } else {
-                    stop.inbound() && pos > 0
+                    stop.inbound() && pos > first_pos
                 };
                 if finish && let Some((first, events)) = &onboard {
                     let slot = if self.reverse { pos * 2 } else { pos * 2 - 1 };
@@ -1058,9 +1102,9 @@ impl RouteScan<'_> {
                     }
                 }
                 let start = if self.reverse {
-                    stop.inbound() && pos > 0
+                    stop.inbound() && pos > first_pos
                 } else {
-                    stop.outbound() && pos + 1 < stops.len()
+                    stop.outbound() && pos < last_pos
                 };
                 if !start || !self.marked.test(loc) {
                     continue;
@@ -1079,16 +1123,18 @@ impl RouteScan<'_> {
                     stats.transport_lookup_skipped_onboard += 1;
                     continue;
                 }
-                if before.is_some(){attempts+=1;}
-                let Some((selected,_)) = chain.select_filtered_column_diagnosed(
+                if detailed{*attempts+=1;}
+                let Some((selected,_)) = chain.select_filtered_column_with_calendar(
                     tt,
                     slot,
                     self.base + i64::from(ready),
                     self.reverse,
                     self.base + i64::from(self.destination_bound),
                     self.lower_bounds[loc],
-                    stats,false,
-                    |transport, day,_| {
+                    stats, masked, eligible,
+                    |transport, day, col| {
+                        let retained = allow(transport, day, col);
+                        if retained != LookupEligibility::Allowed { return retained; }
                         if self.realtime.is_none_or(|rt| {
                             u16::try_from(day)
                                 .ok()
@@ -1110,10 +1156,8 @@ impl RouteScan<'_> {
                         +tt.transport_first_dep_offset()[selected.transport.idx()].seconds() as DeltaTime;
                     onboard=Some((first,tt.events_for_transport(selected.transport).unwrap()));
                 }
+
             }
-        }
-        stats.record_diagnostic_scan(route.0,false,before,transports.chains(route).len() as u64,
-            onboard_slots,before_boarding,attempts);
     }
 }
 
@@ -1154,6 +1198,7 @@ impl RouteBuffer {
         to.mhypraptor_groups_considered+=from.mhypraptor_groups_considered;
         to.mhypraptor_groups_scanned+=from.mhypraptor_groups_scanned;
         to.mhypraptor_compressed_stop_events+=from.mhypraptor_compressed_stop_events;
+        to.mhypraptor_native_stop_events+=from.mhypraptor_native_stop_events;
         to.labels_improved += from.labels_improved;
         to.transport_lookup_calls += from.transport_lookup_calls;
         to.transport_lookup_probes += from.transport_lookup_probes;
@@ -1342,11 +1387,12 @@ mod parallel_tests {
         let bytes=network(2,128).encode().unwrap();
         let tt=ZeroCopyTimetable::new(&bytes).unwrap();
         let q=query(128);
+        for native_calendar in [None, Some(false), Some(true)] {
         for reverse in [false,true]{
             let mut normal=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
             let mut pure=NigiriRaptor::new(&tt,&q,reverse,None).unwrap();
             let mask=super::super::mhypraptor::all_pure_routes_for_test(
-                &tt,&pure.transports);
+                &tt,&pure.transports,native_calendar);
             assert_eq!(mask.group_count(),tt.route_transport_ranges().len(),
                 "original routes must not be regrouped");
             pure.compressed_first=vec![usize::MAX;mask.group_count()];
@@ -1360,6 +1406,7 @@ mod parallel_tests {
             assert_eq!(normal.best_,pure.best_);
             assert_eq!(normal.round_times_,pure.round_times_);
             assert!(pure.stats_.mhypraptor_groups_scanned>0);
+            if native_calendar.is_some() { assert!(pure.stats_.mhypraptor_native_stop_events>0); }
             assert!(!b.is_empty());
             for (baseline, point) in a.into_iter().zip(b){
                 let expected=super::super::nigiri_reconstruct::reconstruct(&normal,&tt,&q,baseline)
@@ -1374,6 +1421,7 @@ mod parallel_tests {
                     assert_eq!(actual.departure_unix_seconds,point.dest_time);
                 }
             }
+        }
         }
     }
 

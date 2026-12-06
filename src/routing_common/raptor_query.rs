@@ -185,6 +185,8 @@ pub struct RaptorStats {
     pub mhypraptor_target_cells: u64,
     pub mhypraptor_expanded_routes: u64,
     pub mhypraptor_compressed_stop_events: u64,
+    /// Masked stop slots processed through the original FIFO kernel.
+    pub mhypraptor_native_stop_events: u64,
     pub mhypraptor_route_mark_ms: f64,
     pub transport_days_tested: u64,
     pub active_transport_days: u64,

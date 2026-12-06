@@ -126,13 +126,30 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, math
-          cases = json.loads('[{"name":"recursive8-fifo-control","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"0","policy":"off"},{"name":"recursive8-fifo-adjacency","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"1","policy":"off"},{"name":"recursive8-fifo-transfer","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"0","policy":"prune"},{"name":"recursive8-fifo-combined","factors":"2,2,2","weight":"fifo-lookup","epsilon":"0.30","affinity":"1","adjacency":"1","policy":"prune"},{"name":"direct8-events-control","factors":"8","weight":"stop-events","epsilon":"0.20","affinity":"1","adjacency":"0","policy":"off"},{"name":"direct8-events-combined","factors":"8","weight":"stop-events","epsilon":"0.20","affinity":"1","adjacency":"1","policy":"prune"}]')
+          # Hold partition weighting, balance, adjacency, transfers and
+          # corpus constant; change one algorithmic variable at a time.
+          def case(name, mode, cut="0", factors="8", distance="0"):
+              return dict(name=name, factors=factors, weight="stop-events",
+                          epsilon="0.20", affinity="1", adjacency="0", policy="off",
+                          mode=mode, cut=cut, distance=distance,
+                          cost_guard="0" if mode.startswith("native") else "1")
+          cases = [
+              case("A-original", "unrestricted"),
+              case("B-route-mask", "retained-routes"),
+              case("C-native-positions", "native"),
+              case("D-native-calendar", "native-calendar"),
+              case("E-native-cut-endpoints", "native", cut="1"),
+              case("F-native-calendar-cut", "native-calendar", cut="1"),
+              case("G-recursive8", "native-calendar", cut="1", factors="2,2,2"),
+              case("H-distance-fallback", "native-calendar", cut="1", distance="100"),
+          ]
           if os.environ["REQUESTED_FACTORS"] != "matrix":
               factors = [int(v) for v in os.environ["REQUESTED_FACTORS"].split(",")]
               assert 1 <= len(factors) <= 6 and all(v >= 2 for v in factors) and math.prod(factors) <= 64
               cases = [dict(name="custom", factors=",".join(map(str,factors)),
                             weight=os.environ["REQUESTED_WEIGHT"], epsilon=os.environ["REQUESTED_EPSILON"],
-                            affinity=os.environ["REQUESTED_AFFINITY"], adjacency="1", policy=os.environ["REQUESTED_POLICY"])]
+                            affinity=os.environ["REQUESTED_AFFINITY"], adjacency="1", policy=os.environ["REQUESTED_POLICY"],
+                            mode="cr", cut="1", distance="0", cost_guard="1")]
           else:
               # Change affinity across the entire matrix, not just one case.
               for case in cases:
@@ -203,6 +220,11 @@ jobs:
       MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
       MHYPRAPTOR_FOOTPATH_POLICY: ${{ matrix.policy }}
       MHYPRAPTOR_FILTERED_ADJACENCY: ${{ matrix.adjacency }}
+      BENCH_EXPERIMENT_CASE: ${{ matrix.name }}
+      BENCH_QUERY_MODE: ${{ matrix.mode }}
+      MHYPRAPTOR_CUT_ENDPOINTS: ${{ matrix.cut }}
+      MHYPRAPTOR_CR_COST_GUARD: ${{ matrix.cost_guard }}
+      MHYPRAPTOR_MIN_DISTANCE_KM: ${{ matrix.distance }}
       PYTHONUNBUFFERED: '1'
       BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}

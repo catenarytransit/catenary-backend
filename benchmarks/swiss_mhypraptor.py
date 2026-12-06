@@ -293,6 +293,11 @@ def experiment_settings():
         "backbone_km": nonnegative_number("MHYPRAPTOR_BACKBONE_KM", "0"),
         "footpath_policy": policy,
         "filtered_adjacency": os.environ.get("MHYPRAPTOR_FILTERED_ADJACENCY", "0") == "1",
+        "experiment_case": os.environ.get("BENCH_EXPERIMENT_CASE","custom"),
+        "query_mode": os.environ.get("BENCH_QUERY_MODE","cr"),
+        "cut_endpoints": os.environ.get("MHYPRAPTOR_CUT_ENDPOINTS","1") != "0",
+        "cr_cost_guard": os.environ.get("MHYPRAPTOR_CR_COST_GUARD","1") != "0",
+        "min_distance_km": nonnegative_number("MHYPRAPTOR_MIN_DISTANCE_KM","0"),
         "fill_budget_seconds": int(os.environ.get("MHYPRAPTOR_FILL_BUDGET_SECONDS", "0")),
         "cell_workers": positive_integer("MHYPRAPTOR_CELL_WORKERS", "2"),
         "fill_variant": os.environ.get("MHYPRAPTOR_FILL_VARIANT", "incident"),
@@ -525,7 +530,7 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
     env = env_for(mode)
     env.pop("EDELWEISS_MHYPRAPTOR_INDEX", None)
     env["MHYPRAPTOR_DIAGNOSTICS"] = "1" if diagnostic_mode is not None else "0"
-    env["MHYPRAPTOR_QUERY_MODE"] = diagnostic_mode or query_mode or "cr"
+    env["MHYPRAPTOR_QUERY_MODE"] = diagnostic_mode or query_mode or os.environ.get("BENCH_QUERY_MODE", "cr")
     if mode == "mhypraptor" and (partition_enabled or diagnostic_mode is not None):
         env["EDELWEISS_MHYPRAPTOR_INDEX"] = str(WORK / mode / "switzerland.mhypraptor.json")
     cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
@@ -563,6 +568,9 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
                   transport_lookup_calls=stats.get("transport_lookup_calls",0),
                   transport_lookup_probes=stats.get("transport_lookup_probes",0),
                   compressed_stop_events=stats.get("mhypraptor_compressed_stop_events",0),
+                  native_stop_events=stats.get("mhypraptor_native_stop_events",0),
+                  experiment_case=os.environ.get("BENCH_EXPERIMENT_CASE","custom"),
+                  effective_query_mode=env["MHYPRAPTOR_QUERY_MODE"],
                   source_cells=stats.get("mhypraptor_source_cells",0),
                   target_cells=stats.get("mhypraptor_target_cells",0),
                   expanded_routes=stats.get("mhypraptor_expanded_routes",0),
@@ -614,7 +622,7 @@ def diagnostic_queries(day, route_cells, expected):
     results = []
     errors = []
     for name, request in queries(day):
-        for mode in ("unrestricted", "mask-only", "retained-routes", "cr"):
+        for mode in dict.fromkeys(("unrestricted", "mask-only", "retained-routes", os.environ.get("BENCH_QUERY_MODE", "cr"))):
             try:
                 sig, row = query("mhypraptor", name, request, 0, diagnostic_mode=mode)
                 row["cell_workload"] = cell_workload(row["detailed"], route_cells)
@@ -1277,11 +1285,15 @@ def main():
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
                 summary.write("\n" + diagnostics)
-        print(f"Acceptance: RAPTOR geometric speedup {speedup:.3f}x; stop-event scan ratio {event_ratio:.3f}", flush=True)
+        case = os.environ.get("BENCH_EXPERIMENT_CASE", "custom")
+        control_case = case == "A-original"
+        print(f"Acceptance {case}: RAPTOR geometric speedup {speedup:.3f}x; stop-event scan ratio {event_ratio:.3f}", flush=True)
         dump(OUT / "acceptance.json", {"speedup": speedup, "event_ratio": event_ratio,
             "same_binary_speedup": control_speedup, "same_binary_event_ratio": control_events,
             "route_mask_speedup": route_mask_speedup, "route_mask_event_ratio": route_mask_events,
-            "parity_mismatches": len(parity_errors), "passed": not parity_errors and event_ratio < .95 and speedup > 1.0})
+            "case": case, "query_mode": os.environ.get("BENCH_QUERY_MODE","cr"),
+            "native_stop_events": sum(r["native_stop_events"] for r in rows if r["variant"]=="mhypraptor"),
+            "parity_mismatches": len(parity_errors), "passed": not parity_errors and (control_case or (event_ratio < .95 and speedup >= 1.05 and control_speedup > 1.0))})
         # Collect diagnostics even when a measured performance gate fails.
         # Never include diagnostic timing in the acceptance measurements.
         if os.environ.get("BENCH_QUERY_DIAGNOSTICS", "0") == "1":
@@ -1290,8 +1302,10 @@ def main():
         random_errors = benchmark_random_pairs()
         assert not random_errors, "Random station-pair Pareto parity failed; inspect artifact"
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
-        assert event_ratio < 0.95, "HypRAPTOR did not reduce actual stop-event scans by 5%"
-        assert speedup > 1.0, "HypRAPTOR remains slower than main"
+        # A is the unpartitioned control; it should not be required to prune.
+        if not control_case:
+            assert event_ratio < 0.95, "HypRAPTOR did not reduce actual stop-event scans by 5%"
+            assert speedup >= 1.05 and control_speedup > 1.0, "HypRAPTOR failed the speedup gates"
     finally:
         server.terminate()
         server.wait(timeout=10)

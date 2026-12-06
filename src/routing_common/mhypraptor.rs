@@ -2047,12 +2047,56 @@ pub(crate) struct PureMember {
     pub(crate) group:usize,
     pub(crate) cell:u8,
 }
+// Original-chain metadata only. No event times or stop geometry are copied.
+// Two directional masks avoid reversing a word or allocating scan positions
+// in the hot loop. Bits encode original scan steps (not location IDs).
+#[derive(Debug)]
+pub(crate) struct PositionBits {
+    words: [Vec<u64>; 2],
+    len: usize,
+}
+impl PositionBits {
+    fn new(positions: &[u32], len: usize) -> Self {
+        let mut words = [vec![0; len.div_ceil(64)], vec![0; len.div_ceil(64)]];
+        for &p in positions {
+            let p = p as usize;
+            let reverse = len - 1 - p;
+            words[0][p / 64] |= 1u64 << (p % 64);
+            words[1][reverse / 64] |= 1u64 << (reverse % 64);
+        }
+        Self { words, len }
+    }
+    pub(crate) fn iter(&self, first: usize, reverse: bool) -> impl Iterator<Item = usize> + '_ {
+        let words = &self.words[usize::from(reverse)];
+        let mut word = first / 64;
+        let mut bits = words.get(word).copied().unwrap_or(0) & (u64::MAX << (first % 64));
+        std::iter::from_fn(move || {
+            while bits == 0 {
+                word = word.checked_add(1)?;
+                bits = *words.get(word)?;
+            }
+            let step = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(if reverse { self.len - 1 - step } else { step })
+        })
+    }
+}
+
+pub(crate) struct NativeLane {
+    pub(crate) chain: usize,
+    pub(crate) positions: Arc<PositionBits>,
+    // Indexed by the ORIGINAL chain column. MAX means not retained.
+    mask_ids: Vec<u32>,
+    pub(crate) calendar_columns: Vec<u64>,
+}
+
 pub(crate) struct PureChain {
     pub(crate) transport:TransportChain,
     // All FIFO lanes of one retained pattern share the same contiguous arrays.
     pub(crate) positions:Arc<[u32]>,
     pub(crate) stops:Arc<[super::timetable::PackedStop]>,
     pub(crate) eligible_columns:Vec<u64>,
+    pub(crate) native: Option<NativeLane>,
     mask_ids:IndexArray<u32>,
     service_days:Arc<IndexArray<TrafficDays>>,
 }
@@ -2064,6 +2108,10 @@ impl PureChain {
         }else{
             self.positions.partition_point(|&p|(p as usize)<first)
         }
+    }
+    pub(crate) fn native_active_on(&self, native: &NativeLane, column: usize, day: usize) -> bool {
+        let id = native.mask_ids[column];
+        id != u32::MAX && self.service_days[id as usize].test(day)
     }
     pub(crate) fn active_on(&self,column:usize,day:usize)->bool{
         self.service_days[self.mask_ids[column] as usize].test(day)
@@ -2136,7 +2184,7 @@ fn original_masked_routes(
                 let eligible_columns=calendar_columns(&ids,&original.service_days,tt.header().day_count as usize);
                 route.chains.push(PureChain{transport:chain.clone(),
                     positions:Arc::clone(&shared_positions),stops:Arc::clone(&shared_stops),eligible_columns,
-                    mask_ids:IndexArray::owned(ids),service_days:Arc::clone(&original.service_days)});
+                    native: None, mask_ids:IndexArray::owned(ids),service_days:Arc::clone(&original.service_days)});
             }
         }
         route.rebuild_event_days();
@@ -2153,11 +2201,50 @@ fn original_masked_routes(
     (routes,DirectionalOccurrences::from_lists(at))
 }
 
+// Bind retained lanes to original FIFO columns once at index load. The
+// writer created each retained lane from one original chain; reject stale
+// or incompatible metadata rather than merging different onboard states.
+fn attach_native_lanes(routes: &mut [PureRoute], transports: &TransportIndex,
+                       days: usize, calendar: bool) -> Result<()> {
+    for route in routes {
+        let original = route.members.first().context("empty masked route")?.route;
+        ensure!(route.members.iter().all(|m| m.route == original), "native lane spans original routes");
+        let chains = transports.chains(original);
+        let columns: HashMap<u32, (usize, usize)> = chains.iter().enumerate()
+            .flat_map(|(c, chain)| chain.transports.iter().enumerate().map(move |(i, t)| (t.0, (c, i))))
+            .collect();
+        // Reuse the mask across lanes of the same retained stop pattern.
+        let mut masks: HashMap<Vec<u32>, Arc<PositionBits>> = HashMap::new();
+        for lane in &mut route.chains {
+            let first = lane.transport.transports.first().context("empty retained chain")?;
+            let (chain, _) = *columns.get(&first.0).context("retained transport missing from original chain")?;
+            let mut ids = vec![u32::MAX; chains[chain].transports.len()];
+            let mut previous = None;
+            for (i, t) in lane.transport.transports.iter().enumerate() {
+                let (c, col) = *columns.get(&t.0).context("retained transport missing from original chain")?;
+                ensure!(c == chain && previous.is_none_or(|p| p < col),
+                    "retained FIFO columns differ from original order");
+                ids[col] = lane.mask_ids[i];
+                previous = Some(col);
+            }
+            let positions = masks.entry(lane.positions.to_vec())
+                .or_insert_with(|| Arc::new(PositionBits::new(&lane.positions, route.stops.len())))
+                .clone();
+            let calendar_columns = if calendar {
+                calendar_columns(&ids, &lane.service_days, days)
+            } else { Vec::new() };
+            lane.native = Some(NativeLane { chain, positions, mask_ids: ids, calendar_columns });
+        }
+    }
+    Ok(())
+}
+
 // Exact service-start-day eligibility, indexed in original FIFO column order.
 fn calendar_columns(ids:&[u32],masks:&[TrafficDays],days:usize)->Vec<u64>{
     let width=ids.len().div_ceil(64);
     let mut result=vec![0u64;days*width];
     for (column,&id) in ids.iter().enumerate(){
+        if id == u32::MAX { continue; }
         for (wi,&bits) in masks[id as usize].words.iter().enumerate(){
             let mut bits=bits;
             while bits!=0{
@@ -2607,6 +2694,30 @@ impl Index {
     // variant. Retained-routes restores full original timing and calendars.
     pub(crate) fn mask_mode(&self,tt:&ZeroCopyTimetable<'_>,q:&Query,mode:&str)->Option<QueryMask> {
         let n=tt.route_transport_ranges().len();
+        // Experiment H: deliberately restore the complete network for short
+        // queries. Distance is a profitability heuristic, never a prune.
+        if matches!(mode, "native" | "native-calendar") {
+            let min_km = std::env::var("MHYPRAPTOR_MIN_DISTANCE_KM").ok()
+                .and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            if min_km > 0.0 {
+                let endpoints = q.access.iter().min_by_key(|e| e.seconds)
+                    .zip(q.egress.iter().min_by_key(|e| e.seconds));
+                if let Some((a,b)) = endpoints {
+                    let a = tt.coordinates()[a.stop.idx()];
+                    let b = tt.coordinates()[b.stop.idx()];
+                    let lat1 = f64::from(a.lat).to_radians();
+                    let lat2 = f64::from(b.lat).to_radians();
+                    let dlon = (f64::from(b.lon) - f64::from(a.lon)).to_radians();
+                    let h = ((lat2-lat1)*0.5).sin().powi(2)
+                        + lat1.cos()*lat2.cos()*(dlon*0.5).sin().powi(2);
+                    let km = 12742.0*h.clamp(0.0,1.0).sqrt().asin();
+                    if !km.is_finite() || km < min_km {
+                        eprintln!("HypRAPTOR distance fallback km={km:.2} threshold={min_km}");
+                        return None;
+                    }
+                } else { return None; }
+            }
+        }
         if q.allowed_modes!=u16::MAX || q.max_boardings>BOARDINGS || i64::from(q.max_duration_seconds)>MAX_PROFILE_DURATION {
             eprintln!("HypRAPTOR query-mask fallback: unsupported query modes={} boardings={} duration={}",
                 q.allowed_modes,q.max_boardings,q.max_duration_seconds);
@@ -2710,7 +2821,13 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     idx.validate(tt.route_transport_ranges().len())?;
     ensure!(idx.levels[0].endpoint_cutstops.iter().all(|&s|(s as usize)<tt.coordinates().len()),"invalid endpoint cut-stop location");
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
-    let (pure_routes,pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt);
+    let (mut pure_routes,pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt);
+    let mode = std::env::var("MHYPRAPTOR_QUERY_MODE").unwrap_or_default();
+    if matches!(mode.as_str(), "native" | "native-calendar") {
+        attach_native_lanes(&mut pure_routes, transports, tt.header().day_count as usize, mode == "native-calendar")?;
+        eprintln!("HypRAPTOR native FIFO lanes={} calendar={}",
+            pure_routes.iter().map(|r| r.chains.len()).sum::<usize>(), mode == "native-calendar");
+    }
     let (shared,costs)=consolidation_costs(&pure_routes,tt.route_transport_ranges().len());
     let cost_guard=std::env::var("MHYPRAPTOR_CR_COST_GUARD").as_deref()!=Ok("0");
     idx.prefer_full=idx.sparse.iter().enumerate().map(|(r,s)|{
@@ -2753,7 +2870,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
 // exactly match unpartitioned RAPTOR in both directions.
 #[cfg(test)]
 pub(crate) fn all_pure_routes_for_test(
-    tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,
+    tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,native_calendar:Option<bool>,
 )->QueryMask{
     let n=tt.route_transport_ranges().len();
     let mut sparse=Vec::with_capacity(n);
@@ -2776,7 +2893,10 @@ pub(crate) fn all_pure_routes_for_test(
             service_days:Arc::clone(&service_days),group_base:0
         }));
     }
-    let (pure_routes,pure_at)=original_masked_routes(&sparse,&vec![0;n],tt);
+    let (mut pure_routes,pure_at)=original_masked_routes(&sparse,&vec![0;n],tt);
+    if let Some(calendar)=native_calendar {
+        attach_native_lanes(&mut pure_routes,transports,tt.header().day_count as usize,calendar).unwrap();
+    }
     let count=pure_routes.len();
     QueryMask{
         routes:vec![false;n],restricted:vec![true;n],
@@ -2794,6 +2914,20 @@ pub(crate) fn all_pure_routes_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_position_bits_skip_word_boundaries_in_both_directions() {
+        let mask = PositionBits::new(&[0, 1, 63, 64, 65, 129, 130], 131);
+        assert_eq!(mask.iter(0, false).collect::<Vec<_>>(), vec![0,1,63,64,65,129,130]);
+        assert_eq!(mask.iter(64, false).collect::<Vec<_>>(), vec![64,65,129,130]);
+        assert_eq!(mask.iter(2, true).collect::<Vec<_>>(), vec![65,64,63,1,0]);
+        assert_eq!(mask.iter(131, false).next(), None);
+        assert_eq!(mask.iter(131, true).next(), None);
+        let ids = [u32::MAX, 0, u32::MAX, 1];
+        let masks = [TrafficDays{words:[1,0,0,0,0,0,0,0]},
+                     TrafficDays{words:[2,0,0,0,0,0,0,0]}];
+        assert_eq!(calendar_columns(&ids,&masks,2), vec![2,8]);
+    }
+
     #[test]
     fn diagnostic_day_union_counts_only_new_transport_stop_days(){
         let mut a=TrafficDays{words:[5,0,0,0,0,0,0,0]};
