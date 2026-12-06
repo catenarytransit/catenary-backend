@@ -41,6 +41,9 @@ struct Args {
     listen: String,
     #[arg(long)]
     query: Option<PathBuf>,
+    /// Read benchmark requests as JSONL from stdin, reusing loaded timetables and OSR.
+    #[arg(long, conflicts_with_all = ["query", "realtime_probe_file"])]
+    benchmark_stdin: bool,
     /// Write per-phase query timings as JSON; only available with --query.
     #[arg(long, requires = "query")]
     query_timings: Option<PathBuf>,
@@ -1214,6 +1217,36 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("writing realtime probe report {}", path.display()))?;
         }
         println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    if args.benchmark_stdin {
+        // Offline, sequential worker using exactly the normal CLI query kernel.
+        web::block(move || -> Result<()> {
+            use std::io::{BufRead, Write};
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            writeln!(output, "{}", serde_json::json!({"ready": true}))?;
+            output.flush()?;
+            for line in stdin.lock().lines() {
+                let line = line?;
+                let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
+                    let request: Request = serde_json::from_str(&line)?;
+                    run_query(&router, request, database_url.as_deref(), &osr)
+                })();
+                let record = match result {
+                    Ok((response, timings)) => serde_json::json!({
+                        "response": response, "timings": timings,
+                    }),
+                    Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+                };
+                writeln!(output, "{record}")?;
+                output.flush()?;
+            }
+            Ok(())
+        })
+        .await
+        .context("benchmark CLI worker failed")??;
         return Ok(());
     }
     if let Some(path) = args.query {
