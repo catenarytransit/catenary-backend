@@ -1270,8 +1270,13 @@ async fn main() -> Result<()> {
                     anyhow::ensure!(request.timetable_view,"FILTRA benchmark requires timetable view");
                     let config = catenary::routing_common::pruning_experiment::Config::parse(
                         &variant, f64::from(request.pedestrian_speed.unwrap_or(1.2)))?;
-                    catenary::routing_common::pruning_experiment::scoped(config,||
-                        run_query(&router,request,database_url.as_deref(),&osr))
+                    if config.wants_filtra() {
+                        // Exercise the production HTTP/CLI transfer-speed scope.
+                        run_query(&router,request,database_url.as_deref(),&osr)
+                    } else {
+                        catenary::routing_common::pruning_experiment::scoped(config,||
+                            run_query(&router,request,database_url.as_deref(),&osr))
+                    }
                 })();
                 let record = match result {
                     Ok((response, timings)) => serde_json::json!({

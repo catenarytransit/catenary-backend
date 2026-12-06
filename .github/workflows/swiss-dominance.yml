@@ -170,6 +170,7 @@ jobs:
           lscpu > benchmark-results/runner-cpu.txt
           free -h > benchmark-results/runner-memory.txt
           df -h > benchmark-results/runner-disk.txt
+          python3 -m py_compile benchmarks/swiss_dominance.py benchmarks/socal_dominance.py
           cargo build --release --bin maple --bin gentian --bin edelweiss --bin osr_worker
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
