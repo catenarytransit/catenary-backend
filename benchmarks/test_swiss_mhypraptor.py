@@ -87,6 +87,8 @@ class ExperimentManifestTests(unittest.TestCase):
                 self.assertEqual(manifest["experiment"], settings)
                 self.assertEqual(manifest["geometry"]["days"], 35)
                 self.assertEqual(manifest["geometry"]["candidate_meters"], 1200)
+                self.assertEqual(manifest["geometry"]["max_bus_transfer_meters"], 500)
+                self.assertTrue(manifest["geometry"]["prune_redundant_bus_footpaths"])
                 self.assertEqual(benchmark.prepared_inputs()[0].isoformat(), "2026-11-30")
                 effective.return_value = {**settings, "partition_footpath_meters": 200}
                 with self.assertRaisesRegex(ValueError, "prepared experiment settings differ"):
@@ -98,6 +100,14 @@ class ExperimentManifestTests(unittest.TestCase):
                 (work / "switzerland.zip").write_text("tampered")
                 with self.assertRaisesRegex(ValueError, "prepared input changed"):
                     benchmark.prepared_inputs(shared=True)
+
+    def test_gentian_bus_policy_enabled_for_both_geometries(self):
+        for profile in ("production", "paper-style"):
+            with self.subTest(profile=profile), patch.dict(os.environ, {"BENCH_GEOMETRY": profile}):
+                geometry = benchmark.benchmark_geometry()
+                self.assertEqual(benchmark.gentian_bus_args(geometry), [
+                    "--max-bus-transfer-meters", "500", "--prune-redundant-bus-footpaths"
+                ])
 
     def test_cell_workload_counts_only_original_routes(self):
         detailed = {"endpoint_activation": {"active_mask": 1},

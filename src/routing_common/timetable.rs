@@ -332,13 +332,80 @@ pub struct OsrWayCandidate {
 /// A compiler-owned immutable column payload whose bytes live on disk.
 ///
 /// The section is copied into the ordinary timetable container during atomic
-/// publication. This is intentionally restricted to packed footpath payloads;
-/// offsets and all other columns retain the existing in-memory writer.
+/// publication. All columns retain their existing POD layout and are checked
+/// for exact byte length before copying and semantically validated at publication.
 #[derive(Clone, Copy, Debug)]
 pub struct ExternalTimetableSection<'a> {
     pub name: &'static str,
     pub path: &'a std::path::Path,
     pub count: u64,
+}
+
+/// Private, immutable column files owned by one Gentian compilation.
+/// The directory is unique and is removed on normal exit or error unwinding.
+pub struct SpilledTimetable {
+    dir: std::path::PathBuf,
+    columns: Vec<(&'static str, std::path::PathBuf, u64)>,
+}
+
+impl SpilledTimetable {
+    fn create(root: &std::path::Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let dir = root.join(format!("gentian-timetable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            columns: Vec::new(),
+        })
+    }
+
+    fn spill<T: Pod>(&mut self, name: &'static str, values: &mut Vec<T>) -> anyhow::Result<()> {
+        use std::io::Write;
+        let path = self.dir.join(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let count = u64::try_from(values.len())?;
+        file.write_all(bytemuck::cast_slice(values.as_slice()))?;
+        drop(file);
+        self.columns.push((name, path, count));
+        drop(std::mem::take(values));
+        Ok(())
+    }
+
+    pub fn sections(&self) -> Vec<ExternalTimetableSection<'_>> {
+        self.columns
+            .iter()
+            .map(|(name, path, count)| ExternalTimetableSection {
+                name: *name,
+                path: path.as_path(),
+                count: *count,
+            })
+            .collect()
+    }
+
+    pub fn string_pool_path(&self) -> &std::path::Path {
+        self.columns
+            .iter()
+            .find(|(name, _, _)| *name == "string_pool")
+            .expect("spilled timetable always includes string_pool")
+            .1
+            .as_path()
+    }
+}
+
+impl Drop for SpilledTimetable {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "Gentian: unable to clean timetable scratch {}: {error}",
+                    self.dir.display()
+                );
+            }
+        }
+    }
 }
 
 macro_rules! columns {
@@ -360,6 +427,25 @@ macro_rules! columns {
             $(pub $name: Vec<$ty>,)*
         }
         impl TimetableOwned {
+            /// Evict assembled schedule columns before opening OSR. Only the
+            /// stop coordinates/IDs/names and columns produced by the transfer
+            /// stage remain in RAM. The string pool is mapped just for matching.
+            /// This is a compiler-only partial timetable, not valid for routing
+            /// until the external columns have been streamed back into it.
+            pub fn spill_for_osr(&mut self, root: &std::path::Path) -> anyhow::Result<SpilledTimetable> {
+                let mut spill = SpilledTimetable::create(root)?;
+                $(if !matches!(stringify!($name),
+                    "coordinates" | "location_id" | "location_name" |
+                    "osr_match_graphs" | "osr_location_matches" |
+                    "osr_candidate_offsets" | "osr_candidates" |
+                    "footpaths_out_offsets" | "footpaths_out" |
+                    "footpaths_in_offsets" | "footpaths_in"
+                ) {
+                    spill.spill(stringify!($name), &mut self.$name)?;
+                })*
+                Ok(spill)
+            }
+
             pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
                 if self.day_count as usize > MAX_DAYS { return Err(FormatError::Layout); }
                 let mut h = TimetableHeader {
@@ -383,7 +469,7 @@ macro_rules! columns {
             }
 
             /// Serialize the exact same wire format, copying selected large
-            /// packed-footpath columns from immutable disk scratch files.
+            /// POD columns from immutable disk scratch files.
             /// No input column is mmap-copied or rehydrated into a Vec.
             pub fn write_to_with_external_sections<W: std::io::Write + std::io::Seek>(
                 &self,
@@ -395,7 +481,7 @@ macro_rules! columns {
                 }
                 for (idx, section) in external.iter().enumerate() {
                     anyhow::ensure!(
-                        matches!(section.name, "footpaths_out" | "footpaths_in"),
+                        [$(stringify!($name)),*].contains(&section.name),
                         "external timetable section {} is not supported",
                         section.name
                     );
@@ -516,13 +602,20 @@ fn write_section_or_external<W: std::io::Write + std::io::Seek, T: Pod>(
     let Some(section) = external.iter().find(|section| section.name == name) else {
         return write_section(output, values);
     };
-    ensure!(values.is_empty(), "external section {name} must have an empty in-memory column");
+    ensure!(
+        values.is_empty(),
+        "external section {name} must have an empty in-memory column"
+    );
     let bytes = section
         .count
         .checked_mul(u64::try_from(std::mem::size_of::<T>())?)
         .ok_or(FormatError::Overflow)?;
-    let source = std::fs::File::open(section.path)
-        .with_context(|| format!("opening external timetable column {}", section.path.display()))?;
+    let source = std::fs::File::open(section.path).with_context(|| {
+        format!(
+            "opening external timetable column {}",
+            section.path.display()
+        )
+    })?;
     ensure!(
         source.metadata()?.len() == bytes,
         "external timetable column {name} has unexpected byte size"
@@ -530,13 +623,21 @@ fn write_section_or_external<W: std::io::Write + std::io::Seek, T: Pod>(
     let at = output.stream_position()?;
     let padding = ((8 - at % 8) % 8) as usize;
     output.write_all(&[0u8; 8][..padding])?;
-    let offset = at.checked_add(padding as u64).ok_or(FormatError::Overflow)?;
+    let offset = at
+        .checked_add(padding as u64)
+        .ok_or(FormatError::Overflow)?;
     let copied = std::io::copy(
         &mut std::io::BufReader::with_capacity(1024 * 1024, source),
         output,
     )?;
-    ensure!(copied == bytes, "external timetable column {name} changed during publication");
-    Ok(Section { offset, count: section.count })
+    ensure!(
+        copied == bytes,
+        "external timetable column {name} changed during publication"
+    );
+    Ok(Section {
+        offset,
+        count: section.count,
+    })
 }
 
 fn view<'a, T: Pod>(b: &'a [u8], sec: Section) -> Result<&'a [T], FormatError> {
@@ -1458,6 +1559,27 @@ mod tests {
         assert!(output.into_inner().is_empty());
         tt.day_count = 512;
         assert!(tt.write_to(&mut Cursor::new(Vec::new())).is_ok());
+    }
+
+    #[test]
+    fn spill_schedule_columns_preserves_wire_bytes_and_releases_capacity() {
+        let root = std::env::temp_dir();
+        let mut tt = osr_fixture();
+        let expected = tt.encode().unwrap();
+        let spill = tt.spill_for_osr(&root).unwrap();
+        let dir = spill.dir.clone();
+        assert_eq!(tt.string_pool.capacity(), 0);
+        assert_eq!(tt.location_routes.capacity(), 0);
+        assert_eq!(tt.sources.capacity(), 0);
+        assert_eq!(tt.bitfields.capacity(), 0);
+        assert!(!tt.coordinates.is_empty());
+        assert!(!tt.osr_candidates.is_empty());
+        let mut out = std::io::Cursor::new(Vec::new());
+        tt.write_to_with_external_sections(&mut out, &spill.sections())
+            .unwrap();
+        assert_eq!(out.into_inner(), expected);
+        drop(spill);
+        assert!(!dir.exists());
     }
 
     fn osr_fixture() -> TimetableOwned {

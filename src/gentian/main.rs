@@ -15,12 +15,13 @@ use catenary::routing_common::timetable::{MAX_DAYS, TimetableOwned};
 use chrono::Utc;
 use clap::Parser;
 use postgres::{Client, NoTls};
+mod bus_footpath_pruning;
 mod compile;
 mod external_assembly;
 mod file_sizes;
-mod footpaths;
-mod footpath_spool;
 mod footpath_columns;
+mod footpath_spool;
+mod footpaths;
 mod transfer_rules;
 
 #[derive(Parser, Debug)]
@@ -76,6 +77,15 @@ struct Args {
 
     #[arg(long, default_value_t = 1200.0)]
     candidate_meters: f64,
+
+    /// Maximum nominal OSR walking distance (meters) between bus-only stops.
+    /// Omit to retain the existing transfer generation limits.
+    #[arg(long, requires = "build", value_parser = clap::value_parser!(u32).range(1..))]
+    max_bus_transfer_meters: Option<u32>,
+
+    /// Approximate bus-only footpath sparsification (may lose Pareto journeys).
+    #[arg(long, requires = "build")]
+    prune_redundant_bus_footpaths: bool,
 
     /// Maximum in-memory schedule buffer for sorting and route assembly.
     /// This does not cap stop indexes, final timetable columns or OSR memory.
@@ -333,9 +343,11 @@ fn main() -> Result<()> {
             osr_dir,
             args.max_seconds,
             args.candidate_meters,
+            args.max_bus_transfer_meters,
             &output,
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
+            args.prune_redundant_bus_footpaths,
         )?;
         return file_sizes::print_published(&selection.id, &output);
     }
@@ -399,6 +411,8 @@ mod tests {
                     chateau: (*chateau).into(),
                     onestop_feed_id: format!("feed-{chateau}"),
                     attempt_id: "attempt".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 })
                 .collect(),
         };
@@ -443,11 +457,15 @@ mod tests {
                     chateau: "other".into(),
                     onestop_feed_id: "f-flixbus~us".into(),
                     attempt_id: "a".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 },
                 ChateauSource {
                     chateau: "other".into(),
                     onestop_feed_id: "regular".into(),
                     attempt_id: "a".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 },
             ],
         };
@@ -483,6 +501,20 @@ mod tests {
         assert!(resolve_horizon(None, Some(MAX_DAYS as u32 + 1), 20748).is_err());
         assert!(resolve_horizon(None, None, i32::MIN).is_err());
         assert!(resolve_horizon(Some(i32::MAX), Some(2), 20748).is_err());
+    }
+
+    #[test]
+    fn bus_transfer_distance_is_opt_in_and_positive() {
+        let base = ["gentian", "--region", "europe", "--build"];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(args.max_bus_transfer_meters, None);
+        let args = Args::try_parse_from(
+            base.into_iter().chain(["--max-bus-transfer-meters", "500"]),
+        ).unwrap();
+        assert_eq!(args.max_bus_transfer_meters, Some(500));
+        assert!(Args::try_parse_from(
+            base.into_iter().chain(["--max-bus-transfer-meters", "0"]),
+        ).is_err());
     }
 
     #[test]
