@@ -760,6 +760,7 @@ fn build_stop_routes_index(tt: &mut TimetableOwned) -> Result<()> {
 fn assemble_routes(
     tt: &mut TimetableOwned,
     schedules: ScheduleRuns,
+    mut transfer_modes: Option<&mut [u8]>,
 ) -> Result<GtfsIdentityBuilder> {
     let mut days_index = HashMap::new();
     days_index.insert(TrafficDays::default(), BitfieldIdx(0));
@@ -768,6 +769,17 @@ fn assemble_routes(
     let mut identities = GtfsIdentityBuilder::default();
     let started = Instant::now();
     schedules.consume(|batch| {
+        if let Some(modes) = transfer_modes.as_deref_mut() {
+            let mut mode = 0;
+            for schedule in &batch {
+                mode |= super::footpaths::transfer_mode(schedule.route_type);
+            }
+            if let Some(first) = batch.first() {
+                for location in &first.locations {
+                    modes[location.idx()] |= mode;
+                }
+            }
+        }
         assemble_batch(
             tt,
             batch,
@@ -1242,6 +1254,7 @@ pub fn build(
     });
     let mut schedules = ScheduleRuns::new(scratch_root, schedule_memory_mib)?;
     let mut transfer_rules = super::transfer_rules::TransferRules::default();
+    transfer_rules.collect_exemptions(max_bus_transfer_meters.is_some());
     let mut bus_eligible = prune_redundant_bus_footpaths.then(Vec::new);
     for (source_idx, source) in sources.iter().enumerate() {
         tt.add_source(&source.chateau, &source.onestop_feed_id, &source.attempt_id)?;
@@ -1261,7 +1274,8 @@ pub fn build(
         );
     }
     eprintln!("Gentian: assembling routes from sorted schedules");
-    let identities = assemble_routes(&mut tt, schedules)?;
+    let mut transfer_modes = max_bus_transfer_meters.map(|_| vec![0u8; tt.coordinates.len()]);
+    let identities = assemble_routes(&mut tt, schedules, transfer_modes.as_deref_mut())?;
     let stage = Instant::now();
     eprintln!("Gentian: loading platform metadata");
     let platform_metadata = load_platform_metadata(client, sources, &tt)?;
@@ -1269,6 +1283,7 @@ pub fn build(
     // Finish the schedule-only rules before releasing their backing columns.
     let stage = Instant::now();
     eprintln!("Gentian: finalizing transfer rules");
+    let explicit_transfer_exemptions = transfer_rules.take_exemptions();
     transfer_rules.finish(&mut tt);
     eprintln!("Gentian: transfer rules completed elapsed_ms={}", stage.elapsed().as_millis());
     let bus_coverage = if let Some(eligible) = bus_eligible {
@@ -1277,8 +1292,8 @@ pub fn build(
     } else {
         None
     };
-    let bus_limit = max_bus_transfer_meters.map(|meters| {
-        super::footpaths::BusTransferLimit::from_timetable(&tt, meters)
+    let bus_limit = max_bus_transfer_meters.zip(transfer_modes).map(|(meters, modes)| {
+        super::footpaths::BusTransferLimit::from_timetable(&tt, meters, modes, explicit_transfer_exemptions)
     });
     let stage = Instant::now();
     eprintln!("Gentian: spilling timetable columns");
@@ -1538,7 +1553,7 @@ mod tests {
         add_locations(&mut tt, 0, &stops).unwrap();
         let schedules = ScheduleRuns::new(&root, 1).unwrap();
         assert!(schedules.is_empty());
-        assemble_routes(&mut tt, schedules).unwrap();
+        assemble_routes(&mut tt, schedules, None).unwrap();
         {
             let mut spool =
                 super::super::footpath_spool::FootpathSpool::create(&root, stops.len()).unwrap();
@@ -1903,7 +1918,7 @@ mod tests {
         ] {
             schedules.push(schedule).unwrap();
         }
-        assemble_routes(&mut tt, schedules).unwrap();
+        assemble_routes(&mut tt, schedules, None).unwrap();
         assert_eq!(tt.trip_public_route_ids.len(), 3);
         assert!(tt.route_transport_ranges.len() >= 2);
         assert_eq!(tt.timing_profile_offsets.len() - 1, 2);
@@ -1972,7 +1987,7 @@ mod tests {
             })
             .unwrap();
         }
-        assemble_routes(&mut tt, runs).unwrap();
+        assemble_routes(&mut tt, runs, None).unwrap();
         assert_eq!(tt.transport_timing_profile.len(), 2_500);
         assert_eq!(tt.timing_profile_offsets.len(), 2);
         assert_eq!(tt.timing_profile_events.len(), 2);
