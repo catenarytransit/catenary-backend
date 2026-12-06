@@ -15,6 +15,7 @@ use catenary::routing_common::timetable::{MAX_DAYS, TimetableOwned};
 use chrono::Utc;
 use clap::Parser;
 use postgres::{Client, NoTls};
+mod bus_footpath_pruning;
 mod compile;
 mod external_assembly;
 mod file_sizes;
@@ -76,6 +77,10 @@ struct Args {
 
     #[arg(long, default_value_t = 1200.0)]
     candidate_meters: f64,
+
+    /// Approximate bus-only footpath sparsification (may lose Pareto journeys).
+    #[arg(long, requires = "build")]
+    prune_redundant_bus_footpaths: bool,
 
     /// Maximum in-memory schedule buffer for sorting and route assembly.
     /// This does not cap stop indexes, final timetable columns or OSR memory.
@@ -388,6 +393,7 @@ fn main() -> Result<()> {
             &output,
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
+            args.prune_redundant_bus_footpaths,
         )?;
         if !filtra_intervals.is_empty() { publish_filtra(&output)?; }
         return file_sizes::print_published(&selection.id, &output);

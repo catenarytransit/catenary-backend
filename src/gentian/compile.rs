@@ -1153,6 +1153,7 @@ pub fn build(
     output: &Path,
     scratch_dir: Option<&Path>,
     schedule_memory_mib: usize,
+    prune_redundant_bus_footpaths: bool,
 ) -> Result<()> {
     ensure!((1..=512).contains(&day_count), "invalid timetable horizon");
     for source in sources {
@@ -1214,6 +1215,11 @@ pub fn build(
     let platform_metadata = load_platform_metadata(client, sources, &tt)?;
     // Finish the schedule-only rules before releasing their backing columns.
     transfer_rules.finish(&mut tt);
+    let bus_coverage = if prune_redundant_bus_footpaths {
+        Some(super::bus_footpath_pruning::BusCoverage::load(client, sources, &tt)?)
+    } else {
+        None
+    };
     let spilled = tt.spill_for_osr(scratch_root)?;
     eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
     let raw_transfers = super::footpaths::compute(
@@ -1239,6 +1245,13 @@ pub fn build(
         closed_transfers.edge_count()
     );
     drop(raw_transfers);
+    // Filter only after closure; otherwise the closed graph can recreate
+    // removed edges. Build both published CSR directions from the same graph.
+    let closed_transfers = if let Some(coverage) = bus_coverage {
+        coverage.prune(&closed_transfers, scratch_root)?
+    } else {
+        closed_transfers
+    };
     let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
     let mut footpath_columns = spilled.sections();
     footpath_columns.extend([

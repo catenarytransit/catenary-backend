@@ -1250,9 +1250,15 @@ async fn main() -> Result<()> {
         // a time; the immutable router/OSR and certificate cache are reused.
         web::block(move || -> Result<()> {
             use std::io::{BufRead, Write};
-            let preparation = router.prepare_production_filtra(16)?;
-            anyhow::ensure!(!preparation.is_empty() && preparation.iter().all(|r| r["views"].as_array().is_some_and(|v| !v.is_empty())),
-                "benchmark requires persisted FILTRA views");
+            let static_footpaths = std::env::var("EDELWEISS_BENCH_STATIC_FOOTPATHS").as_deref() == Ok("1");
+            let preparation = if static_footpaths {
+                Vec::new()
+            } else {
+                let views = router.prepare_production_filtra(16)?;
+                anyhow::ensure!(!views.is_empty() && views.iter().all(|r| r["views"].as_array().is_some_and(|v| !v.is_empty())),
+                    "benchmark requires persisted FILTRA views");
+                views
+            };
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
@@ -1265,7 +1271,8 @@ async fn main() -> Result<()> {
                 let line = line?;
                 let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
                     let value: serde_json::Value = serde_json::from_str(&line)?;
-                    let variant = value.get("benchmarkPruningVariant").and_then(|v|v.as_str()).unwrap_or("parametric-filtra").to_owned();
+                    let variant = value.get("benchmarkPruningVariant").and_then(|v|v.as_str()).unwrap_or(if static_footpaths { "main" } else { "parametric-filtra" }).to_owned();
+                    anyhow::ensure!(!static_footpaths || variant == "main", "static footpath benchmark requires main query kernel");
                     let request: Request=serde_json::from_value(value)?;
                     anyhow::ensure!(request.timetable_view,"FILTRA benchmark requires timetable view");
                     let config = catenary::routing_common::pruning_experiment::Config::parse(
