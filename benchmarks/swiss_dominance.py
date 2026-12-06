@@ -47,19 +47,16 @@ AUTO_OSM_SOURCES = ("bbbike", "geofabrik")
 OSR_DATA = WORK / "osr-data"
 OSR_ID = "europe/switzerland"
 OSR = OSR_DATA / "regions" / OSR_ID
-VARIANTS = ("main", "parametric-legacy", "precomputed-multi", "parametric-filtra", "route-position", "active-columns", "hybrid", "all-precomputed")
+VARIANTS = ("main", "parametric-filtra")
 SPEEDS = tuple(float(s) for s in os.environ.get("BENCH_SPEEDS", "0.73,0.8,1.19,1.2,1.37,1.8").split(","))
-assert SPEEDS and len(set(SPEEDS)) == len(SPEEDS) and all(0.5 <= s <= 2.0 for s in SPEEDS)
-COUNTERS = ["footpaths_pruned_by_certificate","footpaths_pruned_by_multiple_witnesses","footpaths_pruned_by_window","footpath_blocks_skipped","footpath_edges_skipped_by_blocks","certificates_invalidated_by_speed","certificates_invalidated_by_realtime","route_prefix_events_skipped","route_suffix_events_skipped","transport_calendar_days_skipped","transport_columns_skipped_by_calendar","ultra_witness_prunes","filtra_witness_prunes","certificate_transport_probes"]
-COUNTERS += ["precomputed_single_edges_avoided","precomputed_multi_edges_avoided","filtra_edges_avoided","hybrid_edges_avoided","precomputed_graph_points","filtra_graph_points","filtra_window_fallbacks","precomputed_speed_fallbacks","precomputed_realtime_fallbacks","filtra_mode_fallbacks","route_occurrences_marked","active_column_mask_probes","active_columns_skipped"]
+assert SPEEDS and len(set(SPEEDS)) == len(SPEEDS) and all(0.3 <= s <= 10.0 for s in SPEEDS)
+COUNTERS = ["filtra_edges_avoided","filtra_graph_points","filtra_window_fallbacks","precomputed_speed_fallbacks","precomputed_realtime_fallbacks","filtra_mode_fallbacks"]
 WORK_COUNTERS = ("footpath_edges_examined", "stop_events_scanned", "routes_scanned",
                  "transport_lookup_calls", "transport_lookup_probes", "active_transport_days",
                  "labels_improved", "profile_journeys_rejected", *COUNTERS)
 
 def variants(speed):
-    if os.environ.get("BENCH_FILTRA_ONLY") == "1":
-        return ("main", "parametric-filtra")
-    return VARIANTS + (("legacy",) if speed == 1.2 and os.environ.get("BENCH_LEGACY", "1") == "1" else ())
+    return VARIANTS
 BASE_URL = os.environ.get("DATABASE_URL", "")
 BIN = ROOT / "target/release"
 
@@ -232,10 +229,6 @@ def database(mode):
 
 def env_for(mode):
     return dict(os.environ, DATABASE_URL=database(mode),
-                EDELWEISS_FOOTPATH_DOMINANCE="0",
-                BENCH_PRECOMPUTED_SPEEDS=",".join(map(str,SPEEDS)),
-                BENCH_REQUIRE_PERSISTED_FILTRA="1",
-                BENCH_PREWARM_LEGACY="1" if any("legacy" in variants(s) for s in SPEEDS) else "0",
                 GENTIAN_BENCH_PACKED_OFFSETS="0",
                 MAPLE_SYRUP_V2_CONFIG=str(WORK / "v2.toml"))
 
@@ -442,14 +435,18 @@ class BenchmarkWorker:
             ready = self._receive(14400)
             startup_wall_ms = (time.perf_counter_ns() - start) / 1e6
             assert ready.get("ready") is True, f"{self.mode}: missing readiness record"
-            assert ready.get("dominance_enabled") is False
-            preparation = ready["preparation"]
-            assert ready["pruning_preparation"]
             assert ready["precomputed_preparation"]
-            assert bool(preparation) == any("legacy" in variants(s) for s in SPEEDS)
-            for region in preparation:
-                assert region["original_edges"] - region["retained_edges"] == region["certificates"]
-                assert math.isfinite(region["preprocessing_ms"]) and region["preprocessing_ms"] >= 0
+            # Every requested speed in the certified range must have a loaded
+            # view. Out-of-range control requests deliberately use the full graph.
+            views = [v for region in ready["precomputed_preparation"] for v in region["views"]]
+            assert views, "no loaded FILTRA views"
+            interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
+            expected = tuple(map(int, interval.split(":"))) if interval else None
+            if expected is not None:
+                assert all(tuple(v["filtra_speed_interval"]) == expected for v in views), views
+            else:
+                assert all(any(v["filtra_speed_interval"] == [round(speed*1000)]*2 for v in views)
+                           for speed in SPEEDS), views
             self.startup = dict(ready, startup_wall_ms=startup_wall_ms)
             dump(OUT / f"{self.mode}-startup.json", self.startup)
             assert "precompiled routing index mapped" in self.log_path.read_text(errors="replace"), (
@@ -519,8 +516,12 @@ def prepare_persisted_filtra(timetable):
     cmd = [binaries("main") / "gentian", "--precompute-filtra", timetable,
            "--filtra-from-unix", os.environ["BENCH_FILTRA_FROM"],
            "--filtra-to-unix", os.environ["BENCH_FILTRA_TO"]]
-    for speed in SPEEDS:
-        cmd.extend(["--filtra-speed-mm-s", str(round(speed * 1000))])
+    interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
+    if interval:
+        cmd.extend(["--filtra-speed-interval-mm-s", interval])
+    else:
+        for speed in SPEEDS:
+            cmd.extend(["--filtra-speed-mm-s", str(round(speed * 1000))])
     run(cmd, "filtra.log", timeout=7200)
 
 @contextmanager
@@ -546,8 +547,6 @@ def query(workers, mode, name, request, iteration):
     stats = response["debugOutput"]["raptor"]
     timing.update(route_scan_ms=stats.get("route_scan_ms", 0),
                   walking_ms=stats.get("walking_ms", 0),
-                  route_mark_ms=stats.get("route_mark_ms", 0),
-                  route_scan_setup_ms=stats.get("route_scan_setup_ms", 0),
                   route_scan_merge_ms=stats.get("route_scan_merge_ms", 0))
     for key in WORK_COUNTERS:
         assert key in stats, f"{prefix}: missing instrumentation {key}"
@@ -614,7 +613,7 @@ def percentile(xs, p):
 def report(rows, builds, parity_errors):
     from collections import defaultdict
     fields = ["route", "group", "speed", "direction", "variant", "round", "journey_count",
-              "budget_exhausted", *TIMING_FIELDS, "request_wall_ms", "route_scan_ms", "walking_ms", "route_mark_ms", "route_scan_setup_ms", "route_scan_merge_ms",
+              "budget_exhausted", *TIMING_FIELDS, "request_wall_ms", "route_scan_ms", "walking_ms", "route_scan_merge_ms",
               *WORK_COUNTERS]
     with (OUT / "samples.csv").open("w") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -644,16 +643,9 @@ def report(rows, builds, parity_errors):
         total = sum(build.get("sizes", {}).values())
         lines.append(f"| {name} total | {total:,} | {total/2**20:.3f} |")
     lines.append("")
-    for region in startup["pruning_preparation"]:
-        lines.append(f"- {region['region']}: nominal gap index {region['gap_index_heap_bytes']:,} estimated heap bytes; {region['preprocessing_ms']/1000:.3f} s preprocessing.")
     for region in startup["precomputed_preparation"]:
-        lines.append(f"- {region['region']}: active-column masks {region['active_column_heap_bytes']:,} bytes, {region['active_column_preprocessing_ms']/1000:.3f}s")
         for v in region["views"]:
-            lines.append(f"- {v['speed_mm_s']/1000:g} m/s: {v['original_edges']:,} original edges; single {v['single_edges']:,}; multi {v['multi_edges']:,}; FILTRA {v['filtra_edges']}; hybrid {v['hybrid_edges']}; coverage {v['coverage_heap_bytes']:,} bytes; Gentian FILTRA {v['filtra_ms']/1000:.3f}s; sidecar {v['filtra_sidecar_bytes']:,} bytes, load {v['filtra_load_ms']/1000:.3f}s, materialize {v['filtra_materialize_ms']/1000:.3f}s; customization {v['customization_ms']/1000:.3f}s")
-            lines.append(f"  - Exact rounded-cost speed interval (mm/s): {v.get('filtra_speed_interval')}")
-            lines.append(f"  - RAM adjacency bytes (single/multi/FILTRA/hybrid): {v['single_heap_bytes']}/{v['multi_heap_bytes']}/{v['filtra_heap_bytes']}/{v['hybrid_heap_bytes']}")
-    for region in startup.get("preparation", []):
-        lines.append(f"- Legacy: {region['certificates']:,} certificates; {region['preprocessing_ms']/1000:.3f}s preprocessing.")
+            lines.append(f"- {region['region']}: {v['filtra_speed_interval']} mm/s, {v['filtra_edges']:,}/{v['original_edges']:,} edges, {v['filtra_ms']/1000:.3f}s compiler, {v['filtra_heap_bytes']:,} RAM bytes, {v['filtra_sidecar_bytes']:,} sidecar bytes, {v['filtra_load_ms']/1000:.3f}s load, {v['filtra_materialize_ms']/1000:.3f}s materialize")
     lines += [f"- Shared worker startup: {startup['startup_wall_ms']/1000:.3f}s", "",
               "### Paired query results", "",
               "| Speed m/s | Direction | Variant | Valid pairs | RAPTOR geo speedup | Query geo speedup | p50 RAPTOR ms | p95 RAPTOR ms | Footpath ratio | Stop event ratio |",
@@ -680,11 +672,26 @@ def report(rows, builds, parity_errors):
                            route_profile_ms={metric:sum(med(c,mode,metric) for c in cases) for metric in ("route_mark_ms","route_scan_ms","route_scan_setup_ms","route_scan_merge_ms","walking_ms")})
                 summaries.append(row)
                 lines.append(f"| {speed:g} | {direction} | {mode} | {len(cases)} | {geo[0]:.3f}x | {geo[1]:.3f}x | {row['p50_raptor_ms']:.1f} | {row['p95_raptor_ms']:.1f} | {row['footpath_ratio']:.3f} | {row['event_ratio']:.3f} |")
-    lines += ["", "### Route profiling (sum of per-case medians, ms)", "", "| Speed | Direction | Variant | Mark | Scan | Setup (in scan) | Merge (in scan) | Walk |", "|---:|---|---|---:|---:|---:|---:|---:|"]
+    lines += ["", "### Route profiling (sum of per-case medians, ms)", "", "| Speed | Direction | Variant | Scan | Merge (in scan) | Walk |", "|---:|---|---|---:|---:|---:|"]
     for row in summaries:
         prof=row["route_profile_ms"]
         lines.append(f"| {row['speed']:g} | {row['direction']} | {row['variant']} | " + " | ".join(f"{v:.1f}" for v in prof.values()) + " |")
     dump(OUT / "variant-summary.json", summaries)
+    # A parity pass is not sufficient if pruning silently falls back.
+    interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
+    lo, hi = map(int, interval.split(":")) if interval else (0, 10000)
+    for speed in SPEEDS:
+        for direction in ("depart-after", "arrive-by"):
+            subset = [r for r in summaries if r["speed"] == speed and r["direction"] == direction]
+            assert len(subset) == 2, (speed, direction, subset)
+            baseline = next(r["counters"] for r in subset if r["variant"] == "main")
+            pruned = next(r["counters"] for r in subset if r["variant"] == "parametric-filtra")
+            assert baseline["filtra_graph_points"] == 0, (speed, direction, baseline)
+            if lo <= round(speed*1000) <= hi:
+                assert pruned["filtra_graph_points"] > 0, (speed, direction, "FILTRA not exercised", pruned)
+            else:
+                assert pruned["filtra_graph_points"] == 0 and pruned["precomputed_speed_fallbacks"] > 0, (speed, direction, "outside range must fall back", pruned)
+
     if parity_errors:
         lines += ["", "First failures:"] + [f"- {e['route']} / {e['variant']}: {e.get('reason','Pareto mismatch')}" for e in parity_errors[:20]]
     text = "\n".join(lines) + "\n"

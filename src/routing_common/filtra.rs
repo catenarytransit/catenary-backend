@@ -660,6 +660,118 @@ impl Search {
     }
 }
 
+/// Conservative envelope of exact-speed FILTRA. For a fixed source departure,
+/// first-trip arrivals are independent of walking speed. The slow-endpoint
+/// search gives feasible (upper) bounds on the exact ready and end-state
+/// times at EVERY faster speed; the fast endpoint gives lower bounds on
+/// candidate arrival times. Do not use an endpoint's winning mask as a
+/// certificate: a candidate may become optimal only inside the interval.
+///
+/// If an exact search emits an edge, its ready time at the boarding stop
+/// equals the earliest ready label there. Its fastest possible ready time
+/// cannot exceed the slow search's ready label. Its second trip is no
+/// earlier than the earliest boardable instance in its FIFO chain at the
+/// fast bound. Finally, the emitted arrival must survive at least one
+/// strict one-trip and weak two-trip comparison. Testing optimistic
+/// candidate times against pessimistic witness times can only retain
+/// additional candidates. Ties and uncertain states are retained.
+/// This bounds the existing strict-egress algorithm, not a new proof
+/// of that algorithm's overall completeness.
+struct IntervalScratch {
+    ready: Vec<i32>,
+    viable: Vec<bool>,
+    boarding: Vec<usize>,
+    candidates: Vec<(u32,usize)>,
+    threshold: Vec<i64>,
+    threshold_touched: Vec<usize>,
+}
+impl IntervalScratch {
+    fn new(n:usize)->Self {
+        Self { ready:vec![NEVER;n], viable:vec![false;n], boarding:Vec::new(),
+            candidates:Vec::new(), threshold:vec![i64::MIN;n], threshold_touched:Vec::new() }
+    }
+    /// Latest optimistic arrival at z which could survive any exact end-state
+    /// comparison. NEVER is an unknown witness: it cannot justify removal.
+    fn threshold(&mut self, slow:&Search, net:&Network<'_>, fast:&[u32], z:usize)->i64 {
+        if self.threshold[z]!=i64::MIN { return self.threshold[z]; }
+        let bound=|one:i32,two:i32| (i64::from(one)-1).min(i64::from(two));
+        let mut latest=bound(slow.e1[z],slow.best2e[z]);
+        if let Some(c)=net.change[z] {
+            latest=latest.max(bound(slow.t1[z],slow.best2t[z])-i64::from(c));
+        }
+        for e in net.footpaths(z) {
+            let d=fast[e];
+            if d==NONE {continue;}
+            let w=net.fp[e].0 as usize;
+            latest=latest.max(bound(slow.t1[w],slow.best2t[w])-i64::from(d));
+        }
+        self.threshold[z]=latest;
+        self.threshold_touched.push(z);
+        latest
+    }
+    fn run(&mut self, slow:&mut Search, net:&Network<'_>, fast:&[u32], departure:i32,
+        keep:&[AtomicU64]) {
+        slow.run(net,departure,false);
+        // The exact slow mask is not the interval result. Only its feasible
+        // labels are used. A missing end-state label is conservative.
+        slow.keep.clear();
+        for &x in &slow.reached1 {
+            let x=x as usize;
+            for e in net.footpaths(x) {
+                let y=net.fp[e].0 as usize;
+                let d=fast[e];
+                if d==NONE || y==x {continue;}
+                let ready=slow.r1[x].saturating_add(d.min(i32::MAX as u32) as i32);
+                if ready==NEVER || ready>slow.t1[y] {continue;}
+                if self.ready[y]==NEVER {self.boarding.push(y);}
+                self.ready[y]=self.ready[y].min(ready);
+                self.candidates.push((e as u32,y));
+            }
+        }
+        // Group by boarding stop, but consider every occurrence and every
+        // FIFO chain (including repeated stops and overnight instances).
+        // A fast-only best parent is insufficient: another parent can win
+        // at an intermediate speed.
+        for i in 0..self.boarding.len() {
+            let y=self.boarding[i];
+            let ready=self.ready[y];
+            'lines: for &(l,p) in net.lines_at(y) {
+                let line=&net.lines[l as usize];
+                let p=p as usize;
+                if !line.board[p] {continue;}
+                let Some(j)=line.earliest(p,ready) else {continue;};
+                for q in p+1..line.stops.len() {
+                    if !line.alight[q] {continue;}
+                    let z=line.stops[q] as usize;
+                    let arrival=i64::from(line.arr(j,q));
+                    if arrival<=self.threshold(slow,net,fast,z) {
+                        self.viable[y]=true;
+                        break 'lines;
+                    }
+                }
+            }
+        }
+        for (e,y) in self.candidates.drain(..) {
+            if self.viable[y] {
+                keep[e as usize/64].fetch_or(1 << (e%64),Ordering::Relaxed);
+            }
+        }
+        for y in self.boarding.drain(..) {self.ready[y]=NEVER;self.viable[y]=false;}
+        for z in self.threshold_touched.drain(..) {self.threshold[z]=i64::MIN;}
+    }
+}
+
+fn effective_costs(net:&Network<'_>,speed:u32)->Vec<u32> {
+    let mut result=Vec::with_capacity(net.fp.len());
+    for x in 0..net.tt.coordinates().len() {
+        for e in net.footpaths(x) {
+            let walk=crate::routing_common::pruning_experiment::walk_seconds_at(net.tt.footpaths_out()[e].seconds(),speed);
+            result.push(transfer_duration(&net.tt,x,net.fp[e].0 as usize,walk).unwrap_or(NONE));
+        }
+    }
+    result
+}
+
 /// Compute which `footpaths_out` entries are needed (see module docs).
 pub fn compute(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions) -> FiltraResult {
     compute_at_speed(tt, opts, 1200)
@@ -667,8 +779,16 @@ pub fn compute(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions) -> FiltraResult 
 
 /// Original two-round search, with exact integer query transfer costs.
 pub(crate) fn compute_at_speed(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, speed_mm_s: u32) -> FiltraResult {
-    assert!((500..=2000).contains(&speed_mm_s));
-    let net = Network::build(tt, opts, speed_mm_s);
+    compute_interval(tt, opts, speed_mm_s, speed_mm_s)
+}
+
+/// Inclusive integer-mm/s certificate. Singleton intervals use the
+/// original exact algorithm; wider intervals conservatively bound it.
+pub(crate) fn compute_interval(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, lo:u32, hi:u32)->FiltraResult {
+    assert!(300<=lo && lo<=hi && hi<=10_000);
+    assert!(lo==hi || !opts.egress_witness,"interval FILTRA requires strict egress");
+    let net = Network::build(tt, opts, lo);
+    let fast=(lo!=hi).then(||effective_costs(&net,hi));
     let locations = tt.coordinates().len();
     let from = (opts.from_unix - net.origin) as i32;
     let to = (opts.to_unix - net.origin) as i32;
@@ -691,6 +811,7 @@ pub(crate) fn compute_at_speed(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, 
     eprintln!("FILTRA: {workers} workers, 16-source dynamic batches");
     pool.install(|| (0..workers).into_par_iter().for_each(|_| {
         let mut s = Search::new(locations, net.lines.len());
+        let mut interval=fast.as_ref().map(|_|IntervalScratch::new(locations));
         loop {
             let first = next.fetch_add(16, Ordering::Relaxed);
             if first >= locations { break; }
@@ -713,7 +834,11 @@ pub(crate) fn compute_at_speed(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, 
             departures.dedup();
             s.source = source;
             for &d in &departures {
-                s.run(&net, d, opts.egress_witness);
+                if let (Some(interval),Some(fast))=(&mut interval,&fast) {
+                    interval.run(&mut s,&net,fast,d,&keep);
+                } else {
+                    s.run(&net,d,opts.egress_witness);
+                }
             }
             searches.fetch_add(departures.len() as u64, Ordering::Relaxed);
             for e in s.keep.drain(..) {
@@ -812,7 +937,6 @@ mod tests {
     use crate::routing_common::raptor_query::{Query, WalkingEndpoint};
     use crate::routing_common::timetable::*;
     use std::collections::BTreeSet;
-    use std::time::Duration;
 
     const BASE_DAY: i32 = 20_000;
 
@@ -1103,6 +1227,26 @@ mod tests {
         );
         assert!(kept < total, "nothing was filtered");
         assert!(nonempty * 3 > compared, "too few journeys to be meaningful");
+    }
+
+    #[test]
+    fn interval_contains_exact_masks_at_interior_speeds() {
+        let base=i64::from(BASE_DAY)*DAY;
+        let opts=FiltraOptions{from_unix:base,to_unix:base+2*DAY,horizon_seconds:DAY,egress_witness:false};
+        for seed in 1..=8 {
+            let bytes=network(seed,36,30).encode().unwrap();
+            let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+            for (lo,hi) in [(500,1000),(1000,1400),(1400,2000)] {
+                let interval=compute_interval(tt,&opts,lo,hi);
+                for speed in [lo,lo+1,(lo+hi)/2,hi-1,hi] {
+                    let exact=compute_at_speed(tt,&opts,speed);
+                    assert_eq!(exact.keep.len(),interval.keep.len());
+                    for (e,(&required,&retained)) in exact.keep.iter().zip(&interval.keep).enumerate() {
+                        assert!(!required || retained,"seed={seed} edge={e} speed={speed} interval=[{lo},{hi}]");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

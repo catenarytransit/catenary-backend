@@ -90,7 +90,7 @@ pub async fn get_vehicle_data_endpoint(
 
                     let vehicle_number = query
                         .label
-                        .split('-')
+                        .split("-")
                         .next()
                         .unwrap()
                         .parse::<i32>()
@@ -221,7 +221,7 @@ pub async fn get_vehicle_data_endpoint(
         "san-francisco-bay-area" => match &query.route_id {
             Some(route_id) => {
                 let split_route_colon = route_id
-                    .split(':')
+                    .split(":")
                     .map(|x| x.to_string())
                     .collect::<Vec<String>>();
 

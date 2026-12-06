@@ -1250,61 +1250,28 @@ async fn main() -> Result<()> {
         // a time; the immutable router/OSR and certificate cache are reused.
         web::block(move || -> Result<()> {
             use std::io::{BufRead, Write};
-            let enabled = std::env::var("EDELWEISS_FOOTPATH_DOMINANCE").as_deref() == Ok("1");
-            let preparation = if enabled || std::env::var("BENCH_PREWARM_LEGACY").as_deref()==Ok("1") {
-                router.prepare_footpath_dominance()?
-            } else { Vec::new() };
-            let pruning_preparation=router.prepare_pruning_experiment()?;
-            let precomputed_preparation=if let Ok(speeds)=std::env::var("BENCH_PRECOMPUTED_SPEEDS") {
-                let speeds=speeds.split(',').map(|s| -> Result<u32> {
-                    let v=s.parse::<f64>()?;
-                    Ok(catenary::routing_common::pruning_experiment::Config::parse("main",v)?.speed_mm_s)
-                }).collect::<Result<Vec<_>>>()?;
-                let window=match (std::env::var("BENCH_FILTRA_FROM"),std::env::var("BENCH_FILTRA_TO")) {
-                    (Ok(a),Ok(b))=>Some((a.parse::<i64>()?,b.parse::<i64>()?)),
-                    (Err(std::env::VarError::NotPresent),Err(std::env::VarError::NotPresent))=>None,
-                    _=>anyhow::bail!("BENCH_FILTRA_FROM and BENCH_FILTRA_TO must be provided together"),
-                };
-                if std::env::var("BENCH_FILTRA_ONLY").as_deref() == Ok("1") {
-                    let loaded = router.prepare_production_filtra(speeds.len())?;
-                    anyhow::ensure!(loaded == speeds.len() * router.transit.len(),
-                        "production FILTRA discovery did not load every benchmark view");
-                }
-                router.prepare_precomputed_pruning(&speeds,window)?
-            }else{serde_json::json!([])};
+            let preparation = router.prepare_production_filtra(16)?;
+            anyhow::ensure!(!preparation.is_empty() && preparation.iter().all(|r| r["views"].as_array().is_some_and(|v| !v.is_empty())),
+                "benchmark requires persisted FILTRA views");
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
             writeln!(output, "{}", serde_json::json!({
                 "ready": true,
-                "dominance_enabled": enabled,
-                "preparation": preparation,
-                "pruning_preparation": pruning_preparation,
-                "precomputed_preparation": precomputed_preparation,
+                "precomputed_preparation": preparation,
             }))?;
             output.flush()?;
             for line in stdin.lock().lines() {
                 let line = line?;
                 let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
                     let value: serde_json::Value = serde_json::from_str(&line)?;
-                    let config = value.get("benchmarkPruningVariant").and_then(|v|v.as_str())
-                        .map(|variant| catenary::routing_common::pruning_experiment::Config::parse(
-                            variant,value.get("benchmarkTransferSpeed").and_then(|v|v.as_f64()).unwrap_or(1.2)))
-                        .transpose()?;
+                    let variant = value.get("benchmarkPruningVariant").and_then(|v|v.as_str()).unwrap_or("parametric-filtra").to_owned();
                     let request: Request=serde_json::from_value(value)?;
-                    if let Some(config)=config {
-                        anyhow::ensure!(request.timetable_view,"pruning experiment requires timetable view");
-                        // Exercise real pedestrianSpeed parsing for this variant.
-                        if config.variant == catenary::routing_common::pruning_experiment::Variant::ParametricFiltra {
-                            let actual = catenary::routing_common::pruning_experiment::Config::production(
-                                request.pedestrian_speed.unwrap_or(1.2), true)?;
-                            anyhow::ensure!(actual.speed_mm_s == config.speed_mm_s, "benchmark speed differs from pedestrianSpeed");
-                            run_query(&router,request,database_url.as_deref(),&osr)
-                        } else {
-                            catenary::routing_common::pruning_experiment::scoped(config,||
-                                run_query(&router,request,database_url.as_deref(),&osr))
-                        }
-                    } else { run_query(&router,request,database_url.as_deref(),&osr) }
+                    anyhow::ensure!(request.timetable_view,"FILTRA benchmark requires timetable view");
+                    let config = catenary::routing_common::pruning_experiment::Config::parse(
+                        &variant, f64::from(request.pedestrian_speed.unwrap_or(1.2)))?;
+                    catenary::routing_common::pruning_experiment::scoped(config,||
+                        run_query(&router,request,database_url.as_deref(),&osr))
                 })();
                 let record = match result {
                     Ok((response, timings)) => serde_json::json!({

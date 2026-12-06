@@ -1,4 +1,4 @@
-name: Switzerland dominance footpath reduction
+name: Switzerland FILTRA variable-speed transfers
 
 on:
   push:
@@ -16,7 +16,7 @@ on:
       speeds:
         description: 'JSON array of query-time transfer speeds (m/s)'
         type: string
-        default: '["0.5","0.73","0.8","1.0","1.19","1.2","1.37","1.5","1.8","2.0"]'
+        default: '["0.73","1.2","1.37"]'
       service_date:
         description: 'Swiss local date YYYY-MM-DD (empty: next weekday)'
         type: string
@@ -70,17 +70,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        speed: ${{ fromJSON(inputs.speeds || '["0.5","0.73","0.8","1.0","1.19","1.2","1.37","1.5","1.8","2.0"]') }}
-        profile: [matrix]
+        speed: ${{ fromJSON(inputs.speeds || '["0.73","1.2","1.37"]') }}
+        profile: [exact]
         include:
-          - speed: '1.2'
-            profile: filtra-only
+          - speed: '0.49,0.5,0.73,0.91,1.0'
+            profile: interval-500-1000
+            interval: '500:1000'
+          - speed: '1.0,1.19,1.2,1.37,1.4'
+            profile: interval-1000-1400
+            interval: '1000:1400'
+          - speed: '1.4,1.63,1.81,2.0,2.01'
+            profile: interval-1400-2000
+            interval: '1400:2000'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: ${{ inputs.random_queries || '1000' }}
       BENCH_SPEEDS: ${{ matrix.speed }}
-      BENCH_FILTRA_ONLY: ${{ matrix.profile == 'filtra-only' && '1' || '0' }}
+      BENCH_FILTRA_INTERVAL: ${{ matrix.interval || '' }}
       FILTRA_THREADS: '4'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
@@ -154,7 +161,7 @@ jobs:
           if ! command -v diesel >/dev/null 2>&1; then
             cargo install diesel_cli --no-default-features --features postgres --locked
           fi
-      - name: Build release binaries and test dominance
+      - name: Build release binaries and test FILTRA
         run: |
           set -euo pipefail
           mkdir -p benchmark-results
@@ -167,13 +174,14 @@ jobs:
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
           cargo test --release --lib routing_common::pruning_experiment
-          cargo test --release --lib routing_common::footpath_dominance
-          cargo test --release --lib same_trip_dominance_preserves_point_frontiers
-          cargo test --release --lib guarded_dominance_requires_marked_ready_witness
-          cargo test --release --lib retained_candidate_lookup_handles_equal_costs
+
+
+
+
+          cargo test --release --lib routing_common::filtra::tests
           cargo test --release --lib routing_common::filtra_sidecar
           cargo test --release --lib routing_common::routing_index
-      - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, run dominance and benchmark
+      - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, run FILTRA and benchmark
         run: python3 benchmarks/swiss_dominance.py --use-prepared-inputs
       - name: Upload raw timings, journeys, sizes and logs
         if: always()
