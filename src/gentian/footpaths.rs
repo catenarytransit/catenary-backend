@@ -19,6 +19,42 @@ fn meters(a: Coordinate, b: Coordinate) -> f64 {
     12_742_000.0 * h.min(1.0).sqrt().asin()
 }
 
+/// Optional endpoint-distance policy. Mixed-mode and unserved stops are
+/// deliberately unrestricted because the graph is shared across modes.
+pub(super) struct BusTransferLimit {
+    meters: f64,
+    bus_only: Vec<bool>,
+}
+
+impl BusTransferLimit {
+    pub(super) fn from_timetable(
+        tt: &catenary::routing_common::timetable::TimetableOwned,
+        meters: u32,
+    ) -> Self {
+        use catenary::routing_common::timetable::Clasz;
+        let mut modes = vec![0u8; tt.coordinates.len()];
+        for (route, &class) in tt.route_clasz.iter().enumerate() {
+            let bit = if class == Clasz::Bus as u8 { 1 } else { 2 };
+            let start = tt.route_stop_offsets[route] as usize;
+            let end = tt.route_stop_offsets[route + 1] as usize;
+            for stop in &tt.route_stops[start..end] {
+                modes[stop.location().idx()] |= bit;
+            }
+        }
+        // Preserve explicit station transfer rules and mixed-mode stations.
+        for rule in &tt.station_transfer_rules {
+            modes[rule.from.idx()] |= 2;
+            modes[rule.to.idx()] |= 2;
+        }
+        let bus_only = modes.into_iter().map(|mode| mode == 1).collect();
+        Self { meters: f64::from(meters), bus_only }
+    }
+
+    fn allows(&self, from: usize, to: usize, distance: f64) -> bool {
+        !self.bus_only[from] || !self.bus_only[to] || distance <= self.meters
+    }
+}
+
 /// Stream all directed transfers into disk-backed outgoing CSR.
 /// Each index is the exact LocationIdx produced by Gentian's timetable writer.
 pub fn compute(
@@ -28,6 +64,7 @@ pub fn compute(
     metadata: &[catenary::routing_common::route_manager::PlatformStopMeta],
     max_seconds: u32,
     candidate_meters: f64,
+    bus_limit: Option<&BusTransferLimit>,
     scratch_root: &Path,
 ) -> Result<DiskFootpaths> {
     ensure!(
@@ -212,7 +249,13 @@ pub fn compute(
                 if let Some(candidates) = tiles.get(&(y + dy, x + dx)) {
                     for &j in candidates {
                         let target = stops[j];
-                        if i != j && meters(origin, target) <= candidate_meters {
+                        if i == j {
+                            continue;
+                        }
+                        let distance = meters(origin, target);
+                        if distance <= candidate_meters
+                            && bus_limit.is_none_or(|limit| limit.allows(i, j, distance))
+                        {
                             indices.push(j);
                         }
                     }
@@ -278,6 +321,7 @@ pub fn bounded_closure(
     edges: &DiskFootpaths,
     max_seconds: u32,
     scratch_root: &Path,
+    bus_limit: Option<(&BusTransferLimit, &[Coordinate])>,
 ) -> Result<DiskFootpaths> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
@@ -319,7 +363,16 @@ pub fn bounded_closure(
             }
         }
         distances.remove(&source);
-        shortcuts.extend(distances.iter().map(|(&to, &seconds)| (to as u32, seconds)));
+        shortcuts.extend(distances.iter().filter_map(|(&to, &seconds)| {
+            if let Some((limit, coordinates)) = bus_limit {
+                if limit.bus_only[source] && limit.bus_only[to]
+                    && !limit.allows(source, to, meters(coordinates[source], coordinates[to]))
+                {
+                    return None;
+                }
+            }
+            Some((to as u32, seconds))
+        }));
         shortcuts.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
         result.append(&shortcuts)?;
         if source % 1000 == 0 {
@@ -347,10 +400,10 @@ mod tests {
         writer.append(&[(2, 250)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 480, &root).unwrap();
+        let closure = bounded_closure(&edges, 480, &root, None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (1, 240)));
         assert!(!closure.row(0).any(|edge| edge.0 == 2));
-        let closure = bounded_closure(&edges, 500, &root).unwrap();
+        let closure = bounded_closure(&edges, 500, &root, None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (2, 490)));
     }
 
@@ -362,13 +415,38 @@ mod tests {
         writer.append(&[(2, 188)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 900, &root).unwrap();
+        let closure = bounded_closure(&edges, 900, &root, None).unwrap();
         for source in 0..3 {
             assert_eq!(
                 closure.row(source).collect::<Vec<_>>(),
                 edges.row(source).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn bus_limit_filters_candidates_and_closure_but_preserves_mixed_mode_links() {
+        let root = std::env::temp_dir();
+        let coords = [
+            Coordinate { lat: 0.0, lon: 0.0 },
+            Coordinate { lat: 0.0, lon: 0.003 },
+            Coordinate { lat: 0.0, lon: 0.006 },
+        ];
+        let limit = BusTransferLimit { meters: 500.0, bus_only: vec![true, false, true] };
+        assert!(limit.allows(0, 1, 700.0));
+        assert!(limit.allows(0, 2, 500.0));
+        assert!(!limit.allows(0, 2, meters(coords[0], coords[2])));
+        let mut writer = FootpathSpool::create(&root, 3).unwrap();
+        writer.append(&[(1, 300)]).unwrap();
+        writer.append(&[(2, 300)]).unwrap();
+        writer.append(&[]).unwrap();
+        let edges = writer.finish().unwrap();
+        let closure = bounded_closure(&edges, 900, &root, Some((&limit, &coords))).unwrap();
+        assert!(closure.row(0).any(|edge| edge == (1, 300)));
+        assert!(closure.row(1).any(|edge| edge == (2, 300)));
+        assert!(!closure.row(0).any(|edge| edge.0 == 2));
+        let uncapped = bounded_closure(&edges, 900, &root, None).unwrap();
+        assert!(uncapped.row(0).any(|edge| edge == (2, 600)));
     }
 
     #[test]
