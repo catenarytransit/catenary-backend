@@ -1875,7 +1875,7 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let metadata=serde_json::to_vec(&idx)?;
     write_cr(output,&metadata,&idx,&tt,&transports)?;
     let verified=map_cr(output,&metadata,&idx,&tt).context("validate compressed fill-in")?;
-    let (consolidated,_)=original_masked_routes(&verified,&idx.levels[0].cells,&tt);
+    let (consolidated,_)=original_masked_routes(&verified,&idx.levels[0].cells,&tt,false);
     let original_group_chains=verified.iter().flatten().flat_map(|r|&r.groups)
         .map(|g|g.chains.len()).sum::<usize>();
     let consolidated_chains=consolidated.iter().map(|r|r.chains.len()).sum::<usize>();
@@ -2093,8 +2093,8 @@ pub(crate) struct NativeLane {
 pub(crate) struct PureChain {
     pub(crate) transport:TransportChain,
     // All FIFO lanes of one retained pattern share the same contiguous arrays.
-    pub(crate) positions:Arc<[u32]>,
-    pub(crate) stops:Arc<[super::timetable::PackedStop]>,
+    pub(crate) positions:Arc<IndexArray<u32>>,
+    pub(crate) stops:Arc<IndexArray<super::timetable::PackedStop>>,
     pub(crate) eligible_columns:Vec<u64>,
     pub(crate) native: Option<NativeLane>,
     mask_ids:IndexArray<u32>,
@@ -2118,7 +2118,7 @@ impl PureChain {
     }
 }
 pub(crate) struct PureRoute {
-    pub(crate) stops:Vec<super::timetable::PackedStop>,
+    pub(crate) stop_count:usize,
     pub(crate) members:Vec<PureMember>,
     pub(crate) chains:Vec<PureChain>,
     cells:u64,
@@ -2164,24 +2164,27 @@ impl DirectionalOccurrences {
 // onboard labels: an earlier trip may lack a later trip's alighting event.
 fn original_masked_routes(
     sparse:&[Option<SparseRoute>],cells:&[u8],tt:&ZeroCopyTimetable<'_>,
+    legacy_calendar:bool,
 )->(Vec<PureRoute>,DirectionalOccurrences){
     let mut routes=Vec::new();
     let mut at:[Vec<Vec<(u32,u32)>>;2]=std::array::from_fn(|_|vec![Vec::new();tt.coordinates().len()]);
     for (r,original) in sparse.iter().enumerate(){
         let Some(original)=original else{continue;};
-        let stops=tt.stops_on(RouteIdx(r as u32)).to_vec();
-        let mut route=PureRoute{stops,members:Vec::new(),chains:Vec::new(),
+        let stops=tt.stops_on(RouteIdx(r as u32));
+        let mut route=PureRoute{stop_count:stops.len(),members:Vec::new(),chains:Vec::new(),
             cells:1u64<<cells[r],event_days:Vec::new()};
         let mut positions=BTreeSet::new();
         for (g,group) in original.groups.iter().enumerate(){
             route.members.push(PureMember{route:RouteIdx(r as u32),group:g,cell:cells[r]});
             positions.extend(group.positions.iter().copied());
-            let shared_positions:Arc<[u32]>=Arc::from(group.positions.to_vec());
-            let shared_stops:Arc<[super::timetable::PackedStop]>=Arc::from(group.stops.to_vec());
+            let shared_positions=Arc::new(group.positions.clone());
+            let shared_stops=Arc::new(group.stops.clone());
             for chain in &group.chains{
                 let ids=chain.transports.iter().map(|&t|
                     original.group_mask_id(t,g).expect("validated retained mask")).collect::<Vec<_>>();
-                let eligible_columns=calendar_columns(&ids,&original.service_days,tt.header().day_count as usize);
+                let eligible_columns=if legacy_calendar {
+                    calendar_columns(&ids,&original.service_days,tt.header().day_count as usize)
+                }else{Vec::new()};
                 route.chains.push(PureChain{transport:chain.clone(),
                     positions:Arc::clone(&shared_positions),stops:Arc::clone(&shared_stops),eligible_columns,
                     native: None, mask_ids:IndexArray::owned(ids),service_days:Arc::clone(&original.service_days)});
@@ -2191,10 +2194,10 @@ fn original_masked_routes(
         let id=routes.len() as u32;
         for p in positions{
             let pos=p as usize;
-            let stop=route.stops[pos];
+            let stop=stops[pos];
             let loc=stop.location().idx();
-            if pos+1<route.stops.len() && stop.outbound(){at[0][loc].push((id,p));}
-            if pos>0 && stop.inbound(){at[1][loc].push((id,(route.stops.len()-pos-1) as u32));}
+            if pos+1<stops.len() && stop.outbound(){at[0][loc].push((id,p));}
+            if pos>0 && stop.inbound(){at[1][loc].push((id,(stops.len()-pos-1) as u32));}
         }
         routes.push(route);
     }
@@ -2228,7 +2231,7 @@ fn attach_native_lanes(routes: &mut [PureRoute], transports: &TransportIndex,
                 previous = Some(col);
             }
             let positions = masks.entry(lane.positions.to_vec())
-                .or_insert_with(|| Arc::new(PositionBits::new(&lane.positions, route.stops.len())))
+                .or_insert_with(|| Arc::new(PositionBits::new(&lane.positions, route.stop_count)))
                 .clone();
             let calendar_columns = if calendar {
                 calendar_columns(&ids, &lane.service_days, days)
@@ -2821,9 +2824,11 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     idx.validate(tt.route_transport_ranges().len())?;
     ensure!(idx.levels[0].endpoint_cutstops.iter().all(|&s|(s as usize)<tt.coordinates().len()),"invalid endpoint cut-stop location");
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
-    let (mut pure_routes,pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt);
     let mode = std::env::var("MHYPRAPTOR_QUERY_MODE").unwrap_or_default();
-    if matches!(mode.as_str(), "native" | "native-calendar") {
+    let native = matches!(mode.as_str(), "native" | "native-calendar");
+    let (mut pure_routes,pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt,
+        !native && !matches!(mode.as_str(), "retained-routes" | "unrestricted" | "mask-only"));
+    if native {
         attach_native_lanes(&mut pure_routes, transports, tt.header().day_count as usize, mode == "native-calendar")?;
         eprintln!("HypRAPTOR native FIFO lanes={} calendar={}",
             pure_routes.iter().map(|r| r.chains.len()).sum::<usize>(), mode == "native-calendar");
@@ -2870,7 +2875,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
 // exactly match unpartitioned RAPTOR in both directions.
 #[cfg(test)]
 pub(crate) fn all_pure_routes_for_test(
-    tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,native_calendar:Option<bool>,
+    tt:&ZeroCopyTimetable<'_>,transports:&TransportIndex,native_calendar:Option<bool>,sparse_positions:bool,
 )->QueryMask{
     let n=tt.route_transport_ranges().len();
     let mut sparse=Vec::with_capacity(n);
@@ -2878,22 +2883,40 @@ pub(crate) fn all_pure_routes_for_test(
     for r in 0..n{
         let route=RouteIdx(r as u32);
         let stops=tt.stops_on(route);
-        let positions=(0..stops.len() as u32).collect::<Vec<_>>();
-        let chains=transports.chains(route).iter()
-            .filter_map(|chain|chain.retained_columns(&positions,|_|true))
-            .collect::<Vec<_>>();
-        sparse.push(Some(SparseRoute{
-            groups:vec![SparseGroup{
+        let range=tt.route_transport_ranges()[r];
+        // Alternate original columns across two retained position patterns.
+        // Keep first/last stops, but remove different intermediate positions,
+        // including positions across a 64-bit mask word boundary.
+        let mut groups=Vec::new();
+        let mut transport_group=Vec::new();
+        let patterns=if sparse_positions {2}else{1};
+        for g in 0..patterns {
+            let positions=(0..stops.len() as u32).filter(|&p|
+                !sparse_positions || p==0 || p as usize+1==stops.len() ||
+                p as usize%2==g).collect::<Vec<_>>();
+            let keep=|t:TransportIdx| !sparse_positions || (t.0-range.from) as usize%patterns==g;
+            let chains=transports.chains(route).iter()
+                .filter_map(|chain|chain.retained_columns(&positions,keep))
+                .collect::<Vec<_>>();
+            if chains.is_empty(){continue;}
+            let group=groups.len();
+            transport_group.extend((range.from..range.to).filter(|&t|keep(TransportIdx(t)))
+                .map(|t|(t,group,tt.transport_traffic_days()[t as usize].0)));
+            let retained_stops=positions.iter().map(|&p|stops[p as usize]).collect();
+            groups.push(SparseGroup{
                 positions:IndexArray::owned(positions),
-                stops:IndexArray::owned(stops.to_vec()),
+                stops:IndexArray::owned(retained_stops),
                 chains,
-            }],
-            groups_at:Vec::new(),transport_group:(tt.route_transport_ranges()[r].from..tt.route_transport_ranges()[r].to)
-                .map(|t|(t,0,tt.transport_traffic_days()[t as usize].0)).collect(),
+            });
+        }
+        transport_group.sort_unstable();
+        sparse.push(Some(SparseRoute{
+            groups,
+            groups_at:Vec::new(),transport_group,
             service_days:Arc::clone(&service_days),group_base:0
         }));
     }
-    let (mut pure_routes,pure_at)=original_masked_routes(&sparse,&vec![0;n],tt);
+    let (mut pure_routes,pure_at)=original_masked_routes(&sparse,&vec![0;n],tt,native_calendar.is_none());
     if let Some(calendar)=native_calendar {
         attach_native_lanes(&mut pure_routes,transports,tt.header().day_count as usize,calendar).unwrap();
     }
