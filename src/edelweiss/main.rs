@@ -844,6 +844,7 @@ fn run_query_observed(
                 reverse,
                 side_options,
                 allowed_modes,
+                pedestrian_speed,
                 &control,
                 &mut |part, stats| publish(&merge(part)?, stats),
             )?;
@@ -868,6 +869,7 @@ fn run_query_observed(
                 to,
                 direct,
                 allowed_modes,
+                pedestrian_speed,
             )?
         } else {
             router.route_with_access_filtered(
@@ -877,6 +879,7 @@ fn run_query_observed(
                 to,
                 direct,
                 allowed_modes,
+                pedestrian_speed,
             )?
         };
         completed = routing.journeys;

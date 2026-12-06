@@ -224,8 +224,8 @@ fn can_board(tt: &ZeroCopyTimetable<'_>, label: Label, stop: usize, departure: i
     if rule.is_some_and(|r| r.prohibited()) {
         return false;
     }
-    let change_time = tt.location_transfer_seconds()[from]
-        .max(tt.location_transfer_seconds()[stop])
+    let change_time = tt.station_change_seconds(from)
+        .max(tt.station_change_seconds(stop))
         .max(rule.map_or(0, |r| r.min_seconds));
     alight_time + i64::from(change_time) <= departure
 }
@@ -498,8 +498,8 @@ fn boarding_ready_time(tt: &ZeroCopyTimetable<'_>, label: Label, stop: usize) ->
     if rule.is_some_and(|r| r.prohibited()) {
         return None;
     }
-    let change = tt.location_transfer_seconds()[from]
-        .max(tt.location_transfer_seconds()[stop])
+    let change = tt.station_change_seconds(from)
+        .max(tt.station_change_seconds(stop))
         .max(rule.map_or(0, |r| r.min_seconds));
     Some(label.time.max(alight_time + i64::from(change)))
 }

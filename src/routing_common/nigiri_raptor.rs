@@ -592,8 +592,8 @@ impl NigiriRaptor {
     ) -> Option<u32> {
         if !self.transfer_sensitive[from] || !self.transfer_sensitive[to] {
             Some(
-                walk.max(tt.location_transfer_seconds()[from])
-                    .max(tt.location_transfer_seconds()[to]),
+                walk.max(tt.station_change_seconds(from))
+                    .max(tt.station_change_seconds(to)),
             )
         } else {
             transfer_duration(tt, from, to, walk)
@@ -702,7 +702,7 @@ pub(crate) fn bound_transfer_seconds(
     stop: usize,
     has_rule: bool,
 ) -> u32 {
-    let station = tt.location_transfer_seconds()[stop];
+    let station = tt.station_change_seconds(stop);
     if !has_rule {
         return station;
     }
@@ -724,8 +724,8 @@ pub(crate) fn transfer_duration(
         return None;
     }
     Some(
-        walk.max(tt.location_transfer_seconds()[from])
-            .max(tt.location_transfer_seconds()[to])
+        walk.max(tt.station_change_seconds(from))
+            .max(tt.station_change_seconds(to))
             .max(rule.map_or(0, |r| r.min_seconds)),
     )
 }
