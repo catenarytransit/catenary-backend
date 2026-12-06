@@ -228,7 +228,7 @@ def database(mode):
     return BASE_URL
 
 def env_for(mode):
-    return dict(os.environ, DATABASE_URL=database(mode),
+    return dict(os.environ, DATABASE_URL=database(mode), EDELWEISS_ENABLE_FILTRA="1",
                 GENTIAN_BENCH_PACKED_OFFSETS="0",
                 MAPLE_SYRUP_V2_CONFIG=str(WORK / "v2.toml"))
 
@@ -669,7 +669,7 @@ def report(rows, builds, parity_errors):
                            p95_raptor_ms=percentile(times,.95), footpath_ratio=ratio("footpath_edges_examined"),
                            event_ratio=ratio("stop_events_scanned"),
                            counters={metric:sum(med(c,mode,metric) for c in cases) for metric in WORK_COUNTERS},
-                           route_profile_ms={metric:sum(med(c,mode,metric) for c in cases) for metric in ("route_mark_ms","route_scan_ms","route_scan_setup_ms","route_scan_merge_ms","walking_ms")})
+                           route_profile_ms={metric:sum(med(c,mode,metric) for c in cases) for metric in ("route_scan_ms","route_scan_merge_ms","walking_ms")})
                 summaries.append(row)
                 lines.append(f"| {speed:g} | {direction} | {mode} | {len(cases)} | {geo[0]:.3f}x | {geo[1]:.3f}x | {row['p50_raptor_ms']:.1f} | {row['p95_raptor_ms']:.1f} | {row['footpath_ratio']:.3f} | {row['event_ratio']:.3f} |")
     lines += ["", "### Route profiling (sum of per-case medians, ms)", "", "| Speed | Direction | Variant | Scan | Merge (in scan) | Walk |", "|---:|---|---|---:|---:|---:|"]
@@ -678,19 +678,32 @@ def report(rows, builds, parity_errors):
         lines.append(f"| {row['speed']:g} | {row['direction']} | {row['variant']} | " + " | ".join(f"{v:.1f}" for v in prof.values()) + " |")
     dump(OUT / "variant-summary.json", summaries)
     # A parity pass is not sufficient if pruning silently falls back.
+    coverage_errors = []
+    lines += ["", "### FILTRA usage and fallback checks", "",
+              "| Speed m/s | Direction | Filtered point searches | Avoided edges | Speed fallbacks |",
+              "|---:|---|---:|---:|---:|"]
     interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
     lo, hi = map(int, interval.split(":")) if interval else (0, 10000)
     for speed in SPEEDS:
         for direction in ("depart-after", "arrive-by"):
             subset = [r for r in summaries if r["speed"] == speed and r["direction"] == direction]
-            assert len(subset) == 2, (speed, direction, subset)
+            if len(subset) != 2:
+                coverage_errors.append((speed, direction, "incomplete paired samples"))
+                continue
             baseline = next(r["counters"] for r in subset if r["variant"] == "main")
             pruned = next(r["counters"] for r in subset if r["variant"] == "parametric-filtra")
-            assert baseline["filtra_graph_points"] == 0, (speed, direction, baseline)
+            points, avoided, fallback = (pruned[k] for k in ("filtra_graph_points","filtra_edges_avoided","precomputed_speed_fallbacks"))
+            lines.append(f"| {speed:g} | {direction} | {points:,.0f} | {avoided:,.0f} | {fallback:,.0f} |")
+            if baseline["filtra_graph_points"] != 0:
+                coverage_errors.append((speed, direction, "baseline used FILTRA"))
             if lo <= round(speed*1000) <= hi:
-                assert pruned["filtra_graph_points"] > 0, (speed, direction, "FILTRA not exercised", pruned)
-            else:
-                assert pruned["filtra_graph_points"] == 0 and pruned["precomputed_speed_fallbacks"] > 0, (speed, direction, "outside range must fall back", pruned)
+                if points <= 0 or avoided <= 0:
+                    coverage_errors.append((speed, direction, "FILTRA did not prune"))
+            elif points != 0 or fallback <= 0:
+                coverage_errors.append((speed, direction, "outside range did not fall back"))
+    if coverage_errors:
+        lines += ["", "Coverage failures:"] + [f"- {e}" for e in coverage_errors]
+    dump(OUT / "filtra-coverage-errors.json", coverage_errors)
 
     if parity_errors:
         lines += ["", "First failures:"] + [f"- {e['route']} / {e['variant']}: {e.get('reason','Pareto mismatch')}" for e in parity_errors[:20]]
@@ -702,6 +715,7 @@ def report(rows, builds, parity_errors):
     print(text)
     assert rows, "no measured queries"
     assert not parity_errors, f"{len(parity_errors)} parity/budget failures"
+    assert not coverage_errors, f"{len(coverage_errors)} FILTRA coverage failures"
 
 
 def osm_candidates():
