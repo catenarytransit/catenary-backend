@@ -4,7 +4,7 @@ use super::footpath_spool::{DiskFootpaths, FootpathSpool};
 use anyhow::{Context, Result, ensure};
 use catenary::routing_common::timetable::Coordinate;
 use osr_ffi::{Profile, ffi};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Haversine distance is only a conservative geographic candidate filter.
@@ -19,6 +19,131 @@ fn meters(a: Coordinate, b: Coordinate) -> f64 {
     12_742_000.0 * h.min(1.0).sqrt().asin()
 }
 
+// Pinned OSR foot profile default (include/osr/routing/profiles/foot.h).
+// Keep the native match and route options at their default speed.
+const NOMINAL_FOOT_MPS: f64 = 1.2;
+const RAIL_MIDPOINT_METERS: f64 = 150.0;
+const BUS: u8 = 1;
+const OTHER: u8 = 2;
+const RAIL_CENTER: u8 = 4;
+
+/// Classify the original GTFS route type before compact Clasz loses distinctions.
+/// Type 2/100 have no more specific rail classification; accept as mainline.
+pub(super) fn transfer_mode(route_type: i16) -> u8 {
+    match route_type {
+        3 | 11 | 110 | 700..=716 | 800 => BUS,
+        2 | 100..=103 | 105 | 114 | 116 => OTHER | RAIL_CENTER,
+        _ => OTHER,
+    }
+}
+
+fn unit_point(c: Coordinate) -> [f64; 3] {
+    let lat = f64::from(c.lat).to_radians();
+    let lon = f64::from(c.lon).to_radians();
+    [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
+}
+
+/// The spherical chord midpoint avoids longitude-wrap and high-latitude
+/// issues; for local walking transfers it is effectively a Euclidean midpoint.
+fn midpoint(a: Coordinate, b: Coordinate) -> Option<[f64; 3]> {
+    let a = unit_point(a);
+    let b = unit_point(b);
+    let p = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let norm = p.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (norm > 1e-12).then(|| p.map(|v| v / norm))
+}
+
+pub(super) struct BusTransferLimit {
+    seconds: u32,
+    modes: Vec<u8>,
+    rail_centers: rstar::RTree<[f64; 3]>,
+    explicit: HashSet<(usize, usize)>,
+}
+
+impl BusTransferLimit {
+    pub(super) fn from_timetable(
+        tt: &catenary::routing_common::timetable::TimetableOwned,
+        meters: u32,
+        mut modes: Vec<u8>,
+        explicit: HashSet<(usize, usize)>,
+    ) -> Self {
+        use catenary::routing_common::timetable::LocationIdx;
+        // A GTFS station inherits the modes of its child platforms. Use the
+        // parent coordinate for the rail center, or the platform if unparented.
+        for i in 0..modes.len() {
+            let parent = tt.location_parent[i];
+            if parent != LocationIdx::INVALID {
+                let mode = modes[i];
+                modes[parent.idx()] |= mode;
+            }
+        }
+        let centers = modes.iter().enumerate().filter_map(|(i, &mode)| {
+            if mode & RAIL_CENTER == 0 || tt.location_parent[i] != LocationIdx::INVALID {
+                return None;
+            }
+            Some(unit_point(tt.coordinates[i]))
+        }).collect();
+        Self {
+            seconds: ((f64::from(meters) / NOMINAL_FOOT_MPS).ceil() as u32).max(1),
+            modes,
+            rail_centers: rstar::RTree::bulk_load(centers),
+            explicit,
+        }
+    }
+
+    // Unserved auxiliary locations should not force a full search in an
+    // otherwise bus-only neighborhood. Station parents inherit service above.
+    fn bus_like(&self, stop: usize) -> bool {
+        self.modes[stop] & OTHER == 0
+    }
+
+    fn near_rail_midpoint(&self, a: Coordinate, b: Coordinate) -> bool {
+        let Some(point) = midpoint(a, b) else { return false };
+        let chord = 2.0 * (RAIL_MIDPOINT_METERS / 12_742_000.0).sin();
+        self.rail_centers.nearest_neighbor(&point).is_some_and(|center| {
+            center.iter().zip(point).map(|(a, b)| (a - b).powi(2)).sum::<f64>()
+                <= chord * chord
+        })
+    }
+
+    fn exempt(&self, from: usize, to: usize, coords: &[Coordinate]) -> bool {
+        !self.bus_like(from) || !self.bus_like(to)
+            || self.explicit.contains(&(from, to))
+            || self.near_rail_midpoint(coords[from], coords[to])
+    }
+
+    fn allows(&self, from: usize, to: usize, seconds: u32, coords: &[Coordinate]) -> bool {
+        seconds <= self.seconds || self.exempt(from, to, coords)
+    }
+
+    fn search_budget(
+        &self,
+        from: usize,
+        candidates: &[usize],
+        coords: &[Coordinate],
+        candidate_meters: f64,
+        full_seconds: u32,
+    ) -> u32 {
+        if self.seconds >= full_seconds || !self.bus_like(from)
+            || candidates.iter().any(|&to| {
+                !self.bus_like(to) || self.explicit.contains(&(from, to))
+            })
+        {
+            return full_seconds;
+        }
+        // For the usual radius (>= 2 * midpoint tolerance), a qualifying rail
+        // center is itself inside the origin candidate circle: d/2 + 150m.
+        // Its inherited OTHER bit has already triggered a full search above.
+        // With unusually small radii, check midpoint exemptions explicitly.
+        if candidate_meters < 2.0 * RAIL_MIDPOINT_METERS
+            && candidates.iter().any(|&to| self.near_rail_midpoint(coords[from], coords[to]))
+        {
+            return full_seconds;
+        }
+        self.seconds.min(full_seconds)
+    }
+}
+
 /// Stream all directed transfers into disk-backed outgoing CSR.
 /// Each index is the exact LocationIdx produced by Gentian's timetable writer.
 pub fn compute(
@@ -28,6 +153,7 @@ pub fn compute(
     metadata: &[catenary::routing_common::route_manager::PlatformStopMeta],
     max_seconds: u32,
     candidate_meters: f64,
+    bus_limit: Option<&BusTransferLimit>,
     scratch_root: &Path,
 ) -> Result<DiskFootpaths> {
     ensure!(
@@ -196,6 +322,8 @@ pub fn compute(
         .as_ref()
         .context("OSR destination match store missing")?;
     let mut out = FootpathSpool::create(scratch_root, stops.len())?;
+    let mut short_searches = 0u64;
+    let mut rejected = 0u64;
     for (i, &origin) in stops.iter().enumerate() {
         let y = (f64::from(origin.lat) / CELL).floor() as i32;
         let x = (f64::from(origin.lon) / CELL).floor() as i32;
@@ -212,7 +340,11 @@ pub fn compute(
                 if let Some(candidates) = tiles.get(&(y + dy, x + dx)) {
                     for &j in candidates {
                         let target = stops[j];
-                        if i != j && meters(origin, target) <= candidate_meters {
+                        if i == j {
+                            continue;
+                        }
+                        let distance = meters(origin, target);
+                        if distance <= candidate_meters {
                             indices.push(j);
                         }
                     }
@@ -225,12 +357,17 @@ pub fn compute(
                 .iter()
                 .map(|&idx| u32::try_from(idx))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut row_options = options.clone();
+            if let Some(limit) = bus_limit {
+                row_options.max_cost = limit.search_budget(i, &indices, stops, candidate_meters, max_seconds);
+                short_searches += u64::from(row_options.max_cost < max_seconds);
+            }
             let routes = router.route_one_to_many_cached(
                 origins,
                 u32::try_from(i)?,
                 destinations,
                 &destination_indices,
-                &options,
+                &row_options,
             )?;
             ensure!(
                 routes.len() == indices.len(),
@@ -241,6 +378,12 @@ pub fn compute(
                     // The native router reports seconds. Preserve them in the
                     // compiled timetable instead of rounding to whole minutes.
                     let seconds = path.duration_seconds.max(1);
+                    // Cost-only OSR does not guarantee distance_meters. Use
+                    // the requested nominal walking-time limit on routed paths.
+                    if bus_limit.is_some_and(|limit| !limit.allows(i, target, seconds, stops)) {
+                        rejected += 1;
+                        continue;
+                    }
                     edges.push((u32::try_from(target)?, seconds));
                 }
             }
@@ -253,6 +396,9 @@ pub fn compute(
         if i % 1000 == 0 {
             eprintln!("Gentian OSR transfers: {}/{} locations", i, stops.len());
         }
+    }
+    if let Some(limit) = bus_limit {
+        eprintln!("Gentian bus transfer cap: {} nominal seconds, {} shortened OSR searches, {} routed edges rejected before scratch", limit.seconds, short_searches, rejected);
     }
     ensure!(
         fingerprint == catenary::routing_common::osr_graph_identity::fingerprint(osr_dir)?,
@@ -278,6 +424,7 @@ pub fn bounded_closure(
     edges: &DiskFootpaths,
     max_seconds: u32,
     scratch_root: &Path,
+    bus_limit: Option<(&BusTransferLimit, &[Coordinate])>,
 ) -> Result<DiskFootpaths> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
@@ -290,6 +437,7 @@ pub fn bounded_closure(
     let mut distances = HashMap::<usize, u32>::new();
     let mut queue = BinaryHeap::new();
     let mut shortcuts = Vec::<(u32, u32)>::new();
+    let mut rejected = 0u64;
     for source in 0..edges.len() {
         distances.clear();
         queue.clear();
@@ -319,7 +467,15 @@ pub fn bounded_closure(
             }
         }
         distances.remove(&source);
-        shortcuts.extend(distances.iter().map(|(&to, &seconds)| (to as u32, seconds)));
+        shortcuts.extend(distances.iter().filter_map(|(&to, &seconds)| {
+            if let Some((limit, coordinates)) = bus_limit {
+                if !limit.allows(source, to, seconds, coordinates) {
+                    rejected += 1;
+                    return None;
+                }
+            }
+            Some((to as u32, seconds))
+        }));
         shortcuts.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
         result.append(&shortcuts)?;
         if source % 1000 == 0 {
@@ -332,6 +488,9 @@ pub fn bounded_closure(
                 distances.capacity()
             );
         }
+    }
+    if bus_limit.is_some() {
+        eprintln!("Gentian bus transfer cap: {} over-limit closure shortcuts rejected before scratch", rejected);
     }
     result.finish()
 }
@@ -347,10 +506,10 @@ mod tests {
         writer.append(&[(2, 250)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 480, &root).unwrap();
+        let closure = bounded_closure(&edges, 480, &root, None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (1, 240)));
         assert!(!closure.row(0).any(|edge| edge.0 == 2));
-        let closure = bounded_closure(&edges, 500, &root).unwrap();
+        let closure = bounded_closure(&edges, 500, &root, None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (2, 490)));
     }
 
@@ -362,13 +521,92 @@ mod tests {
         writer.append(&[(2, 188)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 900, &root).unwrap();
+        let closure = bounded_closure(&edges, 900, &root, None).unwrap();
         for source in 0..3 {
             assert_eq!(
                 closure.row(source).collect::<Vec<_>>(),
                 edges.row(source).collect::<Vec<_>>()
             );
         }
+    }
+
+    fn test_limit(modes: Vec<u8>, centers: Vec<Coordinate>, explicit: &[(usize, usize)]) -> BusTransferLimit {
+        BusTransferLimit {
+            seconds: 417,
+            modes,
+            rail_centers: rstar::RTree::bulk_load(centers.into_iter().map(unit_point).collect()),
+            explicit: explicit.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn bus_only_neighborhood_shortens_search_and_rejects_detours() {
+        let coords = [
+            Coordinate { lat: 0.0, lon: 0.0 },
+            Coordinate { lat: 0.0, lon: 0.001 },
+        ];
+        let limit = test_limit(vec![BUS, BUS], vec![], &[]);
+        assert_eq!(limit.search_budget(0, &[1], &coords, 1200.0, 900), 417);
+        assert!(limit.allows(0, 1, 417, &coords));
+        // Endpoints only 111m apart, but OSR must walk around an obstacle.
+        assert!(!limit.allows(0, 1, 600, &coords));
+        assert_eq!(limit.search_budget(0, &[1], &coords, 1200.0, 300), 300);
+    }
+
+    #[test]
+    fn mixed_neighborhood_preserves_nonbus_and_exact_directed_explicit_pairs() {
+        let coords = [
+            Coordinate { lat: 0.0, lon: 0.0 },
+            Coordinate { lat: 0.0, lon: 0.006 },
+            Coordinate { lat: 0.0, lon: 0.003 },
+        ];
+        let limit = test_limit(vec![BUS, BUS, OTHER], vec![], &[(0, 1)]);
+        assert_eq!(limit.search_budget(0, &[1], &coords, 1200.0, 900), 900);
+        assert_eq!(limit.search_budget(1, &[0, 2], &coords, 1200.0, 900), 900);
+        assert!(limit.allows(0, 1, 700, &coords));
+        assert!(!limit.allows(1, 0, 700, &coords));
+        assert!(limit.allows(0, 2, 700, &coords));
+    }
+
+    #[test]
+    fn rail_midpoint_exempts_only_eligible_stations() {
+        let coords = [
+            Coordinate { lat: 0.0, lon: 0.0 },
+            Coordinate { lat: 0.0, lon: 0.006 },
+            Coordinate { lat: 0.001, lon: 0.003 },
+        ];
+        let limit = test_limit(vec![BUS, BUS, OTHER | RAIL_CENTER], vec![coords[2]], &[]);
+        assert!(limit.allows(0, 1, 700, &coords));
+        let metro = test_limit(vec![BUS, BUS, OTHER], vec![], &[]);
+        assert!(!metro.allows(0, 1, 700, &coords));
+        for typ in [0, 1, 109, 400, 401, 900, 1400] {
+            assert_eq!(transfer_mode(typ) & RAIL_CENTER, 0);
+        }
+        for typ in [2, 101, 102, 103, 105, 114, 116] {
+            assert_ne!(transfer_mode(typ) & RAIL_CENTER, 0);
+        }
+    }
+
+    #[test]
+    fn closure_cannot_reintroduce_over_limit_bus_walk() {
+        let root = std::env::temp_dir();
+        let coords = [
+            Coordinate { lat: 0.0, lon: 0.0 },
+            Coordinate { lat: 0.0, lon: 0.001 },
+            Coordinate { lat: 0.0, lon: 0.002 },
+        ];
+        let limit = test_limit(vec![BUS, OTHER, BUS], vec![], &[]);
+        let mut writer = FootpathSpool::create(&root, 3).unwrap();
+        writer.append(&[(1, 300)]).unwrap();
+        writer.append(&[(2, 300)]).unwrap();
+        writer.append(&[]).unwrap();
+        let edges = writer.finish().unwrap();
+        let closure = bounded_closure(&edges, 900, &root, Some((&limit, &coords))).unwrap();
+        assert!(closure.row(0).any(|edge| edge == (1, 300)));
+        assert!(closure.row(1).any(|edge| edge == (2, 300)));
+        assert!(!closure.row(0).any(|edge| edge.0 == 2));
+        let uncapped = bounded_closure(&edges, 900, &root, None).unwrap();
+        assert!(uncapped.row(0).any(|edge| edge == (2, 600)));
     }
 
     #[test]
