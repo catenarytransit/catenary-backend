@@ -78,7 +78,7 @@ struct Args {
     #[arg(long, default_value_t = 1200.0)]
     candidate_meters: f64,
 
-    /// Maximum straight-line distance (meters) between bus-only stops.
+    /// Maximum nominal OSR walking distance (meters) between bus-only stops.
     /// Omit to retain the existing transfer generation limits.
     #[arg(long, requires = "build", value_parser = clap::value_parser!(u32).range(1..))]
     max_bus_transfer_meters: Option<u32>,
