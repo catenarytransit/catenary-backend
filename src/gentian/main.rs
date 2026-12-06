@@ -78,6 +78,11 @@ struct Args {
     #[arg(long, default_value_t = 1200.0)]
     candidate_meters: f64,
 
+    /// Maximum walking distance (meters) between bus-only stops.
+    /// Omit to retain the existing transfer generation limits.
+    #[arg(long, requires = "build", value_parser = clap::value_parser!(u32).range(1..))]
+    max_bus_transfer_meters: Option<u32>,
+
     /// Approximate bus-only footpath sparsification (may lose Pareto journeys).
     #[arg(long, requires = "build")]
     prune_redundant_bus_footpaths: bool,
@@ -338,6 +343,7 @@ fn main() -> Result<()> {
             osr_dir,
             args.max_seconds,
             args.candidate_meters,
+            args.max_bus_transfer_meters,
             &output,
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
@@ -495,6 +501,20 @@ mod tests {
         assert!(resolve_horizon(None, Some(MAX_DAYS as u32 + 1), 20748).is_err());
         assert!(resolve_horizon(None, None, i32::MIN).is_err());
         assert!(resolve_horizon(Some(i32::MAX), Some(2), 20748).is_err());
+    }
+
+    #[test]
+    fn bus_transfer_distance_is_opt_in_and_positive() {
+        let base = ["gentian", "--region", "europe", "--build"];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(args.max_bus_transfer_meters, None);
+        let args = Args::try_parse_from(
+            base.into_iter().chain(["--max-bus-transfer-meters", "500"]),
+        ).unwrap();
+        assert_eq!(args.max_bus_transfer_meters, Some(500));
+        assert!(Args::try_parse_from(
+            base.into_iter().chain(["--max-bus-transfer-meters", "0"]),
+        ).is_err());
     }
 
     #[test]
