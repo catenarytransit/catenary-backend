@@ -48,8 +48,6 @@ pub mod routing_index;
 
 #[path = "../../../src/routing_common/pruning_experiment.rs"]
 pub mod pruning_experiment;
-#[path = "../../../src/routing_common/footpath_dominance.rs"]
-pub mod footpath_dominance;
 #[path = "../../../src/routing_common/filtra.rs"]
 pub mod filtra;
 #[path = "../../../src/routing_common/filtra_sidecar.rs"]
@@ -59,7 +57,6 @@ pub mod precomputed_pruning;
 
 pub mod routing_common {
     pub use crate::pruning_experiment;
-    pub use crate::footpath_dominance;
     pub use crate::filtra;
     pub use crate::filtra_sidecar;
     pub use crate::precomputed_pruning;
