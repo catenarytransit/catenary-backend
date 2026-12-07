@@ -1,23 +1,39 @@
 #!/usr/bin/env bash
-# Fast-forward main to the latest successful release and install the binaries
-# at the normal target/release paths, without rebuilding.
+# Install the latest successful release at the normal target/release paths,
+# normally fast-forwarding main to the published commit, without rebuilding.
 set -euo pipefail
 repo=catenarytransit/catenary-backend
 archive=catenary-backend-linux-x86_64.tar.gz
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+
 check_only=false
-case "${1:-}" in
-  '') ;;
-  --check) check_only=true ;;
-  -h|--help)
-    echo 'Usage: bash scripts/update-release.sh [--check]'
-    echo 'Fast-forward main to the latest published build and install at target/release/.'
-    echo '--check verifies history and shows commits without updating files.'
-    exit 0 ;;
-  *) die "Unknown argument: $1" ;;
-esac
-[[ $# -le 1 ]] || die "Expected at most one argument"
+force=false
+binaries_only=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) check_only=true ;;
+    --force) force=true ;;
+    --binaries-only) binaries_only=true ;;
+    -h|--help)
+      cat <<'HELP'
+Usage: bash scripts/update-release.sh [--check] [--force] [--binaries-only]
+Install the latest published build at target/release/; normally fast-forward main.
+  --check          Verify history and show the planned update without installing.
+  --force          Re-download even if already installed; allow an older or
+                   divergent installed build. If local HEAD cannot fast-forward
+                   to the release, automatically leave the checkout unchanged.
+  --binaries-only  Install binaries without modifying HEAD, index or working tree.
+                   Allows a mismatched checkout, including dirty or other branches.
+Use --force --binaries-only to reinstall even across a binary downgrade.
+Release identity, main ancestry, checksum and runtime checks are always required.
+HELP
+      exit 0 ;;
+    *) die "Unknown argument: $1" ;;
+  esac
+  shift
+done
 for cmd in git curl jq flock sha256sum tar ldd; do
   command -v "$cmd" >/dev/null || die "Missing command: $cmd"
 done
@@ -47,7 +63,6 @@ check_checkout() {
       die "Finish the in-progress Git operation ($state) first"
   done
 }
-check_checkout
 local_sha="$(git rev-parse HEAD)"
 installed_sha=''
 if [[ -e "$current" || -L "$current" ]]; then
@@ -90,21 +105,47 @@ require_forward() {
   die "$label and target $to diverge (or history is incomplete); refusing update"
 }
 require_forward "$release_sha" "$remote_sha" "Published release"
-require_forward "$local_sha" "$release_sha" "Local checkout"
-if [[ -n "$installed_sha" ]]; then require_forward "$installed_sha" "$release_sha" "Installed release"; fi
+if ! $binaries_only; then
+  if $force && ! git merge-base --is-ancestor "$local_sha" "$release_sha"; then
+    warn 'Local checkout cannot fast-forward to the release; switching to binaries-only mode.'
+    binaries_only=true
+  else
+    check_checkout
+    require_forward "$local_sha" "$release_sha" "Local checkout"
+  fi
+fi
+if $binaries_only && [[ "$local_sha" != "$release_sha" ]]; then
+  warn 'Installed binaries will not match the local source checkout.'
+fi
+if [[ -n "$installed_sha" ]]; then
+  if $force; then
+    if ! git merge-base --is-ancestor "$installed_sha" "$release_sha" 2>/dev/null; then
+      warn "Forcing replacement of installed build $installed_sha with $release_sha (downgrade, divergence or unknown history)."
+    fi
+  else
+    require_forward "$installed_sha" "$release_sha" "Installed release"
+  fi
+fi
 
 printf '\nLocal checkout: %s\nPublished build: %s\nGitHub main: %s\n' "$local_sha" "$release_sha" "$remote_sha"
 printf 'Installed build: %s\n' "${installed_sha:-not yet managed}"
 echo 'Incoming Git commits:'
 git --no-pager log --topo-order --format='%h %s' "$local_sha..$release_sha"
 if [[ "$remote_sha" != "$release_sha" ]]; then
-  echo 'GitHub main is ahead of the release; updating only to the published commit.'
+  echo 'GitHub main is ahead of the release; installing only the published commit.'
 fi
-if [[ -n "$installed_sha" && "$installed_sha" != "$local_sha" ]]; then
+if [[ -n "$installed_sha" && "$installed_sha" != "$local_sha" ]] &&
+   git cat-file -e "$installed_sha^{commit}" 2>/dev/null; then
   echo 'Commits since installed binaries:'
   git --no-pager log --topo-order --format='%h %s' "$installed_sha..$release_sha"
 fi
-if $check_only; then echo 'History verification passed; no checkout or binaries changed.'; exit 0; fi
+if $binaries_only; then
+  echo 'Mode: binaries-only (local checkout will remain unchanged).'
+else
+  echo 'Mode: fast-forward checkout and install binaries.'
+fi
+if $force; then echo 'Force enabled: re-download and reinstall even if already current.'; fi
+if $check_only; then echo 'History checks completed for selected mode; no checkout or binaries changed.'; exit 0; fi
 
 [[ ! -L "$dest/lib" ]] || die "target/release/lib is a symlink; move it aside first"
 [[ ! -e "$dest/lib" || -d "$dest/lib" ]] || die "target/release/lib is not a directory"
@@ -112,7 +153,8 @@ if $check_only; then echo 'History verification passed; no checkout or binaries 
 
 # Check managed contents and entry points before declaring a no-op. Cargo
 # may have replaced one of the public executables since the last update.
-if [[ "$local_sha" == "$release_sha" && "$installed_sha" == "$release_sha" ]]; then
+if ! $force && [[ "$installed_sha" == "$release_sha" ]] &&
+   { $binaries_only || [[ "$local_sha" == "$release_sha" ]]; }; then
   intact=true
   if ! (cd "$current" && sha256sum --check --quiet .SHA256SUMS); then intact=false; fi
   if [[ "$(readlink "$dest/lib/libcatenary_osr_bridge.so" || true)" != ../.catenary-current/lib/libcatenary_osr_bridge.so ]]; then intact=false; fi
@@ -121,7 +163,7 @@ if [[ "$local_sha" == "$release_sha" && "$installed_sha" == "$release_sha" ]]; t
     name="$(basename "$bin")"
     if [[ "$(readlink "$dest/$name" || true)" != ".catenary-current/$name" ]]; then intact=false; fi
   done
-  if $intact; then echo 'Checkout and binaries are already at the latest release.'; exit 0; fi
+  if $intact; then echo 'Binaries are already at the latest release.'; exit 0; fi
   echo 'Repairing modified or missing installation files.'
 fi
 
@@ -177,13 +219,15 @@ env -u LD_LIBRARY_PATH "$stage/osr_worker" --help >/dev/null
 ln -s ".catenary-releases/$(basename "$stage")" "$work/current"
 ln -s ../.catenary-current/lib/libcatenary_osr_bridge.so "$work/bridge"
 
-# Recheck before touching local HEAD. Never reset, rebase or force-pull.
-check_checkout
-[[ "$(git rev-parse HEAD)" == "$local_sha" ]] || die "Local HEAD changed during download"
+# Recheck published history in every mode. Never reset, rebase or force-pull.
 git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
 require_forward "$release_sha" "$(git rev-parse refs/remotes/origin/main)" "Published release"
-git -c submodule.recurse=false merge --ff-only --no-autostash --no-overwrite-ignore "$release_sha"
-[[ "$(git rev-parse HEAD)" == "$release_sha" ]] || die "Unexpected checkout commit"
+if ! $binaries_only; then
+  check_checkout
+  [[ "$(git rev-parse HEAD)" == "$local_sha" ]] || die "Local HEAD changed during download"
+  git -c submodule.recurse=false merge --ff-only --no-autostash --no-overwrite-ignore "$release_sha"
+  [[ "$(git rev-parse HEAD)" == "$release_sha" ]] || die "Unexpected checkout commit"
+fi
 
 # Normal paths remain unchanged. Subsequent managed updates switch all
 # existing entry points together. First-install entry points are replaced
@@ -193,7 +237,10 @@ mv -Tf -- "$work/current" "$current"
 mv -Tf -- "$work/bridge" "$dest/lib/libcatenary_osr_bridge.so"
 for bin in "${bins[@]}"; do mv -Tf -- "$work/link-$bin" "$dest/$bin"; done
 
-printf '\nUpdated to %s\nBinaries: %s\n' "$release_sha" "$dest"
+printf '\nInstalled build %s\nBinaries: %s\n' "$release_sha" "$dest"
+if $binaries_only; then
+  printf 'Local checkout unchanged by updater: %s\n' "$(git rev-parse HEAD)"
+fi
 echo 'Restart services explicitly when ready; no database migrations were run.'
 echo 'Old bundles remain in target/release/.catenary-releases; remove only after their processes stop.'
 echo 'Use CARGO_TARGET_DIR=target/local-build for local builds to avoid overwriting release binaries.'
