@@ -64,10 +64,10 @@ pub async fn fetch_stop_data_for_chateau(
         // Case B: Infer directions from stops (V2 Logic)
         // We fetch direction_pattern for these stops to see what directions serve them.
         let distinct_directions: Vec<String> =
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id.clone()))
-                .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::schema::gtfs::direction_pattern::direction_pattern_id)
+            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id.clone()))
+                .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
+                .select(catenary::schema::gtfs::source_direction_pattern::direction_pattern_id)
                 .distinct()
                 .load::<String>(&mut conn)
                 .await
@@ -212,15 +212,15 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
+            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
                 .filter(
-                    catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id_clone_rows),
+                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id_clone_rows),
                 )
                 .filter(
-                    catenary::schema::gtfs::direction_pattern::direction_pattern_id
+                    catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_ids_clone2),
                 )
-                .select(catenary::models::DirectionPatternRow::as_select())
+                .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                 .load::<catenary::models::DirectionPatternRow>(&mut conn)
                 .await
                 .unwrap_or_default()

@@ -465,7 +465,7 @@ pub fn discover_components(
         let meta: Vec<DirectionMetaSeedRow> = diesel::sql_query(
             r#"
             SELECT direction_pattern_id, route_id
-            FROM gtfs.direction_pattern_meta
+            FROM gtfs.source_direction_pattern_meta
             WHERE onestop_feed_id = $1
               AND attempt_id = $2
               AND route_type = ANY($3::smallint[])
@@ -501,9 +501,9 @@ pub fn discover_components(
             let dp: Vec<DirectPatternStopRow> = diesel::sql_query(
                 r#"
                 SELECT direction_pattern_id, stop_id, stop_sequence::bigint AS stop_sequence
-                FROM gtfs.direction_pattern
-                WHERE onestop_feed_id = $1
-                  AND attempt_id = $2
+                FROM gtfs.source_direction_pattern
+                WHERE source_id = (SELECT source_id FROM gtfs.source_registry
+                                   WHERE onestop_feed_id = $1 AND attempt_id = $2)
                   AND direction_pattern_id = ANY($3::text[])
                 ORDER BY direction_pattern_id, stop_sequence
                 "#,
@@ -677,14 +677,12 @@ fn load_planner_rows(
             END AS station_key,
             ST_X(s.point) AS lon,
             ST_Y(s.point) AS lat
-        FROM gtfs.stops AS s
-        INNER JOIN gtfs.direction_pattern AS dp
-            ON dp.onestop_feed_id = s.onestop_feed_id
-           AND dp.attempt_id = s.attempt_id
+        FROM gtfs.source_stops AS s
+        INNER JOIN gtfs.source_direction_pattern AS dp
+            ON dp.source_id = s.source_id
            AND dp.stop_id = s.gtfs_id
-        INNER JOIN gtfs.direction_pattern_meta AS dpm
-            ON dpm.onestop_feed_id = dp.onestop_feed_id
-           AND dpm.attempt_id = dp.attempt_id
+        INNER JOIN gtfs.source_direction_pattern_meta AS dpm
+            ON dpm.source_id = dp.source_id
            AND dpm.direction_pattern_id = dp.direction_pattern_id
         WHERE s.allowed_spatial_query = TRUE
           AND s.location_type IN (0, 1)
@@ -827,12 +825,13 @@ pub fn build_component(
         let mut batch_rows: Vec<PatternStopRow> = diesel::sql_query(format!(
             r#"
         WITH workset AS (
-            SELECT *
+            SELECT src.source_id, w.direction_pattern_id
             FROM jsonb_to_recordset($1::jsonb) AS w(
                 onestop_feed_id text,
                 attempt_id text,
                 direction_pattern_id text
             )
+            JOIN gtfs.source_registry src USING (onestop_feed_id, attempt_id)
         )
         SELECT
             dp.onestop_feed_id,
@@ -851,21 +850,17 @@ pub fn build_component(
             COALESCE(r.text_color, 'FFFFFF') AS text_color,
             dpm.gtfs_shape_id AS shape_id
         FROM workset AS w
-        INNER JOIN gtfs.direction_pattern_meta AS dpm
-            ON dpm.onestop_feed_id = w.onestop_feed_id
-           AND dpm.attempt_id = w.attempt_id
+        INNER JOIN gtfs.source_direction_pattern_meta AS dpm
+            ON dpm.source_id = w.source_id
            AND dpm.direction_pattern_id = w.direction_pattern_id
-        INNER JOIN gtfs.direction_pattern AS dp
-            ON dp.onestop_feed_id = w.onestop_feed_id
-           AND dp.attempt_id = w.attempt_id
+        INNER JOIN gtfs.source_direction_pattern AS dp
+            ON dp.source_id = w.source_id
            AND dp.direction_pattern_id = w.direction_pattern_id
-        INNER JOIN gtfs.stops AS s
-            ON s.onestop_feed_id = dp.onestop_feed_id
-           AND s.attempt_id = dp.attempt_id
+        INNER JOIN gtfs.source_stops AS s
+            ON s.source_id = dp.source_id
            AND s.gtfs_id = dp.stop_id
-        INNER JOIN gtfs.routes AS r
-            ON r.onestop_feed_id = dpm.onestop_feed_id
-           AND r.attempt_id = dpm.attempt_id
+        INNER JOIN gtfs.source_routes AS r
+            ON r.source_id = dpm.source_id
            AND r.route_id = dpm.route_id
         WHERE dpm.route_type = ANY($2::smallint[])
           AND r.route_type = ANY($2::smallint[])

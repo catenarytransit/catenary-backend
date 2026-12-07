@@ -848,6 +848,103 @@ pub mod gtfs {
         }
     }
 
+    // Read-only compatibility view; physical backing is controlled by SQL.
+    diesel::table! {
+        gtfs.source_direction_pattern (source_id, direction_pattern_id, stop_sequence) {
+            source_id -> Int4,
+            chateau -> Text,
+            direction_pattern_id -> Text,
+            stop_id -> Text,
+            stop_sequence -> Oid,
+            arrival_time_since_start -> Nullable<Int4>,
+            departure_time_since_start -> Nullable<Int4>,
+            interpolated_time_since_start -> Nullable<Int4>,
+            onestop_feed_id -> Text,
+            attempt_id -> Text,
+            stop_headsign_idx -> Nullable<Int2>,
+        }
+    }
+
+    // Read-only compatibility view; physical backing is controlled by SQL.
+    diesel::table! {
+        gtfs.source_direction_pattern_meta (source_id, direction_pattern_id) {
+            source_id -> Int4,
+            chateau -> Text,
+            direction_pattern_id -> Text,
+            headsign_or_destination -> Text,
+            gtfs_shape_id -> Nullable<Text>,
+            fake_shape -> Bool,
+            onestop_feed_id -> Text,
+            attempt_id -> Text,
+            route_id -> Nullable<Text>,
+            route_type -> Nullable<Int2>,
+            direction_id -> Nullable<Bool>,
+            stop_headsigns_unique_list -> Nullable<Array<Nullable<Text>>>,
+            direction_pattern_id_parents -> Nullable<Text>,
+            row_count -> Int4,
+        }
+    }
+
+    // Read-only compatibility view; physical backing is controlled by SQL.
+    diesel::table! {
+        gtfs.source_routes (source_id, route_id) {
+            source_id -> Int4,
+            onestop_feed_id -> Text,
+            attempt_id -> Text,
+            route_id -> Text,
+            url_slug_for_unified_agency -> Nullable<Text>,
+            short_name -> Nullable<Text>,
+            short_name_translations -> Nullable<Jsonb>,
+            long_name -> Nullable<Text>,
+            long_name_translations -> Nullable<Jsonb>,
+            gtfs_desc -> Nullable<Text>,
+            gtfs_desc_translations -> Nullable<Jsonb>,
+            route_type -> Int2,
+            url -> Nullable<Text>,
+            url_translations -> Nullable<Jsonb>,
+            agency_id -> Nullable<Text>,
+            gtfs_order -> Nullable<Oid>,
+            color -> Nullable<Text>,
+            text_color -> Nullable<Text>,
+            continuous_pickup -> Int2,
+            continuous_drop_off -> Int2,
+            shapes_list -> Nullable<Array<Nullable<Text>>>,
+            chateau -> Text,
+        }
+    }
+
+    // Keep the legacy response/model column order without making the write
+    // model depend on a read-only view. The persistent ID stays internal.
+    pub const SOURCE_DIRECTION_PATTERN_COLUMNS: (
+        source_direction_pattern::chateau,
+        source_direction_pattern::direction_pattern_id,
+        source_direction_pattern::stop_id,
+        source_direction_pattern::stop_sequence,
+        source_direction_pattern::arrival_time_since_start,
+        source_direction_pattern::departure_time_since_start,
+        source_direction_pattern::interpolated_time_since_start,
+        source_direction_pattern::onestop_feed_id,
+        source_direction_pattern::attempt_id,
+        source_direction_pattern::stop_headsign_idx,
+    ) = (
+        source_direction_pattern::chateau,
+        source_direction_pattern::direction_pattern_id,
+        source_direction_pattern::stop_id,
+        source_direction_pattern::stop_sequence,
+        source_direction_pattern::arrival_time_since_start,
+        source_direction_pattern::departure_time_since_start,
+        source_direction_pattern::interpolated_time_since_start,
+        source_direction_pattern::onestop_feed_id,
+        source_direction_pattern::attempt_id,
+        source_direction_pattern::stop_headsign_idx,
+    );
+
+    diesel::allow_tables_to_appear_in_same_query!(
+        source_direction_pattern,
+        source_direction_pattern_meta,
+        source_routes,
+    );
+
     diesel::joinable!(osm_stations -> osm_station_imports (import_id));
     diesel::joinable!(stop_mappings -> stations (station_id));
 
