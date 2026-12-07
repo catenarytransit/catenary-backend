@@ -116,6 +116,9 @@ fn record_ws_message(
 pub struct SubscribeMapV2Params {
     pub categories: Vec<String>,
     pub bounds_input: BoundsInputV3,
+    /// Opt in to incremental route metadata on map_update messages.
+    #[serde(default)]
+    pub include_route_metadata: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -123,6 +126,9 @@ pub struct MapViewportUpdate {
     pub chateaus: Vec<String>,
     pub categories: Vec<String>,
     pub bounds_input: BoundsInputV3,
+    /// Opt in to incremental route metadata on map_update messages.
+    #[serde(default)]
+    pub include_route_metadata: bool,
 }
 
 #[derive(Serialize)]
