@@ -1,131 +1,173 @@
-//! Deliberately approximate bus-only transfer sparsification.
-//!
-//! Only compare compiled RAPTOR patterns (including direction, branches and FIFO
-//! chains), not public route IDs. A farther stop can still catch a bus missed
-//! at a nearer stop: this policy is a quality/performance experiment, not FILTRA.
-use super::footpath_spool::{DiskFootpaths, FootpathSpool};
-use anyhow::{Context, Result};
+//! Approximate, directional bus-only transfer sparsification.
+//! Coverage is independent of FIFO chains, timing profiles and query walking speed.
+//! The nearest retained physical platform witnesses each service role. This is
+//! deliberately not a Pareto-preserving FILTRA certificate (e.g. a farther
+//! platform may catch an earlier departure or a different branch with the same
+//! headsign).
+use anyhow::{Context, Result, ensure};
 use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{Clasz, LocationIdx, TimetableOwned};
 use fallible_iterator::FallibleIterator;
 use postgres::{Client, types::ToSql};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-// OSR seconds at its reference pedestrian speed; thresholds are baked into
-// the graph and are never recalculated at request walking/running speeds.
 const MIN_FAR_SECONDS: u32 = 180;
 const MIN_SAVING_SECONDS: u32 = 120;
-const BOARD: u64 = 0;
-const ALIGHT: u64 = 1;
+const MISSING: u32 = u32::MAX;
 
-// No timing offsets are needed. For v2, bool_and is idempotent: aggregate
-// route eligibility once per structure BEFORE expanding structural stops.
-// Keep v1 fallback and missing-route/NULL handling identical to the old query.
-const ELIGIBILITY_SQL: &str = "
-WITH v2_structures AS (
-    SELECT t.structure_id, bool_and(COALESCE(r.route_type=3, false)) AS bus_only
-    FROM gtfs.maple_v2_trip_major t
-    JOIN gtfs.itinerary_pattern_meta m
-      USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
+// Restrict witnesses to itineraries which actually emitted a schedule in the
+// compiled horizon. V2 collapses timing variants BEFORE expanding stops. No
+// arrival/departure offsets are decoded in this query. V1 uses its existing
+// itinerary metadata, with per-itinerary fallback for partially migrated feeds.
+const COVERAGE_SQL: &str = "
+WITH active AS MATERIALIZED (
+    SELECT m.itinerary_pattern_id, m.route_id, m.row_count,
+           COALESCE(r.route_type, -1)::smallint AS route_type,
+           CASE WHEN d.direction_id IS NOT NULL THEN 'd:' || d.direction_id::text
+                WHEN m.direction_pattern_id IS NOT NULL THEN 'p:' || m.direction_pattern_id
+                ELSE 'i:' || m.itinerary_pattern_id END AS direction_key,
+           COALESCE(NULLIF(m.trip_headsign,''), NULLIF(d.headsign_or_destination,''), '') AS headsign,
+           d.stop_headsigns_unique_list AS headsigns
+    FROM gtfs.itinerary_pattern_meta m
+    LEFT JOIN gtfs.direction_pattern_meta d
+      ON d.onestop_feed_id=m.onestop_feed_id AND d.attempt_id=m.attempt_id
+      AND d.direction_pattern_id=m.direction_pattern_id
     LEFT JOIN gtfs.routes r ON r.onestop_feed_id=m.onestop_feed_id
       AND r.attempt_id=m.attempt_id AND r.route_id=m.route_id
+    WHERE m.onestop_feed_id=$1 AND m.attempt_id=$2
+      AND m.itinerary_pattern_id=ANY($3::text[])
+), v2_structures AS MATERIALIZED (
+    SELECT DISTINCT t.structure_id, a.route_id, a.row_count, a.route_type,
+           a.direction_key, a.headsign, a.headsigns
+    FROM gtfs.maple_v2_trip_major t
+    JOIN active a USING (itinerary_pattern_id)
     WHERE t.onestop_feed_id=$1 AND t.attempt_id=$2
-    GROUP BY t.structure_id
 ), occurrences AS (
-    SELECT s.stop_id, COALESCE(v.bus_only
-        AND (s.metadata->>'stop_headsign_idx')::smallint IS NULL
-        AND (s.metadata->>'pickup_type')::smallint=0
-        AND (s.metadata->>'drop_off_type')::smallint=0, false) AS eligible
+    SELECT s.stop_id, v.route_id, v.route_type, v.direction_key, v.headsign,
+           COALESCE(NULLIF(s.metadata->>'stop_headsign',''),
+                    v.headsigns[(s.metadata->>'stop_headsign_idx')::integer+1]) AS stop_headsign,
+           (s.metadata->>'stop_headsign_idx') IS NOT NULL AS has_stop_headsign,
+           s.stop_index AS pos, v.row_count,
+           (s.metadata->>'pickup_type')::smallint AS pickup,
+           (s.metadata->>'drop_off_type')::smallint AS dropoff
     FROM v2_structures v
     JOIN gtfs.maple_v2_stop_metadata_reader s ON s.structure_id=v.structure_id
     WHERE s.onestop_feed_id=$1 AND s.attempt_id=$2
     UNION ALL
-    SELECT p.stop_id, COALESCE(r.route_type=3
-        AND p.stop_headsign_idx IS NULL AND p.pickup_type=0
-        AND p.drop_off_type=0, false)
-    FROM gtfs.itinerary_pattern p
-    JOIN gtfs.itinerary_pattern_meta m
-      USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
-    LEFT JOIN gtfs.routes r ON r.onestop_feed_id=m.onestop_feed_id
-      AND r.attempt_id=m.attempt_id AND r.route_id=m.route_id
+    SELECT p.stop_id, a.route_id, a.route_type, a.direction_key, a.headsign,
+           a.headsigns[p.stop_headsign_idx::integer+1],
+           p.stop_headsign_idx IS NOT NULL, p.stop_sequence, a.row_count,
+           p.pickup_type, p.drop_off_type
+    FROM active a
+    JOIN gtfs.itinerary_pattern p USING (itinerary_pattern_id)
     WHERE p.onestop_feed_id=$1 AND p.attempt_id=$2
       AND NOT EXISTS (
         SELECT 1 FROM gtfs.maple_v2_trip_major t
-        WHERE t.onestop_feed_id=p.onestop_feed_id
-          AND t.attempt_id=p.attempt_id AND t.itinerary_pattern_id=p.itinerary_pattern_id
+        WHERE t.onestop_feed_id=$1 AND t.attempt_id=$2
+          AND t.itinerary_pattern_id=p.itinerary_pattern_id
       )
 )
-SELECT stop_id FROM occurrences GROUP BY stop_id HAVING bool_and(eligible)
+SELECT stop_id, route_id, direction_key,
+       COALESCE(NULLIF(stop_headsign,''), headsign) AS destination, route_type,
+       bool_or(pos+1<row_count AND pickup=0) AS board,
+       bool_or(pos>0 AND dropoff=0) AS alight,
+       bool_or((has_stop_headsign AND stop_headsign IS NULL)
+            OR (pos+1<row_count AND (pickup IS NULL OR pickup NOT IN (0,1)))
+            OR (pos>0 AND (dropoff IS NULL OR dropoff NOT IN (0,1)))) AS exceptional
+FROM occurrences
+GROUP BY 1,2,3,4,5
 ";
 
-/// Reuse compile_source's source-scoped stop lookup; no global string index
-/// or post-assembly SQL pass. Limit only this optional metadata query.
-pub(super) fn load_source_eligibility(
-    client: &mut Client,
-    source: &ChateauSource,
-    tt: &TimetableOwned,
-    lookup: &HashMap<String, LocationIdx>,
-    eligible: &mut Vec<bool>,
-) -> Result<()> {
-    let started = Instant::now();
-    eligible.resize(tt.coordinates.len(), false);
-    eprintln!("Gentian bus coverage: loading structural metadata for {}/{}",
-        source.onestop_feed_id, source.attempt_id);
-    let mut tx = client.transaction()?;
-    tx.batch_execute("SET LOCAL statement_timeout = '15min'")?;
-    let params: [&(dyn ToSql + Sync); 2] =
-        [&source.onestop_feed_id, &source.attempt_id];
-    let mut count = 0usize;
-    {
-        let mut rows = tx.query_raw(ELIGIBILITY_SQL, params)
-            .with_context(|| format!("bus coverage query for {}", source.onestop_feed_id))?;
-        while let Some(row) = rows.next()
-            .with_context(|| format!("bus coverage rows for {}", source.onestop_feed_id))? {
-            let id: String = row.get(0);
-            if let Some(location) = lookup.get(&id) {
-                let i = location.idx();
-                if tt.location_type[i] == 1 && tt.location_parent[i] == LocationIdx::INVALID {
-                    eligible[i] = true;
-                    count += 1;
+/// Sparse (location, role) tuples only. Route strings live in a single
+/// feed-attempt-local interner and are dropped before processing the next feed.
+#[derive(Default)]
+pub(super) struct CoverageBuilder {
+    pairs: Vec<(u32, u32)>,
+    non_bus: Vec<bool>,
+    exceptional: Vec<bool>,
+    next_role: u32,
+}
+
+impl CoverageBuilder {
+    pub(super) fn load_source(
+        &mut self,
+        client: &mut Client,
+        source: &ChateauSource,
+        tt: &TimetableOwned,
+        lookup: &HashMap<String, LocationIdx>,
+        active: &HashSet<String>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        self.non_bus.resize(tt.coordinates.len(), false);
+        self.exceptional.resize(tt.coordinates.len(), false);
+        if active.is_empty() {
+            return Ok(());
+        }
+        let ids = active.iter().map(String::as_str).collect::<Vec<_>>();
+        let params: [&(dyn ToSql + Sync); 3] =
+            [&source.onestop_feed_id, &source.attempt_id, &ids];
+        let mut tx = client.transaction()?;
+        tx.batch_execute("SET LOCAL statement_timeout = '15min'; SET LOCAL work_mem = '32MB'")?;
+        let mut intern = HashMap::<(String, String, String), u32>::new();
+        let before = self.pairs.len();
+        {
+            let mut rows = tx.query_raw(COVERAGE_SQL, params)
+                .with_context(|| format!("directional bus coverage query for {}", source.onestop_feed_id))?;
+            while let Some(row) = rows.next()? {
+                let stop_id: String = row.get(0);
+                let Some(&stop) = lookup.get(&stop_id) else { continue };
+                let i = stop.idx();
+                let route_type: i16 = row.get(4);
+                if route_type != 3 {
+                    self.non_bus[i] = true;
+                    continue;
                 }
+                let board = row.get::<_, Option<bool>>(5).unwrap_or(false);
+                let alight = row.get::<_, Option<bool>>(6).unwrap_or(false);
+                let exceptional = row.get::<_, Option<bool>>(7).unwrap_or(true);
+                // An exceptional service needs its own edge. Its other ordinary
+                // service roles still contribute witnesses at this platform.
+                if exceptional {
+                    self.exceptional[i] = true;
+                }
+                if !board && !alight {
+                    continue;
+                }
+                let key = (row.get(1), row.get(2), row.get(3));
+                let base = match intern.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let base = self.next_role;
+                        self.next_role = base.checked_add(2).context("too many bus service roles")?;
+                        e.insert(base);
+                        base
+                    }
+                };
+                if board { self.pairs.push((stop.0, base)); }
+                if alight { self.pairs.push((stop.0, base + 1)); }
             }
         }
-    }
-    tx.commit()?;
-    eprintln!("Gentian bus coverage: feed={} eligible={} elapsed_ms={}",
-        source.onestop_feed_id, count, started.elapsed().as_millis());
-    Ok(())
-}
-
-pub(super) struct BusCoverage {
-    offsets: Vec<usize>,
-    roles: Vec<u64>,
-    protected: Vec<bool>,
-}
-
-impl BusCoverage {
-    fn roles(&self, stop: usize) -> &[u64] {
-        &self.roles[self.offsets[stop]..self.offsets[stop + 1]]
+        tx.commit()?;
+        eprintln!("Gentian directional bus coverage: feed={} active_itineraries={} services={} roles={} elapsed_ms={}",
+            source.onestop_feed_id, active.len(), intern.len(), self.pairs.len()-before, started.elapsed().as_millis());
+        Ok(())
     }
 
-    pub(super) fn from_eligible(tt: &TimetableOwned, mut eligible: Vec<bool>) -> Result<Self> {
+    pub(super) fn finish(
+        mut self,
+        tt: &TimetableOwned,
+        explicit: &HashSet<(usize, usize)>,
+    ) -> Result<BusCoverage> {
         let started = Instant::now();
         let n = tt.coordinates.len();
-        anyhow::ensure!(eligible.len() == n, "incomplete bus eligibility");
-        let mut protected = vec![false; n];
-        for rule in &tt.station_transfer_rules {
-            protected[rule.from.idx()] = true;
-            protected[rule.to.idx()] = true;
-        }
-        // Mark all stops on non-bus or repeated-location patterns before
-        // allocating role rows. A dense stamp avoids one HashSet per route.
+        ensure!(self.non_bus.len() == n && self.exceptional.len() == n, "incomplete bus coverage");
+        // Loops have ambiguous direction even when their GTFS direction_id
+        // agrees; retain their links and do not use them as witnesses.
         let mut seen = vec![usize::MAX; n];
         for route in 0..tt.route_transport_ranges.len() {
-            let start = tt.route_stop_offsets[route] as usize;
-            let end = tt.route_stop_offsets[route + 1] as usize;
-            let stops = &tt.route_stops[start..end];
+            let stops = &tt.route_stops[tt.route_stop_offsets[route] as usize
+                ..tt.route_stop_offsets[route+1] as usize];
             let looped = stops.iter().any(|s| {
                 let i = s.location().idx();
                 let repeated = seen[i] == route;
@@ -133,113 +175,152 @@ impl BusCoverage {
                 repeated
             });
             if looped || tt.route_clasz[route] != Clasz::Bus as u8 {
-                for s in stops {
-                    eligible[s.location().idx()] = false;
-                }
+                for s in stops { self.non_bus[s.location().idx()] = true; }
             }
         }
         drop(seen);
-        for i in 0..n {
-            eligible[i] &= !protected[i];
+
+        // Parent stations are not boarding witnesses. Their target coverage
+        // is the union of actual child platforms, so a long walk to a redundant
+        // bus-only station can be dropped while local connectors stay intact.
+        let mut group = Vec::with_capacity(n);
+        let mut parent = vec![false; n];
+        for (i, p) in tt.location_parent.iter().enumerate() {
+            parent[i] = tt.location_type[i] == 2;
+            group.push(if *p == LocationIdx::INVALID { u32::try_from(i)? } else { p.0 });
         }
-        // Two linear passes build CSR with no per-stop allocation. Any
-        // ineligible route above has no eligible stops left.
-        let visit = |emit: &mut dyn FnMut(usize, u64)| {
-            for route in 0..tt.route_transport_ranges.len() {
-                let start = tt.route_stop_offsets[route] as usize;
-                let end = tt.route_stop_offsets[route + 1] as usize;
-                let stops = &tt.route_stops[start..end];
-                let key = (route as u64) * 2;
-                for (pos, s) in stops.iter().enumerate() {
-                    let i = s.location().idx();
-                    if !eligible[i] { continue; }
-                    if pos + 1 < stops.len() && s.outbound() { emit(i, key + BOARD); }
-                    if pos > 0 && s.inbound() { emit(i, key + ALIGHT); }
-                }
-            }
-        };
-        let mut offsets = vec![0usize; n + 1];
-        visit(&mut |i, _| offsets[i + 1] += 1);
         for i in 0..n {
-            offsets[i + 1] += offsets[i];
+            let p = group[i] as usize;
+            if self.non_bus[i] { self.non_bus[p] = true; }
+            if self.exceptional[i] { self.exceptional[p] = true; }
         }
-        let mut roles = vec![0u64; offsets[n]];
-        let mut cursor = offsets[..n].to_vec();
-        visit(&mut |i, role| {
-            roles[cursor[i]] = role;
-            cursor[i] += 1;
-        });
-        eprintln!("Gentian bus coverage: locations={} roles={} elapsed_ms={}",
-            n, roles.len(), started.elapsed().as_millis());
-        Ok(Self { offsets, roles, protected })
+        // Do not use any platform of a mixed-mode station as a witness.
+        for i in 0..n {
+            if self.non_bus[group[i] as usize] { self.non_bus[i] = true; }
+        }
+        self.pairs.retain(|&(stop, _)| !self.non_bus[stop as usize]);
+        let direct_len = self.pairs.len();
+        for i in 0..direct_len {
+            let (stop, role) = self.pairs[i];
+            let p = group[stop as usize];
+            if p != stop { self.pairs.push((p, role)); }
+        }
+        self.pairs.sort_unstable();
+        self.pairs.dedup();
+        ensure!(self.pairs.len() <= u32::MAX as usize, "bus coverage CSR overflow");
+        let mut offsets = vec![0u32; n+1];
+        for &(stop, _) in &self.pairs { offsets[stop as usize+1] += 1; }
+        for i in 0..n { offsets[i+1] += offsets[i]; }
+        let roles = self.pairs.into_iter().map(|(_, role)| role).collect::<Vec<_>>();
+        // Transfer recommendations without a minimum also matter. Protect
+        // exactly the directed pair, not every unrelated edge of either stop.
+        let mut protected_edges = explicit.iter().map(|&(a,b)| (a as u32,b as u32)).collect::<HashSet<_>>();
+        protected_edges.extend(tt.station_transfer_rules.iter().map(|r| (r.from.0,r.to.0)));
+        eprintln!("Gentian directional bus coverage: locations={} roles={} distinct_roles={} protected_edges={} elapsed_ms={}",
+            n, roles.len(), self.next_role, protected_edges.len(), started.elapsed().as_millis());
+        Ok(BusCoverage {
+            offsets, roles, group, parent, non_bus: self.non_bus, exceptional: self.exceptional,
+            protected_edges, role_count: self.next_role as usize,
+        })
+    }
+}
+
+pub(super) struct BusCoverage {
+    offsets: Vec<u32>,
+    roles: Vec<u32>,
+    group: Vec<u32>,
+    parent: Vec<bool>,
+    non_bus: Vec<bool>,
+    exceptional: Vec<bool>,
+    protected_edges: HashSet<(u32, u32)>,
+    role_count: usize,
+}
+
+impl BusCoverage {
+    fn roles(&self, stop: usize) -> &[u32] {
+        &self.roles[self.offsets[stop] as usize..self.offsets[stop+1] as usize]
     }
 
-    fn prune_row(
-        &self,
-        from: usize,
-        row: impl Iterator<Item = (u32, u32)>,
-        kept: &mut Vec<(u32, u32)>,
-        best: &mut HashMap<u64, u32>,
-    ) -> (u64, u64) {
-        kept.clear();
-        best.clear();
-        for &role in self.roles(from) {
-            best.insert(role, 0);
+    pub(super) fn pruner(&self) -> RowPruner<'_> {
+        RowPruner {
+            coverage: self, best: vec![MISSING; self.role_count], touched: Vec::new(),
+            before: 0, after: 0, source_witness: 0, nearer_witness: 0, elapsed_us: 0,
         }
-        let mut same_stop = 0;
-        let mut nearer_stop = 0;
-        // The spool is duration-sorted. Only retained edges are witnesses;
-        // a removed candidate must never justify another deletion.
-        for (to, seconds) in row {
+    }
+}
+
+/// Reused dense witness table: O(1) per role, no per-edge hash allocation.
+/// Reset only touched role slots, not the region-wide table, per source.
+pub(super) struct RowPruner<'a> {
+    coverage: &'a BusCoverage,
+    best: Vec<u32>,
+    touched: Vec<u32>,
+    before: u64,
+    after: u64,
+    source_witness: u64,
+    nearer_witness: u64,
+    elapsed_us: u128,
+}
+
+impl RowPruner<'_> {
+    fn witness(&mut self, role: u32, seconds: u32) {
+        let slot = &mut self.best[role as usize];
+        if *slot == MISSING {
+            *slot = seconds;
+            self.touched.push(role);
+        }
+    }
+
+    /// The row is already sorted by (duration, destination). Only retained
+    /// physical links may become witnesses. Compact in place before writing
+    /// closure scratch; the raw walking graph remains unchanged for Dijkstra.
+    pub(super) fn filter(&mut self, from: usize, row: &mut Vec<(u32,u32)>) {
+        let started = Instant::now();
+        self.before += row.len() as u64;
+        for role in self.touched.drain(..) { self.best[role as usize] = MISSING; }
+        let c = self.coverage;
+        if c.non_bus[from] {
+            self.after += row.len() as u64;
+            return;
+        }
+        if !c.parent[from] {
+            for &role in c.roles(from) { self.witness(role, 0); }
+        }
+        row.retain(|&(to, seconds)| {
             let target = to as usize;
-            let roles = self.roles(target);
-            let covered = !self.protected[from]
-                && !roles.is_empty()
+            let roles = c.roles(target);
+            let explicit = !c.protected_edges.is_empty() && c.protected_edges.contains(&(from as u32,to));
+            let covered = !explicit && !c.non_bus[target] && !c.exceptional[target]
+                && c.group[from] != c.group[target] && !roles.is_empty()
                 && seconds >= MIN_FAR_SECONDS
-                && roles.iter().all(|r| best.get(r).is_some_and(|&near| {
-                    seconds.saturating_sub(near) >= MIN_SAVING_SECONDS
-                        && u64::from(seconds) * 2 >= u64::from(near) * 3
-                }));
+                && roles.iter().all(|&role| {
+                    let near = self.best[role as usize];
+                    near != MISSING && seconds.saturating_sub(near) >= MIN_SAVING_SECONDS
+                        && u64::from(seconds)*2 >= u64::from(near)*3
+                });
             if covered {
-                if roles.iter().all(|r| best.get(r) == Some(&0)) {
-                    same_stop += 1;
+                if roles.iter().all(|&role| self.best[role as usize] == 0) {
+                    self.source_witness += 1;
                 } else {
-                    nearer_stop += 1;
+                    self.nearer_witness += 1;
                 }
+                false
             } else {
-                kept.push((to, seconds));
-                for &role in roles {
-                    best.entry(role).or_insert(seconds);
+                // An explicit constraint may make the walk unsuitable for a
+                // vehicle change; a parent has no directly boardable service.
+                if !explicit && !c.non_bus[target] && !c.parent[target] {
+                    for &role in roles { self.witness(role, seconds); }
                 }
+                true
             }
-        }
-        (same_stop, nearer_stop)
+        });
+        self.after += row.len() as u64;
+        self.elapsed_us += started.elapsed().as_micros();
     }
 
-    pub(super) fn prune(&self, graph: &DiskFootpaths, scratch: &Path) -> Result<DiskFootpaths> {
-        let start = std::time::Instant::now();
-        let mut spool = FootpathSpool::create(scratch, graph.len())?;
-        let mut kept = Vec::new();
-        let mut best = HashMap::new();
-        let (mut same_stop, mut nearer_stop) = (0, 0);
-        let mut last_log = Instant::now();
-        for from in 0..graph.len() {
-            let (a, b) = self.prune_row(from, graph.row(from), &mut kept, &mut best);
-            same_stop += a;
-            nearer_stop += b;
-            spool.append(&kept)?;
-            if from % 1024 == 0 && last_log.elapsed().as_secs() >= 5 {
-                eprintln!("Gentian bus footpath pruning: rows={}/{} removed={}", from + 1, graph.len(), same_stop + nearer_stop);
-                last_log = Instant::now();
-            }
-        }
-        let result = spool.finish()?;
-        eprintln!(
-            "Gentian bus footpath pruning: before={} after={} source_witness={} nearer_witness={} elapsed_ms={}",
-            graph.edge_count(), result.edge_count(), same_stop, nearer_stop,
-            start.elapsed().as_millis(),
-        );
-        Ok(result)
+    pub(super) fn report(&self) {
+        eprintln!("Gentian bus footpath pruning: before={} after={} source_witness={} nearer_witness={} elapsed_ms={}",
+            self.before, self.after, self.source_witness, self.nearer_witness, self.elapsed_us/1000);
     }
 }
 
@@ -247,43 +328,69 @@ impl BusCoverage {
 mod tests {
     use super::*;
 
-    fn filter(roles: Vec<Vec<u64>>, protected: Vec<bool>, row: &[(u32, u32)])
-        -> (Vec<(u32, u32)>, (u64, u64)) {
+    fn coverage(roles: &[&[u32]]) -> BusCoverage {
         let mut offsets = vec![0];
         let mut flat = Vec::new();
         for row in roles {
-            flat.extend(row);
-            offsets.push(flat.len());
+            flat.extend_from_slice(row);
+            offsets.push(flat.len() as u32);
         }
-        let coverage = BusCoverage { offsets, roles: flat, protected };
-        let mut kept = Vec::new();
-        let counts = coverage.prune_row(0, row.iter().copied(), &mut kept, &mut HashMap::new());
-        (kept, counts)
+        let n = roles.len();
+        BusCoverage {
+            offsets, roles: flat, group: (0..n as u32).collect(), parent: vec![false;n],
+            non_bus: vec![false;n], exceptional: vec![false;n],
+            protected_edges: HashSet::new(), role_count: 12,
+        }
     }
 
     #[test]
-    fn same_pattern_at_source_removes_long_walks_but_keeps_short_crossing() {
-        let (kept, counts) = filter(
-            vec![vec![0,1], vec![0,1], vec![0,1], vec![0,1], vec![2,3]],
-            vec![false;5], &[(1,45),(4,200),(2,404),(3,729)]);
-        assert_eq!(kept, vec![(1,45),(4,200)]);
-        assert_eq!(counts, (2,0));
+    fn toulouse_same_direction_and_nearest_opposite_platform() {
+        // Pouvourville, nearby opposite platform, Eglise, Esterel, Pastel.
+        let c = coverage(&[&[0,1], &[2,3], &[0,1], &[2,3], &[0,1]]);
+        let mut row = vec![(1,45),(2,187),(3,393),(4,437)];
+        c.pruner().filter(0, &mut row);
+        assert_eq!(row, vec![(1,45)]);
     }
 
     #[test]
-    fn opposite_direction_far_stop_uses_nearby_same_direction_witness() {
-        let (kept, counts) = filter(
-            vec![vec![0,1],vec![2,3],vec![2,3],vec![2,3,4,5],vec![]],
-            vec![false;5], &[(1,54),(2,812),(3,850),(4,860)]);
-        assert_eq!(kept, vec![(1,54),(3,850),(4,860)]);
-        assert_eq!(counts, (0,1));
+    fn preserve_distinct_direction_destination_and_roles() {
+        let c = coverage(&[&[0,1], &[2,3], &[0,1,4], &[0,1], &[0,5]]);
+        let mut row = vec![(1,190),(2,350),(3,400),(4,450)];
+        c.pruner().filter(0, &mut row);
+        assert_eq!(row, vec![(1,190),(2,350),(4,450)]);
     }
 
     #[test]
-    fn preserve_unique_roles_protected_sources_and_small_savings() {
-        let roles = vec![vec![],vec![0],vec![0,1],vec![0],vec![]];
-        let row = [(1,200),(3,300),(2,800),(4,850)];
-        assert_eq!(filter(roles.clone(), vec![false;5], &row).0, row);
-        assert_eq!(filter(roles, vec![true,false,false,false,false], &row).0, row);
+    fn parent_and_sibling_connectors_and_explicit_pair_are_protected() {
+        let mut c = coverage(&[&[0,1], &[0,1], &[0,1], &[0,1], &[0,1]]);
+        c.group[1] = 0;
+        c.parent[2] = true;
+        c.protected_edges.insert((0,3));
+        let mut row = vec![(1,187),(2,200),(3,393),(4,437)];
+        c.pruner().filter(0, &mut row);
+        assert_eq!(row, vec![(1,187),(3,393)]);
+    }
+
+    #[test]
+    fn exception_retains_its_link_but_ordinary_roles_still_witness() {
+        let mut c = coverage(&[&[0,1], &[2,3], &[2,3], &[0,1]]);
+        c.exceptional[1] = true;
+        c.non_bus[3] = true;
+        let mut row = vec![(1,187),(2,437),(3,500)];
+        c.pruner().filter(0, &mut row);
+        assert_eq!(row, vec![(1,187),(3,500)]);
+    }
+
+    #[test]
+    fn parent_is_not_a_witness_and_rows_reset() {
+        let mut c = coverage(&[&[], &[0,1], &[0,1], &[0,1]]);
+        c.parent[1] = true;
+        let mut p = c.pruner();
+        let mut row = vec![(1,45),(2,437)];
+        p.filter(0, &mut row);
+        assert_eq!(row.len(),2);
+        let mut row = vec![(3,437)];
+        p.filter(1, &mut row);
+        assert_eq!(row.len(),1);
     }
 }
