@@ -792,6 +792,14 @@ pub mod gtfs {
     }
 
     diesel::table! {
+        gtfs.source_registry (source_id) {
+            source_id -> Int4,
+            onestop_feed_id -> Text,
+            attempt_id -> Text,
+        }
+    }
+
+    diesel::table! {
         gtfs.maple_v2_structure (onestop_feed_id, attempt_id, structure_id) {
             onestop_feed_id -> Text,
             attempt_id -> Text,

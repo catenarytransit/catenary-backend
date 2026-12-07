@@ -35,20 +35,19 @@ WITH active AS MATERIALIZED (
                 ELSE 'i:' || m.itinerary_pattern_id END AS direction_key,
            COALESCE(NULLIF(m.trip_headsign,''), NULLIF(d.headsign_or_destination,''), '') AS headsign,
            d.stop_headsigns_unique_list AS headsigns
-    FROM gtfs.itinerary_pattern_meta m
-    LEFT JOIN gtfs.direction_pattern_meta d
-      ON d.onestop_feed_id=m.onestop_feed_id AND d.attempt_id=m.attempt_id
+    FROM gtfs.source_itinerary_pattern_meta m
+    LEFT JOIN gtfs.source_direction_pattern_meta d
+      ON d.source_id=m.source_id
       AND d.direction_pattern_id=m.direction_pattern_id
-    LEFT JOIN gtfs.routes r ON r.onestop_feed_id=m.onestop_feed_id
-      AND r.attempt_id=m.attempt_id AND r.route_id=m.route_id
-    WHERE m.onestop_feed_id=$1 AND m.attempt_id=$2
-      AND m.itinerary_pattern_id=ANY($3::text[])
+    LEFT JOIN gtfs.source_routes r ON r.source_id=m.source_id AND r.route_id=m.route_id
+    WHERE m.source_id=m
+      AND m.itinerary_pattern_id=ANY($2::text[])
 ), v2_structures AS MATERIALIZED (
     SELECT DISTINCT t.structure_id, a.route_id, a.row_count, a.route_type,
            a.direction_key, a.headsign, a.headsigns, a.agency_id
-    FROM gtfs.maple_v2_trip_major t
+    FROM gtfs.source_maple_v2_trip_major t
     JOIN active a USING (itinerary_pattern_id)
-    WHERE t.onestop_feed_id=$1 AND t.attempt_id=$2
+    WHERE t.source_id=t
 ), occurrences AS (
     SELECT s.stop_id, v.route_id, v.route_type, v.direction_key, v.headsign,
            COALESCE(NULLIF(s.metadata->>'stop_headsign',''),
@@ -58,19 +57,19 @@ WITH active AS MATERIALIZED (
            (s.metadata->>'pickup_type')::smallint AS pickup,
            (s.metadata->>'drop_off_type')::smallint AS dropoff
     FROM v2_structures v
-    JOIN gtfs.maple_v2_stop_metadata_reader s ON s.structure_id=v.structure_id
-    WHERE s.onestop_feed_id=$1 AND s.attempt_id=$2
+    JOIN gtfs.source_maple_v2_stop_metadata_reader s ON s.structure_id=v.structure_id
+    WHERE s.source_id=s
     UNION ALL
     SELECT p.stop_id, a.route_id, a.route_type, a.direction_key, a.headsign,
            a.headsigns[p.stop_headsign_idx::integer+1],
            p.stop_headsign_idx IS NOT NULL, p.stop_sequence, a.row_count, a.agency_id,
            p.pickup_type, p.drop_off_type
     FROM active a
-    JOIN gtfs.itinerary_pattern p USING (itinerary_pattern_id)
-    WHERE p.onestop_feed_id=$1 AND p.attempt_id=$2
+    JOIN gtfs.source_itinerary_pattern p USING (itinerary_pattern_id)
+    WHERE p.source_id=p
       AND NOT EXISTS (
-        SELECT 1 FROM gtfs.maple_v2_trip_major t
-        WHERE t.onestop_feed_id=$1 AND t.attempt_id=$2
+        SELECT 1 FROM gtfs.source_maple_v2_trip_major t
+        WHERE t.source_id=t
           AND t.itinerary_pattern_id=p.itinerary_pattern_id
       )
 )
@@ -290,6 +289,7 @@ impl CoverageBuilder {
         &mut self,
         client: &mut Client,
         source: &ChateauSource,
+        source_id: i32,
         tt: &TimetableOwned,
         lookup: &HashMap<String, LocationIdx>,
         active: &HashSet<String>,
@@ -301,8 +301,7 @@ impl CoverageBuilder {
             return Ok(());
         }
         let ids = active.iter().map(String::as_str).collect::<Vec<_>>();
-        let params: [&(dyn ToSql + Sync); 3] =
-            [&source.onestop_feed_id, &source.attempt_id, &ids];
+        let params: [&(dyn ToSql + Sync); 2] = [&source_id, &ids];
         let mut tx = client.transaction()?;
         tx.batch_execute("SET LOCAL statement_timeout = '15min'; SET LOCAL work_mem = '32MB'")?;
         let mut intern = HashMap::<(String, String, String), PatternBuilder>::new();

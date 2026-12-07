@@ -1,0 +1,21 @@
+-- Only safe before a physical source_id migration or source-ID-only clients.
+SET LOCAL lock_timeout = '3s';
+DROP VIEW gtfs.source_itinerary_pattern_gentian RESTRICT;
+DROP VIEW gtfs.source_maple_v2_stop_columns_reader RESTRICT;
+DROP VIEW gtfs.source_maple_v2_stop_metadata_reader RESTRICT;
+DROP VIEW gtfs.source_maple_v2_stop_unified RESTRICT;
+DROP VIEW gtfs.source_maple_v2_trip_major RESTRICT;
+DROP VIEW gtfs.source_maple_v2_structure RESTRICT;
+DROP VIEW gtfs.source_trips_compressed RESTRICT;
+DROP VIEW gtfs.source_direction_pattern RESTRICT;
+DROP VIEW gtfs.source_itinerary_pattern RESTRICT;
+DROP VIEW gtfs.source_direction_pattern_meta RESTRICT;
+DROP VIEW gtfs.source_itinerary_pattern_meta RESTRICT;
+DROP VIEW gtfs.source_transfers RESTRICT;
+DROP VIEW gtfs.source_calendar_dates RESTRICT;
+DROP VIEW gtfs.source_calendar RESTRICT;
+DROP VIEW gtfs.source_routes RESTRICT;
+DROP VIEW gtfs.source_stops RESTRICT;
+DROP TRIGGER register_source_id ON gtfs.ingested_static;
+DROP FUNCTION gtfs.register_source_id();
+DROP TABLE gtfs.source_registry RESTRICT;

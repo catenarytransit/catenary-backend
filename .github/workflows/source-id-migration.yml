@@ -1,0 +1,34 @@
+name: Source ID migration checks
+
+on:
+  pull_request:
+    paths:
+      - 'migrations/**'
+      - 'src/gentian/**'
+      - 'tests/sql/source_id_migration_fixture.sql'
+      - 'scripts/source_id_storage_probe.sql'
+      - '.github/workflows/source-id-migration.yml'
+  workflow_dispatch:
+
+jobs:
+  source-id-migration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: source_id_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d source_id_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/source_id_test
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Test expand, new attempt registration, scoping, rollback
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/source_id_migration_fixture.sql
