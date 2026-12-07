@@ -530,6 +530,10 @@ class OutsideTransitRegion(RuntimeError):
     """An explicit native endpoint coverage rejection, not a routing failure."""
 
 
+class QueryBudgetExhausted(AssertionError):
+    """An incomplete native query; record it as a failure, never as a sample."""
+
+
 def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mode=None,
           query_mode=None):
     label = ("diagnostic-" + diagnostic_mode if diagnostic_mode is not None else
@@ -598,7 +602,8 @@ def query(mode, name, request, iteration, partition_enabled=True, diagnostic_mod
                   restricted_routes=stats.get("mhypraptor_restricted_routes", 0),
                   groups_considered=stats.get("mhypraptor_groups_considered", 0),
                   groups_scanned=stats.get("mhypraptor_groups_scanned", 0))
-    assert not stats.get("profile_budget_exhausted"), f"query budget exhausted: {prefix}"
+    if stats.get("profile_budget_exhausted"):
+        raise QueryBudgetExhausted(f"query budget exhausted: {prefix}")
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
     itineraries = response["itineraries"]
@@ -751,7 +756,7 @@ def random_distance_report(samples, pairs, errors):
             "same_binary_speedup":ratio("same-engine-unpartitioned","mhypraptor"),
             "event_ratio":sum(vals("mhypraptor","stop_events_scanned"))/max(1,sum(vals("main","stop_events_scanned"))),
             "unreachable_baseline":sum(r["main"]["journey_count"]==0 for r in rows),
-            "parity_mismatches":len({e["route"] for e in errors if e["route"] in {p["name"] for p in pairs if p["distance_band"]==band}})})
+            "parity_mismatches":len({e["route"] for e in errors if e.get("kind") != "query_budget_exhausted" and e["route"] in {p["name"] for p in pairs if p["distance_band"]==band}})})
     return result
 
 def benchmark_random_pairs():
@@ -774,6 +779,12 @@ def benchmark_random_pairs():
             skipped.append({"route":name,"variant":variant,"distance_band":pair["distance_band"],
                             "origin":pair["origin"],"destination":pair["destination"],"error":str(error)})
             dump(OUT / "random-skipped.json", skipped)
+        except QueryBudgetExhausted as error:
+            # Keep the corpus running, but never report a truncated query
+            # as an equivalent journey or a performance sample.
+            errors.append({"route": name, "variant": variant, "error": str(error),
+                           "kind": "query_budget_exhausted"})
+            dump(OUT / "random-parity-errors.json", errors)
         else:
             samples.extend(pair_samples)
             for variant in variants[1:]:
@@ -1343,15 +1354,18 @@ def main():
                          and all_p95 is not None and all_p95 <= 1.05)
         acceptance = json.loads((OUT / "acceptance.json").read_text())
         correct = not (parity_errors or random_errors or diagnostic_errors)
-        acceptance.update(random_pairs=len(paired), random_parity_mismatches=len(random_errors),
+        random_budget_failures = sum(e.get("kind") == "query_budget_exhausted" for e in random_errors)
+        acceptance.update(random_pairs=len(paired),
+                          random_parity_mismatches=len(random_errors)-random_budget_failures,
+                          random_query_budget_failures=random_budget_failures,
                           diagnostic_mismatches=len(diagnostic_errors), medium_long_event_ratio=long_events,
                           short_p95_ratio=short_p95, all_p95_ratio=all_p95, distance_gate=distance_gate,
                           passed=correct and (control_case or acceptance["passed"]),
                           merge_candidate=correct and not control_case and acceptance["passed"] and distance_gate)
         dump(OUT / "acceptance.json", acceptance)
-        print("Final A-H acceptance: " + json.dumps(acceptance), flush=True)
+        print("Final HypRAPTOR acceptance: " + json.dumps(acceptance), flush=True)
         assert not diagnostic_errors, "detailed diagnostic passes failed; inspect diagnostic-errors.json"
-        assert not random_errors, "Random station-pair Pareto parity failed; inspect artifact"
+        assert not random_errors, "Random station-pair parity or query budget failed; inspect artifact"
         assert not parity_errors, "RAPTOR Pareto parity failed; inspect artifact"
         # A is the unpartitioned control; it should not be required to prune.
         if not control_case:

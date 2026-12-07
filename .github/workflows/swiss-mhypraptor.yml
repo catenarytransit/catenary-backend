@@ -37,7 +37,11 @@ on:
       partition_epsilon:
         description: "Mt-KaHyPar maximum cell weight above average (0.20 = 20%)"
         type: string
-        default: '0.20'
+        default: '0.55'
+      min_cell_fraction:
+        description: "Minimum positive transit cell weight relative to average (0.05 = 5%)"
+        type: string
+        default: '0.05'
       station_affinity:
         description: "Soft GTFS parent-station hyperedge weight multiplier (0 disables)"
         type: string
@@ -104,7 +108,8 @@ jobs:
       BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
       REQUESTED_FACTORS: ${{ inputs.partition_cells || 'matrix' }}
       REQUESTED_WEIGHT: ${{ inputs.vertex_weight || 'stop-events' }}
-      REQUESTED_EPSILON: ${{ inputs.partition_epsilon || '0.20' }}
+      REQUESTED_EPSILON: ${{ inputs.partition_epsilon || '0.55' }}
+      REQUESTED_MIN_FRACTION: ${{ inputs.min_cell_fraction || '0.05' }}
       REQUESTED_POLICY: ${{ inputs.footpath_policy || 'off' }}
       REQUESTED_AFFINITY: ${{ inputs.station_affinity || '1' }}
     steps:
@@ -126,29 +131,28 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, math
-          # Hold partition weighting, balance, adjacency, transfers and
-          # corpus constant; change one algorithmic variable at a time.
-          def case(name, mode, cut="0", factors="8", distance="0"):
+          # Each job also measures pinned main and same-binary unrestricted.
+          # Keep full transfer geometry and completed cut-endpoint fill.
+          def case(name, epsilon, minimum, mode="native-calendar", factors="8", distance="0"):
               return dict(name=name, factors=factors, weight="stop-events",
-                          epsilon="0.20", affinity="1", adjacency="0", policy="off",
-                          mode=mode, cut=cut, distance=distance,
-                          cost_guard="0" if mode.startswith("native") else "1")
+                          epsilon=epsilon, minimum=minimum, affinity="1",
+                          adjacency="0", policy="off", mode=mode, cut="1",
+                          distance=distance, cost_guard="1")
           cases = [
-              case("A-original", "unrestricted"),
-              case("B-route-mask", "retained-routes"),
-              case("C-native-positions", "native"),
-              case("D-native-calendar", "native-calendar"),
-              case("E-native-cut-endpoints", "native", cut="1"),
-              case("F-native-calendar-cut", "native-calendar", cut="1"),
-              case("G-recursive8", "native-calendar", cut="1", factors="2,2,2"),
-              case("H-distance-fallback", "native-calendar", cut="1", distance="100"),
+              case("I-tight-guarded", "0.20", "0.25"),
+              case("J-relaxed55", "0.55", "0.05"),
+              case("K-relaxed85", "0.85", "0.05"),
+              case("L-relaxed85-compact", "0.85", "0.05", mode="cr"),
+              case("M-relaxed85-local-fallback", "0.85", "0.05", distance="20"),
+              case("N-relaxed55-12cells", "0.55", "0.05", factors="12"),
           ]
           if os.environ["REQUESTED_FACTORS"] != "matrix":
               factors = [int(v) for v in os.environ["REQUESTED_FACTORS"].split(",")]
               assert 1 <= len(factors) <= 6 and all(v >= 2 for v in factors) and math.prod(factors) <= 64
               cases = [dict(name="custom", factors=",".join(map(str,factors)),
                             weight=os.environ["REQUESTED_WEIGHT"], epsilon=os.environ["REQUESTED_EPSILON"],
-                            affinity=os.environ["REQUESTED_AFFINITY"], adjacency="1", policy=os.environ["REQUESTED_POLICY"],
+                            minimum=os.environ["REQUESTED_MIN_FRACTION"],
+                            affinity=os.environ["REQUESTED_AFFINITY"], adjacency="0", policy=os.environ["REQUESTED_POLICY"],
                             mode="cr", cut="1", distance="0", cost_guard="1")]
           else:
               # Change affinity across the entire matrix, not just one case.
@@ -214,7 +218,7 @@ jobs:
       MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
       MHYPRAPTOR_PARTITION_THREADS: ${{ inputs.partition_threads || '2' }}
       MHYPRAPTOR_PARTITION_EPSILON: ${{ matrix.epsilon }}
-      MHYPRAPTOR_MIN_CELL_FRACTION: '0.25'
+      MHYPRAPTOR_MIN_CELL_FRACTION: ${{ matrix.minimum }}
       # The pinned flow refinement assumes positive node weights. Keep the
       # verified preset without flow for zero-weight footpath vertices.
       MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
@@ -262,7 +266,7 @@ jobs:
       - name: Install Mt-KaHyPar and test benchmark helpers
         run: |
           python3 -m pip install 'osmium==4.3.2' 'mtkahypar==1.7.1'
-          env -u MHYPRAPTOR_PARTITION_FACTORS -u MHYPRAPTOR_PARTITION_EPSILON python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
+          env -u MHYPRAPTOR_PARTITION_FACTORS -u MHYPRAPTOR_PARTITION_EPSILON -u MHYPRAPTOR_MIN_CELL_FRACTION python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
           python3 -m unittest discover -s benchmarks -p test_swiss_mhypraptor.py -v
           python3 -m unittest discover -s benchmarks -p test_check_swiss_osm.py -v
           python3 -m unittest discover -s benchmarks -p test_swiss_osm_providers.py -v
