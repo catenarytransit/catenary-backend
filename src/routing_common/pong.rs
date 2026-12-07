@@ -194,12 +194,9 @@ fn validated_journeys(
                 && j.travel_time() < fastest_direct
                 && j.travel_time() <= u64::from(max_travel_time)
         })
-        .map(|j| {
-            let mut journey = j.journey.clone().unwrap();
-            journey.departure_unix_seconds = if reverse { j.start_time } else { j.dest_time };
-            journey.arrival_unix_seconds = if reverse { j.dest_time } else { j.start_time };
-            journey
-        })
+        // Search keys remain authoritative for cursor progress, but the
+        // validated reconstructed journey owns its physical endpoint times.
+        .filter_map(|j| j.journey.clone())
         .collect::<Vec<_>>();
     sort_journeys_for_response(&mut journeys, reverse);
     journeys
