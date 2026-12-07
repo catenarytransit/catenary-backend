@@ -1,17 +1,23 @@
 //! Optimize inter-vehicle footpaths after RAPTOR reconstruction.
 //!
 //! The timetable search keeps its Pareto criteria (departure, arrival, boardings).
-//! Once the *same two scheduled vehicles* have been chosen, nearby alighting and
+//! Once the *same two vehicles* have been chosen, nearby alighting and
 //! boarding positions can be re-linked through a shorter legal directed footpath.
 //! This is Nigiri's optimize_transfers idea, kept outside the hot route scan.
 //!
 //! Port of Nigiri 82e55ced src/routing/raptor/optimize_footpaths.cc and
 //! src/loader/init_finish.cc::assign_importance. MIT: third_party/nigiri-LICENSE.
-//! Candidate iteration and strict penalty comparison follow the C++ order.
+//! Boarding occurrences are indexed by stop; ties preserve position order.
 //! Catenary retains exact seconds and directed GTFS minimum/prohibited rules.
 
-use crate::routing_common::raptor_query::{Journey, Leg, transport_event_second};
-use crate::routing_common::timetable::{LocationIdx, RouteIdx, TransportIdx, ZeroCopyTimetable};
+use crate::routing_common::raptor_query::{
+    Journey, Leg, Query, RtRideRef, WalkingEndpoint, transport_event_second,
+};
+use crate::routing_common::realtime_region::RegionRealtimeSnapshot;
+use crate::routing_common::timetable::{
+    LocationIdx, PackedStop, RouteIdx, TransportIdx, ZeroCopyTimetable,
+};
+use std::collections::HashMap;
 
 /// Nigiri's assign_importance, derived once alongside the loaded topology.
 /// Keep this outside the wire format so existing Gentian files remain usable.
@@ -112,6 +118,7 @@ struct Ride {
     to_stop: u32,
     departure: i64,
     arrival: i64,
+    realtime: Option<RtRideRef>,
 }
 
 fn ride(leg: &Leg) -> Option<Ride> {
@@ -125,7 +132,7 @@ fn ride(leg: &Leg) -> Option<Ride> {
         to_stop,
         departure_unix_seconds,
         arrival_unix_seconds,
-        realtime: None,
+        realtime,
     } = *leg
     {
         Some(Ride {
@@ -138,9 +145,78 @@ fn ride(leg: &Leg) -> Option<Ride> {
             to_stop,
             departure: departure_unix_seconds,
             arrival: arrival_unix_seconds,
+            realtime,
         })
     } else {
         None
+    }
+}
+
+// Resolve realtime patterns against the exact pinned search snapshot, rather
+// than interpreting their stop occurrences using the static route.
+impl Ride {
+    fn stops<'a>(
+        self,
+        tt: &'a ZeroCopyTimetable<'_>,
+        snapshot: Option<&'a RegionRealtimeSnapshot>,
+    ) -> Option<&'a [PackedStop]> {
+        if let Some(rt) = self.realtime {
+            let snapshot = snapshot?;
+            if !snapshot.is_published()
+                || snapshot.publication_seq != rt.publication_seq
+                || rt.run.chateau_slot != rt.pattern.chateau_slot
+                || snapshot.run(rt.run)?.pattern != rt.pattern.pattern
+            {
+                return None;
+            }
+            snapshot.stops(tt, rt.pattern)
+        } else {
+            let range = tt.route_transport_ranges().get(self.route.idx())?;
+            if self.transport.0 < range.from || self.transport.0 >= range.to {
+                return None;
+            }
+            Some(tt.stops_on(self.route))
+        }
+    }
+
+    fn event(
+        self,
+        tt: &ZeroCopyTimetable<'_>,
+        snapshot: Option<&RegionRealtimeSnapshot>,
+        position: usize,
+        arrival: bool,
+    ) -> Option<i64> {
+        if let Some(rt) = self.realtime {
+            let slot = position.checked_mul(2)?.checked_sub(arrival as usize)?;
+            snapshot?.run_event_time(rt.run, slot)
+        } else {
+            let midnight =
+                (i64::from(tt.header().first_utc_day) + i64::from(self.service_day)) * 86_400;
+            transport_event_second(
+                tt, self.route, self.transport, position, arrival, midnight,
+            )
+        }
+    }
+
+    fn checked_stops<'a>(
+        self,
+        tt: &'a ZeroCopyTimetable<'_>,
+        snapshot: Option<&'a RegionRealtimeSnapshot>,
+    ) -> Option<&'a [PackedStop]> {
+        let stops = self.stops(tt, snapshot)?;
+        let board = stops.get(self.board_position)?;
+        let alight = stops.get(self.alight_position)?;
+        if self.board_position >= self.alight_position
+            || board.location().0 != self.from_stop
+            || !board.outbound()
+            || alight.location().0 != self.to_stop
+            || !alight.inbound()
+            || self.event(tt, snapshot, self.board_position, false) != Some(self.departure)
+            || self.event(tt, snapshot, self.alight_position, true) != Some(self.arrival)
+        {
+            return None;
+        }
+        Some(stops)
     }
 }
 
@@ -173,9 +249,19 @@ struct Choice {
     walking_seconds: u32,
 }
 
+// Flat occurrence storage avoids a heap allocation per distinct boarding stop.
+// The index maps a stop to a linked list of positions, including loop routes.
+#[derive(Clone, Copy)]
+struct BoardingOccurrence {
+    position: usize,
+    departure: i64,
+    next: Option<usize>,
+}
+
 fn best_transfer(
     tt: &ZeroCopyTimetable<'_>,
     importance: &StationImportance,
+    snapshot: Option<&RegionRealtimeSnapshot>,
     previous: Ride,
     from_stop: u32,
     to_stop: u32,
@@ -183,55 +269,9 @@ fn best_transfer(
     next: Ride,
     stats: &mut OptimizationStats,
 ) -> Option<Choice> {
-    let first = tt.stops_on(previous.route);
-    let second = tt.stops_on(next.route);
-    if previous.board_position >= previous.alight_position
-        || previous.alight_position >= first.len()
-        || next.board_position >= next.alight_position
-        || next.alight_position >= second.len()
-        || first[previous.board_position].location().0 != previous.from_stop
-        || first[previous.alight_position].location().0 != previous.to_stop
-        || second[next.board_position].location().0 != next.from_stop
-        || second[next.alight_position].location().0 != next.to_stop
-        || from_stop != previous.to_stop
-        || to_stop != next.from_stop
-    {
-        return None;
-    }
-    let prev_range = tt.route_transport_ranges().get(previous.route.idx())?;
-    let next_range = tt.route_transport_ranges().get(next.route.idx())?;
-    if previous.transport.0 < prev_range.from
-        || previous.transport.0 >= prev_range.to
-        || next.transport.0 < next_range.from
-        || next.transport.0 >= next_range.to
-    {
-        return None;
-    }
-
-    let prev_midnight =
-        (i64::from(tt.header().first_utc_day) + i64::from(previous.service_day)) * 86_400;
-    let next_midnight =
-        (i64::from(tt.header().first_utc_day) + i64::from(next.service_day)) * 86_400;
-
-    // Explicitly validate the original events. A post-processor must never
-    // "repair" corrupt or inconsistent reconstruction by changing trips.
-    if transport_event_second(
-        tt,
-        previous.route,
-        previous.transport,
-        previous.alight_position,
-        true,
-        prev_midnight,
-    ) != Some(previous.arrival)
-        || transport_event_second(
-            tt,
-            next.route,
-            next.transport,
-            next.board_position,
-            false,
-            next_midnight,
-        ) != Some(next.departure)
-    {
+    let first = previous.checked_stops(tt, snapshot)?;
+    let second = next.checked_stops(tt, snapshot)?;
+    if from_stop != previous.to_stop || to_stop != next.from_stop {
         return None;
     }
 
@@ -239,75 +279,101 @@ fn best_transfer(
         let gap = next.departure - previous.arrival;
         (gap >= i64::from(walking_seconds.max(change))).then_some(gap - i64::from(walking_seconds))
     });
-    // Score the original transfer with its own endpoints as well. Upstream
-    // passes the surrounding rides' outer endpoints for this baseline; using
-    // the transfer endpoints makes the station reward consistent/idempotent.
     let mut penalty_best = original_buffer
         .map(|buffer| importance.penalty(walking_seconds, buffer, from_stop, to_stop))
         .unwrap_or(f64::INFINITY);
-    let mut best = None;
+    let mut best: Option<Choice> = None;
 
-    // fr_from.stop_range_ = {board + 1, size}: include later alighting
-    // positions beyond the originally reconstructed exit, on the same run.
-    for (from_position, stp_from) in first.iter().enumerate().skip(previous.board_position + 1) {
-        if !stp_from.inbound() {
-            // C++ out_allowed(): permission to alight
+    let mut boarding = HashMap::<u32, usize>::with_capacity(next.alight_position);
+    let mut occurrences = Vec::<BoardingOccurrence>::with_capacity(next.alight_position);
+    let mut latest_departure = i64::MIN;
+    for (position, stop) in second[..next.alight_position].iter().enumerate().rev() {
+        if !stop.outbound() {
             continue;
         }
-        // fr_to.stop_range_ = {0, alight}: include every possible entry
-        // before the fixed exit, including earlier and later boarding stops.
-        for (to_position, stp_to) in second.iter().enumerate().take(next.alight_position) {
-            if !stp_to.outbound() {
-                // C++ in_allowed(): permission to board
-                continue;
-            }
-            for fp in tt.footpaths_from(stp_from.location()) {
-                stats.edges_examined += 1;
-                if fp.target() != stp_to.location() {
+        let Some(departure) = next.event(tt, snapshot, position, false) else {
+            continue;
+        };
+        if departure > next.arrival {
+            continue;
+        }
+        latest_departure = latest_departure.max(departure);
+        let next_occurrence = boarding.insert(stop.location().0, occurrences.len());
+        occurrences.push(BoardingOccurrence {
+            position,
+            departure,
+            next: next_occurrence,
+        });
+    }
+
+    // Enumerate all feasible alighting occurrences on the first run. Each
+    // adjacency list is scanned once, rather than once per boarding position.
+    for (from_position, stop) in first.iter().enumerate().skip(previous.board_position + 1) {
+        if !stop.inbound() {
+            continue;
+        }
+        let Some(arrival) = previous.event(tt, snapshot, from_position, true) else {
+            continue;
+        };
+        if arrival < previous.departure || arrival > latest_departure {
+            continue;
+        }
+        let from = stop.location().0;
+        let mut consider = |to: u32, walking: u32, change: u32, head: usize| {
+            let mut current = Some(head);
+            while let Some(index) = current {
+                let occurrence = occurrences[index];
+                current = occurrence.next;
+                let gap = occurrence.departure - arrival;
+                if gap < i64::from(walking.max(change)) {
                     continue;
                 }
-                let from = stp_from.location().0;
-                let to = stp_to.location().0;
-                let arrival = transport_event_second(
-                    tt,
-                    previous.route,
-                    previous.transport,
-                    from_position,
-                    true,
-                    prev_midnight,
-                )?;
-                let departure = transport_event_second(
-                    tt,
-                    next.route,
-                    next.transport,
-                    to_position,
-                    false,
-                    next_midnight,
-                )?;
-                let walking = fp.seconds();
-                // Preserve directed GTFS restrictions in addition to the
-                // upstream arr + footpath_duration <= dep feasibility check.
-                if let Some(change) = change_seconds(tt, from, to) {
-                    let gap = departure - arrival;
-                    if gap >= i64::from(walking.max(change)) {
-                        let penalty =
-                            importance.penalty(walking, gap - i64::from(walking), from, to);
-                        if penalty < penalty_best {
-                            // strict: keep original on a tie
-                            penalty_best = penalty;
-                            best = Some(Choice {
-                                from_stop: from,
-                                to_stop: to,
-                                from_position,
-                                to_position,
-                                arrival,
-                                departure,
-                                walking_seconds: walking,
-                            });
-                        }
-                    }
+                let penalty = importance.penalty(walking, gap - i64::from(walking), from, to);
+                // Preserve the original on a tie; for improving candidates,
+                // preserve the old lexicographic stop-position iteration order.
+                if penalty < penalty_best
+                    || (penalty == penalty_best
+                        && best.is_some_and(|old| {
+                            (from_position, occurrence.position)
+                                < (old.from_position, old.to_position)
+                        }))
+                {
+                    penalty_best = penalty;
+                    best = Some(Choice {
+                        from_stop: from,
+                        to_stop: to,
+                        from_position,
+                        to_position: occurrence.position,
+                        arrival,
+                        departure: occurrence.departure,
+                        walking_seconds: walking,
+                    });
                 }
-                break; // first matching footpath, exactly as in C++
+            }
+        };
+
+        // The kernel permits same-stop interchanges without a self-edge.
+        // Store the reflexive station/GTFS minimum in the transfer leg, as
+        // reconstruction and validation already expect.
+        if let Some(&head) = boarding.get(&from) {
+            if let Some(change) = change_seconds(tt, from, from) {
+                consider(from, change, change, head);
+            }
+        }
+        for fp in tt.footpaths_from(stop.location()) {
+            stats.edges_examined += 1;
+            let walking = fp.seconds();
+            // The timetable validates ascending walk durations. Even the
+            // latest possible departure cannot use this or any longer edge.
+            if i64::from(walking) > latest_departure - arrival {
+                break;
+            }
+            let to = fp.target().0;
+            let Some(&head) = boarding.get(&to) else {
+                continue;
+            };
+            if let Some(change) = change_seconds(tt, from, to) {
+                consider(to, walking, change, head);
             }
         }
     }
@@ -338,6 +404,15 @@ pub(crate) fn optimize_internal_transfers_with_importance(
     importance: &StationImportance,
     journey: &mut Journey,
 ) -> OptimizationStats {
+    optimize_transfers(tt, importance, None, journey)
+}
+
+fn optimize_transfers(
+    tt: &ZeroCopyTimetable<'_>,
+    importance: &StationImportance,
+    snapshot: Option<&RegionRealtimeSnapshot>,
+    journey: &mut Journey,
+) -> OptimizationStats {
     let mut stats = OptimizationStats::default();
     if journey.legs.len() < 3 {
         return stats;
@@ -360,7 +435,7 @@ pub(crate) fn optimize_internal_transfers_with_importance(
             continue;
         };
         let Some(best) = best_transfer(
-            tt, importance, previous, *from_stop, *to_stop, *seconds, next, &mut stats,
+            tt, importance, snapshot, previous, *from_stop, *to_stop, *seconds, next, &mut stats,
         ) else {
             continue;
         };
@@ -398,6 +473,119 @@ pub(crate) fn optimize_internal_transfers_with_importance(
         }
         stats.transfers_improved += 1;
     }
+    stats
+}
+
+// Endpoint durations are already computed by the street router for the query.
+// Use the shortest provided offset for each stop, without another OSR call.
+fn endpoint_index(endpoints: &[WalkingEndpoint]) -> HashMap<u32, u32> {
+    let mut result = HashMap::<u32, u32>::with_capacity(endpoints.len());
+    for ep in endpoints {
+        result.entry(ep.stop.0)
+            .and_modify(|seconds| *seconds = (*seconds).min(ep.seconds))
+            .or_insert(ep.seconds);
+    }
+    result
+}
+
+fn optimize_access(
+    tt: &ZeroCopyTimetable<'_>,
+    q: &Query,
+    snapshot: Option<&RegionRealtimeSnapshot>,
+    j: &mut Journey,
+) {
+    let [Leg::Access { seconds, .. }, first, ..] = j.legs.as_slice() else {
+        return;
+    };
+    let Some(r) = ride(first) else { return };
+    let Some(stops) = r.checked_stops(tt, snapshot) else { return };
+    let access = endpoint_index(&q.access);
+    let mut best = None;
+    let mut best_walk = *seconds;
+    let mut best_start = j.departure_unix_seconds;
+    for (position, stop) in stops.iter().enumerate().take(r.alight_position) {
+        if !stop.outbound() {
+            continue;
+        }
+        let Some(&walk) = access.get(&stop.location().0) else { continue };
+        let Some(event) = r.event(tt, snapshot, position, false) else { continue };
+        let Some(start) = event.checked_sub(i64::from(walk)) else { continue };
+        if event > r.arrival || start < j.departure_unix_seconds {
+            continue;
+        }
+        if walk < best_walk || (walk == best_walk && start > best_start) {
+            best_walk = walk;
+            best_start = start;
+            best = Some((position, stop.location().0, event));
+        }
+    }
+    if let Some((position, stop, event)) = best {
+        j.legs[0] = Leg::Access { to_stop: stop, seconds: best_walk };
+        if let Leg::Ride { from_stop, board_stop_index, departure_unix_seconds, .. } = &mut j.legs[1] {
+            *from_stop = stop;
+            *board_stop_index = position;
+            *departure_unix_seconds = event;
+        }
+        j.departure_unix_seconds = best_start;
+    }
+}
+
+fn optimize_egress(
+    tt: &ZeroCopyTimetable<'_>,
+    q: &Query,
+    snapshot: Option<&RegionRealtimeSnapshot>,
+    j: &mut Journey,
+) {
+    let [.., last, Leg::Egress { seconds, .. }] = j.legs.as_slice() else {
+        return;
+    };
+    let Some(r) = ride(last) else { return };
+    let Some(stops) = r.checked_stops(tt, snapshot) else { return };
+    let egress = endpoint_index(&q.egress);
+    let mut best = None;
+    let mut best_walk = *seconds;
+    let mut best_end = j.arrival_unix_seconds;
+    for (position, stop) in stops.iter().enumerate().skip(r.board_position + 1) {
+        if !stop.inbound() {
+            continue;
+        }
+        let Some(&walk) = egress.get(&stop.location().0) else { continue };
+        let Some(event) = r.event(tt, snapshot, position, true) else { continue };
+        let Some(end) = event.checked_add(i64::from(walk)) else { continue };
+        if event < r.departure || end > j.arrival_unix_seconds {
+            continue;
+        }
+        if walk < best_walk || (walk == best_walk && end < best_end) {
+            best_walk = walk;
+            best_end = end;
+            best = Some((position, stop.location().0, event));
+        }
+    }
+    if let Some((position, stop, event)) = best {
+        let i = j.legs.len() - 2;
+        if let Leg::Ride { to_stop, alight_stop_index, arrival_unix_seconds, .. } = &mut j.legs[i] {
+            *to_stop = stop;
+            *alight_stop_index = position;
+            *arrival_unix_seconds = event;
+        }
+        j.legs[i + 1] = Leg::Egress { from_stop: stop, seconds: best_walk };
+        j.arrival_unix_seconds = best_end;
+    }
+}
+
+/// Finalize an already validated run chain without changing its vehicles or
+/// worsening the origin departure or destination arrival. No search labels,
+/// timetable data, or street-routing calls are added.
+pub(crate) fn optimize_journey_with_realtime(
+    tt: &ZeroCopyTimetable<'_>,
+    importance: &StationImportance,
+    q: &Query,
+    snapshot: Option<&RegionRealtimeSnapshot>,
+    journey: &mut Journey,
+) -> OptimizationStats {
+    let stats = optimize_transfers(tt, importance, snapshot, journey);
+    optimize_access(tt, q, snapshot, journey);
+    optimize_egress(tt, q, snapshot, journey);
     stats
 }
 
@@ -868,4 +1056,168 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn indexed_scan_visits_each_outgoing_edge_once() {
+        let bytes = fixture().encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let mut j = journey();
+        let stats = optimize_internal_transfers(&tt, &mut j);
+        assert_eq!(stats.edges_examined, 2);
+        assert_eq!(stats.transfers_improved, 1);
+    }
+
+    #[test]
+    fn finds_downstream_same_stop_without_self_footpath() {
+        let mut owned = fixture();
+        owned.route_stops[5] = PackedStop::new(LocationIdx(2), true, true, true, true).unwrap();
+        owned.location_routes = vec![RouteIdx(0), RouteIdx(0), RouteIdx(0), RouteIdx(1),
+            RouteIdx(0), RouteIdx(1), RouteIdx(1)];
+        owned.location_routes_offsets = vec![0, 1, 2, 4, 5, 6, 6, 7];
+        let bytes = owned.encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let mut j = journey();
+        assert_eq!(optimize_internal_transfers(&tt, &mut j).transfers_improved, 1);
+        assert!(matches!(j.legs[2], Leg::Transfer { from_stop: 2, to_stop: 2, seconds: 120 }));
+        assert!(matches!(j.legs[1], Leg::Ride { alight_stop_index: 2, .. }));
+        assert!(matches!(j.legs[3], Leg::Ride { board_stop_index: 1, .. }));
+    }
+
+    #[test]
+    fn indexed_transfer_checks_later_repeated_boarding_occurrence() {
+        let mut owned = fixture();
+        owned.route_stops[4] = PackedStop::new(LocationIdx(5), true, true, true, true).unwrap();
+        owned.location_routes = vec![RouteIdx(0), RouteIdx(0), RouteIdx(0), RouteIdx(0), RouteIdx(1), RouteIdx(1)];
+        owned.location_routes_offsets = vec![0, 1, 2, 3, 4, 4, 5, 6];
+        owned.transport_first_dep_offset[1] = Delta::from_seconds(8 * 3600 + 500).unwrap();
+        let bytes = owned.encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let base = 20_000_i64 * 86_400 + 8 * 3600;
+        let importance = StationImportance::build(&tt);
+        let previous = ride(&journey().legs[1]).unwrap();
+        let mut next = ride(&journey().legs[3]).unwrap();
+        next.from_stop = 5;
+        next.departure = base + 500;
+        next.arrival = base + 1400;
+        // At stop 2 (08:10), the first visit to stop 5 (08:08:20)
+        // has departed. The second visit (08:13:20) is feasible.
+        let best = best_transfer(
+            &tt, &importance, None, previous, 1, 5, 524, next,
+            &mut OptimizationStats::default(),
+        ).unwrap();
+        assert_eq!((best.from_position, best.to_position), (2, 1));
+    }
+
+    fn endpoint_query(base: i64, arrive_by: bool) -> Query {
+        Query {
+            departure_unix_seconds: base + if arrive_by { 780 } else { -60 },
+            access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
+            egress: vec![
+                WalkingEndpoint { stop: LocationIdx(1), seconds: 420 },
+                WalkingEndpoint { stop: LocationIdx(2), seconds: 120 },
+            ],
+            direct_walk_seconds: None,
+            max_boardings: 1,
+            max_duration_seconds: 3600,
+            allowed_modes: u16::MAX,
+        }
+    }
+
+    #[test]
+    fn endpoint_optimizer_alights_later_without_arriving_later() {
+        use crate::routing_common::profile_compact_reconstruct::valid_journey;
+        let bytes = fixture().encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let base = 20_000_i64 * 86_400 + 8 * 3600;
+        let q = endpoint_query(base, false);
+        let mut j = journey();
+        j.boardings = 1;
+        j.legs.truncate(2);
+        j.legs.push(Leg::Egress { from_stop: 1, seconds: 420 });
+        j.arrival_unix_seconds = base + 720;
+        assert!(valid_journey(&tt, &q, &j));
+        optimize_journey_with_realtime(&tt, &StationImportance::build(&tt), &q, None, &mut j);
+        assert!(matches!(j.legs[1], Leg::Ride { to_stop: 2, alight_stop_index: 2, .. }));
+        assert!(matches!(j.legs[2], Leg::Egress { from_stop: 2, seconds: 120 }));
+        assert_eq!(j.arrival_unix_seconds, base + 720);
+        assert!(valid_journey(&tt, &q, &j));
+    }
+
+    #[test]
+    fn live_pong_prefers_shorter_egress_in_both_directions() {
+        use crate::routing_common::pong::route_pong_with_stats_precomputed;
+        use crate::routing_common::profile_compact_reconstruct::valid_journey;
+        use crate::routing_common::profile_search::ProfileOptions;
+        let bytes = fixture().encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let base = 20_000_i64 * 86_400 + 8 * 3600;
+        for arrive_by in [false, true] {
+            let q = endpoint_query(base, arrive_by);
+            let (journeys, _) = route_pong_with_stats_precomputed(
+                &tt, &q, ProfileOptions { min_itineraries: 1, ..ProfileOptions::default() },
+                arrive_by, None,
+            ).unwrap();
+            assert!(!journeys.is_empty());
+            for j in journeys {
+                assert!(valid_journey(&tt, &q, &j));
+                assert!(matches!(j.legs.last(), Some(Leg::Egress { from_stop: 2, seconds: 120 })));
+                assert_eq!(j.arrival_unix_seconds, base + 720);
+            }
+        }
+    }
+
+    #[test]
+    fn realtime_run_optimizes_transfers_and_respects_actual_events() {
+        use crate::routing_common::realtime_overlay::{RealtimeOverlayBuilder, RtPatternInput, RtRunInput};
+        use crate::routing_common::realtime_region::ChateauRealtimeShard;
+        use crate::routing_common::timetable::{DayIdx, SourceIdx};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        for later_arrival in [660, 1480] {
+            let bytes = fixture().encode().unwrap();
+            let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+            let base = 20_000_i64 * 86_400 + 8 * 3600;
+            let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
+            builder.add_run(RtRunInput {
+                source: SourceIdx(0),
+                original: Some((TransportIdx(0), DayIdx(0))),
+                service_date: 20_000,
+                external_id: None,
+                pattern: RtPatternInput::Static(RouteIdx(0)),
+                event_times: vec![base + 60, base + 360, base + 360,
+                    base + later_arrival, base + later_arrival, base + later_arrival + 180],
+                metadata: None,
+            }).unwrap();
+            let snapshot = RegionRealtimeSnapshot::compose(
+                &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
+                vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
+            ).unwrap();
+            let handle = snapshot.original_run(TransportIdx(0), DayIdx(0)).unwrap();
+            let pattern = snapshot.patterns_at(LocationIdx(0))[0];
+            let mut j = journey();
+            j.departure_unix_seconds = base + 60;
+            if let Leg::Ride { departure_unix_seconds, arrival_unix_seconds, realtime, .. } = &mut j.legs[1] {
+                *departure_unix_seconds = base + 60;
+                *arrival_unix_seconds = base + 360;
+                *realtime = Some(RtRideRef { publication_seq: snapshot.publication_seq, run: handle, pattern });
+            }
+            let q = Query {
+                departure_unix_seconds: base,
+                access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
+                egress: vec![WalkingEndpoint { stop: LocationIdx(6), seconds: 0 }],
+                direct_walk_seconds: None,
+                max_boardings: 2,
+                max_duration_seconds: 3600,
+                allowed_modes: u16::MAX,
+            };
+            let valid = crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
+            assert!(valid(&tt, &q, &j, Some(&snapshot)));
+            let stats = optimize_journey_with_realtime(&tt, &StationImportance::build(&tt), &q, Some(&snapshot), &mut j);
+            assert_eq!(stats.transfers_improved, if later_arrival == 660 { 1 } else { 0 });
+            assert!(valid(&tt, &q, &j, Some(&snapshot)));
+            if later_arrival == 660 {
+                assert!(matches!(j.legs[1], Leg::Ride { arrival_unix_seconds, alight_stop_index: 2, realtime: Some(_), .. } if arrival_unix_seconds == base + 660));
+            }
+        }
+    }
+
 }

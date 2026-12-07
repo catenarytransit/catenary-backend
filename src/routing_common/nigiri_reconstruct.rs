@@ -517,26 +517,18 @@ fn complete_journey(
         if !valid_journey_with_realtime(tt, q, &journey, state.realtime.as_deref()) {
             continue;
         }
-        // Nigiri finalizes footpaths only after the complete run sequence is
-        // feasible. The legacy optimizer is static-only: never retime RT runs.
-        if !journey.legs.iter().any(|leg| {
-            matches!(
-                leg,
-                Leg::Ride {
-                    realtime: Some(_),
-                    ..
-                }
-            )
-        }) {
-            let mut optimized = journey.clone();
-            crate::routing_common::transfer_optimizer::optimize_internal_transfers_with_importance(
-                tt,
-                &state.importance,
-                &mut optimized,
-            );
-            if valid_journey_with_realtime(tt, q, &optimized, state.realtime.as_deref()) {
-                journey = optimized;
-            }
+        // Keep the exact pinned realtime snapshot, and validate every changed
+        // endpoint, event and transfer before publishing the optimized chain.
+        let mut optimized = journey.clone();
+        crate::routing_common::transfer_optimizer::optimize_journey_with_realtime(
+            tt,
+            &state.importance,
+            q,
+            state.realtime.as_deref(),
+            &mut optimized,
+        );
+        if valid_journey_with_realtime(tt, q, &optimized, state.realtime.as_deref()) {
+            journey = optimized;
         }
         return Some(journey);
     }
