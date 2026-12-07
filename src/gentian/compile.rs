@@ -95,13 +95,32 @@ struct Calendar {
     ownership: (Option<NaiveDate>, Option<NaiveDate>),
 }
 
+// The persisted database ID is deliberately separate from the timetable's
+// dense, per-build u16 SourceIdx. Keep the latter and its on-disk format.
+fn resolve_source_id(client: &mut Client, source: &ChateauSource) -> Result<i32> {
+    let row = client
+        .query_opt(
+            "SELECT source_id FROM gtfs.source_registry
+             WHERE onestop_feed_id = $1 AND attempt_id = $2",
+            &[&source.onestop_feed_id, &source.attempt_id],
+        )
+        .context("resolving PostgreSQL source ID (apply source_ids migration first)")?
+        .with_context(|| format!(
+            "Missing source registry entry for {}/{}; refusing to compile incomplete timetable",
+            source.onestop_feed_id, source.attempt_id
+        ))?;
+    let id: i32 = row.get(0);
+    ensure!(id > 0, "invalid PostgreSQL source ID");
+    Ok(id)
+}
+
 fn query_source(
     client: &mut Client,
     sql: &str,
-    source: &ChateauSource,
+    source_id: i32,
     mut on_row: impl FnMut(Row) -> Result<()>,
 ) -> Result<()> {
-    let params: [&(dyn ToSql + Sync); 2] = [&source.onestop_feed_id, &source.attempt_id];
+    let params: [&(dyn ToSql + Sync); 1] = [&source_id];
     let mut rows = client.query_raw(sql, params)?;
     while let Some(row) = rows.next()? {
         on_row(row)?;
@@ -113,7 +132,7 @@ fn as_u32(value: usize) -> Result<u32> {
     u32::try_from(value).context("compiled timetable exceeds 32-bit column index capacity")
 }
 
-fn load_stops(client: &mut Client, source: &ChateauSource) -> Result<Vec<Stop>> {
+fn load_stops(client: &mut Client, source_id: i32) -> Result<Vec<Stop>> {
     let mut stops = Vec::new();
     query_source(
         client,
@@ -121,15 +140,15 @@ fn load_stops(client: &mut Client, source: &ChateauSource) -> Result<Vec<Stop>> 
         SELECT gtfs_id, COALESCE(displayname, name, gtfs_id),
                ST_Y(point)::float8, ST_X(point)::float8,
                parent_station, location_type
-        FROM gtfs.stops
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        FROM gtfs.source_stops
+        WHERE source_id = $1
           AND point IS NOT NULL
           -- OSM routes to actual platforms. GTFS entrance (2) and generic
           -- pathway node (3) locations must not be routing graph vertices.
           AND location_type NOT IN (2, 3)
         ORDER BY gtfs_id
     ",
-        source,
+        source_id,
         |r| {
             let lat: f64 = r.get(2);
             let lon: f64 = r.get(3);
@@ -193,6 +212,7 @@ fn add_locations(
 fn load_calendars(
     client: &mut Client,
     source: &ChateauSource,
+    source_id: i32,
 ) -> Result<HashMap<String, Calendar>> {
     let mut calendars = HashMap::<String, Calendar>::new();
     query_source(
@@ -200,10 +220,10 @@ fn load_calendars(
         "
         SELECT service_id, monday, tuesday, wednesday, thursday, friday,
                saturday, sunday, gtfs_start_date::text, gtfs_end_date::text
-        FROM gtfs.calendar
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        FROM gtfs.source_calendar
+        WHERE source_id = $1
     ",
-        source,
+        source_id,
         |r| {
             calendars.insert(
                 r.get(0),
@@ -231,10 +251,10 @@ fn load_calendars(
         client,
         "
         SELECT service_id, gtfs_date::text, exception_type
-        FROM gtfs.calendar_dates
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        FROM gtfs.source_calendar_dates
+        WHERE source_id = $1
     ",
-        source,
+        source_id,
         |r| {
             let date = NaiveDate::parse_from_str(&r.get::<_, String>(1), "%Y-%m-%d")?;
             let exception: i16 = r.get(2);
@@ -873,26 +893,27 @@ fn compile_source(
     tt: &mut TimetableOwned,
     source_idx: u16,
     source: &ChateauSource,
+    source_id: i32,
     schedules: &mut ScheduleRuns,
     transfer_rules: &mut super::transfer_rules::TransferRules,
     bus_coverage: Option<&mut super::bus_footpath_pruning::CoverageBuilder>,
 ) -> Result<()> {
-    let stops = load_stops(client, source)?;
+    let stops = load_stops(client, source_id)?;
     let lookup = add_locations(tt, source_idx, &stops)?;
     let collect_bus = bus_coverage.is_some();
     // Only one ID per itinerary that actually emits a schedule, rather
     // than retaining directional metadata per expanded frequency trip.
     let mut active_bus_patterns = HashSet::<String>::new();
-    super::transfer_rules::load(client, source, &lookup, tt, transfer_rules)?;
-    let calendars = load_calendars(client, source)?;
+    super::transfer_rules::load(client, source, source_id, &lookup, tt, transfer_rules)?;
+    let calendars = load_calendars(client, source, source_id)?;
     let mut route_types = HashMap::new();
     query_source(
         client,
         "
-        SELECT route_id, route_type FROM gtfs.routes
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        SELECT route_id, route_type FROM gtfs.source_routes
+        WHERE source_id = $1
     ",
-        source,
+        source_id,
         |r| {
             route_types.insert(r.get::<_, String>(0), r.get::<_, i16>(1));
             Ok(())
@@ -904,10 +925,10 @@ fn compile_source(
         client,
         "
         SELECT itinerary_pattern_id, route_id, timezone
-        FROM gtfs.itinerary_pattern_meta
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        FROM gtfs.source_itinerary_pattern_meta
+        WHERE source_id = $1
     ",
-        source,
+        source_id,
         |r| {
             let itinerary: String = r.get(0);
             let route_id: String = r.get(1);
@@ -940,11 +961,11 @@ fn compile_source(
         SELECT itinerary_pattern_id, stop_id,
             arrival_time_since_start, departure_time_since_start,
             interpolated_time_since_start, gtfs_stop_sequence::bigint
-        FROM gtfs.itinerary_pattern_gentian
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        FROM gtfs.source_itinerary_pattern_gentian
+        WHERE source_id = $1
         ORDER BY itinerary_pattern_id, stop_sequence
     ",
-        source,
+        source_id,
         |r| {
             let id: String = r.get(0);
             if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
@@ -982,11 +1003,11 @@ fn compile_source(
         "
         SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,
                has_frequencies, frequencies
-        FROM gtfs.trips_compressed
-        WHERE onestop_feed_id = $1 AND attempt_id = $2
+        FROM gtfs.source_trips_compressed
+        WHERE source_id = $1
         ORDER BY itinerary_pattern_id, trip_id
     ",
-        source,
+        source_id,
         |r| {
             let trip_id: String = r.get(0);
             let itinerary: String = r.get(1);
@@ -1068,7 +1089,7 @@ fn compile_source(
     // Release all decoded timing patterns before the structural SQL pass.
     drop(patterns);
     if let Some(coverage) = bus_coverage {
-        coverage.load_source(client, source, tt, &lookup, &active_bus_patterns)?;
+        coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
     }
     if skipped_bad_data_trips > 0 {
         eprintln!(
@@ -1147,8 +1168,10 @@ fn add_footpaths(
 fn load_platform_metadata(
     client: &mut Client,
     sources: &[ChateauSource],
+    source_ids: &[i32],
     tt: &TimetableOwned,
 ) -> Result<Vec<catenary::routing_common::route_manager::PlatformStopMeta>> {
+    ensure!(sources.len() == source_ids.len(), "source ID count mismatch");
     use catenary::routing_common::route_manager::PlatformStopMeta;
     // GTFS identifiers are source-scoped: never index stops by bare GTFS ID.
     let mut index = HashMap::with_capacity(tt.coordinates.len());
@@ -1160,7 +1183,7 @@ fn load_platform_metadata(
         index.insert((source, id.to_owned()), i);
     }
     let mut out = vec![PlatformStopMeta::default(); tt.coordinates.len()];
-    for (source_idx, source) in sources.iter().enumerate() {
+    for (source_idx, (source, &source_id)) in sources.iter().zip(source_ids).enumerate() {
         let started = Instant::now();
         eprintln!("Gentian platform metadata: loading {}", source.onestop_feed_id);
         let mut route_labels = HashMap::<String, String>::new();
@@ -1168,10 +1191,10 @@ fn load_platform_metadata(
             client,
             "
             SELECT route_id, COALESCE(NULLIF(short_name, ''), route_id)
-            FROM gtfs.routes
-            WHERE onestop_feed_id = $1 AND attempt_id = $2
+            FROM gtfs.source_routes
+            WHERE source_id = $1
         ",
-            source,
+            source_id,
             |r| {
                 route_labels.insert(r.get(0), r.get(1));
                 Ok(())
@@ -1181,11 +1204,11 @@ fn load_platform_metadata(
             client,
             "
             SELECT gtfs_id, COALESCE(platform_code, ''), routes
-            FROM gtfs.stops
-            WHERE onestop_feed_id = $1 AND attempt_id = $2
+            FROM gtfs.source_stops
+            WHERE source_id = $1
               AND point IS NOT NULL
         ",
-            source,
+            source_id,
             |r| {
                 let id: String = r.get(0);
                 let code: String = r.get(1);
@@ -1254,6 +1277,12 @@ pub fn build(
         eligible.push(source.clone());
     }
     let sources = eligible.as_slice();
+    // Resolve every selected attempt before touching scratch or output.
+    // Never silently omit an active source if its mapping is missing.
+    let source_ids = sources
+        .iter()
+        .map(|source| resolve_source_id(client, source))
+        .collect::<Result<Vec<_>>>()?;
     let mut tt = TimetableOwned::empty(first_utc_day, day_count);
     let scratch_root = scratch_dir.unwrap_or_else(|| {
         output
@@ -1265,13 +1294,14 @@ pub fn build(
     let mut transfer_rules = super::transfer_rules::TransferRules::default();
     transfer_rules.collect_exemptions(max_bus_transfer_meters.is_some() || prune_redundant_bus_footpaths);
     let mut bus_coverage = prune_redundant_bus_footpaths.then(super::bus_footpath_pruning::CoverageBuilder::default);
-    for (source_idx, source) in sources.iter().enumerate() {
+    for (source_idx, (source, &source_id)) in sources.iter().zip(&source_ids).enumerate() {
         tt.add_source(&source.chateau, &source.onestop_feed_id, &source.attempt_id)?;
         compile_source(
             client,
             &mut tt,
             u16::try_from(source_idx)?,
             source,
+            source_id,
             &mut schedules,
             &mut transfer_rules,
             bus_coverage.as_mut(),
@@ -1287,7 +1317,7 @@ pub fn build(
     let identities = assemble_routes(&mut tt, schedules, transfer_modes.as_deref_mut())?;
     let stage = Instant::now();
     eprintln!("Gentian: loading platform metadata");
-    let platform_metadata = load_platform_metadata(client, sources, &tt)?;
+    let platform_metadata = load_platform_metadata(client, sources, &source_ids, &tt)?;
     eprintln!("Gentian: platform metadata completed elapsed_ms={}", stage.elapsed().as_millis());
     // Finish the schedule-only rules before releasing their backing columns.
     let stage = Instant::now();
