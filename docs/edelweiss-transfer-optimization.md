@@ -56,9 +56,10 @@ remain compatible; recompiling the timetable is not required.
   passes the surrounding rides' outer endpoints for this baseline. Using the
   transfer endpoints consistently prevents station rewards from repeatedly
   selecting the unchanged transfer on subsequent optimization passes.
-- This change covers internal transfers. It does not claim full parity for
-  endpoint offsets, vias, time-dependent footpaths or realtime run changes;
-  those require corresponding query/timetable support.
+- This change uses the pinned realtime run pattern and actual event times for
+  internal transfers and endpoint offsets, including dynamic ADDED and modified
+  runs. Via and time-dependent footpath parity still requires corresponding
+  query/timetable support.
 
 ## Verification
 
@@ -69,3 +70,17 @@ unchanged journey keys, and station rewarding through the cached topology.
 Removing the live reconstruction hook makes the shortcut regression fail.
 Other tests cover class/calendar weighting, parent stations, empty service,
 strict ties, exact connection boundaries, idempotence and GTFS constraints.
+
+## Realtime PONG refinement
+
+Nigiri's forward-only middle-ride refinement uses the realtime timetable in
+`get_earliest_alternative` and finalizes the modified journey again. Edelweiss
+previously skipped this stage whenever a snapshot was present. The candidate
+is now refined before it is cached or streamed, with sparse incident-pattern
+intersection and a chronological scan of each relevant realtime run. Static
+FIFO selection skips suppressed transport-days, and both run sources honor
+the query's allowed modes. A replacement must improve the middle-window
+arrival (or reduce its walking on an arrival tie), and the entire journey is
+validated against the pinned publication before it is accepted. Same-vehicle
+footpath optimization still applies in both search directions; endpoint
+offsets are optimized first, as in Nigiri.
