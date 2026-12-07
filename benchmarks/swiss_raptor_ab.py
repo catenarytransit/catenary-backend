@@ -78,6 +78,13 @@ def report():
         variants[variant] = runs
     errors = []
     usable = []
+    scheduling_only = os.environ.get("SWISS_SCHEDULING_ONLY") == "1"
+    # Scheduling changes may reorder independent work, but may not add or
+    # remove route/stop scans, lookup probes or footpath relaxations.
+    invariant_counters = ("routes_scanned", "stop_events_scanned",
+                          "transport_lookup_calls", "transport_lookup_probes",
+                          "footpath_edges_examined", "rounds",
+                          "parallel_route_scan_rounds")
     for i in range(1000):
         rows = [run[i] for runs in variants.values() for run in runs]
         key = lambda r: (r["origin"], r["destination"], r["time"], r["arrive_by"], r["band"])
@@ -87,12 +94,18 @@ def report():
             errors.append({"id": i, "error": "timeout"})
         elif any(r["frontier"] != rows[0]["frontier"] for r in rows):
             errors.append({"id": i, "error": "frontier mismatch", "frontiers": [r["frontier"] for r in rows]})
+        elif scheduling_only and any(
+                r["stats"][field] != rows[0]["stats"][field]
+                for field in invariant_counters for r in rows):
+            errors.append({"id": i, "error": "scheduling changed search work",
+                           "counters": {field: [r["stats"][field] for r in rows]
+                                        for field in invariant_counters}})
         else:
             usable.append(i)
     bench.dump(OUT / "parity-errors.json", errors)
     def summarize(ids):
         if not ids:
-            return "no comparable queries"
+            return "0 | — | — | — | — | —"
         times = {v: [statistics.median(run[i]["ns"] for run in runs) for i in ids]
                  for v, runs in variants.items()}
         b, o = times["baseline"], times["optimized"]
@@ -107,10 +120,18 @@ def report():
     for band, label in enumerate(("<5 km", "5–20 km", "20–50 km", "50–100 km", "≥100 km")):
         ids = [i for i in usable if variants["baseline"][0][i]["band"] == band]
         lines.append(f"| {label} | " + summarize(ids) + " |")
+    parallel_ids = [i for i in usable
+                    if any(run[i]["stats"]["parallel_route_scan_rounds"] > 0
+                           for runs in variants.values() for run in runs)]
+    parallel_set = set(parallel_ids)
+    lines.append("| Parallel-active | " + summarize(parallel_ids) + " |")
+    lines.append("| Serial-only | " + summarize([i for i in usable if i not in parallel_set]) + " |")
     lines += ["", "| Work counter | Baseline | Optimized | New/base |", "|---|---:|---:|---:|"]
-    for field in ("stop_events_scanned", "transport_lookup_probes", "footpath_edges_examined",
+    for field in ("routes_scanned", "stop_events_scanned", "transport_lookup_calls",
+                  "transport_lookup_probes", "footpath_edges_examined",
                   "profile_lower_bound_nodes", "profile_lower_bound_edges", "rounds",
-                  "profile_lower_bounds_ms", "route_scan_ms", "walking_ms"):
+                  "parallel_route_scan_rounds", "profile_lower_bounds_ms",
+                  "route_scan_ms", "route_scan_merge_ms", "walking_ms"):
         sums = [sum(run[i]["stats"][field] for run in variants[v] for i in usable)
                 for v in ("baseline", "optimized")]
         ratio = sums[1] / sums[0] if sums[0] else 0
@@ -124,6 +145,8 @@ def report():
             f.write(text)
     print(text)
     assert not errors and len(usable) == 1000 and nonempty >= 800, "correctness or fixture coverage gate failed"
+    if scheduling_only:
+        assert parallel_ids, "fixture did not exercise parallel routing"
     b = [statistics.median(run[i]["ns"] for run in variants["baseline"]) for i in usable]
     o = [statistics.median(run[i]["ns"] for run in variants["optimized"]) for i in usable]
     speed = math.exp(statistics.mean(math.log(x/y) for x,y in zip(b,o)))

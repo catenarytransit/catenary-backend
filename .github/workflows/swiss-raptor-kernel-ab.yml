@@ -2,7 +2,7 @@ name: Swiss RAPTOR kernel A/B
 
 on:
   push:
-    branches: [perf/swiss-raptor-kernel]
+    branches: [perf/edelweiss-weighted-scheduling]
   workflow_dispatch:
 
 permissions:
@@ -17,8 +17,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      # Both builds include the merged realtime/PONG refinement in #341.
-      BASELINE_REV: 88c4bf34bc2c342fea20be904b415b19dbb49256
+      # Compare against production including #341 and #342, not the pre-#342 kernel.
+      BASELINE_REV: 63223c1993a451d01388d2bb591b43290d1f906f
+      SWISS_SCHEDULING_ONLY: '1'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
@@ -76,7 +77,7 @@ jobs:
           manifest=tools/raptor-check/Cargo.toml
           # Shared lockfile, harness, compiler, and target directory.
           cargo generate-lockfile --manifest-path "$manifest"
-          files=(src/routing_common/nigiri_raptor.rs src/routing_common/transport_index.rs src/routing_common/routing_index.rs src/routing_common/dial.rs)
+          files=(src/routing_common/nigiri_raptor.rs)
           # Fail rather than accidentally benchmark a hybrid baseline if
           # new production files change without updating the A/B restore list.
           git diff --name-only "$BASELINE_REV" HEAD -- src Cargo.toml Cargo.lock > benchmark-results/kernel-source-diff.txt
@@ -87,7 +88,7 @@ jobs:
               exit 1
             fi
           done < benchmark-results/kernel-source-diff.txt
-          git diff --exit-code "$BASELINE_REV" HEAD -- src/routing_common/pong.rs src/routing_common/transfer_optimizer.rs
+          git diff --exit-code "$BASELINE_REV" HEAD -- src/routing_common/pong.rs src/routing_common/transfer_optimizer.rs src/routing_common/transport_index.rs src/routing_common/routing_index.rs src/routing_common/dial.rs
           trap 'git restore --source=HEAD -- "${files[@]}"' EXIT
           build_test() {
             cargo test --release --locked --manifest-path "$manifest" --lib --no-run --message-format=json |

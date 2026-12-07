@@ -144,6 +144,7 @@ pub(crate) struct NigiriRaptor {
     pub(crate) stats_: RaptorStats,
     route_workers: usize,
     route_buffers: Vec<RouteBuffer>,
+    route_plan: RoutePlan,
     /// Footpath early pruning (see `update_footpaths`); only disabled by tests/benchmarks.
     early_prune: bool,
     /// Pinned for the whole PING/PONG sweep, including lower bounds.
@@ -251,6 +252,7 @@ impl NigiriRaptor {
             route_workers,
             early_prune: true,
             route_buffers: Vec::new(),
+            route_plan: RoutePlan::new(),
             realtime,
         })
     }
@@ -586,17 +588,30 @@ impl NigiriRaptor {
             .route_workers
             .min(rayon::current_num_threads())
             .min(routes.len());
-        let work: usize = routes
-            .iter()
-            .map(|&r| {
+        // Small rounds cannot pass the existing parallel threshold; skip
+        // their work estimate entirely. Compute the parallel weights once.
+        let parallel = if workers > 1 && routes.len() >= workers * 8 {
+            self.route_plan.work.clear();
+            let mut total = 0usize;
+            for &r in &routes {
                 let route = RouteIdx(r as u32);
-                tt.stops_on(route)
-                    .len()
-                    .saturating_sub(self.route_first_[r])
-                    .saturating_mul(self.transports.chains(route).len())
-            })
-            .sum();
-        let parallel = workers > 1 && routes.len() >= workers * 8 && work >= 32_768;
+                let item = RouteWork {
+                    route: r,
+                    remaining_stops: tt.stops_on(route).len().saturating_sub(self.route_first_[r]),
+                    chains: self.transports.chains(route).len(),
+                };
+                total = total.saturating_add(item.weight());
+                self.route_plan.work.push(item);
+            }
+            if total >= 32_768 {
+                self.route_plan.assign(workers, total);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let route_first = &self.route_first_;
         let scan = RouteScan {
             reverse: self.reverse,
@@ -617,10 +632,14 @@ impl NigiriRaptor {
             let tmp = &mut self.tmp_;
             let marks = &mut self.station_mark_;
             for route in routes {
-                scan.update_route(tt, RouteIdx(route as u32), route_first[route], &mut self.stats_, |loc, time| {
-                    tmp[loc] = best(time, tmp[loc], scan.reverse);
-                    marks.set(loc);
-                });
+                let id = RouteIdx(route as u32);
+                scan.update_route(
+                    tt, id, route_first[route], 0..self.transports.chains(id).len(),
+                    &mut self.stats_, |loc, time| {
+                        tmp[loc] = best(time, tmp[loc], scan.reverse);
+                        marks.set(loc);
+                    },
+                );
             }
             return;
         }
@@ -631,18 +650,9 @@ impl NigiriRaptor {
         }
         // The immutable snapshot includes the previous round, station marks,
         // calendars and pruning bounds. No label/bound changes until the join.
-        // Greedy least-loaded assignment, using remaining stop positions ×
-        // chain count. Avoid sorting or allocating a task per stop event.
-        let mut buckets = vec![Vec::new(); workers];
-        let mut loads = vec![0usize; workers];
-        for &r in &routes {
-            let worker = (0..workers).min_by_key(|&w| loads[w]).unwrap();
-            let route = RouteIdx(r as u32);
-            loads[worker] = loads[worker].saturating_add(
-                tt.stops_on(route).len().saturating_sub(route_first[r])
-                    .saturating_mul(self.transports.chains(route).len()));
-            buckets[worker].push(r);
-        }
+        // Expensive tasks are assigned first. Only independent FIFO chains
+        // may be split; an onboard vehicle scan is never interrupted.
+        let assignments = &self.route_plan.assignments;
         self.route_buffers[..workers]
             .par_iter_mut()
             .enumerate()
@@ -654,13 +664,16 @@ impl NigiriRaptor {
                     stats,
                     ..
                 } = buffer;
-                for &route in &buckets[worker] {
-                    scan.update_route(tt, RouteIdx(route as u32), route_first[route], stats, |loc, time| {
-                        if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
-                            touched.push(loc);
-                        }
-                        arrivals[loc] = best(time, arrivals[loc], scan.reverse);
-                    });
+                for task in &assignments[worker] {
+                    scan.update_route(
+                        tt, RouteIdx(task.route as u32), route_first[task.route],
+                        task.chain_from..task.chain_to, stats, |loc, time| {
+                            if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
+                                touched.push(loc);
+                            }
+                            arrivals[loc] = best(time, arrivals[loc], scan.reverse);
+                        },
+                    );
                 }
             });
         let merge = Instant::now();
@@ -856,19 +869,20 @@ impl RouteScan<'_> {
         tt: &ZeroCopyTimetable<'_>,
         route: RouteIdx,
         first_step: usize,
+        chain_range: std::ops::Range<usize>,
         stats: &mut RaptorStats,
         emit: impl FnMut(usize, DeltaTime),
     ) {
         // Dispatch outside the chain and stop loops.
         match (self.reverse, self.realtime.is_some(), self.ping_bounds.is_some()) {
-            (false, false, false) => self.update_route_inner::<false, false, false>(tt, route, first_step, stats, emit),
-            (false, false, true) => self.update_route_inner::<false, false, true>(tt, route, first_step, stats, emit),
-            (false, true, false) => self.update_route_inner::<false, true, false>(tt, route, first_step, stats, emit),
-            (false, true, true) => self.update_route_inner::<false, true, true>(tt, route, first_step, stats, emit),
-            (true, false, false) => self.update_route_inner::<true, false, false>(tt, route, first_step, stats, emit),
-            (true, false, true) => self.update_route_inner::<true, false, true>(tt, route, first_step, stats, emit),
-            (true, true, false) => self.update_route_inner::<true, true, false>(tt, route, first_step, stats, emit),
-            (true, true, true) => self.update_route_inner::<true, true, true>(tt, route, first_step, stats, emit),
+            (false, false, false) => self.update_route_inner::<false, false, false>(tt, route, first_step, chain_range, stats, emit),
+            (false, false, true) => self.update_route_inner::<false, false, true>(tt, route, first_step, chain_range, stats, emit),
+            (false, true, false) => self.update_route_inner::<false, true, false>(tt, route, first_step, chain_range, stats, emit),
+            (false, true, true) => self.update_route_inner::<false, true, true>(tt, route, first_step, chain_range, stats, emit),
+            (true, false, false) => self.update_route_inner::<true, false, false>(tt, route, first_step, chain_range, stats, emit),
+            (true, false, true) => self.update_route_inner::<true, false, true>(tt, route, first_step, chain_range, stats, emit),
+            (true, true, false) => self.update_route_inner::<true, true, false>(tt, route, first_step, chain_range, stats, emit),
+            (true, true, true) => self.update_route_inner::<true, true, true>(tt, route, first_step, chain_range, stats, emit),
         }
     }
 
@@ -877,15 +891,17 @@ impl RouteScan<'_> {
         tt: &ZeroCopyTimetable<'_>,
         route: RouteIdx,
         first_step: usize,
+        chain_range: std::ops::Range<usize>,
         stats: &mut RaptorStats,
         mut emit: impl FnMut(usize, DeltaTime),
     ) {
-        stats.routes_scanned += 1;
+        // A route split across workers is still counted once.
+        stats.routes_scanned += u64::from(chain_range.start == 0);
         let stops = tt.stops_on(route);
         // Gentian coalesces FIFO chains under a public route. Each chain is
         // an independent Nigiri loader route for transport selection.
         let transports = self.transports;
-        for chain in transports.chains(route) {
+        for chain in &transports.chains(route)[chain_range] {
             let mut onboard: Option<(DeltaTime, &[Delta])> = None;
             for step in first_step..stops.len() {
                 let pos = if REVERSE {
@@ -984,6 +1000,91 @@ impl RouteScan<'_> {
     }
 }
 
+/// O(1) estimate of directional suffix stop visits for this route. Actual
+/// work also depends on calendar selection and pruning.
+#[derive(Clone, Copy, Debug)]
+struct RouteWork {
+    route: usize,
+    remaining_stops: usize,
+    chains: usize,
+}
+impl RouteWork {
+    fn weight(self) -> usize {
+        self.remaining_stops.saturating_mul(self.chains)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RouteTask {
+    route: usize,
+    chain_from: usize,
+    chain_to: usize,
+    weight: usize,
+}
+
+/// Reusable, request-local planner. Group tasks by integer log2 weight and
+/// visit large bins first, avoiding an O(R log R) comparison sort. Within a
+/// bin retain route order. Least-loaded assignment is O(tasks * workers).
+struct RoutePlan {
+    work: Vec<RouteWork>,
+    bins: [Vec<RouteTask>; usize::BITS as usize + 1],
+    assignments: Vec<Vec<RouteTask>>,
+    loads: Vec<usize>,
+}
+impl RoutePlan {
+    fn new() -> Self {
+        Self {
+            work: Vec::new(),
+            bins: std::array::from_fn(|_| Vec::new()),
+            assignments: Vec::new(),
+            loads: Vec::new(),
+        }
+    }
+
+    fn assign(&mut self, workers: usize, total: usize) {
+        debug_assert!(workers > 0);
+        // Split only oversized routes, never a chain's stop sequence.
+        // The number of extra tasks is O(workers); no per-stop tasks.
+        let target = total.div_ceil(workers).max(1);
+        for item in &self.work {
+            let chunk = if item.weight() > target {
+                (target / item.remaining_stops.max(1)).max(1)
+            } else {
+                item.chains.max(1)
+            };
+            let mut from = 0usize;
+            loop {
+                let to = from.saturating_add(chunk).min(item.chains);
+                let weight = item.remaining_stops.saturating_mul(to - from);
+                let bin = (usize::BITS - weight.leading_zeros()) as usize;
+                self.bins[bin].push(RouteTask {
+                    route: item.route, chain_from: from, chain_to: to, weight,
+                });
+                // An empty route also receives one task for accounting.
+                if to == item.chains {
+                    break;
+                }
+                from = to;
+            }
+        }
+        while self.assignments.len() < workers {
+            self.assignments.push(Vec::new());
+        }
+        for assignment in &mut self.assignments[..workers] {
+            assignment.clear();
+        }
+        self.loads.resize(workers, 0);
+        self.loads.fill(0);
+        for bin in self.bins.iter_mut().rev() {
+            for task in bin.drain(..) {
+                let worker = (0..workers).min_by_key(|&w| self.loads[w]).unwrap();
+                self.loads[worker] = self.loads[worker].saturating_add(task.weight);
+                self.assignments[worker].push(task);
+            }
+        }
+    }
+}
+
 struct RouteBuffer {
     reverse: bool,
     arrivals: Vec<DeltaTime>,
@@ -1032,6 +1133,90 @@ impl RouteBuffer {
 mod parallel_tests {
     use super::*;
     use crate::routing_common::timetable::*;
+
+    #[test]
+    fn weighted_plan_balances_a_late_heavy_route_and_reuses_scratch() {
+        let mut plan = RoutePlan::new();
+        // ID-order greedy loads: [40, 8, 8, 8].
+        for route in 0..4 {
+            plan.work.push(RouteWork { route, remaining_stops: 8, chains: 1 });
+        }
+        plan.work.push(RouteWork { route: 4, remaining_stops: 8, chains: 4 });
+        plan.assign(4, 64);
+        assert_eq!(plan.loads, vec![16; 4]);
+        let mut tasks: Vec<_> = plan.assignments.iter().flatten().map(|t|
+            (t.route, t.chain_from, t.chain_to)).collect();
+        tasks.sort_unstable();
+        assert_eq!(tasks, vec![(0,0,1), (1,0,1), (2,0,1), (3,0,1), (4,0,2), (4,2,4)]);
+        plan.work.clear();
+        plan.work.push(RouteWork { route: 9, remaining_stops: 7, chains: 1 });
+        plan.work.push(RouteWork { route: 10, remaining_stops: 7, chains: 0 });
+        plan.assign(2, 7);
+        assert_eq!(plan.loads, vec![7, 0]);
+        assert_eq!(plan.assignments[..2].iter().map(Vec::len).sum::<usize>(), 2);
+        assert!(plan.assignments[..2].iter().flatten().any(|t| t.route == 10 && t.chain_from == 0 && t.chain_to == 0));
+        assert!(plan.bins.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn weighted_plan_schedules_indivisible_heavy_route_first() {
+        let mut plan = RoutePlan::new();
+        for route in 0..8 {
+            plan.work.push(RouteWork { route, remaining_stops: 4, chains: 1 });
+        }
+        plan.work.push(RouteWork { route: 8, remaining_stops: 32, chains: 1 });
+        plan.assign(4, 64);
+        assert_eq!(plan.loads.iter().copied().max(), Some(32));
+        assert_eq!(plan.assignments[0][0].route, 8);
+        assert_eq!(plan.assignments.iter().map(Vec::len).sum::<usize>(), 9);
+    }
+
+    #[test]
+    fn independent_chain_slices_match_whole_route_in_both_directions() {
+        let bytes = network(16, 256).encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let transports = TransportIndex::build(&tt);
+        let route = (0..16).map(RouteIdx)
+            .find(|&r| transports.chains(r).len() > 1)
+            .expect("fixture must contain overtaking/overnight FIFO chains");
+        let n = tt.coordinates().len();
+        let mut marked = Marks::new(n);
+        for stop in 0..n {
+            marked.set(stop);
+        }
+        let lower = vec![0; n];
+        let sensitive = vec![false; n];
+        for reverse in [false, true] {
+            let invalid = if reverse { NEG_INF } else { INF };
+            let previous = vec![if reverse { 28 * 3600 } else { 22 * 3600 }; n];
+            let scan = RouteScan {
+                reverse, base: 20_000 * 86_400,
+                previous: &previous, marked: &marked, lower_bounds: &lower,
+                destination_bound: invalid, ping_bounds: None, transports: &transports,
+                transfer_sensitive: &sensitive, realtime: None,
+            };
+            let count = transports.chains(route).len();
+            let mut whole = vec![invalid; n];
+            let mut split = whole.clone();
+            let mut whole_stats = RaptorStats::default();
+            let mut split_stats = RaptorStats::default();
+            scan.update_route(&tt, route, 0, 0..count, &mut whole_stats, |loc, time| {
+                whole[loc] = best(whole[loc], time, reverse);
+            });
+            for i in (0..count).rev() {
+                scan.update_route(&tt, route, 0, i..i + 1, &mut split_stats, |loc, time| {
+                    split[loc] = best(split[loc], time, reverse);
+                });
+            }
+            assert_eq!(whole, split);
+            assert!(whole.iter().any(|&t| t != invalid));
+            assert_eq!(whole_stats.routes_scanned, 1);
+            assert_eq!(split_stats.routes_scanned, 1);
+            assert_eq!(whole_stats.stop_events_scanned, split_stats.stop_events_scanned);
+            assert_eq!(whole_stats.transport_lookup_probes, split_stats.transport_lookup_probes);
+            assert_eq!(whole_stats.labels_improved, split_stats.labels_improved);
+        }
+    }
 
     // Enough intersecting routes to exercise the production parallel threshold.
     // Different running times, service days and departures produce overtaking
