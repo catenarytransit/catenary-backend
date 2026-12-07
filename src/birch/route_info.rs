@@ -185,13 +185,13 @@ pub async fn route_info(
 
     list_of_shape_ids.dedup();
 
-    let direction_rows = catenary::schema::gtfs::direction_pattern::table
-        .filter(catenary::schema::gtfs::direction_pattern::dsl::chateau.eq(&query.chateau))
+    let direction_rows = catenary::schema::gtfs::source_direction_pattern::table
+        .filter(catenary::schema::gtfs::source_direction_pattern::dsl::chateau.eq(&query.chateau))
         .filter(
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern_id
+            catenary::schema::gtfs::source_direction_pattern::dsl::direction_pattern_id
                 .eq_any(&list_of_direction_patterns),
         )
-        .select(catenary::models::DirectionPatternRow::as_select())
+        .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
         .load(conn)
         .await
         .unwrap();
@@ -697,13 +697,13 @@ pub async fn route_info_v2(
 
     list_of_shape_ids.dedup();
 
-    let direction_rows = catenary::schema::gtfs::direction_pattern::table
-        .filter(catenary::schema::gtfs::direction_pattern::dsl::chateau.eq(&query.chateau))
+    let direction_rows = catenary::schema::gtfs::source_direction_pattern::table
+        .filter(catenary::schema::gtfs::source_direction_pattern::dsl::chateau.eq(&query.chateau))
         .filter(
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern_id
+            catenary::schema::gtfs::source_direction_pattern::dsl::direction_pattern_id
                 .eq_any(&list_of_direction_patterns),
         )
-        .select(catenary::models::DirectionPatternRow::as_select())
+        .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
         .load(conn)
         .await
         .unwrap();

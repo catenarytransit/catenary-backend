@@ -1385,12 +1385,12 @@ async fn fetch_chateau_data(
                     "nearest_direction_rows",
                     stops_to_check.len(),
                     pool,
-                    crate::schema::gtfs::direction_pattern::dsl::direction_pattern
-                        .filter(crate::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
+                    crate::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                        .filter(crate::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
                         .filter(
-                            crate::schema::gtfs::direction_pattern::stop_id.eq_any(&stops_to_check),
+                            crate::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stops_to_check),
                         )
-                        .select(crate::models::DirectionPatternRow::as_select()),
+                        .select(crate::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS),
                     crate::models::DirectionPatternRow
                 )
             .unwrap_or_default();
@@ -1435,10 +1435,10 @@ async fn fetch_chateau_data(
                 "direction_rows",
                 stop_batch.len(),
                 pool,
-                crate::schema::gtfs::direction_pattern::dsl::direction_pattern
-                    .filter(crate::schema::gtfs::direction_pattern::chateau.eq(&chateau))
-                    .filter(crate::schema::gtfs::direction_pattern::stop_id.eq_any(stop_batch))
-                    .select(crate::models::DirectionPatternRow::as_select()),
+                crate::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                    .filter(crate::schema::gtfs::source_direction_pattern::chateau.eq(&chateau))
+                    .filter(crate::schema::gtfs::source_direction_pattern::stop_id.eq_any(stop_batch))
+                    .select(crate::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS),
                 crate::models::DirectionPatternRow
             )
         })
@@ -2859,7 +2859,8 @@ impl PreparedNearby {
                 let priority_timings = priority_timings.clone();
                 async move {
                     use crate::schema::gtfs::{
-                        direction_pattern as rows, direction_pattern_meta as meta, routes,
+                        source_direction_pattern as rows, source_direction_pattern_meta as meta,
+                        source_routes as routes,
                     };
                     let ids: Vec<String> = distances.keys().cloned().collect();
                     let input_ids = ids.len();
@@ -2870,15 +2871,13 @@ impl PreparedNearby {
                         .inner_join(
                             meta::table.on(rows::chateau
                                 .eq(meta::chateau)
-                                .and(rows::onestop_feed_id.eq(meta::onestop_feed_id))
-                                .and(rows::attempt_id.eq(meta::attempt_id))
+                                .and(rows::source_id.eq(meta::source_id))
                                 .and(rows::direction_pattern_id.eq(meta::direction_pattern_id))),
                         )
                         .inner_join(
                             routes::table.on(routes::chateau
                                 .eq(meta::chateau)
-                                .and(routes::onestop_feed_id.eq(meta::onestop_feed_id))
-                                .and(routes::attempt_id.eq(meta::attempt_id))
+                                .and(routes::source_id.eq(meta::source_id))
                                 .and(routes::route_id.nullable().eq(meta::route_id))),
                         )
                         .filter(rows::chateau.eq(&chateau))

@@ -483,12 +483,12 @@ async fn fetch_chateau_intermediate(
         if !stops_to_check.is_empty() {
             let mut conn = pool.get().await.unwrap();
             let direction_rows: Vec<catenary::models::DirectionPatternRow> =
-                catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                    .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
+                catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                    .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
                     .filter(
-                        catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stops_to_check),
+                        catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stops_to_check),
                     )
-                    .select(catenary::models::DirectionPatternRow::as_select())
+                    .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                     .load(&mut conn)
                     .await
                     .unwrap_or_default();
@@ -518,10 +518,10 @@ async fn fetch_chateau_intermediate(
     // 3. Optimized Fetch Pipeline (The "OSM-ification")
     let mut dir_conn = pool.get().await.unwrap();
     let direction_rows_list: Vec<catenary::models::DirectionPatternRow> =
-        catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-            .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
-            .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&final_stop_ids))
-            .select(catenary::models::DirectionPatternRow::as_select())
+        catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+            .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
+            .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&final_stop_ids))
+            .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
             .load(&mut dir_conn)
             .await
             .unwrap_or_default();

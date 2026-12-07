@@ -6,6 +6,13 @@ on:
       - 'migrations/**'
       - 'src/gentian/**'
       - 'tests/sql/source_id_migration_fixture.sql'
+      - 'tests/sql/source_direction_pattern_reader_fixture.sql'
+      - 'src/schema.rs'
+      - 'src/nearby_departures.rs'
+      - 'src/globeflower/**'
+      - 'src/osm_station_rank_and_clean/**'
+      - 'src/birch/**'
+      - 'src/spruce/**'
       - 'scripts/source_id_storage_probe.sql'
       - '.github/workflows/source-id-migration.yml'
   workflow_dispatch:
@@ -32,3 +39,5 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Test expand, new attempt registration, scoping, rollback
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/source_id_migration_fixture.sql
+      - name: Verify source-scoped direction pattern join multiplicity
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/source_direction_pattern_reader_fixture.sql
