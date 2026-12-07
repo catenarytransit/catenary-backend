@@ -40,14 +40,14 @@ WITH active AS MATERIALIZED (
       ON d.source_id=m.source_id
       AND d.direction_pattern_id=m.direction_pattern_id
     LEFT JOIN gtfs.source_routes r ON r.source_id=m.source_id AND r.route_id=m.route_id
-    WHERE m.source_id=m
+    WHERE m.source_id=$1
       AND m.itinerary_pattern_id=ANY($2::text[])
 ), v2_structures AS MATERIALIZED (
     SELECT DISTINCT t.structure_id, a.route_id, a.row_count, a.route_type,
            a.direction_key, a.headsign, a.headsigns, a.agency_id
     FROM gtfs.source_maple_v2_trip_major t
     JOIN active a USING (itinerary_pattern_id)
-    WHERE t.source_id=t
+    WHERE t.source_id=$1
 ), occurrences AS (
     SELECT s.stop_id, v.route_id, v.route_type, v.direction_key, v.headsign,
            COALESCE(NULLIF(s.metadata->>'stop_headsign',''),
@@ -58,7 +58,7 @@ WITH active AS MATERIALIZED (
            (s.metadata->>'drop_off_type')::smallint AS dropoff
     FROM v2_structures v
     JOIN gtfs.source_maple_v2_stop_metadata_reader s ON s.structure_id=v.structure_id
-    WHERE s.source_id=s
+    WHERE s.source_id=$1
     UNION ALL
     SELECT p.stop_id, a.route_id, a.route_type, a.direction_key, a.headsign,
            a.headsigns[p.stop_headsign_idx::integer+1],
@@ -66,10 +66,10 @@ WITH active AS MATERIALIZED (
            p.pickup_type, p.drop_off_type
     FROM active a
     JOIN gtfs.source_itinerary_pattern p USING (itinerary_pattern_id)
-    WHERE p.source_id=p
+    WHERE p.source_id=$1
       AND NOT EXISTS (
         SELECT 1 FROM gtfs.source_maple_v2_trip_major t
-        WHERE t.source_id=t
+        WHERE t.source_id=$1
           AND t.itinerary_pattern_id=p.itinerary_pattern_id
       )
 )
