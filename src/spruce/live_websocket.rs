@@ -911,3 +911,54 @@ impl Handler<ChateauUpdate> for LiveLocationsWebSocket {
         self.process_map_update(&msg.chateau_id, &msg.response, ctx);
     }
 }
+
+#[cfg(test)]
+mod route_metadata_tests {
+    use super::*;
+
+    fn style(color: &str) -> Arc<MapRouteMetadata> {
+        Arc::new(MapRouteMetadata {
+            short_name: Some("42".into()),
+            long_name: None,
+            color: Some(color.into()),
+            text_color: None,
+            route_type: 3,
+        })
+    }
+
+    #[test]
+    fn sends_only_visible_new_or_changed_routes() {
+        let mut source = ahash::AHashMap::new();
+        source.insert("a".into(), style("#ff0000"));
+        source.insert("b".into(), style("#00ff00"));
+        let (sent, first) = route_metadata_delta(HashSet::from(["a"]), &source, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first["a"].as_ref().unwrap().color.as_deref(), Some("#ff0000"));
+        let (sent, unchanged) = route_metadata_delta(HashSet::from(["a"]), &source, Some(&sent));
+        assert!(unchanged.is_empty());
+        source.insert("a".into(), style("#0000ff"));
+        let (sent, changed) = route_metadata_delta(HashSet::from(["a", "b"]), &source, Some(&sent));
+        assert_eq!(changed.len(), 2);
+        source.remove("a");
+        let (sent, removed) = route_metadata_delta(HashSet::from(["a", "b"]), &source, Some(&sent));
+        assert_eq!(removed.len(), 1);
+        assert!(removed["a"].is_none());
+        let (sent, repeated) = route_metadata_delta(HashSet::from(["b"]), &source, Some(&sent));
+        assert!(repeated.is_empty());
+        assert!(!sent.contains_key("a"));
+        let (_, reconnect) = route_metadata_delta(HashSet::from(["b"]), &source, None);
+        assert_eq!(reconnect.len(), 1);
+    }
+
+    #[test]
+    fn legacy_wire_format_omits_empty_metadata() {
+        let response = EachChateauResponseV2 {
+            categories: Some(PositionDataCategoryV2::default()),
+            route_metadata: BTreeMap::new(),
+        };
+        let json = serde_json::to_value(response).unwrap();
+        assert!(json.get("route_metadata").is_none());
+        let decoded: EachChateauResponseV2 = serde_json::from_value(json).unwrap();
+        assert!(decoded.route_metadata.is_empty());
+    }
+}
