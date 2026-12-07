@@ -37,29 +37,28 @@ pub type StopDataResult = (
 const STOP_ITINERARY_SQL: &str = r#"
 WITH stop_rows AS MATERIALIZED (
     SELECT
-        ip.onestop_feed_id, ip.attempt_id, ip.itinerary_pattern_id,
+        ip.source_id, ip.onestop_feed_id, ip.attempt_id, ip.itinerary_pattern_id,
         ip.stop_sequence, ip.arrival_time_since_start,
         ip.departure_time_since_start, ip.interpolated_time_since_start,
         ip.stop_id, ip.chateau, ip.gtfs_stop_sequence,
         ip.timepoint, ip.stop_headsign_idx, ip.pickup_type, ip.drop_off_type
-    FROM gtfs.itinerary_pattern ip
+    FROM gtfs.source_itinerary_pattern ip
     WHERE ip.chateau = $1 AND ip.stop_id = ANY($2)
 ),
 pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
+    SELECT DISTINCT source_id, itinerary_pattern_id
     FROM stop_rows
 ),
 metadata AS MATERIALIZED (
-    SELECT k.onestop_feed_id, k.attempt_id, k.itinerary_pattern_id,
+    SELECT k.source_id, k.itinerary_pattern_id,
            m.trip_headsign, m.trip_headsign_translations, m.shape_id,
            m.timezone, m.route_id, m.direction_pattern_id, m.row_count
     FROM pattern_keys k
     CROSS JOIN LATERAL (
         SELECT im.trip_headsign, im.trip_headsign_translations, im.shape_id,
                im.timezone, im.route_id, im.direction_pattern_id, im.row_count
-        FROM gtfs.itinerary_pattern_meta im
-        WHERE im.onestop_feed_id = k.onestop_feed_id
-          AND im.attempt_id = k.attempt_id
+        FROM gtfs.source_itinerary_pattern_meta im
+        WHERE im.source_id = k.source_id
           AND im.itinerary_pattern_id = k.itinerary_pattern_id
           AND im.chateau = $1
           AND ($3::text[] IS NULL OR im.direction_pattern_id = ANY($3))
@@ -70,7 +69,7 @@ SELECT s.*, ARRAY[]::text[] AS trip_ids,
        m.trip_headsign, m.trip_headsign_translations, m.shape_id,
        m.timezone, m.route_id, m.direction_pattern_id, m.row_count
 FROM stop_rows s
-JOIN metadata m USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
+JOIN metadata m USING (source_id, itinerary_pattern_id)
 "#;
 
 // Avoid naming an embedded field `row`: Diesel's generated QueryableByName
@@ -822,8 +821,8 @@ mod stop_itinerary_query_tests {
             assert!(STOP_ITINERARY_SQL.contains(&format!("{name} AS MATERIALIZED")));
         }
         assert!(STOP_ITINERARY_SQL.contains("ip.stop_id = ANY($2)"));
-        assert!(STOP_ITINERARY_SQL.contains("im.onestop_feed_id = k.onestop_feed_id"));
-        assert!(STOP_ITINERARY_SQL.contains("im.attempt_id = k.attempt_id"));
+        assert!(STOP_ITINERARY_SQL.contains("im.source_id = k.source_id"));
+        assert!(STOP_ITINERARY_SQL.contains("USING (source_id, itinerary_pattern_id)"));
         assert!(STOP_ITINERARY_SQL.contains("im.itinerary_pattern_id = k.itinerary_pattern_id"));
         assert!(STOP_ITINERARY_SQL.contains("OFFSET 0"));
         assert!(!STOP_ITINERARY_SQL.contains("im.trip_ids"));
@@ -877,6 +876,12 @@ VALUES
     ('f1','a1','p',1,'far','test',2::oid,0,0),
     ('f1','a1','p',2,'near','test',3::oid,0,0),
     ('f1','a1','orphan',0,'near','test',1::oid,0,0);
+CREATE TEMP TABLE source_registry (source_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, onestop_feed_id text NOT NULL, attempt_id text NOT NULL, UNIQUE(onestop_feed_id, attempt_id));
+INSERT INTO source_registry (onestop_feed_id, attempt_id)
+SELECT DISTINCT onestop_feed_id, attempt_id FROM itinerary_pattern_meta;
+CREATE TEMP VIEW source_itinerary_pattern AS SELECT s.source_id, t.* FROM itinerary_pattern t JOIN source_registry s USING (onestop_feed_id, attempt_id);
+CREATE TEMP VIEW source_itinerary_pattern_meta AS SELECT s.source_id, t.* FROM itinerary_pattern_meta t JOIN source_registry s USING (onestop_feed_id, attempt_id);
+
 "#,
         )
         .await
