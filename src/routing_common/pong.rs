@@ -1720,6 +1720,89 @@ mod tests {
     }
 
     #[test]
+    fn middle_ride_refinement_uses_added_run_and_never_resurrects_cancelled_static() {
+        use crate::routing_common::timetable::TransportIdx;
+        let bytes = timetable(&[
+            (0, 1, 8 * 3600, 300),
+            (1, 2, 8 * 3600 + 600, 600),
+            (2, 3, 8 * 3600 + 1800, 300),
+            (1, 2, 8 * 3600 + 360, 60),
+        ], false).encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let transports = TransportIndex::build(&tt);
+        let base = 20_000_i64 * 86_400 + 8 * 3600;
+        let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
+        // The scheduled fastest alternative is cancelled. An ADDED dynamic
+        // run still improves the original middle ride, using its real events.
+        builder.cancel_static(TransportIdx(3), DayIdx(0)).unwrap();
+        builder.add_run(RtRunInput {
+            source: SourceIdx(0),
+            original: None,
+            service_date: 20_000,
+            external_id: Some("5:middle-extra::20000".into()),
+            pattern: RtPatternInput::Stops([1, 0, 2].into_iter()
+                .map(|stop| PackedStop::new(LocationIdx(stop), true, true, true, true).unwrap())
+                .collect()),
+            event_times: vec![base + 480, base + 540, base + 550, base + 720],
+            metadata: None,
+        }).unwrap();
+        let snapshot = RegionRealtimeSnapshot::compose(
+            &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
+            vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
+        ).unwrap();
+        let ride = |route: u32, from_stop, to_stop, departure, arrival| Leg::Ride {
+            from_stop, to_stop, route, transport: route, service_day: 0,
+            board_stop_index: 0, alight_stop_index: 1,
+            departure_unix_seconds: base + departure, arrival_unix_seconds: base + arrival,
+            realtime: None,
+        };
+        let mut j = Journey {
+            departure_unix_seconds: base,
+            arrival_unix_seconds: base + 2100,
+            boardings: 3,
+            legs: vec![
+                Leg::Access { to_stop: 0, seconds: 0 },
+                ride(0, 0, 1, 0, 300),
+                Leg::Transfer { from_stop: 1, to_stop: 1, seconds: 0 },
+                ride(1, 1, 2, 600, 1200),
+                Leg::Transfer { from_stop: 2, to_stop: 2, seconds: 0 },
+                ride(2, 2, 3, 1800, 2100),
+                Leg::Egress { from_stop: 3, seconds: 0 },
+            ],
+        };
+        let mut q = Query {
+            departure_unix_seconds: base,
+            access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
+            egress: vec![WalkingEndpoint { stop: LocationIdx(3), seconds: 0 }],
+            direct_walk_seconds: None,
+            max_boardings: 3,
+            max_duration_seconds: 3600,
+            allowed_modes: 1 << 2,
+        };
+        let mut stats = RaptorStats::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
+        // The ADDED run's class is unknown; the existing mode policy excludes
+        // it for restricted queries. The cancelled route cannot replace it.
+        assert!(!improve_middle_rides(&tt, &transports, &q, Some(&snapshot),
+            &mut j, &mut stats, deadline));
+        q.allowed_modes = u16::MAX;
+        assert!(improve_middle_rides(&tt, &transports, &q, Some(&snapshot),
+            &mut j, &mut stats, deadline));
+        assert!(matches!(&j.legs[3], Leg::Ride {
+            route: u32::MAX, transport: u32::MAX, realtime: Some(rt),
+            board_stop_index: 0, alight_stop_index: 2, arrival_unix_seconds, ..
+        } if *arrival_unix_seconds == base + 720 && rt.publication_seq == snapshot.publication_seq));
+        assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
+        assert_eq!(j.departure_unix_seconds, base);
+        assert_eq!(j.arrival_unix_seconds, base + 2100);
+        assert_eq!(j.boardings, 3);
+        // A second pass has no strictly better feasible alternative.
+        assert!(!improve_middle_rides(&tt, &transports, &q, Some(&snapshot),
+            &mut j, &mut stats, deadline));
+    }
+
+    #[test]
     fn pong_does_not_return_cancelled_static_run() {
         let bytes = timetable(&[(0, 2, 8 * 3600, 600)], false).encode().unwrap();
         let tt = ZeroCopyTimetable::new(&bytes).unwrap();
