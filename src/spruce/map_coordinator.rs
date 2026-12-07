@@ -119,7 +119,7 @@ pub struct SubCategoryAskParamsV2 {
     pub z_level: Option<u8>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BoundsInputV3 {
     pub level5: BoundsInputPerLevel,
     pub level7: BoundsInputPerLevel,
@@ -127,7 +127,7 @@ pub struct BoundsInputV3 {
     pub level12: BoundsInputPerLevel,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BoundsInputPerLevel {
     pub min_x: u32,
     pub max_x: u32,
@@ -318,9 +318,10 @@ pub fn precompute_chateau_map(response: &GetVehicleLocationsResponse) -> Precomp
     };
 
     let route_metadata = response.vehicle_route_cache.as_ref().map(|routes| {
-        routes.iter().map(|(id, route)| {
-            (id.clone(), Arc::new(MapRouteMetadata::from(route)))
-        }).collect()
+        routes
+            .iter()
+            .map(|(id, route)| (id.clone(), Arc::new(MapRouteMetadata::from(route))))
+            .collect()
     });
 
     PrecomputedChateauMap {
