@@ -12,17 +12,20 @@
 
 use crate::routing_common::nigiri_raptor::{NigiriRaptor, PointJourney};
 use crate::routing_common::profile_compact::LowerBoundTopology;
+use crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
+#[cfg(test)]
 use crate::routing_common::profile_compact_reconstruct::valid_journey;
 use crate::routing_common::profile_search::{ProfileOptions, sort_journeys_for_response};
 use crate::routing_common::raptor_query::{
-    Journey, Leg, Query, RaptorStats, transport_event_second,
+    Journey, Leg, Query, RaptorStats, RtRideRef, transport_event_second,
 };
+use crate::routing_common::realtime_overlay::RtPatternRef;
 use crate::routing_common::realtime_region::RegionRealtimeSnapshot;
-use crate::routing_common::timetable::{LocationIdx, ZeroCopyTimetable};
+use crate::routing_common::timetable::{DayIdx, LocationIdx, ZeroCopyTimetable};
 use crate::routing_common::transport_index::TransportIndex;
 use anyhow::{Result, ensure};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -463,7 +466,31 @@ pub(crate) fn route_pong_observed(
                     point,
                 );
                 match journey {
-                    Ok(valid) => matched.journey = Some(valid),
+                    Ok(mut valid) => {
+                        // Finalize once, before caching or emitting a candidate.
+                        // Nigiri's earliest-middle-ride refinement is forward-only,
+                        // but its direct-run search includes realtime transports.
+                        if !arrive_by && Instant::now() < deadline {
+                            let changed = improve_middle_rides(
+                                tt, &transports, &kernel_query,
+                                state.realtime.as_deref(), &mut valid,
+                                &mut state.stats_, deadline,
+                            );
+                            if changed {
+                                let mut optimized = valid.clone();
+                                crate::routing_common::transfer_optimizer::optimize_journey_with_realtime(
+                                    tt, &state.importance, &kernel_query,
+                                    state.realtime.as_deref(), &mut optimized,
+                                );
+                                if valid_journey_with_realtime(
+                                    tt, &kernel_query, &optimized, state.realtime.as_deref(),
+                                ) {
+                                    valid = optimized;
+                                }
+                            }
+                        }
+                        matched.journey = Some(valid);
+                    },
                     Err(error) => {
                         state.stats_.profile_journeys_rejected += 1;
                         matched.rejected = true;
@@ -562,14 +589,6 @@ pub(crate) fn route_pong_observed(
         searched_until
     });
 
-    // Nigiri's final forward-only refinement replaces the middle vehicle in
-    // ride/walk/ride/walk/ride windows with the earliest feasible direct one.
-    // There are no vias or realtime/TD footpaths in Edelweiss's Query type.
-    if !arrive_by && state.realtime.is_none() {
-        for journey in &mut journeys {
-            improve_middle_rides(tt, &transports, request, journey, &mut stats, deadline);
-        }
-    }
     if let Some(seconds) = request
         .direct_walk_seconds
         .filter(|&d| d <= max_travel_time)
@@ -593,7 +612,10 @@ pub(crate) fn route_pong_observed(
 fn alternative_walks(tt: &ZeroCopyTimetable<'_>, stop: u32, outgoing: bool) -> HashMap<u32, u32> {
     // lookup_footpath with kExact: a reflexive connection includes the
     // station change time; a non-reflexive connection uses its footpath.
-    let mut walks = HashMap::from([(stop, tt.station_change_seconds(stop as usize))]);
+    let mut walks = HashMap::new();
+    if let Some(change) = change_time(tt, stop, stop) {
+        walks.insert(stop, change);
+    }
     let paths = if outgoing {
         tt.footpaths_from(LocationIdx(stop))
     } else {
@@ -620,16 +642,19 @@ fn change_time(tt: &ZeroCopyTimetable<'_>, from: u32, to: u32) -> Option<u32> {
     )
 }
 
-/// Static counterpart of get_earliest_alternative/get_direct_journeys. FIFO
-/// compressed chains give each route-pair generator's first feasible trip;
-/// the minimum alighting-walk arrival is the upstream merge-heap's head.
+/// Counterpart of Nigiri get_earliest_alternative/get_direct_journeys.
+/// Query only incident static routes and realtime patterns, using the exact
+/// pinned publication. Static FIFO chains skip replaced/cancelled instances.
 fn earliest_alternative(
     tt: &ZeroCopyTimetable<'_>,
     transports: &TransportIndex,
+    snapshot: Option<&RegionRealtimeSnapshot>,
+    allowed_modes: u16,
     from: u32,
     to: u32,
     from_arrival: i64,
     to_departure: i64,
+    mut best_score: (i64, u64),
     stats: &mut RaptorStats,
     deadline: Instant,
 ) -> Option<[Leg; 3]> {
@@ -649,10 +674,12 @@ fn earliest_alternative(
         .collect::<Vec<_>>();
     routes.sort_unstable_by_key(|r| r.0);
     let mut best = None;
-    let mut best_arrival = i64::MAX;
     for route in routes {
         if Instant::now() >= deadline {
             break;
+        }
+        if !crate::routing_common::mode_filter::allows_route(tt, route, allowed_modes) {
+            continue;
         }
         // direct.cc::for_each_pair: first boarding, next alighting, then
         // continue after that pair. Repeated stop indices remain distinct.
@@ -676,7 +703,11 @@ fn earliest_alternative(
                 let limit = to_departure.saturating_sub(i64::from(egress.max(change_after)));
                 for chain in transports.chains(route) {
                     let Some(selected) =
-                        chain.select(tt, board_pos * 2, ready, false, limit, 0, stats)
+                        chain.select_filtered(tt, board_pos * 2, ready, false, limit, 0, stats,
+                            |transport, day| snapshot.is_none_or(|rt| {
+                                !rt.is_static_suppressed(transport, DayIdx(day as u16))
+                            }),
+                        )
                     else {
                         continue;
                     };
@@ -688,11 +719,12 @@ fn earliest_alternative(
                     else {
                         continue;
                     };
-                    let walk_arrival = arrival.saturating_add(i64::from(egress));
-                    if arrival > limit || walk_arrival >= best_arrival {
+                    let score = (arrival.saturating_add(i64::from(egress)),
+                        u64::from(access) + u64::from(egress));
+                    if arrival > limit || score >= best_score {
                         continue;
                     }
-                    best_arrival = walk_arrival;
+                    best_score = score;
                     best = Some([
                         Leg::Transfer {
                             from_stop: from,
@@ -723,6 +755,89 @@ fn earliest_alternative(
             }
         }
     }
+    // Dynamic patterns do not necessarily have a static route ID. Intersect
+    // the sparse incident-pattern sets instead of scanning the region overlay.
+    if let Some(rt) = snapshot.filter(|s| s.is_published()) {
+        let from_patterns: BTreeSet<_> = boarding.keys()
+            .flat_map(|&stop| rt.patterns_at(LocationIdx(stop)).iter().copied())
+            .collect();
+        let to_patterns: BTreeSet<_> = alighting.keys()
+            .flat_map(|&stop| rt.patterns_at(LocationIdx(stop)).iter().copied())
+            .collect();
+        'patterns: for &pattern in from_patterns.intersection(&to_patterns) {
+            let Some(stops) = rt.stops(tt, pattern) else { continue };
+            for handle in rt.run_handles_for(pattern) {
+                if Instant::now() >= deadline {
+                    break 'patterns;
+                }
+                if !crate::routing_common::mode_filter::allows_realtime_run(tt, rt, handle, allowed_modes) {
+                    continue;
+                }
+                let Some(run) = rt.run(handle) else { continue };
+                if run.pattern != pattern.pattern {
+                    continue;
+                }
+                let original = run.original;
+                let route = match run.pattern {
+                    RtPatternRef::Static(route) => route,
+                    RtPatternRef::Dynamic(_) => original.and_then(|o| {
+                        tt.transport_route().get(o.transport as usize).map(|r| r.0)
+                    }).unwrap_or(u32::MAX),
+                };
+                // A run is chronological; retain the feasible boarding with
+                // the least walk so far. Evaluate alighting before boarding
+                // at the same occurrence, preventing zero-length rides.
+                let mut boarded: Option<(usize, u32, i64)> = None;
+                for (pos, stop) in stops.iter().enumerate() {
+                    let loc = stop.location().0;
+                    if let Some((board_pos, access, departure)) = boarded {
+                        if stop.inbound() {
+                            if let Some(&egress) = alighting.get(&loc) {
+                                if let (Some(arrival), Some(change)) = (
+                                    rt.run_event_time(handle, pos * 2 - 1),
+                                    change_time(tt, loc, to),
+                                ) {
+                                    let score = (arrival.saturating_add(i64::from(egress)),
+                                        u64::from(access) + u64::from(egress));
+                                    if arrival >= departure
+                                        && arrival.saturating_add(i64::from(egress.max(change))) <= to_departure
+                                        && score < best_score
+                                    {
+                                        best_score = score;
+                                        let board_loc = stops[board_pos].location().0;
+                                        best = Some([
+                                            Leg::Transfer { from_stop: from, to_stop: board_loc, seconds: access },
+                                            Leg::Ride {
+                                                from_stop: board_loc, to_stop: loc, route,
+                                                transport: original.map_or(u32::MAX, |o| o.transport),
+                                                service_day: original.map_or(0, |o| o.day),
+                                                board_stop_index: board_pos, alight_stop_index: pos,
+                                                departure_unix_seconds: departure, arrival_unix_seconds: arrival,
+                                                realtime: Some(RtRideRef { publication_seq: rt.publication_seq, run: handle, pattern }),
+                                            },
+                                            Leg::Transfer { from_stop: loc, to_stop: to, seconds: egress },
+                                        ]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if pos + 1 >= stops.len() || !stop.outbound() {
+                        continue;
+                    }
+                    let Some(&access) = boarding.get(&loc) else { continue };
+                    let Some(change) = change_time(tt, from, loc) else { continue };
+                    let Some(departure) = rt.run_event_time(handle, pos * 2) else { continue };
+                    if departure >= from_arrival.saturating_add(i64::from(access.max(change)))
+                        && departure <= to_departure
+                        && boarded.is_none_or(|(_, old_walk, _)| access < old_walk)
+                    {
+                        boarded = Some((pos, access, departure));
+                    }
+                }
+            }
+        }
+    }
     best
 }
 
@@ -730,23 +845,28 @@ fn improve_middle_rides(
     tt: &ZeroCopyTimetable<'_>,
     transports: &TransportIndex,
     q: &Query,
+    snapshot: Option<&RegionRealtimeSnapshot>,
     journey: &mut Journey,
     stats: &mut RaptorStats,
     deadline: Instant,
-) {
+) -> bool {
     if journey.legs.len() < 5 {
-        return;
+        return false;
     }
+    let mut changed = false;
     for i in 0..=journey.legs.len() - 5 {
+        if Instant::now() >= deadline {
+            break;
+        }
         let (
             Leg::Ride {
                 to_stop: from,
                 arrival_unix_seconds: arrival,
                 ..
             },
-            Leg::Transfer { .. },
-            Leg::Ride { .. },
-            Leg::Transfer { .. },
+            Leg::Transfer { seconds: old_access, .. },
+            Leg::Ride { arrival_unix_seconds: old_arrival, .. },
+            Leg::Transfer { seconds: old_egress, .. },
             Leg::Ride {
                 from_stop: to,
                 departure_unix_seconds: departure,
@@ -763,7 +883,10 @@ fn improve_middle_rides(
             continue;
         };
         let Some(replacement) = earliest_alternative(
-            tt, transports, *from, *to, *arrival, *departure, stats, deadline,
+            tt, transports, snapshot, q.allowed_modes, *from, *to, *arrival, *departure,
+            (old_arrival.saturating_add(i64::from(*old_egress)),
+                u64::from(*old_access) + u64::from(*old_egress)),
+            stats, deadline,
         ) else {
             continue;
         };
@@ -773,10 +896,12 @@ fn improve_middle_rides(
         }
         // Pair-specific GTFS restrictions and Catenary's exact footpath
         // representation remain authoritative after the upstream refinement.
-        if valid_journey(tt, q, &improved) {
+        if valid_journey_with_realtime(tt, q, &improved, snapshot) {
             *journey = improved;
+            changed = true;
         }
     }
+    changed
 }
 
 #[cfg(test)]
@@ -1592,6 +1717,89 @@ mod tests {
                 "no valid mixed transfer for reverse={reverse}: {journeys:?}"
             );
         }
+    }
+
+    #[test]
+    fn middle_ride_refinement_uses_added_run_and_never_resurrects_cancelled_static() {
+        use crate::routing_common::timetable::TransportIdx;
+        let bytes = timetable(&[
+            (0, 1, 8 * 3600, 300),
+            (1, 2, 8 * 3600 + 600, 600),
+            (2, 3, 8 * 3600 + 1800, 300),
+            (1, 2, 8 * 3600 + 360, 60),
+        ], false).encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let transports = TransportIndex::build(&tt);
+        let base = 20_000_i64 * 86_400 + 8 * 3600;
+        let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
+        // The scheduled fastest alternative is cancelled. An ADDED dynamic
+        // run still improves the original middle ride, using its real events.
+        builder.cancel_static(TransportIdx(3), DayIdx(0)).unwrap();
+        builder.add_run(RtRunInput {
+            source: SourceIdx(0),
+            original: None,
+            service_date: 20_000,
+            external_id: Some("5:middle-extra::20000".into()),
+            pattern: RtPatternInput::Stops([1, 0, 2].into_iter()
+                .map(|stop| PackedStop::new(LocationIdx(stop), true, true, true, true).unwrap())
+                .collect()),
+            event_times: vec![base + 480, base + 540, base + 550, base + 720],
+            metadata: None,
+        }).unwrap();
+        let snapshot = RegionRealtimeSnapshot::compose(
+            &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
+            vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
+        ).unwrap();
+        let ride = |route: u32, from_stop, to_stop, departure, arrival| Leg::Ride {
+            from_stop, to_stop, route, transport: route, service_day: 0,
+            board_stop_index: 0, alight_stop_index: 1,
+            departure_unix_seconds: base + departure, arrival_unix_seconds: base + arrival,
+            realtime: None,
+        };
+        let mut j = Journey {
+            departure_unix_seconds: base,
+            arrival_unix_seconds: base + 2100,
+            boardings: 3,
+            legs: vec![
+                Leg::Access { to_stop: 0, seconds: 0 },
+                ride(0, 0, 1, 0, 300),
+                Leg::Transfer { from_stop: 1, to_stop: 1, seconds: 0 },
+                ride(1, 1, 2, 600, 1200),
+                Leg::Transfer { from_stop: 2, to_stop: 2, seconds: 0 },
+                ride(2, 2, 3, 1800, 2100),
+                Leg::Egress { from_stop: 3, seconds: 0 },
+            ],
+        };
+        let mut q = Query {
+            departure_unix_seconds: base,
+            access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
+            egress: vec![WalkingEndpoint { stop: LocationIdx(3), seconds: 0 }],
+            direct_walk_seconds: None,
+            max_boardings: 3,
+            max_duration_seconds: 3600,
+            allowed_modes: 1 << 2,
+        };
+        let mut stats = RaptorStats::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
+        // The ADDED run's class is unknown; the existing mode policy excludes
+        // it for restricted queries. The cancelled route cannot replace it.
+        assert!(!improve_middle_rides(&tt, &transports, &q, Some(&snapshot),
+            &mut j, &mut stats, deadline));
+        q.allowed_modes = u16::MAX;
+        assert!(improve_middle_rides(&tt, &transports, &q, Some(&snapshot),
+            &mut j, &mut stats, deadline));
+        assert!(matches!(&j.legs[3], Leg::Ride {
+            route: u32::MAX, transport: u32::MAX, realtime: Some(rt),
+            board_stop_index: 0, alight_stop_index: 2, arrival_unix_seconds, ..
+        } if *arrival_unix_seconds == base + 720 && rt.publication_seq == snapshot.publication_seq));
+        assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
+        assert_eq!(j.departure_unix_seconds, base);
+        assert_eq!(j.arrival_unix_seconds, base + 2100);
+        assert_eq!(j.boardings, 3);
+        // A second pass has no strictly better feasible alternative.
+        assert!(!improve_middle_rides(&tt, &transports, &q, Some(&snapshot),
+            &mut j, &mut stats, deadline));
     }
 
     #[test]
