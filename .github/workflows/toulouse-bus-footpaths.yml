@@ -55,9 +55,16 @@ jobs:
           --health-timeout 5s
           --health-retries 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: false
+      # The repository has an unused temp/pfaedle gitlink without a URL.
+      # Match the existing SoCal workflow and avoid checkout submodule cleanup.
+      - name: Checkout exact benchmark revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/checkout@v4
         with:
           repository: catenarytransit/catenary-atlas
@@ -102,12 +109,18 @@ jobs:
           files=(src/gentian/bus_footpath_pruning.rs src/gentian/compile.rs src/gentian/footpaths.rs src/gentian/main.rs)
           trap 'git restore --source=HEAD -- "${files[@]}"' EXIT
           git restore --source="$BASELINE_REV" -- "${files[@]}"
+          # Cargo.lock is intentionally gitignored in this repository. Resolve
+          # dependencies once, then keep exactly that lockfile for both builds.
+          cargo generate-lockfile
+          cp Cargo.lock benchmark-results/Cargo.lock
+          sha256sum Cargo.lock > benchmark-results/dependency-lock.sha256
           cargo build --release --locked --bin gentian --bin maple
           cp target/release/gentian target/release/gentian-production
           git restore --source=HEAD -- "${files[@]}"
           trap - EXIT
           cargo build --release --locked --bin gentian
           cargo test --release --locked --bin gentian
+          sha256sum -c benchmark-results/dependency-lock.sha256
           bash src/osm_manager/build_matched_extractor.sh
           sha256sum target/release/gentian{,-production} > benchmark-results/binaries.sha256
       - name: Prepare one OSM graph and import only Tisseo
