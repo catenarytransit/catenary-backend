@@ -7,6 +7,7 @@ use crate::routing_common::raptor_query::RaptorStats;
 use crate::routing_common::routing_index::IndexArray;
 use crate::routing_common::timetable::{BitfieldIdx, RouteIdx, TransportIdx, ZeroCopyTimetable};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 const DAY: i64 = 86_400;
 
@@ -30,14 +31,12 @@ pub(crate) struct TransportChain {
     /// Union of service calendars shifted to all days on which a vehicle runs.
     /// This can extend past the last start day for overnight vehicles.
     pub(crate) event_days: IndexArray<u64>,
+    // Built lazily only for large chains. Start-day eligibility is independent
+    // of the event slot because each FIFO chain shares its event-day offsets.
+    pub(crate) active_columns: OnceLock<Vec<u64>>,
 }
 
 impl TransportChain {
-    fn event_offset(&self, column: usize, slot: usize) -> i64 {
-        i64::from(self.first_departures[column])
-            + i64::from(self.offsets[slot * self.n_patterns + self.patterns[column]])
-    }
-
     /// Same guard and day conversion as raptor::get_earliest_transport:
     /// binary search only on the first event day; then visit chronological
     /// event days, pruning on the candidate event + destination lower bound.
@@ -80,6 +79,23 @@ impl TransportChain {
     ) -> Option<SelectedTransport> {
         stats.transport_lookup_calls += 1;
         let base = i64::from(tt.header().first_utc_day) * DAY;
+        // Resolve mmap sections once per selection, not once per probe.
+        let first_departures: &[u32] = &self.first_departures;
+        let patterns: &[usize] = &self.patterns;
+        let offsets: &[u32] = &self.offsets;
+        let row = &offsets[slot * self.n_patterns..(slot + 1) * self.n_patterns];
+        let event_offset = |col: usize| {
+            i64::from(first_departures[col]) +
+                i64::from(row[if self.n_patterns == 1 { 0 } else { patterns[col] }])
+        };
+        let transports: &[TransportIdx] = &self.transports;
+        let calendars: &[BitfieldIdx] = &self.calendars;
+        let event_days: &[u64] = &self.event_days;
+        let bitfields = tt.bitfields();
+        let n = transports.len();
+        if n == 0 { return None; }
+        let words = n.div_ceil(64);
+        let day_count = tt.header().day_count as usize;
         let first_day = (ready - base).div_euclid(DAY);
         let second = (ready - base).rem_euclid(DAY);
         let limit = if reverse {
@@ -104,13 +120,10 @@ impl TransportChain {
         } {
             stats.transport_days_tested += 1;
             let active = day >= 0
-                && self
-                    .event_days
-                    .get(day as usize / 64)
+                && event_days.get(day as usize / 64)
                     .is_some_and(|word| word & (1u64 << (day as usize % 64)) != 0);
             if active {
                 stats.active_transport_days += 1;
-                let n = self.transports.len();
                 let column = |pos: usize| if reverse { n - pos - 1 } else { pos };
                 let mut first = 0;
                 if day == first_day {
@@ -118,7 +131,7 @@ impl TransportChain {
                     while first < hi {
                         let mid = first + (hi - first) / 2;
                         stats.transport_lookup_probes += 1;
-                        let value = self.event_offset(column(mid), slot) % DAY;
+                        let value = event_offset(column(mid)) % DAY;
                         if if reverse {
                             value > second
                         } else {
@@ -130,10 +143,41 @@ impl TransportChain {
                         }
                     }
                 }
-                for pos in first..n {
+                // For long chains, skip inactive columns a whole machine word
+                // at a time. Realtime replacement/cancellation still uses allow().
+                let start_day = day - event_offset(0) / DAY;
+                if start_day < 0 || start_day >= day_count as i64 {
+                    day += if reverse { -1 } else { 1 };
+                    continue;
+                }
+                let mask = if n >= 128 {
+                    let masks = self.active_columns.get_or_init(|| {
+                        let mut masks = vec![0u64; words * day_count];
+                        for (col, calendar) in calendars.iter().enumerate() {
+                            for (word, &value) in bitfields[calendar.idx()].words.iter().enumerate() {
+                                let mut bits = value;
+                                while bits != 0 {
+                                    let d = word * 64 + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    if d < day_count { masks[d * words + col / 64] |= 1 << (col % 64); }
+                                }
+                            }
+                        }
+                        masks
+                    });
+                    Some(&masks[start_day as usize * words..(start_day as usize + 1) * words])
+                } else { None };
+                let mut pos = first;
+                while pos < n {
+                    let col = if let Some(mask) = mask {
+                        let Some(col) = next_active_column(mask, column(pos), reverse) else { break; };
+                        if col >= n { break; }
+                        pos = if reverse { n - col - 1 } else { col };
+                        col
+                    } else { column(pos) };
+                    pos += 1;
                     stats.transport_lookup_probes += 1;
-                    let col = column(pos);
-                    let offset = self.event_offset(col, slot);
+                    let offset = event_offset(col);
                     let event = base + day * DAY + offset % DAY;
                     if if reverse {
                         event < limit
@@ -147,13 +191,13 @@ impl TransportChain {
                     if start_day < 0 || start_day >= i64::from(tt.header().day_count) {
                         continue;
                     }
-                    if !tt.bitfields()[self.calendars[col].idx()].test(start_day as usize)
-                        || !allow(self.transports[col], start_day as usize)
+                    if !bitfields[calendars[col].idx()].test(start_day as usize)
+                        || !allow(transports[col], start_day as usize)
                     {
                         continue;
                     }
                     return Some(SelectedTransport {
-                        transport: self.transports[col],
+                        transport: transports[col],
                         start_day: start_day as usize,
                         event,
                     });
@@ -165,11 +209,73 @@ impl TransportChain {
     }
 }
 
+// Inclusive directional scan starts; u32::MAX denotes a forbidden boarding.
+#[derive(Clone, Copy)]
+pub(crate) struct RouteOccurrence {
+    pub(crate) route: RouteIdx,
+    pub(crate) forward: u32,
+    pub(crate) reverse: u32,
+}
+
+fn next_active_column(mask: &[u64], start: usize, reverse: bool) -> Option<usize> {
+    let word = start / 64;
+    let bit = start % 64;
+    if reverse {
+        let value = mask[word] & (u64::MAX >> (63 - bit));
+        if value != 0 { return Some(word * 64 + (63 - value.leading_zeros() as usize)); }
+        for w in (0..word).rev() {
+            let value = mask[w];
+            if value != 0 { return Some(w * 64 + (63 - value.leading_zeros() as usize)); }
+        }
+    } else {
+        let value = mask[word] & (u64::MAX << bit);
+        if value != 0 { return Some(word * 64 + value.trailing_zeros() as usize); }
+        for (w, &value) in mask.iter().enumerate().skip(word + 1) {
+            if value != 0 { return Some(w * 64 + value.trailing_zeros() as usize); }
+        }
+    }
+    None
+}
+
 pub(crate) struct TransportIndex {
     pub(crate) routes: Vec<Vec<TransportChain>>,
+    occurrence_offsets: Vec<usize>,
+    occurrences: Vec<RouteOccurrence>,
 }
 
 impl TransportIndex {
+    pub(crate) fn from_routes(tt: &ZeroCopyTimetable<'_>, routes: Vec<Vec<TransportChain>>) -> Self {
+        let n = tt.coordinates().len();
+        let mut offsets = vec![0usize; n + 1];
+        let visit = |f: &mut dyn FnMut(usize, RouteOccurrence)| {
+            for r in 0..routes.len() {
+                let route = RouteIdx(r as u32);
+                let stops = tt.stops_on(route);
+                for (pos, stop) in stops.iter().enumerate() {
+                    let forward = if stop.outbound() && pos + 1 < stops.len() { pos as u32 } else { u32::MAX };
+                    let reverse = if stop.inbound() && pos > 0 { (stops.len() - pos - 1) as u32 } else { u32::MAX };
+                    if forward != u32::MAX || reverse != u32::MAX {
+                        f(stop.location().idx(), RouteOccurrence { route, forward, reverse });
+                    }
+                }
+            }
+        };
+        visit(&mut |loc, _| offsets[loc + 1] += 1);
+        for i in 1..offsets.len() { offsets[i] += offsets[i - 1]; }
+        let mut occurrences = vec![RouteOccurrence { route: RouteIdx(0), forward: u32::MAX, reverse: u32::MAX }; offsets[n]];
+        let mut cursor = offsets[..n].to_vec();
+        visit(&mut |loc, occurrence| {
+            occurrences[cursor[loc]] = occurrence;
+            cursor[loc] += 1;
+        });
+        Self { routes, occurrence_offsets: offsets, occurrences }
+    }
+
+    pub(crate) fn occurrences(&self, stop: usize) -> &[RouteOccurrence] {
+        if stop + 1 >= self.occurrence_offsets.len() { return &[]; }
+        &self.occurrences[self.occurrence_offsets[stop]..self.occurrence_offsets[stop + 1]]
+    }
+
     pub(crate) fn chains(&self, route: RouteIdx) -> &[TransportChain] {
         &self.routes[route.idx()]
     }
@@ -290,16 +396,27 @@ impl TransportIndex {
                     n_patterns,
                     calendars: IndexArray::owned(calendars),
                     event_days: IndexArray::owned(event_days),
+                    active_columns: OnceLock::new(),
                 });
             }
             routes.push(chains);
         }
-        Self { routes }
+        Self::from_routes(tt, routes)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calendar_successor_crosses_empty_words_and_respects_direction() {
+        let mask = [1u64 << 63, 0, 1u64 << 7];
+        assert_eq!(super::next_active_column(&mask, 0, false), Some(63));
+        assert_eq!(super::next_active_column(&mask, 64, false), Some(135));
+        assert_eq!(super::next_active_column(&mask, 134, true), Some(63));
+        assert_eq!(super::next_active_column(&mask, 136, true), Some(135));
+        assert_eq!(super::next_active_column(&mask, 136, false), None);
+    }
+
     use super::*;
     use crate::routing_common::profile_compact::ProfileSearchState;
     use crate::routing_common::profile_search::StartLabel;

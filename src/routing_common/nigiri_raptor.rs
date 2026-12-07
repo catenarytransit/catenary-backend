@@ -43,34 +43,70 @@ pub(crate) struct PointJourney {
     pub boardings: usize,
 }
 
+// Two-level bitmap: inspect only nonempty 64-stop blocks, in stable ID order.
+fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if bits == 0 { return None; }
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some(bit)
+    })
+}
+
 struct Marks {
     blocks: Vec<u64>,
+    summary: Vec<u64>,
+    count: usize,
 }
 impl Marks {
     fn new(n: usize) -> Self {
         Self {
             blocks: vec![0; n.div_ceil(64)],
+            summary: vec![0; n.div_ceil(4096)],
+            count: 0,
         }
     }
     fn set(&mut self, i: usize) {
-        self.blocks[i / 64] |= 1 << (i % 64);
+        let block = i / 64;
+        let bit = 1u64 << (i % 64);
+        if self.blocks[block] & bit == 0 {
+            self.count += 1;
+            self.blocks[block] |= bit;
+            self.summary[block / 64] |= 1 << (block % 64);
+        }
     }
     fn test(&self, i: usize) -> bool {
         self.blocks[i / 64] & (1 << (i % 64)) != 0
     }
     fn clear(&mut self) {
-        self.blocks.fill(0);
+        for (group, summary) in self.summary.iter_mut().enumerate() {
+            for bit in set_bits(*summary) {
+                self.blocks[group * 64 + bit] = 0;
+            }
+            *summary = 0;
+        }
+        self.count = 0;
+    }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.summary.iter().enumerate().flat_map(move |(group, &summary)| {
+            set_bits(summary).flat_map(move |bit| {
+                let block = group * 64 + bit;
+                set_bits(self.blocks[block]).map(move |i| block * 64 + i)
+            })
+        })
     }
     fn indices(&self) -> Vec<usize> {
-        let mut indices = Vec::new();
-        for (block, &value) in self.blocks.iter().enumerate() {
-            let mut bits = value;
-            while bits != 0 {
-                indices.push(block * 64 + bits.trailing_zeros() as usize);
-                bits &= bits - 1;
-            }
-        }
+        let mut indices = Vec::with_capacity(self.count);
+        indices.extend(self.iter());
         indices
+    }
+    fn reset_labels(&mut self, values: &mut [DeltaTime], invalid: DeltaTime) {
+        if self.count > values.len() / 4 {
+            values.fill(invalid);
+        } else {
+            for i in self.iter() { values[i] = invalid; }
+        }
+        self.clear();
     }
 }
 
@@ -88,6 +124,11 @@ pub(crate) struct NigiriRaptor {
     station_mark_: Marks,
     prev_station_mark_: Marks,
     route_mark_: Marks,
+    round_marks_: Vec<Marks>,
+    best_mark_: Marks,
+    tmp_mark_: Marks,
+    route_first_: Vec<usize>,
+    spare_bounds_: Vec<Vec<DeltaTime>>,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
     pub(crate) allowed_modes: u16,
@@ -189,6 +230,11 @@ impl NigiriRaptor {
             station_mark_: Marks::new(n),
             prev_station_mark_: Marks::new(n),
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
+            round_marks_: (0..=q.max_boardings).map(|_| Marks::new(n)).collect(),
+            best_mark_: Marks::new(n),
+            tmp_mark_: Marks::new(n),
+            route_first_: vec![0; tt.route_transport_ranges().len()],
+            spare_bounds_: Vec::new(),
             reverse,
             target,
             allowed_modes: q.allowed_modes,
@@ -221,31 +267,44 @@ impl NigiriRaptor {
     pub(crate) fn reset_point_arrivals(&mut self) {
         let invalid = self.invalid();
         self.time_at_dest_.fill(invalid);
-        for row in &mut self.round_times_ {
-            row.fill(invalid);
+        for (row, marks) in self.round_times_.iter_mut().zip(&mut self.round_marks_) {
+            marks.reset_labels(row, invalid);
         }
-        self.bounds_ = None;
+        if let Some(bounds) = self.bounds_.take() {
+            self.spare_bounds_ = bounds.rows;
+        }
         self.bounds_last_k_ = 0;
     }
     pub(crate) fn flip_point_direction(&mut self, other_lb: &mut Vec<u32>) {
         self.reverse = !self.reverse;
+        // The unreachable sentinel changes sign. Refresh dense storage only
+        // on direction changes; same-direction resets use touched bitmaps.
+        let invalid = self.invalid();
+        self.best_.fill(invalid);
+        self.tmp_.fill(invalid);
+        self.best_mark_.clear();
+        self.tmp_mark_.clear();
+        for (row, marks) in self.round_times_.iter_mut().zip(&mut self.round_marks_) {
+            row.fill(invalid);
+            marks.clear();
+        }
         std::mem::swap(&mut self.lb_, other_lb);
         std::mem::swap(&mut self.dist_to_end_, &mut self.dist_to_start_);
         self.reset_point_arrivals();
     }
-    pub(crate) fn fill_ping_bounds(&self, n_rows: usize) -> PingBounds {
-        let mut rows: Vec<Vec<DeltaTime>> = Vec::with_capacity(n_rows);
+    pub(crate) fn fill_ping_bounds(&mut self, n_rows: usize) -> PingBounds {
+        let mut rows = std::mem::take(&mut self.spare_bounds_);
+        rows.resize_with(n_rows, Vec::new);
         for k in 0..n_rows {
-            let mut row = self.round_times_[k].clone();
+            let (previous, current) = rows.split_at_mut(k);
+            let row = &mut current[0];
+            row.resize(self.round_times_[k].len(), self.invalid());
+            row.copy_from_slice(&self.round_times_[k]);
             if k != 0 {
-                for (at, value) in row.iter_mut().enumerate() {
-                    *value = best(*value, rows[k - 1][at], self.reverse);
+                for (value, &prior) in row.iter_mut().zip(&previous[k - 1]) {
+                    *value = best(*value, prior, self.reverse);
                 }
             }
-            // Nigiri fill_bounds only disables bounds for realtime,
-            // direction/profile-specific time-dependent footpaths. This
-            // static adapter has none; finite GTFS rules are not TD paths.
-            rows.push(row);
         }
         PingBounds { rows }
     }
@@ -272,8 +331,8 @@ impl NigiriRaptor {
     }
     fn next_start_time(&mut self) {
         let invalid = self.invalid();
-        self.best_.fill(invalid);
-        self.tmp_.fill(invalid);
+        self.best_mark_.reset_labels(&mut self.best_, invalid);
+        self.tmp_mark_.reset_labels(&mut self.tmp_, invalid);
         self.station_mark_.clear();
         self.prev_station_mark_.clear();
         self.route_mark_.clear();
@@ -281,6 +340,8 @@ impl NigiriRaptor {
     fn add_start(&mut self, stop: usize, time: DeltaTime) {
         self.best_[stop] = best(time, self.best_[stop], self.reverse);
         self.round_times_[0][stop] = best(time, self.round_times_[0][stop], self.reverse);
+        self.round_marks_[0].set(stop);
+        self.best_mark_.set(stop);
         self.station_mark_.set(stop);
     }
     fn lb_reachable(&self, stop: usize) -> bool {
@@ -347,8 +408,16 @@ impl NigiriRaptor {
         let start = Instant::now();
         for k in 1..=max_boardings {
             // raptor::execute: fold retained round times into global best.
-            for (at, value) in self.best_.iter_mut().enumerate() {
-                *value = best(self.round_times_[k][at], *value, self.reverse);
+            if self.round_marks_[k].count > self.best_.len() / 4 {
+                for (at, value) in self.best_.iter_mut().enumerate() {
+                    *value = best(self.round_times_[k][at], *value, self.reverse);
+                }
+                for at in self.round_marks_[k].iter() { self.best_mark_.set(at); }
+            } else {
+                for at in self.round_marks_[k].iter() {
+                    self.best_[at] = best(self.round_times_[k][at], self.best_[at], self.reverse);
+                    self.best_mark_.set(at);
+                }
             }
             self.update_time_at_dest(k, self.best_[self.target]);
             self.route_mark_.clear();
@@ -358,16 +427,21 @@ impl NigiriRaptor {
                 if stop == self.target {
                     continue;
                 }
-                for &route in tt.routes_at(LocationIdx(stop as u32)) {
-                    if !crate::routing_common::mode_filter::allows_route(
-                        tt,
-                        route,
-                        self.allowed_modes,
-                    ) {
-                        continue;
+                for occurrence in self.transports.occurrences(stop) {
+                    let route = occurrence.route;
+                    let step = if self.reverse { occurrence.reverse } else { occurrence.forward };
+                    if step == u32::MAX { continue; }
+                    let id = route.idx();
+                    if !self.route_mark_.test(id) {
+                        if self.allowed_modes != u16::MAX
+                            && !crate::routing_common::mode_filter::allows_route(tt, route, self.allowed_modes)
+                        { continue; }
+                        self.route_mark_.set(id);
+                        self.route_first_[id] = step as usize;
+                    } else {
+                        self.route_first_[id] = self.route_first_[id].min(step as usize);
                     }
                     any_marked = true;
-                    self.route_mark_.set(route.idx());
                 }
             }
             if !any_marked
@@ -388,14 +462,16 @@ impl NigiriRaptor {
             // Suppressed transport-days are excluded by the static scanner.
             self.scan_realtime(tt, k);
             self.scan_routes(tt, k);
+            for at in self.station_mark_.iter() { self.tmp_mark_.set(at); }
             self.stats_.route_scan_ms += scan.elapsed().as_secs_f64() * 1000.0;
             self.route_mark_.clear();
             std::mem::swap(&mut self.prev_station_mark_, &mut self.station_mark_);
             self.station_mark_.clear();
             let walking = Instant::now();
-            self.update_transfers(tt, k);
-            self.update_intermodal_footpaths(k);
-            self.update_footpaths(tt, k);
+            let arrived = self.prev_station_mark_.indices();
+            self.update_transfers(tt, k, &arrived);
+            self.update_intermodal_footpaths(k, &arrived);
+            self.update_footpaths(tt, k, &arrived);
             self.stats_.walking_ms += walking.elapsed().as_secs_f64() * 1000.0;
         }
         self.stats_.profile_compact_ms += start.elapsed().as_secs_f64() * 1000.0;
@@ -516,10 +592,12 @@ impl NigiriRaptor {
                 let route = RouteIdx(r as u32);
                 tt.stops_on(route)
                     .len()
+                    .saturating_sub(self.route_first_[r])
                     .saturating_mul(self.transports.chains(route).len())
             })
             .sum();
         let parallel = workers > 1 && routes.len() >= workers * 8 && work >= 32_768;
+        let route_first = &self.route_first_;
         let scan = RouteScan {
             reverse: self.reverse,
             base: self.base_,
@@ -539,7 +617,7 @@ impl NigiriRaptor {
             let tmp = &mut self.tmp_;
             let marks = &mut self.station_mark_;
             for route in routes {
-                scan.update_route(tt, RouteIdx(route as u32), &mut self.stats_, |loc, time| {
+                scan.update_route(tt, RouteIdx(route as u32), route_first[route], &mut self.stats_, |loc, time| {
                     tmp[loc] = best(time, tmp[loc], scan.reverse);
                     marks.set(loc);
                 });
@@ -553,6 +631,18 @@ impl NigiriRaptor {
         }
         // The immutable snapshot includes the previous round, station marks,
         // calendars and pruning bounds. No label/bound changes until the join.
+        // Greedy least-loaded assignment, using remaining stop positions ×
+        // chain count. Avoid sorting or allocating a task per stop event.
+        let mut buckets = vec![Vec::new(); workers];
+        let mut loads = vec![0usize; workers];
+        for &r in &routes {
+            let worker = (0..workers).min_by_key(|&w| loads[w]).unwrap();
+            let route = RouteIdx(r as u32);
+            loads[worker] = loads[worker].saturating_add(
+                tt.stops_on(route).len().saturating_sub(route_first[r])
+                    .saturating_mul(self.transports.chains(route).len()));
+            buckets[worker].push(r);
+        }
         self.route_buffers[..workers]
             .par_iter_mut()
             .enumerate()
@@ -564,8 +654,8 @@ impl NigiriRaptor {
                     stats,
                     ..
                 } = buffer;
-                for &route in routes.iter().skip(worker).step_by(workers) {
-                    scan.update_route(tt, RouteIdx(route as u32), stats, |loc, time| {
+                for &route in &buckets[worker] {
+                    scan.update_route(tt, RouteIdx(route as u32), route_first[route], stats, |loc, time| {
                         if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
                             touched.push(loc);
                         }
@@ -599,8 +689,8 @@ impl NigiriRaptor {
             transfer_duration(tt, from, to, walk)
         }
     }
-    fn update_transfers(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
-        for stop in self.prev_station_mark_.indices() {
+    fn update_transfers(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize, arrived: &[usize]) {
+        for &stop in arrived {
             let tmp = self.tmp_[stop];
             if tmp == self.invalid() {
                 continue;
@@ -623,16 +713,19 @@ impl NigiriRaptor {
         // Save ping round labels before destination/LB pruning, as upstream.
         if self.bounds_last_k_ == 0 && improves {
             self.round_times_[k][target] = best(time, self.round_times_[k][target], self.reverse);
+            self.round_marks_[k].set(target);
         }
         if improves && self.reachable(k, target, time) && self.within_bounds(tt, k, target, time) {
             self.round_times_[k][target] = time;
+            self.round_marks_[k].set(target);
             self.best_[target] = time;
+            self.best_mark_.set(target);
             self.station_mark_.set(target);
             self.stats_.labels_improved += 1;
         }
     }
-    fn update_intermodal_footpaths(&mut self, k: usize) {
-        for stop in self.prev_station_mark_.indices() {
+    fn update_intermodal_footpaths(&mut self, k: usize, arrived: &[usize]) {
+        for &stop in arrived {
             let duration = self.dist_to_end_[stop];
             if duration == u32::MAX || self.tmp_[stop] == self.invalid() {
                 continue;
@@ -640,14 +733,16 @@ impl NigiriRaptor {
             let time = shift_delta(self.tmp_[stop], duration, self.reverse);
             if !better(self.time_at_dest_[k], time, self.reverse) {
                 self.round_times_[k][self.target] = time;
+                self.round_marks_[k].set(self.target);
                 self.best_[self.target] = time;
+                self.best_mark_.set(self.target);
                 self.update_time_at_dest(k, time);
             }
         }
     }
-    fn update_footpaths(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
+    fn update_footpaths(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize, arrived: &[usize]) {
         let prune = self.early_prune;
-        for from in self.prev_station_mark_.indices() {
+        for &from in arrived {
             let tmp = self.tmp_[from];
             if tmp == self.invalid() {
                 continue;
@@ -684,6 +779,11 @@ impl NigiriRaptor {
                 }
                 self.stats_.footpath_edges_examined += 1;
                 let to = fp.target().idx();
+                // Raw walk duration is a lower bound on the effective transfer.
+                // A non-improving raw label cannot improve even the PING row.
+                if !better(shift_delta(tmp, fp.seconds(), self.reverse), self.best_[to], self.reverse) {
+                    continue;
+                }
                 let (a, b) = if self.reverse { (to, from) } else { (from, to) };
                 let Some(duration) = self.transfer_duration(tt, a, b, fp.seconds()) else {
                     continue;
@@ -755,6 +855,28 @@ impl RouteScan<'_> {
         &self,
         tt: &ZeroCopyTimetable<'_>,
         route: RouteIdx,
+        first_step: usize,
+        stats: &mut RaptorStats,
+        emit: impl FnMut(usize, DeltaTime),
+    ) {
+        // Dispatch outside the chain and stop loops.
+        match (self.reverse, self.realtime.is_some(), self.ping_bounds.is_some()) {
+            (false, false, false) => self.update_route_inner::<false, false, false>(tt, route, first_step, stats, emit),
+            (false, false, true) => self.update_route_inner::<false, false, true>(tt, route, first_step, stats, emit),
+            (false, true, false) => self.update_route_inner::<false, true, false>(tt, route, first_step, stats, emit),
+            (false, true, true) => self.update_route_inner::<false, true, true>(tt, route, first_step, stats, emit),
+            (true, false, false) => self.update_route_inner::<true, false, false>(tt, route, first_step, stats, emit),
+            (true, false, true) => self.update_route_inner::<true, false, true>(tt, route, first_step, stats, emit),
+            (true, true, false) => self.update_route_inner::<true, true, false>(tt, route, first_step, stats, emit),
+            (true, true, true) => self.update_route_inner::<true, true, true>(tt, route, first_step, stats, emit),
+        }
+    }
+
+    fn update_route_inner<const REVERSE: bool, const RT: bool, const BOUNDS: bool>(
+        &self,
+        tt: &ZeroCopyTimetable<'_>,
+        route: RouteIdx,
+        first_step: usize,
         stats: &mut RaptorStats,
         mut emit: impl FnMut(usize, DeltaTime),
     ) {
@@ -765,8 +887,8 @@ impl RouteScan<'_> {
         let transports = self.transports;
         for chain in transports.chains(route) {
             let mut onboard: Option<(DeltaTime, &[Delta])> = None;
-            for step in 0..stops.len() {
-                let pos = if self.reverse {
+            for step in first_step..stops.len() {
+                let pos = if REVERSE {
                     stops.len() - step - 1
                 } else {
                     step
@@ -774,37 +896,37 @@ impl RouteScan<'_> {
                 let stop = stops[pos];
                 let loc = stop.location().idx();
                 stats.stop_events_scanned += 1;
-                let finish = if self.reverse {
+                let finish = if REVERSE {
                     stop.outbound() && pos + 1 < stops.len()
                 } else {
                     stop.inbound() && pos > 0
                 };
                 if finish && let Some((first, events)) = &onboard {
-                    let slot = if self.reverse { pos * 2 } else { pos * 2 - 1 };
+                    let slot = if REVERSE { pos * 2 } else { pos * 2 - 1 };
                     let by_transport = first + events[slot].seconds() as DeltaTime;
                     if self.lower_bounds[loc] != u32::MAX
                         && !better(
                             self.destination_bound,
-                            shift_delta(by_transport, self.lower_bounds[loc], self.reverse),
-                            self.reverse,
+                            shift_delta(by_transport, self.lower_bounds[loc], REVERSE),
+                            REVERSE,
                         )
-                        && self.ping_bounds.is_none_or(|row| {
+                        && (!BOUNDS || self.ping_bounds.is_none_or(|row| {
                             !better(
                                 shift_delta(
                                     row[loc],
                                     bound_transfer_seconds(tt, loc, self.transfer_sensitive[loc]),
-                                    self.reverse,
+                                    REVERSE,
                                 ),
                                 by_transport,
-                                self.reverse,
+                                REVERSE,
                             )
-                        })
+                        }))
                     {
                         emit(loc, by_transport);
                         stats.labels_improved += 1;
                     }
                 }
-                let start = if self.reverse {
+                let start = if REVERSE {
                     stop.inbound() && pos > 0
                 } else {
                     stop.outbound() && pos + 1 < stops.len()
@@ -816,12 +938,12 @@ impl RouteScan<'_> {
                     break;
                 }
                 let ready = self.previous[loc];
-                let slot = if self.reverse { pos * 2 - 1 } else { pos * 2 };
+                let slot = if REVERSE { pos * 2 - 1 } else { pos * 2 };
                 let onboard_time = onboard
                     .as_ref()
                     .map(|(first, events)| first + events[slot].seconds() as DeltaTime);
-                if ready == if self.reverse { NEG_INF } else { INF }
-                    || onboard_time.is_some_and(|t| better(t, ready, self.reverse))
+                if ready == if REVERSE { NEG_INF } else { INF }
+                    || onboard_time.is_some_and(|t| better(t, ready, REVERSE))
                 {
                     stats.transport_lookup_skipped_onboard += 1;
                     continue;
@@ -830,12 +952,12 @@ impl RouteScan<'_> {
                     tt,
                     slot,
                     self.base + i64::from(ready),
-                    self.reverse,
+                    REVERSE,
                     self.base + i64::from(self.destination_bound),
                     self.lower_bounds[loc],
                     stats,
                     |transport, day| {
-                        self.realtime.is_none_or(|rt| {
+                        !RT || self.realtime.is_none_or(|rt| {
                             u16::try_from(day)
                                 .ok()
                                 .is_some_and(|d| !rt.is_static_suppressed(transport, DayIdx(d)))
@@ -849,7 +971,7 @@ impl RouteScan<'_> {
                         old,
                         (selected.event - self.base).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
                             as DeltaTime,
-                        self.reverse,
+                        REVERSE,
                     )
                 }) {
                     let first = selected.start_day as DeltaTime * 86_400

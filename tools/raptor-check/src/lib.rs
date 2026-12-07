@@ -69,3 +69,6 @@ pub mod routing_common {
     pub use crate::mode_filter;
     pub use crate::routing_index;
 }
+
+#[cfg(test)]
+mod swiss_ab;
