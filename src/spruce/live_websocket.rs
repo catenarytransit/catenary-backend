@@ -1,7 +1,7 @@
 use crate::map_coordinator::{
     AspenisedVehiclePositionOutput, BoundsInputV3, BulkFetchCoordinatorPool, BulkFetchResponseV2,
     CategoryOfRealtimeVehicleData, ChateauUpdate, EachCategoryPayloadV2, EachChateauResponseV2,
-    PositionDataCategoryV2, PrecomputedChateauMap, Subscribe, Unsubscribe,
+    MapRouteMetadata, PositionDataCategoryV2, PrecomputedChateauMap, Subscribe, Unsubscribe,
 };
 use actix::prelude::*;
 use actix_web_actors::ws;
@@ -17,15 +17,51 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAP_UPDATE_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
 const MAP_UPDATE_BUILD_CONCURRENCY: usize = 4;
 
-type SentMapState = (u64, BoundsInputV3, HashSet<String>);
+// Track only the last visible route set per subscribed chateau. Arc snapshots
+// keep state copies into blocking workers cheap.
+type SentRoutes = HashMap<String, Option<Arc<MapRouteMetadata>>>;
+
+#[derive(Clone)]
+struct SentRouteMetadata {
+    revision: Option<u64>,
+    routes: Arc<SentRoutes>,
+}
+
+#[derive(Clone)]
+pub struct SentMapState {
+    timestamp: u64,
+    bounds: BoundsInputV3,
+    categories: HashSet<String>,
+    route_metadata: Option<SentRouteMetadata>,
+}
+
+fn route_metadata_delta(
+    visible: HashSet<&str>,
+    source: &ahash::AHashMap<String, Arc<MapRouteMetadata>>,
+    previous: Option<&SentRoutes>,
+) -> (SentRoutes, BTreeMap<String, Option<Arc<MapRouteMetadata>>>) {
+    let mut next = HashMap::with_capacity(visible.len());
+    let mut delta = BTreeMap::new();
+    for id in visible {
+        let current = source.get(id).cloned();
+        // Compare actual rendering fields, not just the feed-wide revision.
+        // Null explicitly invalidates unavailable metadata for a visible route.
+        if previous.and_then(|routes| routes.get(id)) != Some(&current) {
+            delta.insert(id.to_owned(), current.clone());
+        }
+        next.insert(id.to_owned(), current);
+    }
+    (next, delta)
+}
 
 #[derive(Message)]
 #[rtype(result = "()")]
 enum MapBuildEvent {
     Built {
         chateau_id: String,
-        text: String,
+        text: Option<String>,
         new_state: SentMapState,
+        generation: u64,
     },
     Finished,
 }
@@ -119,6 +155,7 @@ impl LiveLocationsWebSocket {
             let updates: Vec<(String, Arc<PrecomputedChateauMap>)> =
                 act.pending_map_updates.drain().collect();
             let sent_state = act.sent_state.clone();
+            let generation = act.map_update_generation;
 
             let v1_params = act.client_viewport.clone();
             let v2_params = act.client_viewport_v2.clone();
@@ -153,6 +190,7 @@ impl LiveLocationsWebSocket {
                                     chateau_id,
                                     text,
                                     new_state,
+                                    generation,
                                 }
                             })
                         })
@@ -214,6 +252,10 @@ impl LiveLocationsWebSocket {
         }
 
         let chateaus_changed = self.subscribed_chateaus != new_chateaus;
+        // A returning chateau starts with a fresh snapshot. This also bounds
+        // per-connection tracking and prevents stale deltas after unsubscribe.
+        self.sent_state.retain(|id, _| new_chateaus.contains(id));
+        self.pending_map_updates.retain(|id, _| new_chateaus.contains(id));
         self.subscribed_chateaus = new_chateaus;
 
         if chateaus_changed && self.trajectory_subscription.is_some() {
@@ -226,7 +268,7 @@ impl LiveLocationsWebSocket {
         response: Arc<PrecomputedChateauMap>,
         params: MapViewportUpdate,
         sent_state_entry: Option<SentMapState>,
-    ) -> Option<(String, String, SentMapState)> {
+    ) -> Option<(String, Option<String>, SentMapState)> {
         if !params.chateaus.contains(&chateau_id) {
             println!(
                 "DEBUG: build_map_update_message dropped chateau {} (not in params.chateaus)",
@@ -250,14 +292,23 @@ impl LiveLocationsWebSocket {
 
         let mut each_chateau_response = EachChateauResponseV2 {
             categories: Some(PositionDataCategoryV2::default()),
+            route_metadata: BTreeMap::new(),
         };
 
-        let (last_sent_time, last_sent_bounds, last_sent_categories) = match &sent_state_entry {
-            Some((t, b, c)) => (*t, Some(b), Some(c)),
-            None => (0, None, None),
-        };
+        let last_sent_time = sent_state_entry.as_ref().map_or(0, |state| state.timestamp);
+        let last_sent_bounds = sent_state_entry.as_ref().map(|state| &state.bounds);
+        let last_sent_categories = sent_state_entry.as_ref().map(|state| &state.categories);
+        let categories_sent: HashSet<String> = params.categories.iter().cloned().collect();
 
         let is_new_feed = response.last_updated_time_ms != last_sent_time;
+        let previous_metadata = sent_state_entry.as_ref()
+            .and_then(|state| state.route_metadata.as_ref());
+        let metadata_refresh = params.include_route_metadata
+            && (is_new_feed
+                || last_sent_bounds != Some(&params.bounds_input)
+                || last_sent_categories != Some(&categories_sent)
+                || previous_metadata.is_none_or(|sent| sent.revision != response.route_metadata_revision));
+        let mut visible_routes = HashSet::<&str>::new();
         let mut has_any_updates = false;
 
         for category in &categories_requested {
@@ -309,11 +360,10 @@ impl LiveLocationsWebSocket {
                 true
             };
 
-            if !replace_all && !bounds_changed {
+            let emit_positions = replace_all || bounds_changed;
+            if !emit_positions && !metadata_refresh {
                 continue;
             }
-
-            has_any_updates = true;
 
             let precomputed_category = match category {
                 CategoryOfRealtimeVehicleData::Metro => &response.metro,
@@ -328,39 +378,30 @@ impl LiveLocationsWebSocket {
                 BTreeMap<u32, BTreeMap<String, AspenisedVehiclePositionOutput>>,
             > = BTreeMap::new();
 
-            if replace_all {
-                for (&x, y_map) in precomputed_category
-                    .tiles
-                    .range(bounds.min_x..=bounds.max_x)
-                {
-                    let in_bounds_y = y_map.range(bounds.min_y..=bounds.max_y);
-                    for (&y, vehicles) in in_bounds_y {
-                        vehicles_by_tile
-                            .entry(x)
-                            .or_default()
-                            .insert(y, vehicles.clone());
-                    }
-                }
-            } else if let Some(prev_bounds) = prev_bounds_for_level {
-                for (&x, y_map) in precomputed_category
-                    .tiles
-                    .range(bounds.min_x..=bounds.max_x)
-                {
-                    let in_bounds_y = y_map.range(bounds.min_y..=bounds.max_y);
-                    for (&y, vehicles) in in_bounds_y {
-                        let in_prev_bounds = x >= prev_bounds.min_x
-                            && x <= prev_bounds.max_x
-                            && y >= prev_bounds.min_y
-                            && y <= prev_bounds.max_y;
-                        if !in_prev_bounds {
-                            vehicles_by_tile
-                                .entry(x)
-                                .or_default()
-                                .insert(y, vehicles.clone());
+            // Scan visible tiles once. Collect route IDs from retained tiles too,
+            // so metadata-only changes reach stationary vehicles. Copy only
+            // position tiles that the existing incremental protocol requires.
+            if bounds.min_x <= bounds.max_x && bounds.min_y <= bounds.max_y {
+                for (&x, y_map) in precomputed_category.tiles.range(bounds.min_x..=bounds.max_x) {
+                    for (&y, vehicles) in y_map.range(bounds.min_y..=bounds.max_y) {
+                        if metadata_refresh && response.route_metadata.is_some() {
+                            visible_routes.extend(vehicles.values().filter_map(|v| {
+                                v.trip.as_ref()?.route_id.as_deref()
+                            }));
+                        }
+                        let in_prev_bounds = prev_bounds_for_level.is_some_and(|pb| {
+                            x >= pb.min_x && x <= pb.max_x && y >= pb.min_y && y <= pb.max_y
+                        });
+                        if emit_positions && (replace_all || !in_prev_bounds) {
+                            vehicles_by_tile.entry(x).or_default().insert(y, vehicles.clone());
                         }
                     }
                 }
             }
+            if !emit_positions {
+                continue;
+            }
+            has_any_updates = true;
 
             let list_of_agency_ids = precomputed_category.agency_ids.clone();
 
@@ -394,26 +435,55 @@ impl LiveLocationsWebSocket {
             }
         }
 
-        if !has_any_updates {
+        let route_metadata = if !params.include_route_metadata {
+            None
+        } else if metadata_refresh {
+            let routes = if let Some(source) = response.route_metadata.as_ref() {
+                let (next, delta) = route_metadata_delta(
+                    visible_routes,
+                    source,
+                    previous_metadata.map(|sent| sent.routes.as_ref()),
+                );
+                has_any_updates |= !delta.is_empty();
+                each_chateau_response.route_metadata = delta;
+                Arc::new(next)
+            } else {
+                // An unavailable source is not evidence that routes were deleted.
+                previous_metadata.map(|sent| Arc::clone(&sent.routes)).unwrap_or_default()
+            };
+            Some(SentRouteMetadata {
+                revision: response.route_metadata_revision,
+                routes,
+            })
+        } else {
+            previous_metadata.cloned()
+        };
+
+        if !has_any_updates && !metadata_refresh
+            && last_sent_categories == Some(&categories_sent) {
             return None;
         }
-
-        let mut bulk_fetch_response = BulkFetchResponseV2 {
-            chateaus: BTreeMap::new(),
+        // Offscreen-only changes advance state without an empty wire frame.
+        let text = if has_any_updates {
+            if each_chateau_response.categories.as_ref().is_some_and(|c| {
+                c.bus.is_none() && c.coach.is_none() && c.metro.is_none()
+                    && c.rail.is_none() && c.other.is_none()
+            }) {
+                each_chateau_response.categories = None;
+            }
+            let msg = ServerMessage::MapUpdate(BulkFetchResponseV2 {
+                chateaus: BTreeMap::from([(chateau_id.clone(), each_chateau_response)]),
+            });
+            Some(serde_json::to_string(&msg).ok()?)
+        } else {
+            None
         };
-        bulk_fetch_response
-            .chateaus
-            .insert(chateau_id.clone(), each_chateau_response);
-
-        let msg = ServerMessage::MapUpdate(bulk_fetch_response);
-        let text = serde_json::to_string(&msg).ok()?;
-
-        let categories_sent: HashSet<String> = params.categories.iter().cloned().collect();
-        let new_state = (
-            response.last_updated_time_ms,
-            params.bounds_input.clone(),
-            categories_sent,
-        );
+        let new_state = SentMapState {
+            timestamp: response.last_updated_time_ms,
+            bounds: params.bounds_input,
+            categories: categories_sent,
+            route_metadata,
+        };
 
         Some((chateau_id, text, new_state))
     }
@@ -437,188 +507,15 @@ impl LiveLocationsWebSocket {
         response: Arc<PrecomputedChateauMap>,
         params: crate::SubscribeMapV2Params,
         sent_state_entry: Option<SentMapState>,
-    ) -> Option<(String, String, SentMapState)> {
-        let mut each_chateau_response = EachChateauResponseV2 {
-            categories: Some(PositionDataCategoryV2::default()),
+    ) -> Option<(String, Option<String>, SentMapState)> {
+        // Both subscription protocols use the same tile/delta builder.
+        let params = MapViewportUpdate {
+            chateaus: vec![chateau_id.clone()],
+            categories: params.categories,
+            bounds_input: params.bounds_input,
+            include_route_metadata: params.include_route_metadata,
         };
-
-        let (last_sent_time, last_sent_bounds, last_sent_categories) = match &sent_state_entry {
-            Some((t, b, c)) => (*t, Some(b), Some(c)),
-            None => (0, None, None),
-        };
-
-        let is_new_feed = response.last_updated_time_ms != last_sent_time;
-        let mut has_any_updates = false;
-
-        let categories_requested = params
-            .categories
-            .iter()
-            .filter_map(|category| match category.as_str() {
-                "metro" => Some(CategoryOfRealtimeVehicleData::Metro),
-                "bus" => Some(CategoryOfRealtimeVehicleData::Bus),
-                "rail" => Some(CategoryOfRealtimeVehicleData::Rail),
-                "coach" => Some(CategoryOfRealtimeVehicleData::Coach),
-                "other" => Some(CategoryOfRealtimeVehicleData::Other),
-                _ => None,
-            })
-            .collect::<Vec<CategoryOfRealtimeVehicleData>>();
-
-        for category in &categories_requested {
-            let category_str = match category {
-                CategoryOfRealtimeVehicleData::Metro => "metro",
-                CategoryOfRealtimeVehicleData::Bus => "bus",
-                CategoryOfRealtimeVehicleData::Rail => "rail",
-                CategoryOfRealtimeVehicleData::Coach => "coach",
-                CategoryOfRealtimeVehicleData::Other => "other",
-            };
-
-            let category_is_new = last_sent_categories
-                .as_ref()
-                .map_or(true, |c| !c.contains(category_str));
-
-            let zoom = match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => 8,
-                CategoryOfRealtimeVehicleData::Rail => 7,
-                CategoryOfRealtimeVehicleData::Bus => 12,
-                CategoryOfRealtimeVehicleData::Other => 5,
-            };
-
-            let bounds = match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
-                    &params.bounds_input.level8
-                }
-                CategoryOfRealtimeVehicleData::Rail => &params.bounds_input.level7,
-                CategoryOfRealtimeVehicleData::Bus => &params.bounds_input.level12,
-                CategoryOfRealtimeVehicleData::Other => &params.bounds_input.level5,
-            };
-
-            let prev_bounds_for_level = last_sent_bounds.as_ref().map(|b| match category {
-                CategoryOfRealtimeVehicleData::Metro | CategoryOfRealtimeVehicleData::Coach => {
-                    &b.level8
-                }
-                CategoryOfRealtimeVehicleData::Rail => &b.level7,
-                CategoryOfRealtimeVehicleData::Bus => &b.level12,
-                CategoryOfRealtimeVehicleData::Other => &b.level5,
-            });
-
-            let replace_all = is_new_feed || prev_bounds_for_level.is_none() || category_is_new;
-
-            let bounds_changed = if let Some(pb) = prev_bounds_for_level {
-                pb.min_x != bounds.min_x
-                    || pb.max_x != bounds.max_x
-                    || pb.min_y != bounds.min_y
-                    || pb.max_y != bounds.max_y
-            } else {
-                true
-            };
-
-            if !replace_all && !bounds_changed {
-                continue;
-            }
-
-            has_any_updates = true;
-
-            let precomputed_category = match category {
-                CategoryOfRealtimeVehicleData::Metro => &response.metro,
-                CategoryOfRealtimeVehicleData::Bus => &response.bus,
-                CategoryOfRealtimeVehicleData::Rail => &response.rail,
-                CategoryOfRealtimeVehicleData::Coach => &response.coach,
-                CategoryOfRealtimeVehicleData::Other => &response.other,
-            };
-
-            let mut vehicles_by_tile: BTreeMap<
-                u32,
-                BTreeMap<u32, BTreeMap<String, AspenisedVehiclePositionOutput>>,
-            > = BTreeMap::new();
-
-            if replace_all {
-                for (&x, y_map) in precomputed_category
-                    .tiles
-                    .range(bounds.min_x..=bounds.max_x)
-                {
-                    let in_bounds_y = y_map.range(bounds.min_y..=bounds.max_y);
-                    for (&y, vehicles) in in_bounds_y {
-                        vehicles_by_tile
-                            .entry(x)
-                            .or_default()
-                            .insert(y, vehicles.clone());
-                    }
-                }
-            } else if let Some(prev_bounds) = prev_bounds_for_level {
-                for (&x, y_map) in precomputed_category
-                    .tiles
-                    .range(bounds.min_x..=bounds.max_x)
-                {
-                    let in_bounds_y = y_map.range(bounds.min_y..=bounds.max_y);
-                    for (&y, vehicles) in in_bounds_y {
-                        let in_prev_bounds = x >= prev_bounds.min_x
-                            && x <= prev_bounds.max_x
-                            && y >= prev_bounds.min_y
-                            && y <= prev_bounds.max_y;
-                        if !in_prev_bounds {
-                            vehicles_by_tile
-                                .entry(x)
-                                .or_default()
-                                .insert(y, vehicles.clone());
-                        }
-                    }
-                }
-            }
-
-            let list_of_agency_ids = precomputed_category.agency_ids.clone();
-
-            let payload = EachCategoryPayloadV2 {
-                vehicle_positions: match vehicles_by_tile.is_empty() {
-                    false => Some(vehicles_by_tile),
-                    true => None,
-                },
-                last_updated_time_ms: response.last_updated_time_ms,
-                replaces_all: replace_all,
-                z_level: zoom,
-                list_of_agency_ids,
-            };
-
-            match category {
-                CategoryOfRealtimeVehicleData::Metro => {
-                    each_chateau_response.categories.as_mut().unwrap().metro = Some(payload);
-                }
-                CategoryOfRealtimeVehicleData::Rail => {
-                    each_chateau_response.categories.as_mut().unwrap().rail = Some(payload);
-                }
-                CategoryOfRealtimeVehicleData::Other => {
-                    each_chateau_response.categories.as_mut().unwrap().other = Some(payload);
-                }
-                CategoryOfRealtimeVehicleData::Bus => {
-                    each_chateau_response.categories.as_mut().unwrap().bus = Some(payload);
-                }
-                CategoryOfRealtimeVehicleData::Coach => {
-                    each_chateau_response.categories.as_mut().unwrap().coach = Some(payload);
-                }
-            }
-        }
-
-        if !has_any_updates {
-            return None;
-        }
-
-        let mut bulk_fetch_response = BulkFetchResponseV2 {
-            chateaus: BTreeMap::new(),
-        };
-        bulk_fetch_response
-            .chateaus
-            .insert(chateau_id.clone(), each_chateau_response);
-
-        let msg = ServerMessage::MapUpdate(bulk_fetch_response);
-        let text = serde_json::to_string(&msg).ok()?;
-
-        let categories_sent: HashSet<String> = params.categories.iter().cloned().collect();
-        let new_state = (
-            response.last_updated_time_ms,
-            params.bounds_input.clone(),
-            categories_sent,
-        );
-
-        Some((chateau_id, text, new_state))
+        Self::build_map_update_message(chateau_id, response, params, sent_state_entry)
     }
 
     fn start_trajectory_updates(&self, ctx: &mut ws::WebsocketContext<Self>) {
@@ -804,6 +701,11 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for LiveLocationsWebS
                         let new_chateaus: HashSet<String> =
                             params.chateaus.iter().cloned().collect();
                         self.map_update_generation = self.map_update_generation.wrapping_add(1);
+                        if self.client_viewport.as_ref().map(|p| p.include_route_metadata)
+                            != Some(params.include_route_metadata) {
+                            self.sent_state.clear();
+                        }
+                        self.client_viewport_v2 = None;
                         self.client_viewport = Some(params.clone());
                         self.update_map_subscriptions(ctx, new_chateaus);
 
@@ -845,6 +747,11 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for LiveLocationsWebS
                             "spruce.map_requests",
                             &[("mode", "v2"), ("country", &self.country)],
                         );
+                        if self.client_viewport_v2.as_ref().map(|p| p.include_route_metadata)
+                            != Some(params.include_route_metadata) {
+                            self.sent_state.clear();
+                        }
+                        self.client_viewport = None;
                         self.client_viewport_v2 = Some(params.clone());
                         let mut new_chateaus = HashSet::new();
 
@@ -972,19 +879,22 @@ impl Handler<MapBuildEvent> for LiveLocationsWebSocket {
                 chateau_id,
                 text,
                 new_state,
+                generation,
             } => {
-                if !self.subscribed_chateaus.contains(&chateau_id) {
+                if generation != self.map_update_generation
+                    || !self.subscribed_chateaus.contains(&chateau_id) {
                     return;
                 }
 
-                if let Some((current_last_updated_time_ms, _, _)) = self.sent_state.get(&chateau_id)
-                {
-                    if *current_last_updated_time_ms > new_state.0 {
-                        return;
-                    }
+                if self.sent_state.get(&chateau_id)
+                    .is_some_and(|current| current.timestamp > new_state.timestamp) {
+                    return;
                 }
 
-                ctx.text(text);
+                if let Some(text) = text {
+                    ctx.text(text);
+                }
+                // Advance sent state only after this build is accepted.
                 self.sent_state.insert(chateau_id, new_state);
             }
             MapBuildEvent::Finished => {
