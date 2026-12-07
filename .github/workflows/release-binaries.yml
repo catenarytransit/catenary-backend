@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/release-binaries.yml'
+      - 'scripts/update-release.sh'
+      - 'tests/release_update.sh'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,22 @@ env:
   SQLX_OFFLINE: 'true'
 
 jobs:
+  updater-test:
+    name: Test release updater safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout test revision
+        run: |
+          git init .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - run: bash -n scripts/update-release.sh
+      - run: bash tests/release_update.sh
+
   build:
+    needs: updater-test
     name: Build Linux x86_64 release binaries
     runs-on: ubuntu-24.04
     timeout-minutes: 180
