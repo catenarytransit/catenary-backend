@@ -1251,6 +1251,73 @@ mod tests {
     }
 
     #[test]
+    fn realtime_access_optimization_exposes_an_earlier_alighting() {
+        use crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
+        use crate::routing_common::realtime_overlay::{RealtimeOverlayBuilder, RtPatternInput, RtRunInput};
+        use crate::routing_common::realtime_region::ChateauRealtimeShard;
+        use crate::routing_common::timetable::{DayIdx, SourceIdx};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let mut owned = fixture();
+        owned.footpaths_out[0] = PackedFootpath::new(LocationIdx(4), 10).unwrap();
+        owned.footpaths_in[0] = PackedFootpath::new(LocationIdx(1), 10).unwrap();
+        let bytes = owned.encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let base = 20_000_i64 * 86_400 + 8 * 3600;
+        let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
+        builder.add_run(RtRunInput {
+            source: SourceIdx(0),
+            original: Some((TransportIdx(0), DayIdx(0))),
+            service_date: 20_000,
+            external_id: None,
+            pattern: RtPatternInput::Stops(tt.stops_on(RouteIdx(0))[..3].to_vec()),
+            event_times: vec![base + 60, base + 360, base + 360, base + 660],
+            metadata: None,
+        }).unwrap();
+        let snapshot = RegionRealtimeSnapshot::compose(
+            &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
+            vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
+        ).unwrap();
+        let handle = snapshot.original_run(TransportIdx(0), DayIdx(0)).unwrap();
+        let pattern = snapshot.patterns_at(LocationIdx(0))[0];
+        let mut j = journey();
+        j.departure_unix_seconds = base - 60;
+        j.legs[0] = Leg::Access { to_stop: 1, seconds: 420 };
+        j.legs[1] = Leg::Ride {
+            from_stop: 1, to_stop: 2, route: 0, transport: 0, service_day: 0,
+            board_stop_index: 1, alight_stop_index: 2,
+            departure_unix_seconds: base + 360, arrival_unix_seconds: base + 660,
+            realtime: Some(RtRideRef { publication_seq: snapshot.publication_seq, run: handle, pattern }),
+        };
+        j.legs[2] = Leg::Transfer { from_stop: 2, to_stop: 5, seconds: 149 };
+        if let Leg::Ride { from_stop, board_stop_index, departure_unix_seconds, .. } = &mut j.legs[3] {
+            *from_stop = 5;
+            *board_stop_index = 1;
+            *departure_unix_seconds = base + 1500;
+        }
+        let q = Query {
+            departure_unix_seconds: base - 60,
+            access: vec![
+                WalkingEndpoint { stop: LocationIdx(1), seconds: 420 },
+                WalkingEndpoint { stop: LocationIdx(0), seconds: 0 },
+            ],
+            egress: vec![WalkingEndpoint { stop: LocationIdx(6), seconds: 0 }],
+            direct_walk_seconds: None,
+            max_boardings: 2,
+            max_duration_seconds: 3600,
+            allowed_modes: u16::MAX,
+        };
+        assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
+        let stats = optimize_journey_with_realtime(&tt, &StationImportance::build(&tt), &q, Some(&snapshot), &mut j);
+        assert_eq!(stats.transfers_improved, 1);
+        assert!(matches!(&j.legs[0], Leg::Access { to_stop: 0, seconds: 0 }));
+        assert!(matches!(&j.legs[1], Leg::Ride { board_stop_index: 0, alight_stop_index: 1, realtime: Some(rt), .. } if rt.run == handle));
+        assert!(matches!(&j.legs[2], Leg::Transfer { from_stop: 1, to_stop: 4, seconds: 10 }));
+        assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
+    }
+
+    #[test]
     fn realtime_run_optimizes_transfers_and_respects_actual_events() {
         use crate::routing_common::realtime_overlay::{RealtimeOverlayBuilder, RtPatternInput, RtRunInput};
         use crate::routing_common::realtime_region::ChateauRealtimeShard;
