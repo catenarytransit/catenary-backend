@@ -17,7 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      BASELINE_REV: 6a220fe1bef1013f32b861bc108b039f4cbc0d5a
+      # Both builds include the merged realtime/PONG refinement in #341.
+      BASELINE_REV: 88c4bf34bc2c342fea20be904b415b19dbb49256
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
@@ -76,6 +77,17 @@ jobs:
           # Shared lockfile, harness, compiler, and target directory.
           cargo generate-lockfile --manifest-path "$manifest"
           files=(src/routing_common/nigiri_raptor.rs src/routing_common/transport_index.rs src/routing_common/routing_index.rs src/routing_common/dial.rs)
+          # Fail rather than accidentally benchmark a hybrid baseline if
+          # new production files change without updating the A/B restore list.
+          git diff --name-only "$BASELINE_REV" HEAD -- src Cargo.toml Cargo.lock > benchmark-results/kernel-source-diff.txt
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            if ! printf '%s\n' "${files[@]}" | grep -Fxq -- "$path"; then
+              echo "Unexpected production source difference: $path" >&2
+              exit 1
+            fi
+          done < benchmark-results/kernel-source-diff.txt
+          git diff --exit-code "$BASELINE_REV" HEAD -- src/routing_common/pong.rs src/routing_common/transfer_optimizer.rs
           trap 'git restore --source=HEAD -- "${files[@]}"' EXIT
           build_test() {
             cargo test --release --locked --manifest-path "$manifest" --lib --no-run --message-format=json |
@@ -88,7 +100,10 @@ jobs:
           trap - EXIT
           exe=$(build_test)
           cp "$exe" benchmark-bin/optimized
-          benchmark-bin/optimized --test-threads=1
+          # Includes #341's pinned realtime, cancellation, dynamic ADDED,
+          # transfer refinement, streaming and arrive-by regressions.
+          benchmark-bin/baseline --test-threads=1 2>&1 | tee benchmark-results/baseline-unit-tests.log
+          benchmark-bin/optimized --test-threads=1 2>&1 | tee benchmark-results/optimized-unit-tests.log
           sha256sum benchmark-bin/{baseline,optimized} > benchmark-results/binaries.sha256
           cp tools/raptor-check/Cargo.lock benchmark-results/kernel-Cargo.lock
       - name: Install native import dependencies

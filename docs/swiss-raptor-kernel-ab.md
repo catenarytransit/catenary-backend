@@ -1,6 +1,6 @@
 # Swiss RAPTOR kernel optimization experiment
 
-The baseline is the production merge of #340, 6a220fe1bef1013f32b861bc108b039f4cbc0d5a. The same Gentian v6 timetable and existing mmap sidecar are used for both binaries. No file-format change. The production scalar PING/PONG kernel remains exact-second.
+The baseline is the production merge of #341, 88c4bf34bc2c342fea20be904b415b19dbb49256, which includes #340. Both binaries use the same realtime-aware PONG middle-ride refinement, mode and cancellation checks, and endpoint-before-transfer optimization introduced in #341. The benchmark verifies that these production files are identical between variants and runs the inherited realtime regression tests for both binaries. The same Gentian v6 timetable and existing mmap sidecar are used for both binaries. No file-format change. The production scalar PING/PONG kernel remains exact-second.
 
 Changes:
 - Sparse two-level bitmaps for round, temporary and best-label state; dense fallback when marks are numerous. Direction changes still refresh sentinels densely.
