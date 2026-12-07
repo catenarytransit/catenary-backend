@@ -27,19 +27,20 @@ WITH wanted AS MATERIALIZED (
         AS w(feed, attempt, trip, route_id)
 ), trip_candidates AS MATERIALIZED (
     -- Parameterized chateau + GTFS ID probes match the existing composite index.
-    SELECT tc.onestop_feed_id, tc.attempt_id, tc.trip_id, tc.route_id,
+    SELECT tc.source_id, tc.onestop_feed_id, tc.attempt_id, tc.trip_id, tc.route_id,
            tc.trip_short_name, tc.itinerary_pattern_id, tc.direction_id,
            tc.start_time, tc.has_frequencies, tc.frequencies,
            ti.production AND ti.ingestion_successfully_finished
                AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
                AND NOT ti.deleted AS usable,
            ti.ingest_end_unix_time_ms
-    FROM gtfs.trips_compressed tc
-    LEFT JOIN gtfs.ingested_static ti
-        ON ti.onestop_feed_id = tc.onestop_feed_id AND ti.attempt_id = tc.attempt_id
+    FROM gtfs.source_trips_compressed tc
+    LEFT JOIN gtfs.source_ingested_static ti
+        ON ti.source_id = tc.source_id
     WHERE tc.chateau = $1 AND tc.trip_id = ANY($4::text[])
 ), selected_trips AS MATERIALIZED (
-    SELECT wanted.*, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
+    SELECT wanted.*, t.source_id AS trip_source_id,
+           t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
            t.route_id AS trip_route, t.trip_short_name, t.itinerary_pattern_id,
            t.direction_id, t.start_time, t.has_frequencies, t.frequencies
     FROM wanted
@@ -54,15 +55,15 @@ WITH wanted AS MATERIALIZED (
         LIMIT 1
     ) t ON TRUE
 ), route_candidates AS MATERIALIZED (
-    SELECT rr.onestop_feed_id, rr.attempt_id, rr.route_id, rr.short_name,
+    SELECT rr.source_id, rr.onestop_feed_id, rr.attempt_id, rr.route_id, rr.short_name,
            rr.long_name, rr.agency_id, rr.color, rr.text_color, rr.route_type,
            ri.production AND ri.ingestion_successfully_finished
                AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
                AND NOT ri.deleted AS usable,
            ri.ingest_end_unix_time_ms
-    FROM gtfs.routes rr
-    LEFT JOIN gtfs.ingested_static ri
-        ON ri.onestop_feed_id = rr.onestop_feed_id AND ri.attempt_id = rr.attempt_id
+    FROM gtfs.source_routes rr
+    LEFT JOIN gtfs.source_ingested_static ri
+        ON ri.source_id = rr.source_id
     WHERE rr.chateau = $1
       AND rr.route_id IN (
           SELECT COALESCE(NULLIF(route_id, ''), trip_route) FROM selected_trips
@@ -78,11 +79,11 @@ SELECT t.feed, t.attempt, t.trip,
        END,
        s.color, s.text_color, ds.color, ds.text_color,
        m.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
-       ARRAY(SELECT p.gtfs_stop_sequence::bigint FROM gtfs.itinerary_pattern_gentian p
-             WHERE p.onestop_feed_id = t.trip_feed AND p.attempt_id = t.trip_attempt
+       ARRAY(SELECT p.gtfs_stop_sequence::bigint FROM gtfs.source_itinerary_pattern_gentian p
+             WHERE p.source_id = t.trip_source_id
                AND p.itinerary_pattern_id = t.itinerary_pattern_id ORDER BY p.stop_sequence),
-       (SELECT p.departure_time_since_start FROM gtfs.itinerary_pattern_gentian p
-        WHERE p.onestop_feed_id = t.trip_feed AND p.attempt_id = t.trip_attempt
+       (SELECT p.departure_time_since_start FROM gtfs.source_itinerary_pattern_gentian p
+        WHERE p.source_id = t.trip_source_id
           AND p.itinerary_pattern_id = t.itinerary_pattern_id ORDER BY p.stop_sequence LIMIT 1)
 FROM selected_trips t
 -- Preserve route fallback when the timetable trip has been rotated out.
@@ -98,29 +99,25 @@ LEFT JOIN LATERAL (
 ) r ON TRUE
 -- Once selected, keep pattern/shape provenance exact. These joins use the
 -- existing (feed, attempt, GTFS ID) primary keys; ID-only joins are ambiguous.
-LEFT JOIN gtfs.itinerary_pattern_meta m
-       ON m.onestop_feed_id = t.trip_feed
-      AND m.attempt_id = t.trip_attempt
+LEFT JOIN gtfs.source_itinerary_pattern_meta m
+       ON m.source_id = t.trip_source_id
       AND m.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN gtfs.shapes s
-       ON s.onestop_feed_id = m.onestop_feed_id
-      AND s.attempt_id = m.attempt_id AND s.shape_id = m.shape_id
-LEFT JOIN gtfs.direction_pattern_meta d
-       ON d.onestop_feed_id = m.onestop_feed_id
-      AND d.attempt_id = m.attempt_id
+LEFT JOIN gtfs.source_shapes s
+       ON s.source_id = m.source_id AND s.shape_id = m.shape_id
+LEFT JOIN gtfs.source_direction_pattern_meta d
+       ON d.source_id = m.source_id
       AND d.direction_pattern_id = m.direction_pattern_id
-LEFT JOIN gtfs.shapes ds
-       ON ds.onestop_feed_id = d.onestop_feed_id
-      AND ds.attempt_id = d.attempt_id AND ds.shape_id = d.gtfs_shape_id
+LEFT JOIN gtfs.source_shapes ds
+       ON ds.source_id = d.source_id AND ds.shape_id = d.gtfs_shape_id
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
-    FROM gtfs.agencies aa
-    LEFT JOIN gtfs.ingested_static ai
-        ON ai.onestop_feed_id = aa.static_onestop_id AND ai.attempt_id = aa.attempt_id
+    FROM gtfs.source_agencies aa
+    LEFT JOIN gtfs.source_ingested_static ai
+        ON ai.source_id = aa.source_id
     WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
       -- Agency IDs are local to a feed. Use the selected route's provenance.
       AND aa.static_onestop_id = r.onestop_feed_id
-    ORDER BY (aa.attempt_id = r.attempt_id) DESC NULLS LAST,
+    ORDER BY (aa.source_id = r.source_id) DESC NULLS LAST,
              (ai.production AND ai.ingestion_successfully_finished
               AND NOT ai.ingesting_in_progress AND NOT ai.ingestion_errored
               AND NOT ai.deleted) DESC NULLS LAST,
