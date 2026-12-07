@@ -150,6 +150,33 @@ pub struct BulkFetchResponseV2 {
 #[derive(Serialize, Deserialize)]
 pub struct EachChateauResponseV2 {
     pub categories: Option<PositionDataCategoryV2>,
+    /// Incremental upserts keyed by route ID; null invalidates an unavailable route.
+    /// Absent/empty means no changes. Only populated for opted-in WebSocket clients.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_metadata: BTreeMap<String, Option<Arc<MapRouteMetadata>>>,
+}
+
+/// Compact rendering metadata, with field names matching Birch's route records.
+/// The route ID is the map key, scoped to the enclosing chateau.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapRouteMetadata {
+    pub short_name: Option<String>,
+    pub long_name: Option<String>,
+    pub color: Option<String>,
+    pub text_color: Option<String>,
+    pub route_type: i16,
+}
+
+impl From<&AspenisedVehicleRouteCache> for MapRouteMetadata {
+    fn from(route: &AspenisedVehicleRouteCache) -> Self {
+        Self {
+            short_name: route.route_short_name.clone(),
+            long_name: route.route_long_name.clone(),
+            color: route.route_colour.clone(),
+            text_color: route.route_text_colour.clone(),
+            route_type: route.route_type,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -181,6 +208,8 @@ pub struct PrecomputedCategoryTiles {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PrecomputedChateauMap {
     pub last_updated_time_ms: u64,
+    pub route_metadata_revision: Option<u64>,
+    pub route_metadata: Option<AHashMap<String, Arc<MapRouteMetadata>>>,
     pub metro: PrecomputedCategoryTiles,
     pub bus: PrecomputedCategoryTiles,
     pub coach: PrecomputedCategoryTiles,
@@ -288,8 +317,16 @@ pub fn precompute_chateau_map(response: &GetVehicleLocationsResponse) -> Precomp
         })
     };
 
+    let route_metadata = response.vehicle_route_cache.as_ref().map(|routes| {
+        routes.iter().map(|(id, route)| {
+            (id.clone(), Arc::new(MapRouteMetadata::from(route)))
+        }).collect()
+    });
+
     PrecomputedChateauMap {
         last_updated_time_ms: response.last_updated_time_ms,
+        route_metadata_revision: route_metadata.as_ref().map(|_| response.hash_of_routes),
+        route_metadata,
         metro: PrecomputedCategoryTiles {
             tiles: metro_tiles,
             raw_vehicles: metro_raw,
@@ -765,6 +802,7 @@ impl Handler<FetchResultMsg> for BulkFetchCoordinator {
 
             let is_new = if let Some((old_data, _)) = self.cache.get(&chateau_id) {
                 old_data.last_updated_time_ms != data_arc.last_updated_time_ms
+                    || old_data.route_metadata_revision != data_arc.route_metadata_revision
             } else {
                 true
             };
