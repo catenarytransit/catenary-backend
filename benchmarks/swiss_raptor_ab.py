@@ -14,13 +14,44 @@ import socal_bus_helpers as bench
 OUT = Path("benchmark-results")
 WORK = Path("temp/swiss-ab")
 FEED = "f-u0-switzerland"
-PBF = "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"
-POLY = "https://download.geofabrik.de/europe/switzerland.poly"
+OSM_SOURCES = (
+    ("geofabrik", "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf",
+     "https://download.geofabrik.de/europe/switzerland.poly"),
+    ("sosm-padded", "https://planet.nalps.osm.ch/switzerland-padded.osm.pbf",
+     "https://planet.nalps.osm.ch/switzerland-padded.poly"),
+)
 
-def download(url, path):
-    subprocess.run(["curl", "-fL", "--retry", "8", "--retry-all-errors",
-                    "--connect-timeout", "60", "--max-time", "2400",
-                    "-o", str(path), url], check=True)
+
+def download(url, path, *, retries=8):
+    temporary = path.with_name(path.name + ".part")
+    temporary.unlink(missing_ok=True)
+    try:
+        subprocess.run(["curl", "-fL", "--retry", str(retries), "--retry-all-errors",
+                        "--connect-timeout", "30", "--max-time", "2400",
+                        "-o", str(temporary), url], check=True)
+        if not temporary.stat().st_size:
+            raise ValueError(f"empty download: {url}")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def download_osm(pbf, poly):
+    failures = []
+    for provider, pbf_url, poly_url in OSM_SOURCES:
+        try:
+            # Fetch the small boundary first; switch the entire pair on failure.
+            download(poly_url, poly, retries=2)
+            download(pbf_url, pbf, retries=2)
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            pbf.unlink(missing_ok=True)
+            poly.unlink(missing_ok=True)
+            failures.append(f"{provider}: {exc}")
+            print(f"OSM source {provider} failed; trying next source: {exc}", flush=True)
+            continue
+        print(f"Using Swiss OSM source: {provider}", flush=True)
+        return provider, pbf_url, poly_url
+    raise RuntimeError("All Swiss OSM sources failed: " + "; ".join(failures))
 
 def prepare():
     from check_swiss_osm import check
@@ -40,8 +71,7 @@ def prepare():
     pbf = WORK / "switzerland.osm.pbf"
     checked = WORK / "switzerland.checked.osm.pbf"
     poly = WORK / "switzerland.poly"
-    download(PBF, pbf)
-    download(POLY, poly)
+    osm_provider, pbf_url, poly_url = download_osm(pbf, poly)
     check(pbf, checked, OUT / "osm-validation.json")
     boundary = WORK / "switzerland.geojson"
     fixture.geojson_from_poly(poly, boundary)
@@ -55,7 +85,8 @@ def prepare():
     manifest.write_text(json.dumps(document))
     bench.dump(OUT / "inputs.json", {
         "feed": FEED, "gtfs_url": url, "gtfs_sha256": bench.digest(archive),
-        "osm_url": PBF, "osm_sha256": bench.digest(pbf),
+        "osm_provider": osm_provider, "osm_url": pbf_url, "osm_sha256": bench.digest(pbf),
+        "osm_poly_url": poly_url, "osm_poly_sha256": bench.digest(poly),
         "checked_osm_sha256": bench.digest(checked),
         "atlas_revision": subprocess.check_output(["git", "-C", str(atlas), "rev-parse", "HEAD"], text=True).strip(),
         "bus_transfer_meters": 500, "bus_pruning": True,
