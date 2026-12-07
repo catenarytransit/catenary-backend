@@ -277,6 +277,18 @@ class PartitionSelectionSettingsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "MIN_CELL_FRACTION"):
                     partition_settings()
 
+    def test_relaxed_cell_fraction_accepts_nonempty_uneven_communities(self):
+        graph = {"node_weights": [1,19,10,10], "route_count": 4,
+                 "edges": [], "stop_routes": [[0],[1],[2],[3]], "transfer_pairs": []}
+        assignment = [[0,1,2,3]]
+        settings = dict(partition_settings(), epsilon=0.9, seeds=[42],
+                        minimum_cell_fraction_of_average=0.05)
+        with patch("kahypar_partition.partition", return_value=assignment):
+            self.assertEqual(choose_partition(graph, (4,), settings=settings), assignment)
+            settings["minimum_cell_fraction_of_average"] = 0.25
+            with self.assertRaisesRegex(ValueError, "no valid balanced"):
+                choose_partition(graph, (4,), settings=settings)
+
     def test_minimum_fraction_is_recorded_in_settings(self):
         with patch.dict(os.environ, {"MHYPRAPTOR_MIN_CELL_FRACTION":"0.35"}):
             self.assertEqual(partition_settings()["minimum_cell_fraction_of_average"],0.35)

@@ -177,5 +177,27 @@ class StationPairTests(unittest.TestCase):
             self.assertTrue(all(r["route"]==pairs[1]["name"] for r in samples))
             self.assertEqual(len(json.loads((out / "random-skipped.json").read_text())),1)
 
+    def test_random_budget_exhaustion_is_failure_and_later_pairs_run(self):
+        pairs = [{"name":f"random-{i:04d}","distance_band":"0-5 km","distance_km":2,
+                  "origin":{"id":"a"},"destination":{"id":"b"}} for i in range(2)]
+        def query(mode, name, request, iteration, partition_enabled=True):
+            if name == pairs[0]["name"] and mode == "mhypraptor" and partition_enabled:
+                raise benchmark.QueryBudgetExhausted("budget")
+            variant = mode if partition_enabled else "same-engine-unpartitioned"
+            return [], {"route":name,"variant":variant,"raptor_ms":10,
+                        "journey_count":0,"stop_events_scanned":1}
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            (out / "station-pairs.json").write_text(json.dumps(pairs))
+            with patch.object(benchmark,"OUT",out), \
+                 patch.object(benchmark,"random_queries",return_value=iter((p,None) for p in pairs)), \
+                 patch.object(benchmark,"query",side_effect=query), \
+                 patch.dict(os.environ,{},clear=True):
+                errors = benchmark.benchmark_random_pairs()
+            self.assertEqual(len(errors),1)
+            self.assertEqual(errors[0]["kind"],"query_budget_exhausted")
+            self.assertEqual(len(json.loads((out / "random-samples.json").read_text())),3)
+            self.assertEqual(json.loads((out / "random-skipped.json").read_text()),[])
+
 if __name__ == "__main__":
     unittest.main()

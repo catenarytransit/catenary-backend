@@ -92,6 +92,9 @@ pub(crate) struct NigiriRaptor {
     diagnostic_endpoint_masks:Option<Arc<Vec<(u64,u64)>>>,
     compressed_first:Vec<usize>,
     compressed_touched:Vec<usize>,
+    // Reusable flat lane plan; no per-route Vec allocations in each round.
+    enabled_lanes: Vec<(usize, usize)>,
+    enabled_lane_offsets: Vec<usize>,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
     pub(crate) allowed_modes: u16,
@@ -210,6 +213,8 @@ impl NigiriRaptor {
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
             compressed_first:vec![usize::MAX;route_mask.as_ref().map_or(0,|m|m.group_count())],
             compressed_touched:Vec::new(),
+            enabled_lanes: Vec::new(),
+            enabled_lane_offsets: Vec::new(),
             route_mask,
             diagnostic_endpoint_masks,
             reverse,
@@ -603,22 +608,26 @@ impl NigiriRaptor {
             .sum();
         // Resolve each marked route's eligible lanes once per round, before
         // work estimation and either serial or parallel scan.
-        let mut pure_work=0usize;
-        let enabled:Vec<Vec<(usize,usize)>>=pure_routes.iter().map(|&id|{
-            match (self.route_mask.as_ref(),pure_window){
-                (Some(mask),Some(window))=>{
-                    let route=mask.pure_route(id);
-                    mask.enabled_chains(id,window).into_iter().filter_map(|c|{
-                        let lane=&route.chains[c];
-                        let first=lane.first_step(self.compressed_first[id],route.stop_count,self.reverse);
-                        if first>=lane.positions.len(){return None;}
-                        pure_work=pure_work.saturating_add(lane.positions.len()-first);
-                        Some((c,first))
-                    }).collect()
-                },
-                _=>Vec::new(),
+        let mut pure_work = 0usize;
+        self.enabled_lanes.clear();
+        self.enabled_lane_offsets.clear();
+        self.enabled_lane_offsets.push(0);
+        for &id in pure_routes {
+            if let (Some(mask), Some(window)) = (self.route_mask.as_ref(), pure_window) {
+                let route = mask.pure_route(id);
+                for c in mask.enabled_chains(id, window) {
+                    let lane = &route.chains[c];
+                    let first = lane.first_step(self.compressed_first[id], route.stop_count, self.reverse);
+                    if first >= lane.positions.len() { continue; }
+                    pure_work = pure_work.saturating_add(lane.positions.len() - first);
+                    self.enabled_lanes.push((c, first));
+                }
             }
-        }).collect();
+            self.enabled_lane_offsets.push(self.enabled_lanes.len());
+        }
+        let lanes = &self.enabled_lanes;
+        let offsets = &self.enabled_lane_offsets;
+        let enabled_for = |i: usize| &lanes[offsets[i]..offsets[i + 1]];
         let parallel = workers > 1 && tasks >= workers * 8
             && work.saturating_add(pure_work) >= 32_768;
         let scan = RouteScan {
@@ -648,8 +657,8 @@ impl NigiriRaptor {
                 });
             }
             // Masked original routes use the retained event scan loop.
-            for (&pure_id,chains) in self.compressed_touched.iter().zip(&enabled){
-                scan.update_pure_route(tt,pure_id,chains,&mut self.stats_,|loc,time|{
+            for (i, &pure_id) in pure_routes.iter().enumerate() {
+                scan.update_pure_route(tt,pure_id,enabled_for(i),&mut self.stats_,|loc,time|{
                     tmp[loc]=best(time,tmp[loc],scan.reverse);
                     marks.set(loc);
                 });
@@ -687,7 +696,8 @@ impl NigiriRaptor {
                     if task<routes.len(){
                         scan.update_full_route(tt, RouteIdx(routes[task] as u32), stats, emit);
                     }else{
-                        scan.update_pure_route(tt,pure_routes[task-routes.len()],&enabled[task-routes.len()],stats,emit);
+                        let i = task - routes.len();
+                        scan.update_pure_route(tt,pure_routes[i],enabled_for(i),stats,emit);
                     }
                 }
             });
@@ -943,7 +953,10 @@ impl RouteScan<'_> {
                     native.positions.iter(self.compressed_first[id], self.reverse),
                     first, last, eligible, true, before.is_some(),
                     &mut onboard_slots, &mut before_boarding, &mut attempts, stats, &mut emit,
-                    |_, day, col| if pure_chain.native_active_on(native, col, day) {
+                    // The exact service-start-day column bitset already
+                    // tested retained eligibility; original calendars and
+                    // realtime suppression remain checked in the selector.
+                    |_, day, col| if eligible.is_some() || pure_chain.native_active_on(native, col, day) {
                         LookupEligibility::Allowed
                     } else { LookupEligibility::RetainedCalendar });
                 stats.mhypraptor_native_stop_events += stats.stop_events_scanned - native_before;

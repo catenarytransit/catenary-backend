@@ -2526,11 +2526,10 @@ impl QueryMask {
     pub(crate) fn pure_route(&self,id:usize)->&PureRoute{
         &self.pure_routes[id]
     }
-    pub(crate) fn enabled_chains(&self,id:usize,window:(i64,i64))->Vec<usize>{
-        if self.pure_enabled[id]==0{return Vec::new();}
+    pub(crate) fn enabled_chains(&self,id:usize,window:(i64,i64))->impl Iterator<Item=usize> + '_ {
+        let enabled = self.pure_enabled[id] != 0;
         self.pure_routes[id].chains.iter().enumerate()
-            .filter_map(|(i,c)|c.transport.has_event_days(window.0,window.1).then_some(i))
-            .collect()
+            .filter_map(move |(i,c)|(enabled && c.transport.has_event_days(window.0,window.1)).then_some(i))
     }
     // Mark each original masked route once using original stop positions.
     pub(crate) fn mark_pure_at(&self,stop:usize,reverse:bool,
