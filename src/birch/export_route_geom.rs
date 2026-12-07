@@ -281,13 +281,13 @@ async fn fetch_stops(
         return Ok(Vec::new());
     }
 
-    let direction_rows = catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-        .filter(catenary::schema::gtfs::direction_pattern::dsl::chateau.eq(chateau))
+    let direction_rows = catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+        .filter(catenary::schema::gtfs::source_direction_pattern::dsl::chateau.eq(chateau))
         .filter(
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern_id
+            catenary::schema::gtfs::source_direction_pattern::dsl::direction_pattern_id
                 .eq_any(&direction_pattern_ids),
         )
-        .select(DirectionPatternRow::as_select())
+        .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
         .load::<DirectionPatternRow>(conn)
         .await;
 

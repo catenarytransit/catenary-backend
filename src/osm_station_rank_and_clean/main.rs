@@ -640,29 +640,26 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                          s.osm_station_id, \
                          COUNT(DISTINCT (dpm.chateau, dpm.route_id))::bigint as terminal_count \
                      FROM gtfs.stops s \
-                     JOIN gtfs.direction_pattern dp \
+                     JOIN gtfs.source_direction_pattern dp \
                        ON s.chateau = dp.chateau \
                       AND s.gtfs_id = dp.stop_id \
-                     JOIN gtfs.direction_pattern_meta dpm \
-                       ON dp.onestop_feed_id = dpm.onestop_feed_id \
-                      AND dp.attempt_id = dpm.attempt_id \
+                     JOIN gtfs.source_direction_pattern_meta dpm \
+                       ON dp.source_id = dpm.source_id \
                       AND dp.direction_pattern_id = dpm.direction_pattern_id \
                      WHERE s.osm_station_id = ANY($1) \
                        AND dpm.route_type IS DISTINCT FROM 3 \
                        AND ( \
                            dp.stop_sequence = ( \
                                SELECT MIN(dp_sub.stop_sequence) \
-                               FROM gtfs.direction_pattern dp_sub \
-                               WHERE dp_sub.onestop_feed_id = dp.onestop_feed_id \
-                                 AND dp_sub.attempt_id = dp.attempt_id \
+                               FROM gtfs.source_direction_pattern dp_sub \
+                               WHERE dp_sub.source_id = dp.source_id \
                                  AND dp_sub.direction_pattern_id = dp.direction_pattern_id \
                            ) \
                            OR \
                            dp.stop_sequence = ( \
                                SELECT MAX(dp_sub.stop_sequence) \
-                               FROM gtfs.direction_pattern dp_sub \
-                               WHERE dp_sub.onestop_feed_id = dp.onestop_feed_id \
-                                 AND dp_sub.attempt_id = dp.attempt_id \
+                               FROM gtfs.source_direction_pattern dp_sub \
+                               WHERE dp_sub.source_id = dp.source_id \
                                  AND dp_sub.direction_pattern_id = dp.direction_pattern_id \
                            ) \
                        ) \
@@ -683,10 +680,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let chunk_shapes = diesel::sql_query(
                     "WITH associated_shape_keys AS ( \
                           SELECT DISTINCT s.osm_station_id, dpm.onestop_feed_id, dpm.attempt_id, dpm.gtfs_shape_id as shape_id \
-                          FROM gtfs.direction_pattern_meta dpm \
-                          JOIN gtfs.direction_pattern dp \
-                            ON dpm.onestop_feed_id = dp.onestop_feed_id \
-                           AND dpm.attempt_id = dp.attempt_id \
+                          FROM gtfs.source_direction_pattern_meta dpm \
+                          JOIN gtfs.source_direction_pattern dp \
+                            ON dpm.source_id = dp.source_id \
                            AND dp.direction_pattern_id = dpm.direction_pattern_id \
                           JOIN gtfs.stops s \
                             ON dp.chateau = s.chateau \
@@ -742,11 +738,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let chunk_centralities = diesel::sql_query(
                     "WITH our_dp_rows AS ( \
                           SELECT \
-                              dp.onestop_feed_id, \
-                              dp.attempt_id, \
+                              dp.source_id, \
                               dp.direction_pattern_id, \
                               dp.stop_sequence \
-                          FROM gtfs.direction_pattern dp \
+                          FROM gtfs.source_direction_pattern dp \
                           JOIN gtfs.stops s \
                             ON dp.chateau = s.chateau \
                            AND dp.stop_id = s.gtfs_id \
@@ -755,30 +750,27 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                       ordered_dp AS ( \
                           SELECT \
                               dp.chateau, \
-                              dp.onestop_feed_id, \
-                              dp.attempt_id, \
+                              dp.source_id, \
                               dp.direction_pattern_id, \
                               dp.stop_sequence, \
                               dp.stop_id, \
-                              LAG(dp.stop_id) OVER (PARTITION BY dp.onestop_feed_id, dp.attempt_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as prev_stop_id, \
-                              LEAD(dp.stop_id) OVER (PARTITION BY dp.onestop_feed_id, dp.attempt_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as next_stop_id \
-                          FROM gtfs.direction_pattern dp \
-                          WHERE (dp.onestop_feed_id, dp.attempt_id, dp.direction_pattern_id) IN ( \
-                              SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id FROM our_dp_rows \
+                              LAG(dp.stop_id) OVER (PARTITION BY dp.source_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as prev_stop_id, \
+                              LEAD(dp.stop_id) OVER (PARTITION BY dp.source_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as next_stop_id \
+                          FROM gtfs.source_direction_pattern dp \
+                          WHERE (dp.source_id, dp.direction_pattern_id) IN ( \
+                              SELECT DISTINCT source_id, direction_pattern_id FROM our_dp_rows \
                           ) \
                       ), \
                       adj_stops AS ( \
                           SELECT DISTINCT \
-                              r.onestop_feed_id, \
-                              r.attempt_id, \
+                              r.source_id, \
                               r.direction_pattern_id, \
                               r.stop_sequence, \
                               s_curr.osm_station_id as current_osm_id, \
                               unnest(ARRAY[od.prev_stop_id, od.next_stop_id]) as adj_stop_id \
                           FROM ordered_dp od \
                           JOIN our_dp_rows r \
-                            ON od.onestop_feed_id = r.onestop_feed_id \
-                           AND od.attempt_id = r.attempt_id \
+                            ON od.source_id = r.source_id \
                            AND od.direction_pattern_id = r.direction_pattern_id \
                            AND od.stop_sequence = r.stop_sequence \
                           JOIN gtfs.stops s_curr \
@@ -789,9 +781,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                           a.current_osm_id as osm_station_id, \
                           COUNT(DISTINCT COALESCE(s.osm_station_id::text, s.gtfs_id))::bigint as centrality \
                       FROM adj_stops a \
-                      JOIN gtfs.stops s \
-                        ON a.onestop_feed_id = s.onestop_feed_id \
-                       AND a.attempt_id = s.attempt_id \
+                      JOIN gtfs.source_stops s \
+                        ON a.source_id = s.source_id \
                        AND a.adj_stop_id = s.gtfs_id \
                       WHERE a.adj_stop_id IS NOT NULL \
                         AND s.osm_station_id IS DISTINCT FROM a.current_osm_id \

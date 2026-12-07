@@ -1310,14 +1310,14 @@ async fn fetch_chateau_data_optimized(
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_clone_dr))
+            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr))
                 .filter(
-                    catenary::schema::gtfs::direction_pattern::direction_pattern_id
+                    catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_pattern_ids_clone),
                 )
-                .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::models::DirectionPatternRow::as_select())
+                .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
+                .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                 .load::<catenary::models::DirectionPatternRow>(&mut conn)
                 .await
                 .unwrap_or_default()
