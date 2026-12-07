@@ -83,7 +83,7 @@ struct Args {
     #[arg(long, requires = "build", value_parser = clap::value_parser!(u32).range(1..))]
     max_bus_transfer_meters: Option<u32>,
 
-    /// Approximate bus-only footpath sparsification (may lose Pareto journeys).
+    /// Approximate directional bus-only footpath sparsification (may lose Pareto journeys).
     #[arg(long, requires = "build")]
     prune_redundant_bus_footpaths: bool,
 
@@ -104,6 +104,10 @@ struct Args {
     /// Inspect source IDs embedded in a compiled binary, including coach sources.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["region", "sources", "build", "list_chateaux", "list_timetable_sizes", "output"])]
     inspect_timetable: Option<PathBuf>,
+
+    /// Include incoming and outgoing footpaths for exact stop names (repeatable).
+    #[arg(long, requires = "inspect_timetable", value_name = "STOP_NAME")]
+    inspect_footpaths_at: Vec<String>,
 
     /// Print the actual file size of every configured region timetable.
     /// Does not require a database connection.
@@ -135,7 +139,7 @@ fn excluded_chateau(chateau: &str) -> bool {
 }
 
 /// Inspect the actual compiled sources, not the region resolver output.
-fn inspect_timetable(path: &Path) -> Result<()> {
+fn inspect_timetable(path: &Path, stop_names: &[String]) -> Result<()> {
     use catenary::routing_common::timetable_mmap::MappedTimetable;
     let mapped = MappedTimetable::open(path)?;
     let tt = mapped.view()?;
@@ -150,15 +154,46 @@ fn inspect_timetable(path: &Path) -> Result<()> {
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "path": path.display().to_string(),
-            "source_count": tt.sources().len(),
-            "route_count": tt.route_transport_ranges().len(),
-            "sources": sources,
-        }))?
-    );
+    let mut result = serde_json::json!({
+        "path": path.display().to_string(),
+        "source_count": tt.sources().len(),
+        "route_count": tt.route_transport_ranges().len(),
+        "sources": sources,
+    });
+    if !stop_names.is_empty() {
+        use catenary::routing_common::timetable::LocationIdx;
+        let wanted = stop_names.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
+        let describe = |i: usize| serde_json::json!({
+            "index": i,
+            "name": tt.get_string(tt.location_name()[i]),
+            "id": tt.get_string(tt.location_id()[i]),
+            "source": tt.location_source()[i].idx(),
+            "location_type": tt.location_type()[i],
+            "parent": if tt.location_parent()[i] == LocationIdx::INVALID {
+                None
+            } else {
+                tt.get_string(tt.location_id()[tt.location_parent()[i].idx()])
+            },
+        });
+        let mut rows = Vec::new();
+        for (i, &name) in tt.location_name().iter().enumerate() {
+            let Some(name) = tt.get_string(name) else { continue };
+            if !wanted.contains(&name.to_lowercase()) { continue; }
+            let loc = LocationIdx(u32::try_from(i)?);
+            let edges = |paths: &[catenary::routing_common::timetable::PackedFootpath]| {
+                paths.iter().map(|edge| serde_json::json!({
+                    "stop": describe(edge.target().idx()), "seconds": edge.seconds(),
+                })).collect::<Vec<_>>()
+            };
+            rows.push(serde_json::json!({
+                "stop": describe(i),
+                "outgoing": edges(tt.footpaths_from(loc)),
+                "incoming": edges(tt.footpaths_to(loc)),
+            }));
+        }
+        result["footpaths"] = serde_json::json!(rows);
+    }
+    println!("{}", serde_json::to_string_pretty(&result)?);
     validate_routing_sources(&tt)
 }
 
@@ -227,7 +262,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(path) = args.inspect_timetable.as_deref() {
-        return inspect_timetable(path);
+        return inspect_timetable(path, &args.inspect_footpaths_at);
     }
     if args.list_timetable_sizes {
         let config = RoutingRegionsConfig::load(&args.regions_config)?;

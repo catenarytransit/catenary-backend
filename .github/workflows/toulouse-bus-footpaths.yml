@@ -1,0 +1,167 @@
+name: Toulouse Gentian directional bus footpaths
+on:
+  push:
+    branches: [fix/gentian-directional-bus-footpaths]
+    paths:
+      - 'src/gentian/**'
+      - 'benchmarks/toulouse_bus_footpaths.py'
+      - '.github/workflows/toulouse-bus-footpaths.yml'
+  workflow_dispatch:
+    inputs:
+      minimum_global_reduction:
+        description: Minimum fraction removed versus production
+        default: '0.15'
+        type: string
+      minimum_local_reduction:
+        description: Minimum fraction removed at screenshot stops
+        default: '0.50'
+        type: string
+      first_utc_day:
+        description: First UTC day (Unix days; empty uses today minus 7)
+        default: ''
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: toulouse-bus-footpaths-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BASELINE_REV: 5a93ea7e40ddd234522cca9ec40e0ce5db37fbc4
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      PYTHONUNBUFFERED: '1'
+      MIN_GLOBAL_REDUCTION: ${{ inputs.minimum_global_reduction || '0.15' }}
+      MIN_LOCAL_REDUCTION: ${{ inputs.minimum_local_reduction || '0.50' }}
+      FIRST_UTC_DAY: ${{ inputs.first_utc_day || '' }}
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      # The repository has an unused temp/pfaedle gitlink without a URL.
+      # Match the existing SoCal workflow and avoid checkout submodule cleanup.
+      - name: Checkout exact benchmark revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: transitland-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: toulouse-bus-footpaths-gcc14
+          cache-on-failure: true
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq wget time
+          python3 -m pip install 'osmium==4.3.2'
+          if ! command -v diesel >/dev/null 2>&1; then
+            cargo install diesel_cli --no-default-features --features postgres --locked
+          fi
+      - name: Build production and revised Gentian with one dependency cache
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/directional-revision.txt
+          echo "$BASELINE_REV" > benchmark-results/production-revision.txt
+          lscpu > benchmark-results/runner-cpu.txt
+          free -h > benchmark-results/runner-memory.txt
+          df -h > benchmark-results/runner-disk.txt
+          python3 -m py_compile benchmarks/toulouse_bus_footpaths.py
+          git fetch --no-tags --depth 1 origin "$BASELINE_REV"
+          # These are the only changed Rust files. Use the old source with the
+          # same locked dependencies and native OSR build, rather than compiling
+          # a second target directory. Fail if that assumption stops holding.
+          mapfile -t changed < <(git diff --name-only "$BASELINE_REV" HEAD -- '*.rs' Cargo.toml Cargo.lock)
+          for path in "${changed[@]}"; do
+            case "$path" in
+              src/gentian/bus_footpath_pruning.rs|src/gentian/compile.rs|src/gentian/footpaths.rs|src/gentian/main.rs) ;;
+              *) echo "Unexpected source difference from production: $path"; exit 1 ;;
+            esac
+          done
+          files=(src/gentian/bus_footpath_pruning.rs src/gentian/compile.rs src/gentian/footpaths.rs src/gentian/main.rs)
+          trap 'git restore --source=HEAD -- "${files[@]}"' EXIT
+          git restore --source="$BASELINE_REV" -- "${files[@]}"
+          # Cargo.lock is intentionally gitignored in this repository. Resolve
+          # dependencies once, then keep exactly that lockfile for both builds.
+          cargo generate-lockfile
+          cp Cargo.lock benchmark-results/Cargo.lock
+          sha256sum Cargo.lock > benchmark-results/dependency-lock.sha256
+          cargo build --release --locked --bin gentian --bin maple
+          cp target/release/gentian target/release/gentian-production
+          git restore --source=HEAD -- "${files[@]}"
+          trap - EXIT
+          cargo build --release --locked --bin gentian
+          cargo test --release --locked --bin gentian
+          sha256sum -c benchmark-results/dependency-lock.sha256
+          bash src/osm_manager/build_matched_extractor.sh
+          sha256sum target/release/gentian{,-production} > benchmark-results/binaries.sha256
+      - name: Prepare one OSM graph and import only Tisseo
+        run: |
+          set -euo pipefail
+          mkdir -p temp/gtfs_zip temp/gtfs_uncompressed compiled/routing
+          python3 benchmarks/toulouse_bus_footpaths.py prepare
+          diesel migration run
+          ./target/release/maple 2>&1 | tee benchmark-results/maple.log
+          ./target/release/gentian --region toulouse --regions-config routing_regions.toml --list-chateaux > benchmark-results/selection.json
+          psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "SELECT onestop_feed_id, attempt_id, count(*) FROM gtfs.stops GROUP BY 1,2 ORDER BY 1,2" > benchmark-results/feed-import.txt
+      - name: Compile production and revised timetables sequentially
+        run: |
+          set -euo pipefail
+          day="${FIRST_UTC_DAY:-$(( $(date -u +%s) / 86400 - 7 ))}"
+          printf '%s\n' "$day" > benchmark-results/first-utc-day.txt
+          for variant in production directional; do
+            mkdir -p "compiled/$variant" "temp/gentian-scratch/$variant"
+            bin=./target/release/gentian
+            if [[ "$variant" == production ]]; then bin=./target/release/gentian-production; fi
+            start=$(date +%s)
+            /usr/bin/time -v "$bin" --region toulouse --regions-config routing_regions.toml \
+              --first-utc-day "$day" --day-count 35 --osr-dir temp/toulouse/osr \
+              --max-seconds 900 --candidate-meters 1200 --schedule-memory-mib 128 \
+              --scratch-dir "temp/gentian-scratch/$variant" --build \
+              --max-bus-transfer-meters 650 --prune-redundant-bus-footpaths \
+              --output "compiled/$variant/toulouse.bin" 2>&1 | tee "benchmark-results/$variant-gentian.log"
+            echo "BENCH_WALL_SECONDS=$(( $(date +%s) - start ))" >> "benchmark-results/$variant-gentian.log"
+            # Use the new inspector for both backwards-compatible binaries.
+            ./target/release/gentian --inspect-timetable "compiled/$variant/toulouse.bin" \
+              --inspect-footpaths-at Pouvourville --inspect-footpaths-at "Eglise Pouvourville" \
+              --inspect-footpaths-at "Église Pouvourville" --inspect-footpaths-at Pastel \
+              --inspect-footpaths-at Estérel --inspect-footpaths-at Esterel \
+              > "benchmark-results/$variant-stops.json"
+          done
+      - name: Compare production and directional footpaths
+        run: python3 benchmarks/toulouse_bus_footpaths.py report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: toulouse-bus-footpaths
+          path: benchmark-results/
+          if-no-files-found: warn
+          retention-days: 14

@@ -875,15 +875,14 @@ fn compile_source(
     source: &ChateauSource,
     schedules: &mut ScheduleRuns,
     transfer_rules: &mut super::transfer_rules::TransferRules,
-    bus_eligible: Option<&mut Vec<bool>>,
+    bus_coverage: Option<&mut super::bus_footpath_pruning::CoverageBuilder>,
 ) -> Result<()> {
     let stops = load_stops(client, source)?;
     let lookup = add_locations(tt, source_idx, &stops)?;
-    if let Some(eligible) = bus_eligible {
-        super::bus_footpath_pruning::load_source_eligibility(
-            client, source, tt, &lookup, eligible,
-        )?;
-    }
+    let collect_bus = bus_coverage.is_some();
+    // Only one ID per itinerary that actually emits a schedule, rather
+    // than retaining directional metadata per expanded frequency trip.
+    let mut active_bus_patterns = HashSet::<String>::new();
     super::transfer_rules::load(client, source, &lookup, tt, transfer_rules)?;
     let calendars = load_calendars(client, source)?;
     let mut route_types = HashMap::new();
@@ -1036,6 +1035,7 @@ fn compile_source(
                     return Ok(());
                 }
             };
+            let mut emitted = false;
             let mut add_departure = |first_departure: u32| -> Result<()> {
                 for schedule in make_schedules_from_anchors(
                     &service,
@@ -1049,6 +1049,7 @@ fn compile_source(
                     tt.day_count,
                 )? {
                     schedules.push(schedule)?;
+                    emitted = true;
                 }
                 Ok(())
             };
@@ -1058,9 +1059,17 @@ fn compile_source(
                     emit_frequency_departures(&trip_id, &data, &mut add_departure)?;
                 }
             }
+            if collect_bus && emitted {
+                active_bus_patterns.insert(itinerary);
+            }
             Ok(())
         },
     )?;
+    // Release all decoded timing patterns before the structural SQL pass.
+    drop(patterns);
+    if let Some(coverage) = bus_coverage {
+        coverage.load_source(client, source, tt, &lookup, &active_bus_patterns)?;
+    }
     if skipped_bad_data_trips > 0 {
         eprintln!(
             "Gentian: skipped {} trips with invalid GTFS data in feed {} (attempt {}); examples: {}",
@@ -1254,8 +1263,8 @@ pub fn build(
     });
     let mut schedules = ScheduleRuns::new(scratch_root, schedule_memory_mib)?;
     let mut transfer_rules = super::transfer_rules::TransferRules::default();
-    transfer_rules.collect_exemptions(max_bus_transfer_meters.is_some());
-    let mut bus_eligible = prune_redundant_bus_footpaths.then(Vec::new);
+    transfer_rules.collect_exemptions(max_bus_transfer_meters.is_some() || prune_redundant_bus_footpaths);
+    let mut bus_coverage = prune_redundant_bus_footpaths.then(super::bus_footpath_pruning::CoverageBuilder::default);
     for (source_idx, source) in sources.iter().enumerate() {
         tt.add_source(&source.chateau, &source.onestop_feed_id, &source.attempt_id)?;
         compile_source(
@@ -1265,7 +1274,7 @@ pub fn build(
             source,
             &mut schedules,
             &mut transfer_rules,
-            bus_eligible.as_mut(),
+            bus_coverage.as_mut(),
         )?;
     }
     if schedules.is_empty() {
@@ -1286,12 +1295,9 @@ pub fn build(
     let explicit_transfer_exemptions = transfer_rules.take_exemptions();
     transfer_rules.finish(&mut tt);
     eprintln!("Gentian: transfer rules completed elapsed_ms={}", stage.elapsed().as_millis());
-    let bus_coverage = if let Some(eligible) = bus_eligible {
-        eprintln!("Gentian: building bus coverage CSR");
-        Some(super::bus_footpath_pruning::BusCoverage::from_eligible(&tt, eligible)?)
-    } else {
-        None
-    };
+    let bus_coverage = bus_coverage
+        .map(|coverage| coverage.finish(&tt, &explicit_transfer_exemptions))
+        .transpose()?;
     let bus_limit = max_bus_transfer_meters.zip(transfer_modes).map(|(meters, modes)| {
         super::footpaths::BusTransferLimit::from_timetable(&tt, meters, modes, explicit_transfer_exemptions)
     });
@@ -1315,21 +1321,21 @@ pub fn build(
     eprintln!("Gentian: OSR graph and native match stores released");
     // Every edge must be routed through the OSM pedestrian network. Avoid
     // parent/child beelines that can jump over tracks or between OSR levels.
-    // Preserve exact directed closure while spilling each completed source row.
-    let closed_transfers =
-        super::footpaths::bounded_closure(&raw_transfers, max_seconds, scratch_root, bus_limit.as_ref().map(|limit| (limit, tt.coordinates.as_slice())))?;
+    // Search the original directed graph; prune only the completed row before
+    // its scratch write so redundant edges cannot alter shortest-path closure.
+    let closed_transfers = super::footpaths::bounded_closure(
+        &raw_transfers, max_seconds, scratch_root,
+        bus_limit.as_ref().map(|limit| (limit, tt.coordinates.as_slice())),
+        bus_coverage.as_ref(),
+    )?;
     eprintln!(
         "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
         raw_transfers.edge_count(),
         closed_transfers.edge_count()
     );
     drop(raw_transfers);
-    // Prune after closure and derive both CSR directions from the same graph.
-    let closed_transfers = if let Some(coverage) = bus_coverage {
-        coverage.prune(&closed_transfers, scratch_root)?
-    } else {
-        closed_transfers
-    };
+    drop(bus_coverage);
+    // Derive both CSR directions from the same already-pruned graph.
     let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
     let mut footpath_columns = spilled.sections();
     footpath_columns.extend([

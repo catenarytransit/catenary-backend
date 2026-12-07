@@ -425,6 +425,7 @@ pub fn bounded_closure(
     max_seconds: u32,
     scratch_root: &Path,
     bus_limit: Option<(&BusTransferLimit, &[Coordinate])>,
+    bus_coverage: Option<&super::bus_footpath_pruning::BusCoverage>,
 ) -> Result<DiskFootpaths> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
@@ -438,6 +439,7 @@ pub fn bounded_closure(
     let mut queue = BinaryHeap::new();
     let mut shortcuts = Vec::<(u32, u32)>::new();
     let mut rejected = 0u64;
+    let mut pruner = bus_coverage.map(|coverage| coverage.pruner());
     for source in 0..edges.len() {
         distances.clear();
         queue.clear();
@@ -477,6 +479,9 @@ pub fn bounded_closure(
             Some((to as u32, seconds))
         }));
         shortcuts.sort_unstable_by_key(|&(to, seconds)| (seconds, to));
+        if let Some(pruner) = &mut pruner {
+            pruner.filter(source, &mut shortcuts);
+        }
         result.append(&shortcuts)?;
         if source % 1000 == 0 {
             eprintln!(
@@ -492,6 +497,9 @@ pub fn bounded_closure(
     if bus_limit.is_some() {
         eprintln!("Gentian bus transfer cap: {} over-limit closure shortcuts rejected before scratch", rejected);
     }
+    if let Some(pruner) = pruner {
+        pruner.report();
+    }
     result.finish()
 }
 
@@ -506,10 +514,10 @@ mod tests {
         writer.append(&[(2, 250)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 480, &root, None).unwrap();
+        let closure = bounded_closure(&edges, 480, &root, None, None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (1, 240)));
         assert!(!closure.row(0).any(|edge| edge.0 == 2));
-        let closure = bounded_closure(&edges, 500, &root, None).unwrap();
+        let closure = bounded_closure(&edges, 500, &root, None, None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (2, 490)));
     }
 
@@ -521,7 +529,7 @@ mod tests {
         writer.append(&[(2, 188)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 900, &root, None).unwrap();
+        let closure = bounded_closure(&edges, 900, &root, None, None).unwrap();
         for source in 0..3 {
             assert_eq!(
                 closure.row(source).collect::<Vec<_>>(),
@@ -601,11 +609,11 @@ mod tests {
         writer.append(&[(2, 300)]).unwrap();
         writer.append(&[]).unwrap();
         let edges = writer.finish().unwrap();
-        let closure = bounded_closure(&edges, 900, &root, Some((&limit, &coords))).unwrap();
+        let closure = bounded_closure(&edges, 900, &root, Some((&limit, &coords)), None).unwrap();
         assert!(closure.row(0).any(|edge| edge == (1, 300)));
         assert!(closure.row(1).any(|edge| edge == (2, 300)));
         assert!(!closure.row(0).any(|edge| edge.0 == 2));
-        let uncapped = bounded_closure(&edges, 900, &root, None).unwrap();
+        let uncapped = bounded_closure(&edges, 900, &root, None, None).unwrap();
         assert!(uncapped.row(0).any(|edge| edge == (2, 600)));
     }
 
