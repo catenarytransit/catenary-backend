@@ -75,12 +75,12 @@ when merging pages into the UI. Ignore events belonging to an abandoned request.
 Only reconstructed, cursor-validated journeys are published, after a completed
 PING/PONG sweep. A raw PING candidate is never sent. The first snapshot can
 contain one or several connections. It is not guaranteed within a fixed number
-of milliseconds: the first sweep and enrichment must finish first.
+of milliseconds: the first sweep and lightweight rendering must finish first.
 
 Streaming keeps searching past the original minimum until the wall budget, an
 empty PING, the timetable edge, or Nigiri's six-day cursor cap. Page sizes bound
 the emitted result set while the search continues. The budget starts after OSR
-access/egress preparation and includes snapshot enrichment. With both directions,
+access/egress preparation and includes lightweight snapshot rendering, excluding final PostgreSQL enrichment and detailed geometry. With both directions,
 the first side receives half the remaining time; the other receives the remainder.
 The requested timestamp direction is searched first. This is a cooperative soft
 budget, checked at complete sweep boundaries, so a sweep can overrun it.
@@ -88,8 +88,11 @@ budget, checked at complete sweep boundaries, so a sweep can overrun it.
 distinguish partial searches from natural completion. `complete` means the worker
 finished, not that every timetable connection was enumerated.
 
-Only new/changed itinerary IDs are hydrated. Metadata and geometry for unchanged
-itineraries are reused within the request. The socket handles delivery/heartbeats
+Only new/changed provisional itinerary IDs are rendered during search. Snapshots
+carry `enrichmentPending: true`; optional route names, agency information,
+GTFS instance/sequence metadata and geometry may be absent or empty. Clients
+must replace the snapshot with the fully enriched `complete` response even
+if IDs are unchanged (`enrichmentPending: false`). The socket handles delivery/heartbeats
 on the async runtime; routing and enrichment run on blocking workers. A bounded
 two-message channel applies backpressure between those workers and the socket.
 
