@@ -482,16 +482,13 @@ async fn fetch_chateau_intermediate(
 
         if !stops_to_check.is_empty() {
             let mut conn = pool.get().await.unwrap();
-            let direction_rows: Vec<catenary::models::DirectionPatternRow> =
-                catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                    .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
-                    .filter(
-                        catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stops_to_check),
-                    )
-                    .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-                    .load(&mut conn)
+            let direction_rows =
+                catenary::nearby_departures::load_physical_direction_stops(&mut conn, &chateau, &stops_to_check)
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_else(|e| {
+                        eprintln!("physical direction stops failed for {chateau}: {e}");
+                        Vec::new()
+                    });
 
             let mut best_stops: HashMap<(String, Option<i16>), (f64, String)> = HashMap::new();
             for row in direction_rows {
@@ -517,14 +514,13 @@ async fn fetch_chateau_intermediate(
 
     // 3. Optimized Fetch Pipeline (The "OSM-ification")
     let mut dir_conn = pool.get().await.unwrap();
-    let direction_rows_list: Vec<catenary::models::DirectionPatternRow> =
-        catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-            .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
-            .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&final_stop_ids))
-            .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-            .load(&mut dir_conn)
+    let direction_rows_list =
+        catenary::nearby_departures::load_physical_direction_stops(&mut dir_conn, &chateau, &final_stop_ids)
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                eprintln!("physical direction stops failed for {chateau}: {e}");
+                Vec::new()
+            });
 
     if direction_rows_list.is_empty() {
         return None;
