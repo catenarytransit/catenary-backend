@@ -161,3 +161,30 @@ compaction scripts for trips, itinerary and v2 require their own FK and
 dependency review. Tests use a disposable PostgreSQL database and an
 explicit test-only default tablespace override. Production disk/WAL capacity,
 query performance and end-to-end Maple ingestion remain deployment gates.
+
+## Reuse a candidate after read-only rollback
+
+Do not reset if the retained compact heap is useful. Stop every writer and
+maintenance job again, confirm backups and disk/WAL headroom, and reconcile
+source keys. Run as the migration/table owner on the database host:
+
+    psql "$DATABASE_URL" -X -f scripts/source_id_reconcile_writers.sql
+    psql "$DATABASE_URL" -X -f scripts/source_id_direction_compact_refresh_prepare.sql
+    BATCH_ROWS=25000 MAX_BATCHES=10 bash scripts/source_id_direction_compact_refresh_run.sh
+    BATCH_ROWS=25000 MAX_BATCHES=0 bash scripts/source_id_direction_compact_refresh_run.sh
+
+The refresh driver is specifically for an existing candidate, including one
+moved back to pg_default. It checks actual relation/index and WAL paths;
+the old state tablespace must still be mounted. It does not rebuild a heap.
+A bounded legacy PK scan upserts only missing or differing rows, followed by
+a bounded compact PK scan that removes rows absent from the legacy heap.
+Both heaps remain frozen between transactions. Each batch locks the compact
+heap against concurrent writes and restores its freeze before committing.
+Never edit source registry identities during the operation. Keep writers
+stopped until explicit enable or an intentional reset/rollback. Resume the
+same runner after interruption; do not rerun prepare when already refreshing.
+Check disk/WAL retention and autovacuum; updates/deletes can consume extra
+space even though no second full copy is built. Disk gates are not quotas.
+After independent verification reaches verified, ANALYZE, cut over, check
+Directory and other readers, enable writes, validate ingestion and retire as
+above. Do not use the original external-only copy runner for refresh.

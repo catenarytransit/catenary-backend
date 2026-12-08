@@ -12,11 +12,12 @@ LOCK TABLE gtfs.direction_compaction_state IN EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF current_setting('gtfs.compaction_confirm')<>'DISCARD_CANDIDATE'
-       OR (SELECT phase FROM gtfs.direction_compaction_state) NOT IN ('copy','verify','count','verified','rolled_back') THEN
+       OR (SELECT phase FROM gtfs.direction_compaction_state) NOT IN ('copy','refresh','prune','verify','count','verified','rolled_back') THEN
         RAISE EXCEPTION 'Reset cannot run after cutover; roll back first if still read-only';
     END IF;
 END $$;
 DROP TRIGGER IF EXISTS direction_compaction_frozen ON gtfs.direction_pattern;
+DROP FUNCTION IF EXISTS gtfs.direction_compact_refresh_batch(integer);
 DROP FUNCTION gtfs.direction_compact_batch(integer);
 DROP FUNCTION gtfs.direction_compact_finish_verification();
 DROP TABLE gtfs.direction_pattern_compact RESTRICT;

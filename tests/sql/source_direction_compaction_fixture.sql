@@ -140,6 +140,58 @@ SELECT * FROM gtfs.direction_compact_batch(100);
 SELECT * FROM gtfs.direction_compact_batch(100);
 SELECT gtfs.direction_compact_finish_verification();
 \ir ../../scripts/source_id_direction_compact_cutover.sql
+\ir ../../scripts/source_id_direction_compact_rollback.sql
+-- Simulate changed, added and removed rows after the rollback. A replacement
+-- key keeps the same total row count, so counts alone cannot prove parity.
+UPDATE gtfs.direction_pattern SET chateau='changed',arrival_time_since_start=NULL
+WHERE onestop_feed_id='f' AND attempt_id='old' AND stop_sequence=0;
+DELETE FROM gtfs.direction_pattern WHERE onestop_feed_id='g';
+INSERT INTO gtfs.direction_pattern VALUES ('c','p','replacement',1,41,NULL,51,'g','old',2);
+CREATE TEMP TABLE refreshed_rows AS SELECT * FROM gtfs.direction_pattern;
+\ir ../../scripts/source_id_direction_compact_refresh_prepare.sql
+BEGIN;
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+ROLLBACK;
+DO $$
+BEGIN
+    IF (SELECT copied FROM gtfs.direction_compaction_state)<>0 THEN
+        RAISE EXCEPTION 'Refresh checkpoint survived rollback'; END IF;
+    BEGIN
+        UPDATE gtfs.direction_pattern_compact SET stop_id='bad';
+        RAISE EXCEPTION USING ERRCODE='P0002',MESSAGE='refresh lost candidate freeze';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN
+        IF SQLERRM NOT LIKE '%frozen%' THEN RAISE; END IF;
+    END;
+    BEGIN
+        UPDATE gtfs.direction_pattern SET stop_id='bad';
+        RAISE EXCEPTION USING ERRCODE='P0002',MESSAGE='refresh lost authoritative freeze';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN
+        IF SQLERRM NOT LIKE '%frozen%' THEN RAISE; END IF;
+    END;
+END $$;
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+-- Six rows in candidate after the upsert, including one stale row.
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_refresh_batch(2);
+SELECT * FROM gtfs.direction_compact_batch(2);
+SELECT * FROM gtfs.direction_compact_batch(2);
+SELECT * FROM gtfs.direction_compact_batch(2);
+SELECT * FROM gtfs.direction_compact_batch(2);
+SELECT gtfs.direction_compact_finish_verification();
+\ir ../../scripts/source_id_direction_compact_cutover.sql
+DO $$
+BEGIN
+    IF EXISTS(
+        (SELECT * FROM refreshed_rows EXCEPT ALL SELECT * FROM gtfs.direction_pattern)
+        UNION ALL
+        (SELECT * FROM gtfs.direction_pattern EXCEPT ALL SELECT * FROM refreshed_rows)
+    ) THEN RAISE EXCEPTION 'Refresh lost changes or retained stale rows'; END IF;
+END $$;
 \set confirm ENABLE_NUMERIC_WRITES
 \ir ../../scripts/source_id_direction_compact_enable_writes.sql
 
