@@ -67,8 +67,12 @@ statistics and `EXPLAIN (ANALYZE, BUFFERS)` for representative batches before
 attributing remaining latency to an index. Use the six parameters in
 `metadata_for_chateau`: chateau, compiled feeds, compiled attempts, trip IDs,
 route IDs and the detailed-geometry flag. Compare detailed on/off and multiple
-chateau requests with the corrected timings. Avoid forcing planner settings in
-production.
+chateau requests with the corrected timings. Dedicated metadata connections disable JIT and request custom plans to avoid
+compilation overhead and generic-plan estimates for small, variable batches.
+These settings do not affect other database clients. Import-status lookups
+use bounded lateral probes on the existing primary key. Compare production
+plans and query timings before and after deploying; these changes do not
+establish the cause of a particular production stall.
 
 ## Isolated SQL regression tests
 
