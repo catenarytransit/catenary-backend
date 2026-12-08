@@ -9,7 +9,7 @@ metadata; do not add it to `metadata_ms` when calculating totals.
 Only trips present in returned journeys are queried. Keys are deduplicated with
 the compiled feed/attempt/trip identity, then grouped by chateau. One batch runs
 per chateau on a dedicated four-thread Rayon pool shared by all HTTP requests.
-At most four metadata database operations run simultaneously in this process. Cache hits bypass the worker pool entirely. A process-local FIFO cache retains complete public trip metadata for up to 30 seconds, with 4,096 entries and a 16 KiB estimated payload limit per entry (approximately 64 MiB of payload plus container/allocator overhead). Missing/incomplete entries and oversized shapes are not retained. Database URL, chateau, trip, route and geometry mode scope the cache; compiled attempts remain response correlation keys. The TTL bounds cache reuse after import changes; there is no immediate invalidation. Concurrent cold requests can still duplicate work. Within one batch, shared public trip identities are queried once and expanded back to compiled response identities.
+At most four metadata database operations run simultaneously in this process. Every request queries PostgreSQL; no cross-request metadata result cache is used. Within each SQL batch, distinct trip, route, agency, itinerary pattern and Maple v2 structure keys are resolved once.
 Each of the four workers reuses its PostgreSQL connection, discarding it on
 query error. Slow successful batches log queue, connection, query and decoding
 milliseconds separately. SQL errors retain the chateau context and fail the
@@ -27,7 +27,7 @@ complete response performs PostgreSQL enrichment and requested geometry after
 all routing searches (`enrichmentPending: false`). HTTP remains fully enriched.
 The response query bypasses the source-registry and Gentian compatibility
 views. Each distinct selected pattern first probes the physical Maple v2
-trip-major unique key. If present, the unified stop table is read by its
+trip-major unique key. If present, the unified stop table is read once per distinct
 structure key; only the first departure offset is decoded, including sparse
 exceptions. Otherwise, the legacy itinerary_pattern primary key is used.
 The branches are mutually exclusive. This requires the unified-stop contract
@@ -59,7 +59,7 @@ statistics and `EXPLAIN (ANALYZE, BUFFERS)` for representative batches before
 attributing remaining latency to an index. Use the six parameters in
 `metadata_for_chateau`: chateau, compiled feeds, compiled attempts, trip IDs,
 route IDs and the detailed-geometry flag. Compare detailed on/off and multiple
-chateau requests with the corrected timings. Dedicated metadata connections disable JIT, request custom plans, discourage sequential scans and retain a prepared statement per connection. The sequential-scan setting is a planner preference, not an index hint. Pattern geometry is serialized once per selected pattern rather than once per trip.
+chateau requests with the corrected timings. Dedicated metadata connections disable JIT, request custom plans, retain a prepared statement per connection. Normal scan cost settings are preserved. Public-key candidate CTEs separate the LIMIT 1 row goal from physical lookup planning. Pattern geometry is serialized once per selected pattern rather than once per trip.
 These settings do not affect other database clients. Compare production
 plans and query timings before and after deploying; these changes do not
 establish the cause of a particular production stall.
