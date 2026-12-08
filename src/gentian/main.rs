@@ -87,6 +87,12 @@ struct Args {
     #[arg(long, requires = "build")]
     prune_redundant_bus_footpaths: bool,
 
+    /// Maximum simultaneous OSR matches/searches and closure searches.
+    /// 1 is the serial low-memory fallback; higher counts trade search scratch
+    /// for throughput. The native graph and completed columns are not replicated.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=32))]
+    transfer_workers: u32,
+
     /// Maximum in-memory schedule buffer for sorting and route assembly.
     /// This does not cap stop indexes, final timetable columns or OSR memory.
     #[arg(long, default_value_t = 64)]
@@ -385,6 +391,7 @@ fn main() -> Result<()> {
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
             args.prune_redundant_bus_footpaths,
+            (args.transfer_workers as usize).min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)),
         )?;
         return file_sizes::print_published(&selection.id, &output);
     }
