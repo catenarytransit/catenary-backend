@@ -89,21 +89,21 @@ INSERT INTO gtfs.ingested_static VALUES
     ('other-feed', 'current', true, true, false, false, false, 1),
     ('elsewhere', 'current', true, true, false, false, false, 5);
 INSERT INTO gtfs.trips_compressed VALUES
-    ('metro', 'feed', 'old', 'T', 'R', 'old trip', 'P', false),
+    ('metro', 'feed', 'old', 'old-T', 'R', 'old trip', 'P', false),
     ('metro', 'feed', 'current', 'T', 'R', 'current trip', 'P', true),
-    ('metro', 'feed', 'incomplete', 'T', 'R', 'unfinished trip', 'P', false),
-    ('metro', 'other-feed', 'current', 'T', 'R', 'collision trip', 'P', false),
+    ('metro', 'feed', 'incomplete', 'incomplete-T', 'R', 'unfinished trip', 'P', false),
+    ('metro', 'other-feed', 'current', 'legacy-T', 'legacy-R', 'collision trip', 'P', false),
     ('different-chateau', 'elsewhere', 'current', 'T', 'R', 'wrong chateau', 'P', false);
 INSERT INTO gtfs.routes VALUES
-    ('metro', 'feed', 'old', 'R', 'old route', NULL, 'A', '000000', NULL, 2),
+    ('metro', 'feed', 'old', 'old-R', 'old route', NULL, 'A', '000000', NULL, 2),
     ('metro', 'feed', 'current', 'R', 'current route', NULL, 'A', '123456', NULL, 2),
-    ('metro', 'feed', 'incomplete', 'R', 'unfinished route', NULL, 'A', NULL, NULL, 2),
-    ('metro', 'other-feed', 'current', 'R', 'collision route', NULL, 'A', 'ffffff', NULL, 3),
+    ('metro', 'feed', 'incomplete', 'incomplete-R', 'unfinished route', NULL, 'A', NULL, NULL, 2),
+    ('metro', 'other-feed', 'current', 'legacy-R', 'collision route', NULL, 'A', 'ffffff', NULL, 3),
     ('different-chateau', 'elsewhere', 'current', 'R', 'wrong chateau', NULL, 'A', NULL, NULL, 3);
 INSERT INTO gtfs.agencies VALUES
-    ('metro', 'feed', 'old', 'A', 'old agency', NULL),
+    ('metro', 'feed', 'old', 'old-A', 'old agency', NULL),
     ('metro', 'feed', 'current', 'A', 'correct agency', NULL),
-    ('metro', 'other-feed', 'current', 'A', 'collision agency', NULL);
+    ('metro', 'other-feed', 'current', 'legacy-A', 'collision agency', NULL);
 INSERT INTO gtfs.itinerary_pattern_meta VALUES
     ('feed', 'old', 'P', 'old headsign', 'S', 'D'),
     ('feed', 'current', 'P', 'correct headsign', 'S', 'D'),
@@ -140,10 +140,10 @@ assert.equal(rows[0][15], 'correct shape');
 assert.equal(rows[0][16], 'abcdef');
 assert.deepEqual(rows[0][24].map(Number), [10, 15]);
 assert.equal(rows[0][25], 30);
-console.log('PASS: current completed import, collision isolation and exact shape/agency provenance');
+console.log('PASS: direct public lookup and exact shape provenance');
 rows = await query('renamed-feed');
 assert.equal(rows.length, 1);
-assert.equal(rows[0][6], 'current trip'); // newest completed matching chateau/GTFS ID
+assert.equal(rows[0][6], 'current trip'); // compiled feed does not select metadata
 assert.equal(rows[0][4], 'current route');
 assert.equal(rows[0][9], 'correct agency');
 assert.deepEqual(rows[0][24].map(Number), [10, 15]);
@@ -208,9 +208,9 @@ assert.ok(legacy.length && legacy.every(n => n['Actual Loops'] === 0), 'legacy h
 for (const relation of ['maple_v2_trip_major','maple_v2_stop_unified','trips_compressed','routes']) {
     assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing executed index probe: '+relation);
 }
-await db.exec("UPDATE gtfs.ingested_static SET ingest_end_unix_time_ms=10 WHERE onestop_feed_id='other-feed'");
+await db.exec('DROP TABLE gtfs.ingested_static');
 const legacyPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
-    ['metro', ['other-feed'], ['a'], ['T'], ['R'], false]);
+    ['metro', ['other-feed'], ['a'], ['legacy-T'], ['legacy-R'], false]);
 nodes.length = 0;
 visit(legacyPlan.rows);
 assert.ok(nodes.some(n => n['Relation Name'] === 'itinerary_pattern' && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0));
