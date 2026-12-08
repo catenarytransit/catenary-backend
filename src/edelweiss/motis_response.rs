@@ -1693,6 +1693,10 @@ mod tests {
             assert!(!sql.contains("gtfs.source_"));
             assert!(!sql.contains("gtfs.ingested_static"));
             assert!(!sql.contains("gtfs.itinerary_pattern_gentian"));
+            assert!(!sql.contains("gtfs.itinerary_pattern_trip_reader"));
+            assert!(!sql.contains("gtfs.itinerary_pattern_departures"));
+            assert!(!sql.contains("gtfs.maple_v2_stop_metadata_reader"));
+            assert!(!sql.contains("gtfs.maple_v2_stop_columns_reader"));
         }
         assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_trip_major"));
         assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_stop_unified"));

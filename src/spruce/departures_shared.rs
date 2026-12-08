@@ -64,14 +64,12 @@ pub async fn fetch_stop_data_for_chateau(
         // Case B: Infer directions from stops (V2 Logic)
         // We fetch direction_pattern for these stops to see what directions serve them.
         let distinct_directions: Vec<String> =
-            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id.clone()))
-                .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::schema::gtfs::source_direction_pattern::direction_pattern_id)
-                .distinct()
-                .load::<String>(&mut conn)
+            catenary::nearby_departures::load_physical_direction_ids(&mut conn, &chateau_id, &stop_ids)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|e| {
+                    eprintln!("physical direction IDs failed for {chateau_id}: {e}");
+                    Vec::new()
+                });
 
         if distinct_directions.is_empty() {
             return (
@@ -212,18 +210,16 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(
-                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id_clone_rows),
-                )
-                .filter(
-                    catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
-                        .eq_any(&direction_ids_clone2),
-                )
-                .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-                .load::<catenary::models::DirectionPatternRow>(&mut conn)
-                .await
-                .unwrap_or_default()
+            catenary::nearby_departures::load_physical_direction_rows(
+                &mut conn,
+                &chateau_id_clone_rows,
+                &direction_ids_clone2,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("physical direction rows failed for {chateau_id_clone_rows}: {e}");
+                Vec::new()
+            })
         };
 
         let routes_task = async {
