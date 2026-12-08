@@ -18,7 +18,31 @@ SELECT set_config('gtfs.compact_allow_default_for_test', :'allow_default_tablesp
 -- This lock drains pending writers, permits SELECT, and serializes installing
 -- the write freeze. Stop all Maple/maintenance jobs BEFORE running this file.
 LOCK TABLE gtfs.direction_pattern IN SHARE ROW EXCLUSIVE MODE;
-DO $$
+-- Only the two documented view/rule dependencies may reference the old
+-- heap at cutover; otherwise a retained dependent could serve stale data.
+CREATE FUNCTION gtfs.direction_compaction_check_dependencies(p_relation regclass)
+RETURNS void LANGUAGE plpgsql AS $
+DECLARE dep text;
+BEGIN
+    SELECT pg_describe_object(d.classid,d.objid,d.objsubid) INTO dep
+    FROM pg_depend d
+    LEFT JOIN pg_rewrite rw ON d.classid='pg_rewrite'::regclass AND rw.oid=d.objid
+    WHERE d.refclassid='pg_class'::regclass AND d.refobjid=p_relation
+      AND d.deptype='n'
+      AND NOT coalesce(rw.ev_class IN ('gtfs.source_direction_pattern'::regclass,'gtfs.write_source_direction_pattern'::regclass),false)
+    LIMIT 1;
+    IF FOUND THEN RAISE EXCEPTION 'Unexpected dependency on legacy heap: %',dep; END IF;
+    -- Physical replication is supported; logical publication membership
+    -- requires its own replication/subscriber migration, not a rename.
+    IF EXISTS (SELECT 1 FROM pg_publication WHERE puballtables)
+       OR EXISTS (SELECT 1 FROM pg_publication_rel WHERE prrelid=p_relation)
+       OR EXISTS (SELECT 1 FROM pg_publication_namespace pn JOIN pg_class c ON c.relnamespace=pn.pnnspid WHERE c.oid=p_relation)
+    THEN RAISE EXCEPTION 'Logical publication requires a separate subscriber migration'; END IF;
+END $;
+REVOKE ALL ON FUNCTION gtfs.direction_compaction_check_dependencies(regclass) FROM PUBLIC;
+
+SELECT gtfs.direction_compaction_check_dependencies('gtfs.direction_pattern');
+DO $
 DECLARE cols text[]; expected text[]; missing record; ix record;
 BEGIN
     IF NOT EXISTS (
@@ -107,6 +131,7 @@ END $$;
 CREATE TRIGGER direction_compaction_frozen
 BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON gtfs.direction_pattern
 FOR EACH STATEMENT EXECUTE FUNCTION gtfs.direction_compaction_freeze();
+ALTER TABLE gtfs.direction_pattern ENABLE ALWAYS TRIGGER direction_compaction_frozen;
 
 -- Heap AND all indexes go to the external tablespace. Logged, not UNLOGGED:
 -- crash recovery, backups and replication continue to apply.

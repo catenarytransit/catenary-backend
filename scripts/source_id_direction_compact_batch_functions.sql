@@ -90,6 +90,7 @@ BEGIN
     CREATE TRIGGER direction_compaction_frozen
     BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON gtfs.direction_pattern_compact
     FOR EACH STATEMENT EXECUTE FUNCTION gtfs.direction_compaction_freeze();
+    ALTER TABLE gtfs.direction_pattern_compact ENABLE ALWAYS TRIGGER direction_compaction_frozen;
     UPDATE gtfs.direction_compaction_state SET phase='verified',updated_at=clock_timestamp();
     RETURN n;
 END $$;

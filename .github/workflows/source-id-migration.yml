@@ -14,6 +14,8 @@ on:
       - 'src/birch/**'
       - 'src/spruce/**'
       - 'scripts/source_id_storage_probe.sql'
+      - 'scripts/source_id_direction_compact_*'
+      - 'tests/sql/source_direction_compaction_fixture.sql'
       - '.github/workflows/source-id-migration.yml'
   workflow_dispatch:
 
@@ -41,3 +43,9 @@ jobs:
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/source_id_migration_fixture.sql
       - name: Verify source-scoped direction pattern join multiplicity
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/source_direction_pattern_reader_fixture.sql
+      - name: Test physical direction compaction and explicit cutover/rollback
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE source_direction_compact_test'
+          psql "${DATABASE_URL%/*}/source_direction_compact_test" -X -v ON_ERROR_STOP=1 -f tests/sql/source_direction_compaction_fixture.sql
+      - name: Check bounded batch driver shell syntax
+        run: bash -n scripts/source_id_direction_compact_run.sh

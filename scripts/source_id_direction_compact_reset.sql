@@ -22,4 +22,5 @@ DROP FUNCTION gtfs.direction_compact_finish_verification();
 DROP TABLE gtfs.direction_pattern_compact RESTRICT;
 DROP TABLE gtfs.direction_compaction_state RESTRICT;
 DROP FUNCTION gtfs.direction_compaction_freeze() RESTRICT;
+DROP FUNCTION gtfs.direction_compaction_check_dependencies(regclass);
 COMMIT;

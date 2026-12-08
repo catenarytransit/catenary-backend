@@ -11,6 +11,7 @@ BEGIN
     END IF;
 END $$;
 LOCK TABLE gtfs.direction_pattern,gtfs.direction_pattern_compact IN ACCESS EXCLUSIVE MODE;
+SELECT gtfs.direction_compaction_check_dependencies('gtfs.direction_pattern');
 ALTER TABLE gtfs.direction_pattern RENAME TO direction_pattern_legacy;
 \ir source_id_direction_compact_numeric_interfaces.sql
 -- Support old SELECT clients without keeping repeated strings on disk.
