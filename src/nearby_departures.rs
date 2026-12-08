@@ -3363,8 +3363,11 @@ mod nearby_metadata_projection_tests {
         assert_eq!(sql.matches("OFFSET 0").count(), 2);
         assert!(!sql.contains("trip_ids"));
         assert!(sql.contains("ip.stop_id = ANY($2)"));
-        assert!(sql.contains("im.source_id = k.source_id"));
-        assert!(sql.contains("r.source_id = k.source_id"));
+        assert!(sql.contains("im.onestop_feed_id = k.onestop_feed_id"));
+        assert!(sql.contains("im.attempt_id = k.attempt_id"));
+        assert!(sql.contains("r.onestop_feed_id = k.onestop_feed_id"));
+        assert!(sql.contains("r.attempt_id = k.attempt_id"));
+        assert!(!sql.contains("gtfs.source_"));
         assert!(sql.contains("im.direction_pattern_id = ANY($3)"));
         assert!(sql.contains("$4::text[] IS NULL"));
         assert!(sql.contains("r.route_type <> ALL(ARRAY[0, 1, 3]::smallint[])"));
