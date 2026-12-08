@@ -15,76 +15,49 @@ query error. Slow successful batches log queue, connection, query and decoding
 milliseconds separately. SQL errors retain the chateau context and fail the
 request as before.
 
-Trip, route and agency candidates use chateau and public GTFS IDs only. Compiled feed and attempt IDs are response correlation keys, not lookup filters or ranking preferences. The current SQL uses LIMIT 1 with no import-status ranking. Duplicate public IDs within a chateau may resolve to a different feed or attempt; this patch does not change that selection policy.
+## Raw metadata stages
 
-Parameterized lateral lookups probe the physical trip and route tables by
-chateau and public GTFS ID. No import registry or ranking query is executed. Once a trip is selected, its physical feed/attempt provenance keeps pattern and shape joins unambiguous and permits full primary-key probes. Agency lookup is chateau-scoped. GTFS agency and shape IDs can repeat between feeds and attempts.
-Non-detailed responses retain shape color fallbacks but skip `ST_AsGeoJSON` and
-shape transfer/decoding.
+All presentation data (trips, routes, agencies, itinerary metadata, direction
+metadata and shapes) uses physical tables and chateau + public ID. The compiled
+feed/attempt is only a response correlation key. Public ID collisions inside
+one chateau have unspecified LIMIT 1 selection, including shapes/patterns;
+this is intentionally not a production-attempt ranking policy.
 
-WebSocket snapshots are timetable-only (`enrichmentPending: true`); the final
-complete response performs PostgreSQL enrichment and requested geometry after
-all routing searches (`enrichmentPending: false`). HTTP remains fully enriched.
-The response query bypasses the source-registry and Gentian compatibility
-views. Each distinct selected pattern first probes the physical Maple v2
-trip-major unique key. If present, the unified stop table is read once per distinct
-structure key; only the first departure offset is decoded, including sparse
-exceptions. Otherwise, the legacy itinerary_pattern primary key is used.
-The branches are mutually exclusive. This requires the unified-stop contract
-migration (2026-11-28-101000) to be deployed; do not deploy against a partially
-backfilled transitional schema. Direction-pattern compaction is independent:
-the query reads only direction_pattern_meta, not direction_pattern rows.
-No compiled attempt filter is added.
+The physical Maple v2 timing tables have no chateau column. The timing-only
+stage uses the selected trip row's physical feed/attempt/pattern key, never
+the compiled attempt, and retains the mutually exclusive legacy fallback.
+Removing those physical keys would mix stop sequences between imports and
+could corrupt realtime boarding sequences and service-date reconstruction.
 
-## Existing indexes
+Three prepared stages share one read-only repeatable-read snapshot:
+1. Narrow public metadata, without geometry or schedule payload joins.
+2. Deduplicated physical pattern timing and stop sequence reads.
+3. Deduplicated public shape reads, with geometry serialized only for selected
+   primary/fallback shapes in detailed mode. Rust assembles by key, decoding
+   each geometry once. Empty stages are skipped.
 
-No migration is needed. These indexes already exist in the migration history:
+The dedicated connections reuse prepared generic plans to avoid repeating
+planning for every batch; no metadata result cache. Normal planner cost
+settings are retained. Slow logs split public, timing and shape milliseconds.
+The direction metadata migration adds the composite index for chateau +
+direction_pattern_id; existing trip, route, agency, itinerary and shape
+chateau/public-ID indexes are reused. It has no hard-coded tablespace.
 
-| Lookup | Index |
-| --- | --- |
-| Trip candidate | `trips_compressed_idx_chateau_id_trip_id (chateau, trip_id)` |
-| Route candidate | `idx_chateau_route (chateau, route_id)` |
-| Agency candidate | `idx_agencies_chateau_agency_id (chateau, agency_id)` |
-| Itinerary pattern | `itinerary_pattern_meta` primary key `(onestop_feed_id, attempt_id, itinerary_pattern_id)` |
-| Maple v2 pattern | `maple_v2_trip_major` unique key `(onestop_feed_id, attempt_id, itinerary_pattern_id)` |
-| Maple v2 stops | `maple_v2_stop_unified` primary key `(onestop_feed_id, attempt_id, structure_id, stop_index)` |
-| Legacy stops | `itinerary_pattern` primary key `(onestop_feed_id, attempt_id, itinerary_pattern_id, stop_sequence)` |
-| Direction pattern | `direction_pattern_meta` primary key `(onestop_feed_id, attempt_id, direction_pattern_id)` |
-| Shape | `shapes` primary key `(onestop_feed_id, attempt_id, shape_id)` |
+## Validation and Swiss A/B
 
-The previous query also contained chateau/GTFS ID predicates and could use these
-indexes. A repository inspection cannot prove which plans the deployed database
-uses, nor quantify a production speedup. Verify deployed migrations, table
-statistics and `EXPLAIN (ANALYZE, BUFFERS)` for representative batches before
-attributing remaining latency to an index. Use the six parameters in
-`metadata_for_chateau`: chateau, compiled feeds, compiled attempts, trip IDs,
-route IDs and the detailed-geometry flag. Compare detailed on/off and multiple
-chateau requests with the corrected timings. Dedicated metadata connections disable JIT, request custom plans, retain a prepared statement per connection. Normal scan cost settings are preserved. Public-key candidate CTEs separate the LIMIT 1 row goal from physical lookup planning. Pattern geometry is serialized once per selected pattern rather than once per trip.
-These settings do not affect other database clients. Compare production
-plans and query timings before and after deploying; these changes do not
-establish the cause of a particular production stall.
+The Swiss metadata workflow imports the real `f-u0-switzerland` feed once via
+Maple. Both implementations read the same analyzed database and exact trip
+batches; the harness compiles the production metadata fetch and decoding
+functions from each revision with identical dependencies. It alternates order,
+measures only metadata (including database round trips and Rust decoding),
+checks every field of every result and reports p50, p95 and paired geometric
+speedup. It is not an HTTP/RAPTOR benchmark; worker contention and production
+disk latency are not reproduced. The required target is 1.5x geometric speedup
+and at least 25% lower p95. No speedup is assumed until CI passes.
 
-## Isolated SQL regression tests
-
-The test script runs the actual SQL extracted from the Rust source in PGlite's
-PostgreSQL engine. It needs no production database. It creates minimal fixtures
-and stubs `ST_AsGeoJSON`; it does not validate PostGIS geometry behavior.
-
-```sh
-npm install --prefix /tmp/edelweiss-test @electric-sql/pglite@0.5.15
-PGLITE_MODULE=/tmp/edelweiss-test/node_modules/@electric-sql/pglite/dist/index.js \
-  node tools/test_edelweiss_metadata.mjs
-cargo test --bin edelweiss
-```
-
-Cases cover import rotation, incomplete imports, duplicate GTFS IDs in different
-feeds/chateaux, changed feed identity, missing-trip route fallback, missing public
-route ID, exact pattern/shape/agency provenance, direction shape fallback,
-non-detailed serialization bypass and distinct compiled response identities.
-The plan check adds 30,000 unrelated rows to each large fixture table, runs
-ANALYZE and uses EXPLAIN (ANALYZE, BUFFERS) with normal planner settings.
-It checks executed index probes and that the unused storage branch has zero
-actual loops. It is not a production query-plan benchmark.
+The standalone PostgreSQL fixture test checks public keys, missing trips,
+physical timing fallback, and geometry deduplication. See
+`tools/test_edelweiss_metadata.mjs` for the command.
 
 ## Stop timezones
 
