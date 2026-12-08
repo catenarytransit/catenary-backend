@@ -103,6 +103,7 @@ jobs:
           cargo build --release --bin maple --bin edelweiss
           cargo test --release --bin edelweiss provisional_snapshots_include_presentation_metadata_but_defer_timing_and_geometry
           cargo test --release --bin edelweiss metadata_lookups_do_not_filter_on_compiled_attempts
+          cargo test --release --bin edelweiss snapshot_worker::tests
           cargo test --release --manifest-path tools/edelweiss-stream-check/Cargo.toml
       - name: Compile both exact metadata implementations in one harness
         run: |

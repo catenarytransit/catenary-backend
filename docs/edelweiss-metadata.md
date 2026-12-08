@@ -29,11 +29,13 @@ the compiled attempt, and retains the mutually exclusive legacy fallback.
 Removing those physical keys would mix stop sequences between imports and
 could corrupt realtime boarding sequences and service-date reconstruction.
 
-First WebSocket snapshots synchronously hydrate route names, colours, agencies,
-headsigns and other presentation fields for new journey IDs. They defer full
-stop-sequence/timing reconstruction and detailed geometry until the final
-response. Existing request-local rendered-journey reuse remains; no persistent
-metadata cache is added.
+First WebSocket snapshots hydrate route names, colours, agencies, headsigns
+and other presentation fields on a separate bounded rendering pool, concurrently
+with RAPTOR. Search hands off reconstructed pages without waiting for SQL.
+Full stop-sequence/timing reconstruction and detailed geometry are deferred
+until the final response. Only the latest pending replacement page is retained.
+Existing request-local rendered-journey reuse remains; no persistent metadata
+cache is added.
 
 Independent prepared SELECTs read each raw presentation table using
 `chateau = $1 AND public_id = ANY($2)` and narrow projections. Rust joins only
@@ -44,9 +46,12 @@ geometry. The full response retains the physical timing and deduplicated
 geometry queries from the previous implementation. All stages use a shared
 read-only repeatable-read snapshot.
 
-The first snapshot now waits for presentation metadata. This trades the
-previous blank result for a populated result, and may delay the search under
-disk contention; there is no hard production latency guarantee.
+The first populated snapshot still waits for presentation metadata, but the
+search does not. Disk contention can delay snapshot delivery and the final
+join, not consume the search budget through synchronous SQL. The four existing
+database workers still bound database concurrency. The isolated SQL benchmark
+does not measure overlapping search/render behavior; there is no hard production
+latency guarantee.
 
 The dedicated connections reuse prepared generic plans to avoid repeating
 planning for every batch; no metadata result cache. Normal planner cost
