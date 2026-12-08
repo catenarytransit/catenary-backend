@@ -34,19 +34,7 @@ WITH wanted AS MATERIALIZED (
         -- Probe the physical (chateau, trip_id) index for this one trip.
         SELECT tc.*
         FROM gtfs.trips_compressed tc
-        LEFT JOIN LATERAL (
-          SELECT i.production, i.ingestion_successfully_finished, i.ingesting_in_progress,
-                 i.ingestion_errored, i.deleted, i.ingest_end_unix_time_ms
-          FROM gtfs.ingested_static i WHERE i.onestop_feed_id = tc.onestop_feed_id AND i.attempt_id = tc.attempt_id
-          LIMIT 1
-        ) ti ON TRUE
         WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
-        ORDER BY (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
-                 (ti.production AND ti.ingestion_successfully_finished
-                   AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
-                   AND NOT ti.deleted) DESC NULLS LAST,
-                 ti.ingest_end_unix_time_ms DESC NULLS LAST,
-                 tc.attempt_id DESC, tc.onestop_feed_id
         LIMIT 1
     ) t ON TRUE
 ), pattern_keys AS MATERIALIZED (
@@ -114,22 +102,10 @@ FROM selected_trips t
 LEFT JOIN pattern_details p ON p.trip_feed = t.trip_feed
     AND p.trip_attempt = t.trip_attempt AND p.itinerary_pattern_id = t.itinerary_pattern_id
 LEFT JOIN LATERAL (
-    -- Preserve ranking/fallback across current imports using the physical
-    -- (chateau, route_id) index instead of materializing a route candidate scan.
+    -- Direct chateau/route point lookup; no import registry or sorting.
     SELECT rr.*
     FROM gtfs.routes rr
-    LEFT JOIN LATERAL (
-          SELECT i.production, i.ingestion_successfully_finished, i.ingesting_in_progress,
-                 i.ingestion_errored, i.deleted, i.ingest_end_unix_time_ms
-          FROM gtfs.ingested_static i WHERE i.onestop_feed_id = rr.onestop_feed_id AND i.attempt_id = rr.attempt_id
-          LIMIT 1
-        ) ri ON TRUE
     WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
-    ORDER BY (ri.production AND ri.ingestion_successfully_finished
-               AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
-               AND NOT ri.deleted) DESC NULLS LAST,
-             ri.ingest_end_unix_time_ms DESC NULLS LAST,
-             rr.attempt_id DESC, rr.onestop_feed_id
     LIMIT 1
 ) r ON TRUE
 -- Unique full-key probes. LIMIT prevents flattening these small lateral
@@ -164,17 +140,7 @@ LEFT JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
     FROM gtfs.agencies aa
-    LEFT JOIN LATERAL (
-          SELECT i.production, i.ingestion_successfully_finished, i.ingesting_in_progress,
-                 i.ingestion_errored, i.deleted, i.ingest_end_unix_time_ms
-          FROM gtfs.ingested_static i WHERE i.onestop_feed_id = aa.static_onestop_id AND i.attempt_id = aa.attempt_id
-          LIMIT 1
-        ) ai ON TRUE
     WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-    ORDER BY (ai.production AND ai.ingestion_successfully_finished
-              AND NOT ai.ingesting_in_progress AND NOT ai.ingestion_errored
-              AND NOT ai.deleted) DESC NULLS LAST,
-             ai.ingest_end_unix_time_ms DESC NULLS LAST, aa.attempt_id DESC, aa.static_onestop_id
     LIMIT 1
 ) a ON TRUE
 "#;
@@ -1578,6 +1544,7 @@ mod tests {
     fn metadata_lookups_do_not_filter_on_compiled_attempts() {
         assert!(METADATA_SQL.contains("AS w(feed, attempt, trip, route_id)"));
         assert!(!METADATA_SQL.contains("= wanted.attempt"));
+        assert!(!METADATA_SQL.contains("gtfs.ingested_static"));
         assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
         assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
         assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed"));
