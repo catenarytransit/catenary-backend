@@ -41,8 +41,7 @@ WITH wanted AS MATERIALIZED (
           LIMIT 1
         ) ti ON TRUE
         WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
-        ORDER BY (tc.onestop_feed_id = wanted.feed) DESC,
-                 (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
+        ORDER BY (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
                  (ti.production AND ti.ingestion_successfully_finished
                    AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
                    AND NOT ti.deleted) DESC NULLS LAST,
@@ -126,12 +125,10 @@ LEFT JOIN LATERAL (
           LIMIT 1
         ) ri ON TRUE
     WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
-    ORDER BY (rr.onestop_feed_id = COALESCE(t.trip_feed, t.feed)) DESC,
-             (ri.production AND ri.ingestion_successfully_finished
+    ORDER BY (ri.production AND ri.ingestion_successfully_finished
                AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
                AND NOT ri.deleted) DESC NULLS LAST,
              ri.ingest_end_unix_time_ms DESC NULLS LAST,
-             (rr.attempt_id = t.trip_attempt) DESC NULLS LAST,
              rr.attempt_id DESC, rr.onestop_feed_id
     LIMIT 1
 ) r ON TRUE
@@ -174,12 +171,10 @@ LEFT JOIN LATERAL (
           LIMIT 1
         ) ai ON TRUE
     WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-      AND aa.static_onestop_id = r.onestop_feed_id
-    ORDER BY (aa.attempt_id = r.attempt_id) DESC NULLS LAST,
-             (ai.production AND ai.ingestion_successfully_finished
+    ORDER BY (ai.production AND ai.ingestion_successfully_finished
               AND NOT ai.ingesting_in_progress AND NOT ai.ingestion_errored
               AND NOT ai.deleted) DESC NULLS LAST,
-             ai.ingest_end_unix_time_ms DESC NULLS LAST, aa.attempt_id DESC
+             ai.ingest_end_unix_time_ms DESC NULLS LAST, aa.attempt_id DESC, aa.static_onestop_id
     LIMIT 1
 ) a ON TRUE
 "#;
@@ -343,7 +338,7 @@ fn metadata_for_chateau(
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
     let started = Instant::now();
     let feeds: Vec<_> = keys.iter().map(|k| k.feed.as_str()).collect();
-    // Compiled attempts identify response legs; they never filter DB metadata.
+    // Compiled feed and attempt identify response legs only; neither selects DB metadata.
     let attempts: Vec<_> = keys.iter().map(|k| k.attempt.as_str()).collect();
     let trips: Vec<_> = keys.iter().map(|k| k.trip.as_str()).collect();
     let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
@@ -1585,7 +1580,9 @@ mod tests {
         assert!(!METADATA_SQL.contains("= wanted.attempt"));
         assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
         assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
-        assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed\n"));
+        assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed"));
+        assert!(!METADATA_SQL.contains("rr.onestop_feed_id = COALESCE"));
+        assert!(!METADATA_SQL.contains("aa.static_onestop_id = r.onestop_feed_id"));
         // Physical storage probes, never the registry/UNION compatibility views.
         assert!(!METADATA_SQL.contains("gtfs.source_"));
         assert!(!METADATA_SQL.contains("gtfs.itinerary_pattern_gentian"));
