@@ -37,3 +37,7 @@ jobs:
       run: cargo test --bin edelweiss street_geometry_cache_distinguishes_routing_parameters -- --nocapture
     - name: Test Edelweiss journey response and trip instances
       run: cargo test --bin edelweiss motis_response::tests -- --nocapture
+    - name: Test Spruce PostgreSQL route metadata and Android wire contract
+      run: |
+        cargo test --bin spruce route_metadata_lookup_tests -- --nocapture
+        cargo test --bin spruce route_metadata_tests -- --nocapture
