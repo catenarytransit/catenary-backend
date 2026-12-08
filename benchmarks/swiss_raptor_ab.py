@@ -36,16 +36,24 @@ def download(url, path, *, retries=8):
         temporary.unlink(missing_ok=True)
 
 
-def download_osm(pbf, poly):
+def download_osm(pbf, poly, checked):
+    from check_swiss_osm import check, MAX_BAD_WAY_FRACTION
     failures = []
     for provider, pbf_url, poly_url in OSM_SOURCES:
         try:
             # Fetch the small boundary first; switch the entire pair on failure.
             download(poly_url, poly, retries=2)
             download(pbf_url, pbf, retries=2)
+            # Padded SOSM extracts can contain incomplete boundary ways.
+            # Keep a bounded, provider-specific repair budget; never splice ways.
+            max_fraction = 0.002 if provider == "sosm-padded" else MAX_BAD_WAY_FRACTION
+            report = OUT / f"osm-validation-{provider}.json"
+            check(pbf, checked, report, max_fraction=max_fraction)
+            (OUT / "osm-validation.json").write_bytes(report.read_bytes())
         except (subprocess.CalledProcessError, ValueError) as exc:
             pbf.unlink(missing_ok=True)
             poly.unlink(missing_ok=True)
+            checked.unlink(missing_ok=True)
             failures.append(f"{provider}: {exc}")
             print(f"OSM source {provider} failed; trying next source: {exc}", flush=True)
             continue
@@ -54,7 +62,6 @@ def download_osm(pbf, poly):
     raise RuntimeError("All Swiss OSM sources failed: " + "; ".join(failures))
 
 def prepare():
-    from check_swiss_osm import check
     import prepare_socal_test as fixture
     OUT.mkdir(exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -71,8 +78,7 @@ def prepare():
     pbf = WORK / "switzerland.osm.pbf"
     checked = WORK / "switzerland.checked.osm.pbf"
     poly = WORK / "switzerland.poly"
-    osm_provider, pbf_url, poly_url = download_osm(pbf, poly)
-    check(pbf, checked, OUT / "osm-validation.json")
+    osm_provider, pbf_url, poly_url = download_osm(pbf, poly, checked)
     boundary = WORK / "switzerland.geojson"
     fixture.geojson_from_poly(poly, boundary)
     fixture.FEEDS = (FEED,)
