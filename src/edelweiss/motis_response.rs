@@ -54,6 +54,27 @@ WITH wanted AS MATERIALIZED (
                  tc.attempt_id DESC, tc.onestop_feed_id
         LIMIT 1
     ) t ON TRUE
+), pattern_keys AS MATERIALIZED (
+    SELECT DISTINCT trip_source_id, trip_feed, trip_attempt, itinerary_pattern_id
+    FROM selected_trips
+    WHERE trip_source_id IS NOT NULL AND itinerary_pattern_id IS NOT NULL
+), pattern_details AS MATERIALIZED (
+    -- Explicit selected feed/attempt predicates allow index probes through
+    -- the registry join over the Maple v2 / legacy UNION reader.
+    SELECT k.trip_source_id, k.itinerary_pattern_id, p.stop_sequences,
+           p.first_departure_offset
+    FROM pattern_keys k
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(array_agg(r.gtfs_stop_sequence::bigint ORDER BY r.stop_sequence),
+                        ARRAY[]::bigint[]) AS stop_sequences,
+               (array_agg(r.departure_time_since_start ORDER BY r.stop_sequence))[1]
+                   AS first_departure_offset
+        FROM gtfs.source_itinerary_pattern_gentian r
+        WHERE r.source_id = k.trip_source_id
+          AND r.onestop_feed_id = k.trip_feed
+          AND r.attempt_id = k.trip_attempt
+          AND r.itinerary_pattern_id = k.itinerary_pattern_id
+    ) p
 ), route_candidates AS MATERIALIZED (
     SELECT rr.source_id, rr.onestop_feed_id, rr.attempt_id, rr.route_id, rr.short_name,
            rr.long_name, rr.agency_id, rr.color, rr.text_color, rr.route_type,
@@ -79,13 +100,11 @@ SELECT t.feed, t.attempt, t.trip,
        END,
        s.color, s.text_color, ds.color, ds.text_color,
        m.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
-       ARRAY(SELECT p.gtfs_stop_sequence::bigint FROM gtfs.source_itinerary_pattern_gentian p
-             WHERE p.source_id = t.trip_source_id
-               AND p.itinerary_pattern_id = t.itinerary_pattern_id ORDER BY p.stop_sequence),
-       (SELECT p.departure_time_since_start FROM gtfs.source_itinerary_pattern_gentian p
-        WHERE p.source_id = t.trip_source_id
-          AND p.itinerary_pattern_id = t.itinerary_pattern_id ORDER BY p.stop_sequence LIMIT 1)
+       COALESCE(p.stop_sequences, ARRAY[]::bigint[]),
+       p.first_departure_offset
 FROM selected_trips t
+LEFT JOIN pattern_details p ON p.trip_source_id = t.trip_source_id
+    AND p.itinerary_pattern_id = t.itinerary_pattern_id
 -- Preserve route fallback when the timetable trip has been rotated out.
 LEFT JOIN LATERAL (
     SELECT rr.* FROM route_candidates rr
@@ -101,14 +120,18 @@ LEFT JOIN LATERAL (
 -- existing (feed, attempt, GTFS ID) primary keys; ID-only joins are ambiguous.
 LEFT JOIN gtfs.source_itinerary_pattern_meta m
        ON m.source_id = t.trip_source_id
+      AND m.onestop_feed_id = t.trip_feed AND m.attempt_id = t.trip_attempt
       AND m.itinerary_pattern_id = t.itinerary_pattern_id
 LEFT JOIN gtfs.source_shapes s
        ON s.source_id = m.source_id AND s.shape_id = m.shape_id
+      AND s.onestop_feed_id = m.onestop_feed_id AND s.attempt_id = m.attempt_id
 LEFT JOIN gtfs.source_direction_pattern_meta d
        ON d.source_id = m.source_id
+      AND d.onestop_feed_id = m.onestop_feed_id AND d.attempt_id = m.attempt_id
       AND d.direction_pattern_id = m.direction_pattern_id
 LEFT JOIN gtfs.source_shapes ds
        ON ds.source_id = d.source_id AND ds.shape_id = d.gtfs_shape_id
+      AND ds.onestop_feed_id = d.onestop_feed_id AND ds.attempt_id = d.attempt_id
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
     FROM gtfs.source_agencies aa
@@ -227,6 +250,9 @@ fn metadata(
     database_url: Option<&str>,
     detailed: bool,
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
+    let Some(url) = database_url else {
+        return Ok(BTreeMap::new());
+    };
     let mut keys = BTreeMap::new();
     for journey in journeys {
         for leg in &journey.legs {
@@ -240,9 +266,6 @@ fn metadata(
     if keys.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let Some(url) = database_url else {
-        return Ok(BTreeMap::new());
-    };
     let groups = group_metadata_keys(keys.into_values());
     static WORKERS: OnceLock<std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
         OnceLock::new();
@@ -255,11 +278,12 @@ fn metadata(
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("creating metadata workers: {e}"))?;
+    let queued_at = Instant::now();
     let batches: Result<Vec<_>> = pool.install(|| {
         groups
             .par_iter()
             .map(|(chateau, keys)| {
-                metadata_for_chateau(url, chateau, keys, detailed)
+                metadata_for_chateau(url, chateau, keys, detailed, queued_at)
                     .with_context(|| format!("loading metadata for chateau {chateau}"))
             })
             .collect()
@@ -280,17 +304,40 @@ fn metadata_for_chateau(
     chateau: &str,
     keys: &[TripKey],
     detailed: bool,
+    queued_at: Instant,
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
+    let started = Instant::now();
     let feeds: Vec<_> = keys.iter().map(|k| k.feed.as_str()).collect();
     // Compiled attempts identify response legs; they never filter DB metadata.
     let attempts: Vec<_> = keys.iter().map(|k| k.attempt.as_str()).collect();
     let trips: Vec<_> = keys.iter().map(|k| k.trip.as_str()).collect();
     let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
-    let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
-    let rows = db.query(
-        METADATA_SQL,
-        &[&chateau, &feeds, &attempts, &trips, &routes, &detailed],
-    )?;
+    // Reuse one connection per metadata worker; discard on error.
+    thread_local! {
+        static CONNECTION: std::cell::RefCell<Option<(String, Client)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let (rows, connect_ms, query_ms) = CONNECTION.with(|slot| -> Result<_> {
+        let mut cached = slot.borrow_mut();
+        let connecting = Instant::now();
+        if !cached.as_ref().is_some_and(|(key, db)| key == url && !db.is_closed()) {
+            *cached = None;
+            let db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+            *cached = Some((url.to_owned(), db));
+        }
+        let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
+        let querying = Instant::now();
+        let rows = cached.as_mut().unwrap().1.query(
+            METADATA_SQL,
+            &[&chateau, &feeds, &attempts, &trips, &routes, &detailed],
+        );
+        let query_ms = querying.elapsed().as_secs_f64() * 1000.0;
+        if rows.is_err() {
+            *cached = None;
+        }
+        Ok((rows?, connect_ms, query_ms))
+    })?;
+    let decoding = Instant::now();
     let mut result = BTreeMap::new();
     for row in rows {
         let shape_geojson: Option<String> = row.get(15);
@@ -340,6 +387,14 @@ fn metadata_for_chateau(
                 stop_sequences: row.get(24),
                 first_departure_offset: row.get(25),
             },
+        );
+    }
+    let queue_ms = started.duration_since(queued_at).as_secs_f64() * 1000.0;
+    let decode_ms = decoding.elapsed().as_secs_f64() * 1000.0;
+    if queue_ms + connect_ms + query_ms + decode_ms >= 1000.0 {
+        eprintln!(
+            "Edelweiss slow metadata: chateau={chateau} trips={} detailed={detailed} queue_ms={queue_ms:.1} connect_ms={connect_ms:.1} query_ms={query_ms:.1} decode_ms={decode_ms:.1}",
+            keys.len()
         );
     }
     Ok(result)
@@ -1494,7 +1549,10 @@ mod tests {
         assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
         assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed\n"));
         // One selected trip, route and agency per ride even with many import attempts.
-        assert_eq!(METADATA_SQL.matches("LIMIT 1").count(), 4);
+        assert_eq!(METADATA_SQL.matches("LIMIT 1").count(), 3);
+        assert_eq!(METADATA_SQL.matches("FROM gtfs.source_itinerary_pattern_gentian").count(), 1);
+        assert!(METADATA_SQL.contains("r.onestop_feed_id = k.trip_feed"));
+        assert!(METADATA_SQL.contains("r.attempt_id = k.trip_attempt"));
     }
 
     #[test]
