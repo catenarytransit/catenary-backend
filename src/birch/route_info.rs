@@ -192,7 +192,7 @@ pub async fn route_info(
                 .eq_any(&list_of_direction_patterns),
         )
         .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-        .load(conn)
+        .load::<DirectionPatternRow>(conn)
         .await
         .unwrap();
 
@@ -704,7 +704,7 @@ pub async fn route_info_v2(
                 .eq_any(&list_of_direction_patterns),
         )
         .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-        .load(conn)
+        .load::<DirectionPatternRow>(conn)
         .await
         .unwrap();
 
