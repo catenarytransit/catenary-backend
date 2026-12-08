@@ -21,7 +21,7 @@ LOCK TABLE gtfs.direction_pattern IN SHARE ROW EXCLUSIVE MODE;
 -- Only the two documented view/rule dependencies may reference the old
 -- heap at cutover; otherwise a retained dependent could serve stale data.
 CREATE FUNCTION gtfs.direction_compaction_check_dependencies(p_relation regclass)
-RETURNS void LANGUAGE plpgsql AS $
+RETURNS void LANGUAGE plpgsql AS $$
 DECLARE dep text;
 BEGIN
     SELECT pg_describe_object(d.classid,d.objid,d.objsubid) INTO dep
@@ -38,11 +38,11 @@ BEGIN
        OR EXISTS (SELECT 1 FROM pg_publication_rel WHERE prrelid=p_relation)
        OR EXISTS (SELECT 1 FROM pg_publication_namespace pn JOIN pg_class c ON c.relnamespace=pn.pnnspid WHERE c.oid=p_relation)
     THEN RAISE EXCEPTION 'Logical publication requires a separate subscriber migration'; END IF;
-END $;
+END $$;
 REVOKE ALL ON FUNCTION gtfs.direction_compaction_check_dependencies(regclass) FROM PUBLIC;
 
 SELECT gtfs.direction_compaction_check_dependencies('gtfs.direction_pattern');
-DO $
+DO $$
 DECLARE cols text[]; expected text[]; missing record; ix record;
 BEGIN
     IF NOT EXISTS (
