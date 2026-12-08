@@ -16,7 +16,7 @@ const shapes = extract('METADATA_SHAPE_SQL');
 await db.exec(`
 CREATE SCHEMA gtfs;
 CREATE TABLE geometry_calls (value text);
-CREATE FUNCTION ST_AsGeoJSON(text, integer) RETURNS text LANGUAGE plpgsql AS $
+CREATE FUNCTION ST_AsGeoJSON(text, integer) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO geometry_calls VALUES ($1);
     IF $1 = 'must-not-serialize' THEN RAISE EXCEPTION 'unexpected shape serialization'; END IF;
@@ -175,4 +175,44 @@ assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls'))
 await db.exec('DROP TABLE gtfs.ingested_static');
 assert.equal((await query(sql,['metro',['f'],['a'],['T'],['R']]))[0][6],'current trip');
 console.log('PASS: raw chateau presentation, missing-trip fallback, timing provenance, sparse exceptions, geometry deduplication and fallback');
+
+await db.exec(`
+INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.routes (chateau,onestop_feed_id,attempt_id,route_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.itinerary_pattern_meta (chateau,onestop_feed_id,attempt_id,itinerary_pattern_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.direction_pattern_meta (chateau,onestop_feed_id,attempt_id,direction_pattern_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.shapes (chateau,onestop_feed_id,attempt_id,shape_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.itinerary_pattern SELECT 'noise','current','P'||g,0,1,0 FROM generate_series(1,30000) g;
+INSERT INTO gtfs.maple_v2_trip_major SELECT 'noise','current','S'||g,0,'P'||g,2,decode('0000','hex'),ARRAY[]::integer[],ARRAY[]::integer[] FROM generate_series(1,30000) g;
+INSERT INTO gtfs.maple_v2_stop_unified SELECT 'noise','current','S'||g,0,1 FROM generate_series(1,30000) g;
+ANALYZE;
+`);
+async function plan(text, params) {
+    const result = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+text, params);
+    const nodes=[];
+    function walk(v) {
+        if(!v || typeof v !== 'object') return;
+        if(v['Node Type']) nodes.push(v);
+        for(const child of Object.values(v)) walk(child);
+    }
+    walk(result.rows);
+    return nodes;
+}
+function indexed(nodes, relations) {
+    for(const relation of relations) {
+        assert.ok(nodes.some(n=>n['Relation Name']===relation && /Index/.test(n['Node Type']) && n['Actual Loops']>0), 'missing index probe: '+relation);
+        assert.ok(!nodes.some(n=>n['Relation Name']===relation && n['Node Type']==='Seq Scan' && n['Actual Loops']>0), 'unexpected heap scan: '+relation);
+    }
+}
+indexed(await plan(sql,['metro',['f'],['a'],['T'],['R']]), ['trips_compressed','routes','itinerary_pattern_meta','direction_pattern_meta']);
+indexed(await plan(sql,['metro',['f'],['a'],['missing'],['missing']]), ['trips_compressed','routes']);
+indexed(await plan(shapes,['metro',['S'],['fallback'],false]), ['shapes']);
+const v2Plan=await plan(timing,[['feed'],['current'],['P']]);
+indexed(v2Plan,['maple_v2_trip_major','maple_v2_stop_unified']);
+assert.ok(v2Plan.filter(n=>n['Relation Name']==='itinerary_pattern').every(n=>n['Actual Loops']===0));
+const legacyPlan=await plan(timing,[['other-feed'],['current'],['P']]);
+indexed(legacyPlan,['itinerary_pattern']);
+assert.ok(legacyPlan.filter(n=>n['Relation Name']==='maple_v2_stop_unified').every(n=>n['Actual Loops']===0));
+console.log('PASS: indexed raw probes with 30,000 unrelated same-chateau rows and exclusive timing branches');
 await db.close();
+
