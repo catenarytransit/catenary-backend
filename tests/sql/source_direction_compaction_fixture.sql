@@ -153,15 +153,26 @@ BEGIN
     IF (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=4)<>2 THEN
         RAISE EXCEPTION 'New attempt invisible';
     END IF;
-    IF gtfs.source_set_chateau('direction_pattern',ARRAY[1],'moved')<>3
-       OR (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=1 AND chateau='moved')<>3
-       OR EXISTS (SELECT 1 FROM gtfs.source_direction_pattern WHERE source_id<>1 AND chateau='moved') THEN
-        RAISE EXCEPTION 'Chateau scope mismatch';
+    -- Execute the VOLATILE mutation as a separate statement. Subqueries in
+    -- a compound IF expression may run as initplans using the pre-write
+    -- snapshot, regardless of their textual position after the mutation.
+    n := gtfs.source_set_chateau('direction_pattern',ARRAY[1],'moved');
+    IF n<>3 THEN
+        RAISE EXCEPTION 'Chateau update affected % rows, expected 3',n;
     END IF;
-    IF gtfs.source_delete_rows('direction_pattern',ARRAY[2])<>1
-       OR EXISTS (SELECT 1 FROM gtfs.source_direction_pattern WHERE source_id=2)
-       OR (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=1)<>3 THEN
-        RAISE EXCEPTION 'Cleanup scope mismatch';
+    IF (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=1 AND chateau='moved')<>3
+       OR EXISTS (SELECT 1 FROM gtfs.source_direction_pattern WHERE source_id<>1 AND chateau='moved') THEN
+        RAISE EXCEPTION 'Chateau scope mismatch after update';
+    END IF;
+    n := gtfs.source_delete_rows('direction_pattern',ARRAY[2]);
+    IF n<>1 THEN
+        RAISE EXCEPTION 'Cleanup affected % rows, expected 1',n;
+    END IF;
+    IF EXISTS (SELECT 1 FROM gtfs.source_direction_pattern WHERE source_id=2)
+       OR (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=1)<>3
+       OR (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=3)<>1
+       OR (SELECT count(*) FROM gtfs.source_direction_pattern WHERE source_id=4)<>2 THEN
+        RAISE EXCEPTION 'Cleanup scope mismatch after delete';
     END IF;
     BEGIN
         INSERT INTO gtfs.write_source_direction_pattern(source_id,chateau,direction_pattern_id,stop_id,stop_sequence)
