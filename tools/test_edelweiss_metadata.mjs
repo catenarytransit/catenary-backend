@@ -54,6 +54,25 @@ CREATE TABLE gtfs.shapes (
     onestop_feed_id text, attempt_id text, shape_id text, linestring text, color text, text_color text,
     PRIMARY KEY (onestop_feed_id, attempt_id, shape_id)
 );
+ALTER TABLE gtfs.trips_compressed ADD COLUMN start_time integer, ADD COLUMN has_frequencies boolean, ADD COLUMN frequencies bytea;
+ALTER TABLE gtfs.itinerary_pattern_meta ADD COLUMN timezone text;
+CREATE TABLE gtfs.itinerary_pattern (
+    onestop_feed_id text, attempt_id text, itinerary_pattern_id text,
+    stop_sequence integer, gtfs_stop_sequence bigint, departure_time_since_start integer,
+    PRIMARY KEY (onestop_feed_id, attempt_id, itinerary_pattern_id, stop_sequence)
+);
+CREATE TABLE gtfs.maple_v2_pattern_fixture (LIKE gtfs.itinerary_pattern INCLUDING ALL);
+CREATE VIEW gtfs.itinerary_pattern_gentian AS
+SELECT * FROM gtfs.maple_v2_pattern_fixture
+UNION ALL SELECT r.* FROM gtfs.itinerary_pattern r WHERE NOT EXISTS (
+    SELECT 1 FROM gtfs.maple_v2_pattern_fixture v
+    WHERE v.onestop_feed_id=r.onestop_feed_id AND v.attempt_id=r.attempt_id
+      AND v.itinerary_pattern_id=r.itinerary_pattern_id
+);
+CREATE TABLE gtfs.source_registry (
+    source_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    onestop_feed_id text, attempt_id text, UNIQUE (onestop_feed_id, attempt_id)
+);
 INSERT INTO gtfs.ingested_static VALUES
     ('feed', 'old', false, true, false, false, false, 1),
     ('feed', 'current', true, true, false, false, false, 2),
@@ -86,6 +105,25 @@ INSERT INTO gtfs.shapes VALUES
     ('feed', 'current', 'S', 'correct shape', 'abcdef', NULL),
     ('feed', 'current', 'fallback', 'fallback shape', 'fedcba', NULL),
     ('other-feed', 'current', 'S', 'collision shape', NULL, NULL);
+INSERT INTO gtfs.source_registry(onestop_feed_id, attempt_id)
+    SELECT onestop_feed_id, attempt_id FROM gtfs.ingested_static;
+CREATE VIEW gtfs.source_ingested_static AS SELECT s.source_id, t.* FROM gtfs.ingested_static t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_trips_compressed AS SELECT s.source_id, t.* FROM gtfs.trips_compressed t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_routes AS SELECT s.source_id, t.* FROM gtfs.routes t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_shapes AS SELECT s.source_id, t.* FROM gtfs.shapes t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_itinerary_pattern_meta AS SELECT s.source_id, t.* FROM gtfs.itinerary_pattern_meta t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_direction_pattern_meta AS SELECT s.source_id, t.* FROM gtfs.direction_pattern_meta t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_itinerary_pattern_gentian AS SELECT s.source_id, t.* FROM gtfs.itinerary_pattern_gentian t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
+CREATE VIEW gtfs.source_agencies AS SELECT s.source_id, t.*
+    FROM gtfs.agencies t JOIN gtfs.source_registry s ON s.onestop_feed_id=t.static_onestop_id AND s.attempt_id=t.attempt_id;
+INSERT INTO gtfs.itinerary_pattern VALUES
+    ('feed', 'old', 'P', 0, 90, 999),
+    ('feed', 'current', 'P', 0, 100, 999),
+    ('other-feed', 'current', 'P', 0, 42, NULL),
+    ('other-feed', 'current', 'P', 1, 45, 33);
+INSERT INTO gtfs.maple_v2_pattern_fixture VALUES
+    ('feed', 'current', 'P', 1, 15, 120),
+    ('feed', 'current', 'P', 0, 10, 30);
 `);
 // Positional rows match postgres::Row in Rust; retain duplicate column names.
 async function query(feed = 'feed', trip = 'T', route = 'R', detailed = true) {
@@ -100,17 +138,23 @@ assert.deepEqual(rows[0].slice(0, 8), [
 assert.equal(rows[0][9], 'correct agency');
 assert.equal(rows[0][15], 'correct shape');
 assert.equal(rows[0][16], 'abcdef');
+assert.deepEqual(rows[0][24].map(Number), [10, 15]);
+assert.equal(rows[0][25], 30);
 console.log('PASS: current completed import, collision isolation and exact shape/agency provenance');
 rows = await query('renamed-feed');
 assert.equal(rows.length, 1);
 assert.equal(rows[0][6], 'collision trip'); // newest completed matching chateau/GTFS ID
 assert.equal(rows[0][4], 'collision route');
 assert.equal(rows[0][9], 'collision agency');
+assert.deepEqual(rows[0][24].map(Number), [42, 45]);
+assert.equal(rows[0][25], null);
 console.log('PASS: chateau/GTFS ID fallback after feed identity changes');
 rows = await query('feed', 'removed-trip');
 assert.equal(rows.length, 1);
 assert.equal(rows[0][4], 'current route');
 assert.equal(rows[0][6], null);
+assert.deepEqual(rows[0][24], []);
+assert.equal(rows[0][25], null);
 assert.equal(rows[0][9], 'correct agency');
 console.log('PASS: missing trip retains route fallback');
 rows = await query('feed', 'T', '');
@@ -128,6 +172,7 @@ console.log('PASS: non-detailed results skip serialization and retain shape colo
 const many = await db.query(sql, ['metro', ['feed', 'feed'], ['a', 'b'], ['T', 'T'], ['R', 'R'], false], { rowMode: 'array' });
 assert.equal(many.rows.length, 2);
 assert.deepEqual(many.rows.map(r => r[1]).sort(), ['a', 'b']);
+assert.ok(many.rows.every(r => r[24].map(Number).join(',') === '10,15' && r[25] === 30));
 console.log('PASS: compiled response identities remain distinct');
 // Force index preference only to check eligibility, not claim production plans.
 await db.exec('SET enable_seqscan = off');
