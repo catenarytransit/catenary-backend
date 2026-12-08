@@ -945,6 +945,305 @@ pub mod gtfs {
         source_routes,
     );
 
+    diesel::table! {
+        use diesel::sql_types::*;
+        use postgis_diesel::sql_types::*;
+        gtfs.write_source_agencies (source_id, agency_id) {
+            source_id -> Int4,
+            agency_id -> Text,
+            agency_name -> Text,
+            agency_name_translations -> Nullable<Jsonb>,
+            agency_url -> Text,
+            agency_url_translations -> Nullable<Jsonb>,
+            agency_timezone -> Text,
+            agency_lang -> Nullable<Text>,
+            agency_phone -> Nullable<Text>,
+            agency_fare_url -> Nullable<Text>,
+            agency_fare_url_translations -> Nullable<Jsonb>,
+            chateau -> Text,
+            unified_agency_id -> Nullable<Text>,
+            level_0s -> Nullable<Array<Nullable<Text>>>,
+            level_1s -> Nullable<Array<Nullable<Text>>>,
+            has_rail -> Bool,
+            has_tram -> Bool,
+            has_metro -> Bool,
+            has_ferry -> Bool,
+            has_bus -> Bool,
+            bbox -> Nullable<Geometry>,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_calendar (source_id, service_id) {
+            source_id -> Int4,
+            service_id -> Text,
+            monday -> Bool,
+            tuesday -> Bool,
+            wednesday -> Bool,
+            thursday -> Bool,
+            friday -> Bool,
+            saturday -> Bool,
+            sunday -> Bool,
+            gtfs_start_date -> Date,
+            gtfs_end_date -> Date,
+            chateau -> Text,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_calendar_dates (source_id, service_id, gtfs_date) {
+            source_id -> Int4,
+            service_id -> Text,
+            gtfs_date -> Date,
+            exception_type -> Int2,
+            chateau -> Text,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_direction_pattern (source_id, direction_pattern_id, stop_sequence) {
+            source_id -> Int4,
+            chateau -> Text,
+            direction_pattern_id -> Text,
+            stop_id -> Text,
+            stop_sequence -> Oid,
+            arrival_time_since_start -> Nullable<Int4>,
+            departure_time_since_start -> Nullable<Int4>,
+            interpolated_time_since_start -> Nullable<Int4>,
+            stop_headsign_idx -> Nullable<Int2>,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_direction_pattern_meta (source_id, direction_pattern_id) {
+            source_id -> Int4,
+            chateau -> Text,
+            direction_pattern_id -> Text,
+            headsign_or_destination -> Text,
+            gtfs_shape_id -> Nullable<Text>,
+            fake_shape -> Bool,
+            route_id -> Nullable<Text>,
+            route_type -> Nullable<Int2>,
+            direction_id -> Nullable<Bool>,
+            stop_headsigns_unique_list -> Nullable<Array<Nullable<Text>>>,
+            direction_pattern_id_parents -> Nullable<Text>,
+            row_count -> Int4,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_itinerary_pattern (source_id, itinerary_pattern_id, stop_sequence) {
+            source_id -> Int4,
+            itinerary_pattern_id -> Text,
+            stop_sequence -> Int4,
+            arrival_time_since_start -> Nullable<Int4>,
+            departure_time_since_start -> Nullable<Int4>,
+            interpolated_time_since_start -> Nullable<Int4>,
+            stop_id -> Text,
+            chateau -> Text,
+            gtfs_stop_sequence -> Oid,
+            timepoint -> Nullable<Bool>,
+            stop_headsign_idx -> Nullable<Int2>,
+            pickup_type -> Int2,
+            drop_off_type -> Int2,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_itinerary_pattern_meta (source_id, itinerary_pattern_id) {
+            source_id -> Int4,
+            trip_ids -> Array<Nullable<Text>>,
+            itinerary_pattern_id -> Text,
+            chateau -> Text,
+            trip_headsign -> Nullable<Text>,
+            trip_headsign_translations -> Nullable<Jsonb>,
+            shape_id -> Nullable<Text>,
+            timezone -> Text,
+            route_id -> Text,
+            direction_pattern_id -> Nullable<Text>,
+            row_count -> Int4,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_trips_compressed (source_id, trip_id) {
+            source_id -> Int4,
+            trip_id -> Text,
+            service_id -> Text,
+            trip_short_name -> Nullable<Text>,
+            direction_id -> Nullable<Bool>,
+            block_id -> Nullable<Text>,
+            wheelchair_accessible -> Int2,
+            bikes_allowed -> Int2,
+            chateau -> Text,
+            frequencies -> Nullable<Bytea>,
+            has_frequencies -> Bool,
+            itinerary_pattern_id -> Text,
+            route_id -> Text,
+            start_time -> Oid,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_routes (source_id, route_id) {
+            source_id -> Int4,
+            route_id -> Text,
+            url_slug_for_unified_agency -> Nullable<Text>,
+            short_name -> Nullable<Text>,
+            short_name_translations -> Nullable<Jsonb>,
+            long_name -> Nullable<Text>,
+            long_name_translations -> Nullable<Jsonb>,
+            gtfs_desc -> Nullable<Text>,
+            gtfs_desc_translations -> Nullable<Jsonb>,
+            route_type -> Int2,
+            url -> Nullable<Text>,
+            url_translations -> Nullable<Jsonb>,
+            agency_id -> Nullable<Text>,
+            gtfs_order -> Nullable<Oid>,
+            color -> Nullable<Text>,
+            text_color -> Nullable<Text>,
+            continuous_pickup -> Int2,
+            continuous_drop_off -> Int2,
+            shapes_list -> Nullable<Array<Nullable<Text>>>,
+            chateau -> Text,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        use postgis_diesel::sql_types::*;
+        gtfs.write_source_stops (source_id, gtfs_id) {
+            source_id -> Int4,
+            gtfs_id -> Text,
+            name -> Nullable<Text>,
+            name_translations -> Nullable<Jsonb>,
+            displayname -> Nullable<Text>,
+            code -> Nullable<Text>,
+            gtfs_desc -> Nullable<Text>,
+            gtfs_desc_translations -> Nullable<Jsonb>,
+            location_type -> Int2,
+            parent_station -> Nullable<Text>,
+            zone_id -> Nullable<Text>,
+            url -> Nullable<Text>,
+            point -> Nullable<Geometry>,
+            timezone -> Nullable<Text>,
+            wheelchair_boarding -> Int2,
+            primary_route_type -> Nullable<Int2>,
+            level_id -> Nullable<Text>,
+            platform_code -> Nullable<Text>,
+            platform_code_translations -> Nullable<Jsonb>,
+            routes -> Array<Nullable<Text>>,
+            route_types -> Array<Nullable<Int2>>,
+            children_ids -> Array<Nullable<Text>>,
+            children_route_types -> Array<Nullable<Int2>>,
+            station_feature -> Bool,
+            hidden -> Bool,
+            chateau -> Text,
+            location_alias -> Nullable<Array<Nullable<Text>>>,
+            tts_name_translations -> Nullable<Jsonb>,
+            tts_name -> Nullable<Text>,
+            allowed_spatial_query -> Bool,
+            osm_station_id -> Nullable<Int8>,
+            osm_platform_id -> Nullable<Int8>,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        use postgis_diesel::sql_types::*;
+        gtfs.write_source_shapes (source_id, shape_id) {
+            source_id -> Int4,
+            shape_id -> Text,
+            linestring -> Geometry,
+            color -> Nullable<Text>,
+            routes -> Nullable<Array<Nullable<Text>>>,
+            route_type -> Int2,
+            route_label -> Nullable<Text>,
+            route_label_translations -> Nullable<Jsonb>,
+            text_color -> Nullable<Text>,
+            chateau -> Text,
+            allowed_spatial_query -> Bool,
+            stop_to_stop_generated -> Nullable<Bool>,
+            rail_segmented -> Bool,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        use postgis_diesel::sql_types::*;
+        gtfs.write_source_shapes_ignore_duplicates (source_id, shape_id) {
+            source_id -> Int4,
+            shape_id -> Text,
+            linestring -> Geometry,
+            color -> Nullable<Text>,
+            routes -> Nullable<Array<Nullable<Text>>>,
+            route_type -> Int2,
+            route_label -> Nullable<Text>,
+            route_label_translations -> Nullable<Jsonb>,
+            text_color -> Nullable<Text>,
+            chateau -> Text,
+            allowed_spatial_query -> Bool,
+            stop_to_stop_generated -> Nullable<Bool>,
+            rail_segmented -> Bool,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        use postgis_diesel::sql_types::*;
+        gtfs.write_source_rail_map_corridors (source_id, scope, group_id, route_type, segment_id) {
+            source_id -> Int4,
+            chateau -> Text,
+            scope -> Text,
+            group_id -> Text,
+            segment_id -> Text,
+            route_id -> Nullable<Text>,
+            agency_id -> Nullable<Text>,
+            route_type -> Int2,
+            routes -> Array<Nullable<Text>>,
+            route_members -> Jsonb,
+            source_shape_ids -> Array<Nullable<Text>>,
+            route_label -> Nullable<Text>,
+            color -> Nullable<Text>,
+            text_color -> Nullable<Text>,
+            from_station_id -> Nullable<Text>,
+            to_station_id -> Nullable<Text>,
+            from_node_id -> Text,
+            to_node_id -> Text,
+            source_shape_id -> Nullable<Text>,
+            length_m -> Float8,
+            linestring -> Geometry,
+            stop_to_stop_generated -> Bool,
+            allowed_spatial_query -> Bool,
+            use_for_map -> Bool,
+        }
+    }
+
+    diesel::table! {
+        use diesel::sql_types::*;
+        gtfs.write_source_feed_info (source_id, feed_publisher_name) {
+            source_id -> Int4,
+            feed_publisher_name -> Text,
+            feed_publisher_url -> Text,
+            feed_lang -> Text,
+            feed_start_date -> Nullable<Date>,
+            feed_end_date -> Nullable<Date>,
+            feed_version -> Nullable<Text>,
+            chateau -> Text,
+            default_lang -> Nullable<Text>,
+            feed_contact_email -> Nullable<Text>,
+            feed_contact_url -> Nullable<Text>,
+        }
+    }
+
     diesel::joinable!(osm_stations -> osm_station_imports (import_id));
     diesel::joinable!(stop_mappings -> stations (station_id));
 

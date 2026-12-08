@@ -5,7 +5,6 @@
 use catenary::enum_to_int::*;
 use catenary::name_shortening_hash_insert_elastic;
 use catenary::postgres_tools::CatenaryPostgresPool;
-use catenary::schema::gtfs::stops::dsl::stops as stops_table;
 use crossbeam;
 use diesel_async::RunQueryDsl;
 use elasticsearch::http::request::JsonBody;
@@ -57,6 +56,7 @@ pub async fn stops_into_postgres_and_elastic(
     let conn_pool = arc_conn_pool.as_ref();
     let conn_pre = conn_pool.get().await;
     let conn = &mut conn_pre?;
+    let source_id = catenary::source_writers::require(conn, feed_id, attempt_id).await?;
 
     let mut stops_finished_chunks_array = Vec::new();
 
@@ -377,10 +377,7 @@ pub async fn stops_into_postgres_and_elastic(
         .run::<(), diesel::result::Error, _>(|conn| {
             Box::pin(async move {
                 for insertable_stops in stops_finished_chunks_array {
-                    diesel::insert_into(stops_table)
-                        .values(insertable_stops)
-                        .execute(conn)
-                        .await?;
+                    catenary::source_writers::insert_stops(conn, source_id, &insertable_stops).await?;
                 }
 
                 Ok(())

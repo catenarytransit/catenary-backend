@@ -2,7 +2,7 @@
 //! originate from the existing reducer; do not independently normalise GTFS.
 use super::{ItineraryCover, ResponseFromReduce, StopDifference, pattern_id::encode_pattern_id};
 use anyhow::{Context, Result, ensure};
-use diesel::sql_types::{Jsonb, Text};
+use diesel::sql_types::{Integer, Jsonb};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -146,25 +146,24 @@ fn bytea(bytes: &[u8]) -> String {
 
 // Static SQL only; values are bound as JSONB. jsonb_to_recordset converts
 // nullable integer arrays and hex bytea strings to native PostgreSQL types.
-const STRUCTURES: &str = "INSERT INTO gtfs.maple_v2_structure
-(onestop_feed_id,attempt_id,structure_id,stop_count,timing_count)
-SELECT $1,$2,x.* FROM jsonb_to_recordset($3) AS x(
+const STRUCTURES: &str = "INSERT INTO gtfs.write_source_maple_v2_structure
+(source_id,structure_id,stop_count,timing_count)
+SELECT $1,x.* FROM jsonb_to_recordset($2) AS x(
  structure_id text,stop_count integer,timing_count integer)";
-const TRIP_MAJOR: &str = "INSERT INTO gtfs.maple_v2_trip_major
-(onestop_feed_id,attempt_id,structure_id,timing_index,itinerary_pattern_id,byte_width,payload,
+const TRIP_MAJOR: &str = "INSERT INTO gtfs.write_source_maple_v2_trip_major
+(source_id,structure_id,timing_index,itinerary_pattern_id,byte_width,payload,
  exception_indices,exception_arrivals,exception_departures,exception_interpolated)
-SELECT $1,$2,x.* FROM jsonb_to_recordset($3) AS x(
+SELECT $1,x.* FROM jsonb_to_recordset($2) AS x(
  structure_id text,timing_index integer,itinerary_pattern_id text,byte_width integer,payload bytea,
  exception_indices integer[],exception_arrivals integer[],exception_departures integer[],
  exception_interpolated integer[])";
-const CREATE_STAGE: &str = "CREATE TEMP TABLE maple_v2_unified_stage
-    (LIKE gtfs.maple_v2_stop_unified INCLUDING DEFAULTS INCLUDING CONSTRAINTS)
-    ON COMMIT DROP";
-const STOP_STAGE: &str = "INSERT INTO pg_temp.maple_v2_unified_stage
-(onestop_feed_id,attempt_id,structure_id,stop_index,base,unit,bit_width,payload,
+const CREATE_STAGE: &str = "CREATE TEMP TABLE maple_v2_source_stage ON COMMIT DROP AS
+    SELECT * FROM gtfs.write_source_maple_v2_stop_unified WITH NO DATA";
+const STOP_STAGE: &str = "INSERT INTO pg_temp.maple_v2_source_stage
+(source_id,structure_id,stop_index,base,unit,bit_width,payload,
  exception_indices,exception_arrivals,exception_departures,exception_interpolated,
  min_departure_offset,max_departure_offset,stop_id,gtfs_stop_sequence,metadata)
-SELECT $1,$2,x.* FROM jsonb_to_recordset($3) AS x(
+SELECT $1,x.* FROM jsonb_to_recordset($2) AS x(
  structure_id text,stop_index integer,base bigint,unit bigint,bit_width integer,payload bytea,
  exception_indices integer[],exception_arrivals integer[],exception_departures integer[],
  exception_interpolated integer[],min_departure_offset integer,max_departure_offset integer,
@@ -172,15 +171,13 @@ SELECT $1,$2,x.* FROM jsonb_to_recordset($3) AS x(
 
 async fn insert(
     conn: &mut AsyncPgConnection,
-    feed: &str,
-    attempt: &str,
+    source_id: i32,
     sql: &str,
     rows: &mut Vec<Value>,
 ) -> Result<()> {
     for batch in rows.chunks(512) {
         diesel::sql_query(sql)
-            .bind::<Text, _>(feed)
-            .bind::<Text, _>(attempt)
+            .bind::<Integer, _>(source_id)
             .bind::<Jsonb, _>(Value::Array(batch.to_vec()))
             .execute(conn)
             .await?;
@@ -194,8 +191,7 @@ async fn insert(
 /// separate ID allocator and ensuring existing cleanup cascades to v2.
 pub async fn persist(
     conn: &mut AsyncPgConnection,
-    feed: &str,
-    attempt: &str,
+    source_id: i32,
     reduction: &ResponseFromReduce,
 ) -> Result<()> {
     // Persist is called inside the ingest transaction. Stage in bounded
@@ -269,22 +265,21 @@ pub async fn persist(
             columns.push(row);
         }
         if structures.len() >= 64 || trips.len() >= 2048 || columns.len() >= 2048 {
-            insert(conn, feed, attempt, STRUCTURES, &mut structures).await?;
-            insert(conn, feed, attempt, TRIP_MAJOR, &mut trips).await?;
-            insert(conn, feed, attempt, STOP_STAGE, &mut columns).await?;
+            insert(conn, source_id, STRUCTURES, &mut structures).await?;
+            insert(conn, source_id, TRIP_MAJOR, &mut trips).await?;
+            insert(conn, source_id, STOP_STAGE, &mut columns).await?;
         }
     }
-    insert(conn, feed, attempt, STRUCTURES, &mut structures).await?;
-    insert(conn, feed, attempt, TRIP_MAJOR, &mut trips).await?;
-    insert(conn, feed, attempt, STOP_STAGE, &mut columns).await?;
+    insert(conn, source_id, STRUCTURES, &mut structures).await?;
+    insert(conn, source_id, TRIP_MAJOR, &mut trips).await?;
+    insert(conn, source_id, STOP_STAGE, &mut columns).await?;
     // The database publication interface mirrors the old layout for rollback
     // during cutover, then writes the unified rows in global stop-ID order.
-    diesel::sql_query("SELECT gtfs.maple_v2_publish_unified($1, $2)")
-        .bind::<Text, _>(feed)
-        .bind::<Text, _>(attempt)
+    diesel::sql_query("SELECT gtfs.source_publish_maple_v2($1)")
+        .bind::<Integer, _>(source_id)
         .execute(conn)
         .await?;
-    diesel::sql_query("DROP TABLE pg_temp.maple_v2_unified_stage")
+    diesel::sql_query("DROP TABLE pg_temp.maple_v2_source_stage")
         .execute(conn)
         .await?;
     Ok(())

@@ -2479,6 +2479,11 @@ pub async fn gtfs_process_feed(
     }
 
     let conn_pool = arc_conn_pool.as_ref();
+    // Reserve before the first schedule write; ingested_static is only created on success.
+    let source_id = {
+        let mut conn = conn_pool.get().await?;
+        catenary::source_writers::reserve(&mut conn, feed_id, attempt_id).await?
+    };
 
     // insert agencies
     {
@@ -2542,17 +2547,13 @@ pub async fn gtfs_process_feed(
         conn.build_transaction()
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
-                    use catenary::schema::gtfs::agencies::dsl::agencies;
 
                     // Insert or refresh the referenced parent rows before writing agencies, so
                     // agencies.unified_agency_id never points at a missing unified agency.
                     upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
                     for agency_chunk in agency_rows.chunks(1_000) {
-                        diesel::insert_into(agencies)
-                            .values(agency_chunk)
-                            .execute(conn)
-                            .await?;
+                        catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
                     }
 
                     Ok(())
@@ -2840,20 +2841,10 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for dir_chunk in d_final.chunks(100) {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta,
-                        )
-                        .values(dir_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
                     }
                     for dir_chunk in d_rows {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern,
-                        )
-                        .values(dir_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
                     }
                     Ok(())
                 })
@@ -2960,21 +2951,11 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for itinerary_chunk in t_final.chunks(1000) {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta,
-                        )
-                        .values(itinerary_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
                     }
 
                     for itinerary_chunk in t_rows {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern,
-                        )
-                        .values(&itinerary_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
                     }
 
                     Ok(())
@@ -2994,7 +2975,7 @@ pub async fn gtfs_process_feed(
         conn.build_transaction()
             .run::<(), anyhow::Error, _>(|conn| {
                 Box::pin(async {
-                    maple_syrup::v2::persist(conn, feed_id, attempt_id, &reduction).await
+                    maple_syrup::v2::persist(conn, source_id, &reduction).await
                 })
             })
             .await?;
@@ -3063,12 +3044,7 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for trip_chunk in t_final {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::trips_compressed::dsl::trips_compressed,
-                        )
-                        .values(trip_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
                     }
 
                     Ok(())
@@ -3295,10 +3271,7 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for route_chunk in routes_pg.chunks(50) {
-                        diesel::insert_into(catenary::schema::gtfs::routes::dsl::routes)
-                            .values(route_chunk)
-                            .execute(conn)
-                            .await?;
+                        catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
                     }
                     Ok(())
                 })
@@ -3339,8 +3312,6 @@ pub async fn gtfs_process_feed(
 
     // insert feed info
     if let Some(feed_info) = &feed_info {
-        use catenary::schema::gtfs::feed_info::dsl::feed_info as feed_table;
-
         let feed_info_pg = catenary::models::FeedInfo {
             onestop_feed_id: feed_id.to_string(),
             feed_publisher_name: feed_info.name.clone(),
@@ -3358,10 +3329,7 @@ pub async fn gtfs_process_feed(
 
         let mut conn = conn_pool.get().await?;
 
-        diesel::insert_into(feed_table)
-            .values(feed_info_pg)
-            .execute(&mut conn)
-            .await?;
+        catenary::source_writers::insert_feed_info(&mut conn, source_id, std::slice::from_ref(&feed_info_pg)).await?;
     }
     //submit hull
 
