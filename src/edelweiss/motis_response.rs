@@ -34,8 +34,12 @@ WITH wanted AS MATERIALIZED (
         -- Probe the physical (chateau, trip_id) index for this one trip.
         SELECT tc.*
         FROM gtfs.trips_compressed tc
-        LEFT JOIN gtfs.ingested_static ti
-          ON ti.onestop_feed_id = tc.onestop_feed_id AND ti.attempt_id = tc.attempt_id
+        LEFT JOIN LATERAL (
+          SELECT i.production, i.ingestion_successfully_finished, i.ingesting_in_progress,
+                 i.ingestion_errored, i.deleted, i.ingest_end_unix_time_ms
+          FROM gtfs.ingested_static i WHERE i.onestop_feed_id = tc.onestop_feed_id AND i.attempt_id = tc.attempt_id
+          LIMIT 1
+        ) ti ON TRUE
         WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
         ORDER BY (tc.onestop_feed_id = wanted.feed) DESC,
                  (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
@@ -115,8 +119,12 @@ LEFT JOIN LATERAL (
     -- (chateau, route_id) index instead of materializing a route candidate scan.
     SELECT rr.*
     FROM gtfs.routes rr
-    LEFT JOIN gtfs.ingested_static ri
-      ON ri.onestop_feed_id = rr.onestop_feed_id AND ri.attempt_id = rr.attempt_id
+    LEFT JOIN LATERAL (
+          SELECT i.production, i.ingestion_successfully_finished, i.ingesting_in_progress,
+                 i.ingestion_errored, i.deleted, i.ingest_end_unix_time_ms
+          FROM gtfs.ingested_static i WHERE i.onestop_feed_id = rr.onestop_feed_id AND i.attempt_id = rr.attempt_id
+          LIMIT 1
+        ) ri ON TRUE
     WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
     ORDER BY (rr.onestop_feed_id = COALESCE(t.trip_feed, t.feed)) DESC,
              (ri.production AND ri.ingestion_successfully_finished
@@ -159,8 +167,12 @@ LEFT JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
     FROM gtfs.agencies aa
-    LEFT JOIN gtfs.ingested_static ai
-      ON ai.onestop_feed_id = aa.static_onestop_id AND ai.attempt_id = aa.attempt_id
+    LEFT JOIN LATERAL (
+          SELECT i.production, i.ingestion_successfully_finished, i.ingesting_in_progress,
+                 i.ingestion_errored, i.deleted, i.ingest_end_unix_time_ms
+          FROM gtfs.ingested_static i WHERE i.onestop_feed_id = aa.static_onestop_id AND i.attempt_id = aa.attempt_id
+          LIMIT 1
+        ) ai ON TRUE
     WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
       AND aa.static_onestop_id = r.onestop_feed_id
     ORDER BY (aa.attempt_id = r.attempt_id) DESC NULLS LAST,
@@ -345,7 +357,10 @@ fn metadata_for_chateau(
         let connecting = Instant::now();
         if !cached.as_ref().is_some_and(|(key, db)| key == url && !db.is_closed()) {
             *cached = None;
-            let db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+            let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+            // These dedicated connections execute small indexed lookups, not analytical scans.
+            db.batch_execute("SET jit = off; SET plan_cache_mode = force_custom_plan;")
+                .context("configuring metadata query planner")?;
             *cached = Some((url.to_owned(), db));
         }
         let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
