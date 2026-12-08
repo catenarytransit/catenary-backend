@@ -92,7 +92,6 @@ fn locations_for(
 pub fn load(
     client: &mut Client,
     source: &ChateauSource,
-    source_id: i32,
     lookup: &HashMap<String, LocationIdx>,
     tt: &mut TimetableOwned,
     rules: &mut TransferRules,
@@ -105,12 +104,12 @@ pub fn load(
         }
     }
 
-    let params: [&(dyn ToSql + Sync); 1] = [&source_id];
+    let params: [&(dyn ToSql + Sync); 2] = [&source.onestop_feed_id, &source.attempt_id];
     let mut rows = client.query_raw(
         "SELECT from_stop_id,to_stop_id,transfer_type,min_transfer_seconds,
                 from_route_id,to_route_id,from_trip_id,to_trip_id
-         FROM gtfs.source_transfers
-         WHERE source_id=$1",
+         FROM gtfs.transfers
+         WHERE onestop_feed_id=$1 AND attempt_id=$2",
         params,
     )?;
     let mut scoped = 0u64;
