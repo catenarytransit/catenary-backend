@@ -16,7 +16,8 @@ struct RegionSize {
 }
 
 fn file_size(path: &Path) -> Result<Option<u64>> {
-    match fs::metadata(path) {
+    let path = catenary::routing_common::timetable_mmap::resolve_published(path)?;
+    match fs::metadata(&path) {
         Ok(meta) => {
             ensure!(
                 meta.is_file(),

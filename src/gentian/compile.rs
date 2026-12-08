@@ -1380,6 +1380,10 @@ pub fn build(
             count: u64::from(incoming.count()),
         },
     ]);
+    // Keep all four files private until the complete generation is ready.
+    let generation = catenary::routing_common::timetable_mmap::TimetableGeneration::new(output)?;
+    let staged_output = generation.timetable_path();
+    let output = staged_output.as_path();
     let bytes = catenary::routing_common::timetable_mmap::publish_with_external_sections(
         &tt,
         output,
@@ -1412,6 +1416,7 @@ pub fn build(
     let staging = sidecar.with_extension("platforms.json.tmp");
     std::fs::write(&staging, serde_json::to_vec(&platform_metadata)?)?;
     std::fs::rename(&staging, &sidecar)?;
+    generation.commit()?;
     println!(
         "Wrote {} bytes; {} stops, {} RAPTOR routes, {} trips, {} footpaths",
         bytes, stats.0, stats.1, stats.2, stats.3

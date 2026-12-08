@@ -67,6 +67,8 @@ pub struct TransitRegion {
     geometry: Vec<geo::Geometry<f64>>,
     countries: Vec<String>,
     pub timetable: MappedTimetable,
+    /// Pinned generation path, also used by realtime identity loading.
+    pub timetable_path: PathBuf,
     /// Immutable, region-wide RAM realtime snapshot. A query pins one Arc
     /// before RAPTOR/PONG scanning; replacement cannot change its view.
     pub realtime: RwLock<Option<Arc<RegionRealtimeSnapshot>>>,
@@ -364,7 +366,8 @@ impl Router {
             for piece in pieces {
                 geometries.extend(polygon_geometries(GeoJson::from_str(&piece.to_string())?)?);
             }
-            let path = regions.timetable_path(routing_config, &region.id, None)?;
+            let configured_path = regions.timetable_path(routing_config, &region.id, None)?;
+            let path = crate::routing_common::timetable_mmap::resolve_published(&configured_path)?;
             eprintln!(
                 "Edelweiss startup: region {}: geometry loaded in {:.3}s; mapping and validating timetable {}",
                 region.id,
@@ -488,6 +491,7 @@ impl Router {
                 geometry: geometries,
                 countries: region.countries.clone(),
                 timetable,
+                timetable_path: path,
                 realtime: RwLock::new(None),
                 metadata,
                 lower_bound_topology,
