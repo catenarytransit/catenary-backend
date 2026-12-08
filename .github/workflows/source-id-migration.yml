@@ -48,4 +48,6 @@ jobs:
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE source_direction_compact_test'
           psql "${DATABASE_URL%/*}/source_direction_compact_test" -X -v ON_ERROR_STOP=1 -f tests/sql/source_direction_compaction_fixture.sql
       - name: Check bounded batch driver shell syntax
-        run: bash -n scripts/source_id_direction_compact_run.sh
+        run: |
+          bash -n scripts/source_id_direction_compact_run.sh
+          bash -n scripts/source_id_direction_compact_refresh_run.sh
