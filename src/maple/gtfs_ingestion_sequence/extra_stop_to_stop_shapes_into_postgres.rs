@@ -1,7 +1,6 @@
 use crate::gtfs_handlers::colour_correction;
 use catenary::enum_to_int::route_type_to_int;
 use catenary::postgres_tools::CatenaryPostgresPool;
-use diesel_async::RunQueryDsl;
 use std::sync::Arc;
 
 pub async fn insert_stop_to_stop_geometry(
@@ -17,6 +16,7 @@ pub async fn insert_stop_to_stop_geometry(
     let conn_pool = arc_conn_pool.as_ref();
     let conn_pre = conn_pool.get().await;
     let conn = &mut conn_pre?;
+    let source_id = catenary::source_writers::require(conn, feed_id, attempt_id).await?;
 
     let route_type_number = route_type_to_int(&route.route_type);
 
@@ -52,12 +52,7 @@ pub async fn insert_stop_to_stop_geometry(
         rail_segmented: false,
     };
 
-    use catenary::schema::gtfs::shapes::dsl::shapes as shapes_table;
-
-    diesel::insert_into(shapes_table)
-        .values(shape_value)
-        .execute(conn)
-        .await?;
+    catenary::source_writers::insert_shapes(conn, source_id, std::slice::from_ref(&shape_value)).await?;
 
     Ok(())
 }
