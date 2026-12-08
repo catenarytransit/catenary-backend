@@ -208,6 +208,12 @@ BEGIN
     -- Execute the VOLATILE mutation as a separate statement. Subqueries in
     -- a compound IF expression may run as initplans using the pre-write
     -- snapshot, regardless of their textual position after the mutation.
+    IF to_regclass('gtfs.trips_compressed') IS NOT NULL THEN
+        RAISE EXCEPTION 'Direction-only regression fixture unexpectedly has trips';
+    END IF;
+    IF gtfs.source_reconcile_legacy_table('direction_pattern')<>0 THEN
+        RAISE EXCEPTION 'Numeric direction reconciliation should be a no-op';
+    END IF;
     n := gtfs.source_set_chateau('direction_pattern',ARRAY[1],'moved');
     IF n<>3 THEN
         RAISE EXCEPTION 'Chateau update affected % rows, expected 3',n;
