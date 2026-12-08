@@ -25,70 +25,75 @@ const METADATA_SQL: &str = r#"
 WITH wanted AS MATERIALIZED (
     SELECT * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
         AS w(feed, attempt, trip, route_id)
-), trip_candidates AS MATERIALIZED (
-    -- Parameterized chateau + GTFS ID probes match the existing composite index.
-    SELECT tc.source_id, tc.onestop_feed_id, tc.attempt_id, tc.trip_id, tc.route_id,
-           tc.trip_short_name, tc.itinerary_pattern_id, tc.direction_id,
-           tc.start_time, tc.has_frequencies, tc.frequencies,
-           ti.production AND ti.ingestion_successfully_finished
-               AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
-               AND NOT ti.deleted AS usable,
-           ti.ingest_end_unix_time_ms
-    FROM gtfs.source_trips_compressed tc
-    LEFT JOIN gtfs.source_ingested_static ti
-        ON ti.source_id = tc.source_id
-    WHERE tc.chateau = $1 AND tc.trip_id = ANY($4::text[])
 ), selected_trips AS MATERIALIZED (
-    SELECT wanted.*, t.source_id AS trip_source_id,
-           t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
+    SELECT wanted.*, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
            t.route_id AS trip_route, t.trip_short_name, t.itinerary_pattern_id,
            t.direction_id, t.start_time, t.has_frequencies, t.frequencies
     FROM wanted
     LEFT JOIN LATERAL (
-        SELECT tc.* FROM trip_candidates tc WHERE tc.trip_id = wanted.trip
-        -- Feed is a collision tie-breaker, never a required lookup key.
+        -- Probe the physical (chateau, trip_id) index for this one trip.
+        SELECT tc.*
+        FROM gtfs.trips_compressed tc
+        LEFT JOIN gtfs.ingested_static ti
+          ON ti.onestop_feed_id = tc.onestop_feed_id AND ti.attempt_id = tc.attempt_id
+        WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
         ORDER BY (tc.onestop_feed_id = wanted.feed) DESC,
                  (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
-                 tc.usable DESC NULLS LAST,
-                 tc.ingest_end_unix_time_ms DESC NULLS LAST,
+                 (ti.production AND ti.ingestion_successfully_finished
+                   AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
+                   AND NOT ti.deleted) DESC NULLS LAST,
+                 ti.ingest_end_unix_time_ms DESC NULLS LAST,
                  tc.attempt_id DESC, tc.onestop_feed_id
         LIMIT 1
     ) t ON TRUE
 ), pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT trip_source_id, trip_feed, trip_attempt, itinerary_pattern_id
+    SELECT DISTINCT trip_feed, trip_attempt, itinerary_pattern_id
     FROM selected_trips
-    WHERE trip_source_id IS NOT NULL AND itinerary_pattern_id IS NOT NULL
+    WHERE trip_feed IS NOT NULL AND itinerary_pattern_id IS NOT NULL
 ), pattern_details AS MATERIALIZED (
-    -- Explicit selected feed/attempt predicates allow index probes through
-    -- the registry join over the Maple v2 / legacy UNION reader.
-    SELECT k.trip_source_id, k.itinerary_pattern_id, p.stop_sequences,
-           p.first_departure_offset
+    SELECT k.*, p.stop_sequences, p.first_departure_offset
     FROM pattern_keys k
+    -- A single exact unique-key probe determines the storage representation.
+    LEFT JOIN LATERAL (
+        SELECT v.structure_id, v.payload, v.byte_width,
+               v.exception_indices, v.exception_departures
+        FROM gtfs.maple_v2_trip_major v
+        WHERE v.onestop_feed_id = k.trip_feed
+          AND v.attempt_id = k.trip_attempt
+          AND v.itinerary_pattern_id = k.itinerary_pattern_id
+        LIMIT 1
+    ) v ON TRUE
     CROSS JOIN LATERAL (
+        -- Branches are mutually exclusive: never read the huge legacy heap
+        -- for an itinerary that has a Maple v2 trip-major row.
+        SELECT s.stop_sequences,
+               CASE WHEN s.first_index IS NULL THEN NULL
+                    WHEN array_position(v.exception_indices, s.first_index) IS NULL
+                    THEN gtfs.maple_v2_primary(v.payload, v.byte_width, s.first_index)
+                    ELSE v.exception_departures[array_position(v.exception_indices, s.first_index)]
+               END AS first_departure_offset
+        FROM LATERAL (
+            SELECT COALESCE(array_agg(u.gtfs_stop_sequence ORDER BY u.stop_index),
+                            ARRAY[]::bigint[]) AS stop_sequences,
+                   min(u.stop_index) AS first_index
+            FROM gtfs.maple_v2_stop_unified u
+            WHERE v.structure_id IS NOT NULL
+              AND u.onestop_feed_id = k.trip_feed
+              AND u.attempt_id = k.trip_attempt
+              AND u.structure_id = v.structure_id
+        ) s
+        WHERE v.structure_id IS NOT NULL
+        UNION ALL
         SELECT COALESCE(array_agg(r.gtfs_stop_sequence::bigint ORDER BY r.stop_sequence),
-                        ARRAY[]::bigint[]) AS stop_sequences,
+                        ARRAY[]::bigint[]),
                (array_agg(r.departure_time_since_start ORDER BY r.stop_sequence))[1]
-                   AS first_departure_offset
-        FROM gtfs.source_itinerary_pattern_gentian r
-        WHERE r.source_id = k.trip_source_id
+        FROM gtfs.itinerary_pattern r
+        WHERE v.structure_id IS NULL
           AND r.onestop_feed_id = k.trip_feed
           AND r.attempt_id = k.trip_attempt
           AND r.itinerary_pattern_id = k.itinerary_pattern_id
+        HAVING v.structure_id IS NULL
     ) p
-), route_candidates AS MATERIALIZED (
-    SELECT rr.source_id, rr.onestop_feed_id, rr.attempt_id, rr.route_id, rr.short_name,
-           rr.long_name, rr.agency_id, rr.color, rr.text_color, rr.route_type,
-           ri.production AND ri.ingestion_successfully_finished
-               AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
-               AND NOT ri.deleted AS usable,
-           ri.ingest_end_unix_time_ms
-    FROM gtfs.source_routes rr
-    LEFT JOIN gtfs.source_ingested_static ri
-        ON ri.source_id = rr.source_id
-    WHERE rr.chateau = $1
-      AND rr.route_id IN (
-          SELECT COALESCE(NULLIF(route_id, ''), trip_route) FROM selected_trips
-      )
 )
 SELECT t.feed, t.attempt, t.trip,
        COALESCE(NULLIF(t.route_id, ''), t.trip_route, ''),
@@ -103,44 +108,62 @@ SELECT t.feed, t.attempt, t.trip,
        COALESCE(p.stop_sequences, ARRAY[]::bigint[]),
        p.first_departure_offset
 FROM selected_trips t
-LEFT JOIN pattern_details p ON p.trip_source_id = t.trip_source_id
-    AND p.itinerary_pattern_id = t.itinerary_pattern_id
--- Preserve route fallback when the timetable trip has been rotated out.
+LEFT JOIN pattern_details p ON p.trip_feed = t.trip_feed
+    AND p.trip_attempt = t.trip_attempt AND p.itinerary_pattern_id = t.itinerary_pattern_id
 LEFT JOIN LATERAL (
-    SELECT rr.* FROM route_candidates rr
-    WHERE rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
+    -- Preserve ranking/fallback across current imports using the physical
+    -- (chateau, route_id) index instead of materializing a route candidate scan.
+    SELECT rr.*
+    FROM gtfs.routes rr
+    LEFT JOIN gtfs.ingested_static ri
+      ON ri.onestop_feed_id = rr.onestop_feed_id AND ri.attempt_id = rr.attempt_id
+    WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
     ORDER BY (rr.onestop_feed_id = COALESCE(t.trip_feed, t.feed)) DESC,
-             rr.usable DESC NULLS LAST,
-             rr.ingest_end_unix_time_ms DESC NULLS LAST,
+             (ri.production AND ri.ingestion_successfully_finished
+               AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
+               AND NOT ri.deleted) DESC NULLS LAST,
+             ri.ingest_end_unix_time_ms DESC NULLS LAST,
              (rr.attempt_id = t.trip_attempt) DESC NULLS LAST,
              rr.attempt_id DESC, rr.onestop_feed_id
     LIMIT 1
 ) r ON TRUE
--- Once selected, keep pattern/shape provenance exact. These joins use the
--- existing (feed, attempt, GTFS ID) primary keys; ID-only joins are ambiguous.
-LEFT JOIN gtfs.source_itinerary_pattern_meta m
-       ON m.source_id = t.trip_source_id
-      AND m.onestop_feed_id = t.trip_feed AND m.attempt_id = t.trip_attempt
+-- Unique full-key probes. LIMIT prevents flattening these small lateral
+-- lookups into hash joins over large tables, including the PostGIS heap.
+LEFT JOIN LATERAL (
+    SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
+    FROM gtfs.itinerary_pattern_meta m
+    WHERE m.onestop_feed_id = t.trip_feed AND m.attempt_id = t.trip_attempt
       AND m.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN gtfs.source_shapes s
-       ON s.source_id = m.source_id AND s.shape_id = m.shape_id
-      AND s.onestop_feed_id = m.onestop_feed_id AND s.attempt_id = m.attempt_id
-LEFT JOIN gtfs.source_direction_pattern_meta d
-       ON d.source_id = m.source_id
-      AND d.onestop_feed_id = m.onestop_feed_id AND d.attempt_id = m.attempt_id
+    LIMIT 1
+) m ON TRUE
+LEFT JOIN LATERAL (
+    SELECT s.linestring, s.color, s.text_color
+    FROM gtfs.shapes s
+    WHERE s.onestop_feed_id = t.trip_feed AND s.attempt_id = t.trip_attempt
+      AND s.shape_id = m.shape_id
+    LIMIT 1
+) s ON TRUE
+LEFT JOIN LATERAL (
+    SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
+    WHERE d.onestop_feed_id = t.trip_feed AND d.attempt_id = t.trip_attempt
       AND d.direction_pattern_id = m.direction_pattern_id
-LEFT JOIN gtfs.source_shapes ds
-       ON ds.source_id = d.source_id AND ds.shape_id = d.gtfs_shape_id
-      AND ds.onestop_feed_id = d.onestop_feed_id AND ds.attempt_id = d.attempt_id
+    LIMIT 1
+) d ON TRUE
+LEFT JOIN LATERAL (
+    SELECT ds.linestring, ds.color, ds.text_color
+    FROM gtfs.shapes ds
+    WHERE ds.onestop_feed_id = t.trip_feed AND ds.attempt_id = t.trip_attempt
+      AND ds.shape_id = d.gtfs_shape_id
+    LIMIT 1
+) ds ON TRUE
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
-    FROM gtfs.source_agencies aa
-    LEFT JOIN gtfs.source_ingested_static ai
-        ON ai.source_id = aa.source_id
+    FROM gtfs.agencies aa
+    LEFT JOIN gtfs.ingested_static ai
+      ON ai.onestop_feed_id = aa.static_onestop_id AND ai.attempt_id = aa.attempt_id
     WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-      -- Agency IDs are local to a feed. Use the selected route's provenance.
       AND aa.static_onestop_id = r.onestop_feed_id
-    ORDER BY (aa.source_id = r.source_id) DESC NULLS LAST,
+    ORDER BY (aa.attempt_id = r.attempt_id) DESC NULLS LAST,
              (ai.production AND ai.ingestion_successfully_finished
               AND NOT ai.ingesting_in_progress AND NOT ai.ingestion_errored
               AND NOT ai.deleted) DESC NULLS LAST,
@@ -1548,9 +1571,12 @@ mod tests {
         assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
         assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
         assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed\n"));
-        // One selected trip, route and agency per ride even with many import attempts.
-        assert_eq!(METADATA_SQL.matches("LIMIT 1").count(), 3);
-        assert_eq!(METADATA_SQL.matches("FROM gtfs.source_itinerary_pattern_gentian").count(), 1);
+        // Physical storage probes, never the registry/UNION compatibility views.
+        assert!(!METADATA_SQL.contains("gtfs.source_"));
+        assert!(!METADATA_SQL.contains("gtfs.itinerary_pattern_gentian"));
+        assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_trip_major"));
+        assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_stop_unified"));
+        assert!(METADATA_SQL.contains("WHERE v.structure_id IS NULL"));
         assert!(METADATA_SQL.contains("r.onestop_feed_id = k.trip_feed"));
         assert!(METADATA_SQL.contains("r.attempt_id = k.trip_attempt"));
     }
