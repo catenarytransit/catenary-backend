@@ -13,7 +13,7 @@ use catenary::routing_common::{
     timetable::{Clasz, RouteIdx, TransportIdx, ZeroCopyTimetable},
 };
 use chrono::{TimeZone, Utc};
-use postgres::{Client, NoTls};
+use postgres::{Client, NoTls, Statement};
 use prost::Message;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -25,26 +25,69 @@ const METADATA_SQL: &str = r#"
 WITH wanted AS MATERIALIZED (
     SELECT * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
         AS w(feed, attempt, trip, route_id)
-), selected_trips AS MATERIALIZED (
-    SELECT wanted.*, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
+), trip_keys AS MATERIALIZED (
+    SELECT DISTINCT trip FROM wanted
+), trips AS MATERIALIZED (
+    SELECT k.trip, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
            t.route_id AS trip_route, t.trip_short_name, t.itinerary_pattern_id,
            t.direction_id, t.start_time, t.has_frequencies, t.frequencies
-    FROM wanted
+    FROM trip_keys k
     LEFT JOIN LATERAL (
-        -- Probe the physical (chateau, trip_id) index for this one trip.
-        SELECT tc.*
-        FROM gtfs.trips_compressed tc
-        WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
-        LIMIT 1
+        -- Plan the exact public-key lookup for total cost, rather than a
+        -- LIMIT 1 row goal that can favor a chateau-wide scan on skewed data.
+        WITH candidates AS MATERIALIZED (
+            SELECT tc.onestop_feed_id, tc.attempt_id, tc.route_id,
+                   tc.trip_short_name, tc.itinerary_pattern_id, tc.direction_id,
+                   tc.start_time, tc.has_frequencies, tc.frequencies
+            FROM gtfs.trips_compressed tc
+            WHERE tc.chateau = $1 AND tc.trip_id = k.trip
+        )
+        SELECT * FROM candidates LIMIT 1
     ) t ON TRUE
+), selected_trips AS MATERIALIZED (
+    SELECT w.*, t.trip_feed, t.trip_attempt, t.trip_route, t.trip_short_name,
+           t.itinerary_pattern_id, t.direction_id, t.start_time,
+           t.has_frequencies, t.frequencies,
+           COALESCE(NULLIF(w.route_id, ''), t.trip_route) AS selected_route
+    FROM wanted w
+    LEFT JOIN trips t ON t.trip = w.trip
+), route_keys AS MATERIALIZED (
+    SELECT DISTINCT selected_route AS route_id FROM selected_trips
+    WHERE selected_route IS NOT NULL
+), routes AS MATERIALIZED (
+    SELECT k.route_id, r.short_name, r.long_name, r.agency_id,
+           r.color, r.text_color, r.route_type
+    FROM route_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT rr.short_name, rr.long_name, rr.agency_id,
+                   rr.color, rr.text_color, rr.route_type
+            FROM gtfs.routes rr
+            WHERE rr.chateau = $1 AND rr.route_id = k.route_id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) r ON TRUE
+), agency_keys AS MATERIALIZED (
+    SELECT DISTINCT agency_id FROM routes WHERE agency_id IS NOT NULL
+), agencies AS MATERIALIZED (
+    SELECT k.agency_id, a.agency_name, a.agency_url
+    FROM agency_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT aa.agency_name, aa.agency_url
+            FROM gtfs.agencies aa
+            WHERE aa.chateau = $1 AND aa.agency_id = k.agency_id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) a ON TRUE
 ), pattern_keys AS MATERIALIZED (
     SELECT DISTINCT trip_feed, trip_attempt, itinerary_pattern_id
     FROM selected_trips
     WHERE trip_feed IS NOT NULL AND itinerary_pattern_id IS NOT NULL
-), pattern_details AS MATERIALIZED (
-    SELECT k.*, p.stop_sequences, p.first_departure_offset
+), pattern_storage AS MATERIALIZED (
+    SELECT k.*, v.structure_id, v.payload, v.byte_width,
+           v.exception_indices, v.exception_departures
     FROM pattern_keys k
-    -- A single exact unique-key probe determines the storage representation.
     LEFT JOIN LATERAL (
         SELECT v.structure_id, v.payload, v.byte_width,
                v.exception_indices, v.exception_departures
@@ -54,95 +97,105 @@ WITH wanted AS MATERIALIZED (
           AND v.itinerary_pattern_id = k.itinerary_pattern_id
         LIMIT 1
     ) v ON TRUE
+), structure_keys AS MATERIALIZED (
+    -- Many timing patterns share the same physical stop sequence.
+    SELECT DISTINCT trip_feed, trip_attempt, structure_id
+    FROM pattern_storage WHERE structure_id IS NOT NULL
+), structure_details AS MATERIALIZED (
+    SELECT k.*, s.stop_sequences, s.first_index
+    FROM structure_keys k
     CROSS JOIN LATERAL (
-        -- Branches are mutually exclusive: never read the huge legacy heap
-        -- for an itinerary that has a Maple v2 trip-major row.
-        SELECT s.stop_sequences,
-               CASE WHEN s.first_index IS NULL THEN NULL
-                    WHEN array_position(v.exception_indices, s.first_index) IS NULL
-                    THEN gtfs.maple_v2_primary(v.payload, v.byte_width, s.first_index)
-                    ELSE v.exception_departures[array_position(v.exception_indices, s.first_index)]
-               END AS first_departure_offset
-        FROM LATERAL (
-            SELECT COALESCE(array_agg(u.gtfs_stop_sequence ORDER BY u.stop_index),
-                            ARRAY[]::bigint[]) AS stop_sequences,
-                   min(u.stop_index) AS first_index
-            FROM gtfs.maple_v2_stop_unified u
-            WHERE v.structure_id IS NOT NULL
-              AND u.onestop_feed_id = k.trip_feed
-              AND u.attempt_id = k.trip_attempt
-              AND u.structure_id = v.structure_id
-        ) s
-        WHERE v.structure_id IS NOT NULL
-        UNION ALL
+        SELECT COALESCE(array_agg(u.gtfs_stop_sequence ORDER BY u.stop_index),
+                        ARRAY[]::bigint[]) AS stop_sequences,
+               min(u.stop_index) AS first_index
+        FROM gtfs.maple_v2_stop_unified u
+        WHERE u.onestop_feed_id = k.trip_feed
+          AND u.attempt_id = k.trip_attempt
+          AND u.structure_id = k.structure_id
+    ) s
+), legacy_keys AS MATERIALIZED (
+    SELECT trip_feed, trip_attempt, itinerary_pattern_id
+    FROM pattern_storage WHERE structure_id IS NULL
+), pattern_details AS MATERIALIZED (
+    SELECT v.trip_feed, v.trip_attempt, v.itinerary_pattern_id,
+           s.stop_sequences,
+           CASE WHEN s.first_index IS NULL THEN NULL
+                WHEN array_position(v.exception_indices, s.first_index) IS NULL
+                THEN gtfs.maple_v2_primary(v.payload, v.byte_width, s.first_index)
+                ELSE v.exception_departures[array_position(v.exception_indices, s.first_index)]
+           END AS first_departure_offset
+    FROM pattern_storage v
+    JOIN structure_details s USING (trip_feed, trip_attempt, structure_id)
+    UNION ALL
+    SELECT k.*, p.stop_sequences, p.first_departure_offset
+    FROM legacy_keys k
+    CROSS JOIN LATERAL (
         SELECT COALESCE(array_agg(r.gtfs_stop_sequence::bigint ORDER BY r.stop_sequence),
-                        ARRAY[]::bigint[]),
+                        ARRAY[]::bigint[]) AS stop_sequences,
                (array_agg(r.departure_time_since_start ORDER BY r.stop_sequence))[1]
+                   AS first_departure_offset
         FROM gtfs.itinerary_pattern r
-        WHERE v.structure_id IS NULL
-          AND r.onestop_feed_id = k.trip_feed
+        WHERE r.onestop_feed_id = k.trip_feed
           AND r.attempt_id = k.trip_attempt
           AND r.itinerary_pattern_id = k.itinerary_pattern_id
-        HAVING v.structure_id IS NULL
     ) p
+), pattern_metadata AS MATERIALIZED (
+    -- Geometry and presentation metadata belong to a pattern, not a trip.
+    -- Serialize the same shape once even when many returned trips share it.
+    SELECT k.*, m.trip_headsign, m.timezone,
+           CASE WHEN $6::boolean THEN
+               COALESCE(ST_AsGeoJSON(s.linestring, 6), ST_AsGeoJSON(ds.linestring, 6))
+           END AS shape_geojson,
+           s.color AS shape_color, s.text_color AS shape_text_color,
+           ds.color AS direction_color, ds.text_color AS direction_text_color
+    FROM pattern_keys k
+    -- Unique full-key probes. LIMIT prevents flattening these small lateral
+    -- lookups into hash joins over large tables, including the PostGIS heap.
+    LEFT JOIN LATERAL (
+        SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
+        FROM gtfs.itinerary_pattern_meta m
+        WHERE m.onestop_feed_id = k.trip_feed AND m.attempt_id = k.trip_attempt
+          AND m.itinerary_pattern_id = k.itinerary_pattern_id
+        LIMIT 1
+    ) m ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT s.linestring, s.color, s.text_color
+        FROM gtfs.shapes s
+        WHERE s.onestop_feed_id = k.trip_feed AND s.attempt_id = k.trip_attempt
+          AND s.shape_id = m.shape_id
+        LIMIT 1
+    ) s ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
+        WHERE d.onestop_feed_id = k.trip_feed AND d.attempt_id = k.trip_attempt
+          AND d.direction_pattern_id = m.direction_pattern_id
+        LIMIT 1
+    ) d ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT ds.linestring, ds.color, ds.text_color
+        FROM gtfs.shapes ds
+        WHERE ds.onestop_feed_id = k.trip_feed AND ds.attempt_id = k.trip_attempt
+          AND ds.shape_id = d.gtfs_shape_id
+        LIMIT 1
+    ) ds ON TRUE
 )
 SELECT t.feed, t.attempt, t.trip,
-       COALESCE(NULLIF(t.route_id, ''), t.trip_route, ''),
-       r.short_name, r.long_name, t.trip_short_name, m.trip_headsign,
+       COALESCE(t.selected_route, ''),
+       r.short_name, r.long_name, t.trip_short_name, pm.trip_headsign,
        r.agency_id, a.agency_name, a.agency_url, r.color, r.text_color,
        r.route_type, t.direction_id,
-       CASE WHEN $6::boolean THEN
-           COALESCE(ST_AsGeoJSON(s.linestring, 6), ST_AsGeoJSON(ds.linestring, 6))
-       END,
-       s.color, s.text_color, ds.color, ds.text_color,
-       m.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
+       pm.shape_geojson,
+       pm.shape_color, pm.shape_text_color, pm.direction_color, pm.direction_text_color,
+       pm.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
        COALESCE(p.stop_sequences, ARRAY[]::bigint[]),
        p.first_departure_offset
 FROM selected_trips t
 LEFT JOIN pattern_details p ON p.trip_feed = t.trip_feed
     AND p.trip_attempt = t.trip_attempt AND p.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN LATERAL (
-    -- Direct chateau/route point lookup; no import registry or sorting.
-    SELECT rr.*
-    FROM gtfs.routes rr
-    WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
-    LIMIT 1
-) r ON TRUE
--- Unique full-key probes. LIMIT prevents flattening these small lateral
--- lookups into hash joins over large tables, including the PostGIS heap.
-LEFT JOIN LATERAL (
-    SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
-    FROM gtfs.itinerary_pattern_meta m
-    WHERE m.onestop_feed_id = t.trip_feed AND m.attempt_id = t.trip_attempt
-      AND m.itinerary_pattern_id = t.itinerary_pattern_id
-    LIMIT 1
-) m ON TRUE
-LEFT JOIN LATERAL (
-    SELECT s.linestring, s.color, s.text_color
-    FROM gtfs.shapes s
-    WHERE s.onestop_feed_id = t.trip_feed AND s.attempt_id = t.trip_attempt
-      AND s.shape_id = m.shape_id
-    LIMIT 1
-) s ON TRUE
-LEFT JOIN LATERAL (
-    SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
-    WHERE d.onestop_feed_id = t.trip_feed AND d.attempt_id = t.trip_attempt
-      AND d.direction_pattern_id = m.direction_pattern_id
-    LIMIT 1
-) d ON TRUE
-LEFT JOIN LATERAL (
-    SELECT ds.linestring, ds.color, ds.text_color
-    FROM gtfs.shapes ds
-    WHERE ds.onestop_feed_id = t.trip_feed AND ds.attempt_id = t.trip_attempt
-      AND ds.shape_id = d.gtfs_shape_id
-    LIMIT 1
-) ds ON TRUE
-LEFT JOIN LATERAL (
-    SELECT aa.agency_name, aa.agency_url
-    FROM gtfs.agencies aa
-    WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-    LIMIT 1
-) a ON TRUE
+LEFT JOIN routes r ON r.route_id = t.selected_route
+LEFT JOIN pattern_metadata pm ON pm.trip_feed = t.trip_feed
+    AND pm.trip_attempt = t.trip_attempt AND pm.itinerary_pattern_id = t.itinerary_pattern_id
+LEFT JOIN agencies a ON a.agency_id = r.agency_id
 "#;
 
 #[derive(Clone, Default)]
@@ -310,24 +363,26 @@ fn metadata_for_chateau(
     let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
     // Reuse one connection per metadata worker; discard on error.
     thread_local! {
-        static CONNECTION: std::cell::RefCell<Option<(String, Client)>> =
+        static CONNECTION: std::cell::RefCell<Option<(String, Client, Statement)>> =
             const { std::cell::RefCell::new(None) };
     }
     let (rows, connect_ms, query_ms) = CONNECTION.with(|slot| -> Result<_> {
         let mut cached = slot.borrow_mut();
         let connecting = Instant::now();
-        if !cached.as_ref().is_some_and(|(key, db)| key == url && !db.is_closed()) {
+        if !cached.as_ref().is_some_and(|(key, db, _)| key == url && !db.is_closed()) {
             *cached = None;
             let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
             // These dedicated connections execute small indexed lookups, not analytical scans.
             db.batch_execute("SET jit = off; SET plan_cache_mode = force_custom_plan;")
                 .context("configuring metadata query planner")?;
-            *cached = Some((url.to_owned(), db));
+            let statement = db.prepare(METADATA_SQL).context("preparing metadata query")?;
+            *cached = Some((url.to_owned(), db, statement));
         }
         let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
         let querying = Instant::now();
-        let rows = cached.as_mut().unwrap().1.query(
-            METADATA_SQL,
+        let (_, db, statement) = cached.as_mut().unwrap();
+        let rows = db.query(
+            &*statement,
             &[&chateau, &feeds, &attempts, &trips, &routes, &detailed],
         );
         let query_ms = querying.elapsed().as_secs_f64() * 1000.0;
@@ -1545,8 +1600,8 @@ mod tests {
         assert!(METADATA_SQL.contains("AS w(feed, attempt, trip, route_id)"));
         assert!(!METADATA_SQL.contains("= wanted.attempt"));
         assert!(!METADATA_SQL.contains("gtfs.ingested_static"));
-        assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
-        assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
+        assert!(METADATA_SQL.contains("tc.chateau = $1 AND tc.trip_id = k.trip"));
+        assert!(METADATA_SQL.contains("rr.chateau = $1 AND rr.route_id = k.route_id"));
         assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed"));
         assert!(!METADATA_SQL.contains("rr.onestop_feed_id = COALESCE"));
         assert!(!METADATA_SQL.contains("aa.static_onestop_id = r.onestop_feed_id"));
@@ -1555,7 +1610,7 @@ mod tests {
         assert!(!METADATA_SQL.contains("gtfs.itinerary_pattern_gentian"));
         assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_trip_major"));
         assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_stop_unified"));
-        assert!(METADATA_SQL.contains("WHERE v.structure_id IS NULL"));
+        assert!(METADATA_SQL.contains("FROM pattern_storage WHERE structure_id IS NULL"));
         assert!(METADATA_SQL.contains("r.onestop_feed_id = k.trip_feed"));
         assert!(METADATA_SQL.contains("r.attempt_id = k.trip_attempt"));
     }

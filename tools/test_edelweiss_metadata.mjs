@@ -12,8 +12,10 @@ const sql = source.match(/const METADATA_SQL: &str = r#"([\s\S]*?)"#;/)[1];
 // index eligibility and whether serialization is skipped, not PostGIS itself.
 await db.exec(`
 CREATE SCHEMA gtfs;
-CREATE FUNCTION ST_AsGeoJSON(text, integer) RETURNS text LANGUAGE plpgsql AS $$
+CREATE TABLE geometry_calls (value text);
+CREATE FUNCTION ST_AsGeoJSON(text, integer) RETURNS text LANGUAGE plpgsql AS $
 BEGIN
+    INSERT INTO geometry_calls VALUES ($1);
     IF $1 = 'must-not-serialize' THEN RAISE EXCEPTION 'unexpected shape serialization'; END IF;
     RETURN $1;
 END $$;
@@ -174,6 +176,19 @@ assert.equal(many.rows.length, 2);
 assert.deepEqual(many.rows.map(r => r[1]).sort(), ['a', 'b']);
 assert.ok(many.rows.every(r => r[24].map(Number).join(',') === '10,15' && r[25] === 30));
 console.log('PASS: compiled response identities remain distinct');
+// Multiple distinct trips sharing one pattern must serialize its geometry once.
+await db.exec(`UPDATE gtfs.shapes SET linestring = 'correct shape' WHERE onestop_feed_id = 'feed' AND attempt_id = 'current' AND shape_id = 'S';
+INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id,route_id,itinerary_pattern_id)
+VALUES ('metro','feed','current','T2','R','P');
+TRUNCATE geometry_calls;`);
+const shared = await db.query(sql, ['metro', ['feed','feed'], ['a','b'], ['T','T2'], ['R','R'], true], { rowMode: 'array' });
+assert.equal(shared.rows.length, 2);
+assert.ok(shared.rows.every(r => r[15] === 'correct shape'));
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n), 1);
+await db.exec('TRUNCATE geometry_calls');
+await query('feed', 'T', 'R', false);
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n), 0);
+console.log('PASS: shared pattern serialized once, non-detailed never serialized');
 // The matching feed exists in a different chateau; it must never win.
 rows = await query('elsewhere', 'T', 'R', false);
 assert.equal(rows[0][6], 'current trip');
@@ -208,6 +223,36 @@ assert.ok(legacy.length && legacy.every(n => n['Actual Loops'] === 0), 'legacy h
 for (const relation of ['maple_v2_trip_major','maple_v2_stop_unified','trips_compressed','routes']) {
     assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing executed index probe: '+relation);
 }
+// A London-like skew: all noise trips/routes belong to the same chateau.
+ // Check both an absent public ID and a batch sharing route and stop structure.
+const missingPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
+    ['metro', ['feed'], ['a'], ['missing-trip'], ['missing-route'], false]);
+nodes.length = 0;
+visit(missingPlan.rows);
+for (const relation of ['trips_compressed','routes']) {
+    assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing-ID lookup must use index: '+relation);
+    assert.ok(!nodes.some(n => n['Relation Name'] === relation && n['Node Type'] === 'Seq Scan' && n['Actual Loops'] > 0), 'missing-ID lookup scanned heap: '+relation);
+}
+await db.exec(`
+INSERT INTO gtfs.maple_v2_trip_major VALUES
+ ('feed','current','structure',1,'P2',2,decode('28007800','hex'),ARRAY[]::integer[],ARRAY[]::integer[]);
+INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id,route_id,itinerary_pattern_id)
+ VALUES ('metro','feed','current','T3','R','P2');
+`);
+const sharedStructurePlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
+    ['metro', ['feed','feed','feed'], ['a','b','c'], ['T','T','T3'], ['R','R','R'], false]);
+nodes.length = 0;
+visit(sharedStructurePlan.rows);
+for (const relation of ['routes','maple_v2_stop_unified','agencies']) {
+    const scans = nodes.filter(n => n['Relation Name'] === relation && n['Actual Loops'] > 0);
+    assert.ok(scans.length && scans.every(n => n['Actual Loops'] === 1), 'shared key should be probed once: '+relation);
+}
+const sharedStructureRows = await db.query(sql,
+    ['metro', ['feed','feed'], ['a','b'], ['T','T3'], ['R','R'], false], {rowMode:'array'});
+assert.equal(sharedStructureRows.rows.length,2);
+assert.ok(sharedStructureRows.rows.every(r => r[24].map(Number).join(',') === '10,15'));
+assert.deepEqual(sharedStructureRows.rows.map(r => r[25]).sort((a,b)=>a-b), [17,40]);
+console.log('PASS: missing public IDs and one probe per shared route, agency and stop structure');
 await db.exec('DROP TABLE gtfs.ingested_static');
 const legacyPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
     ['metro', ['other-feed'], ['a'], ['legacy-T'], ['legacy-R'], false]);

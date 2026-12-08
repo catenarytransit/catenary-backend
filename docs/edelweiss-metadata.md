@@ -9,16 +9,16 @@ metadata; do not add it to `metadata_ms` when calculating totals.
 Only trips present in returned journeys are queried. Keys are deduplicated with
 the compiled feed/attempt/trip identity, then grouped by chateau. One batch runs
 per chateau on a dedicated four-thread Rayon pool shared by all HTTP requests.
-At most four metadata database operations run simultaneously in this process.
+At most four metadata database operations run simultaneously in this process. Every request queries PostgreSQL; no cross-request metadata result cache is used. Within each SQL batch, distinct trip, route, agency, itinerary pattern and Maple v2 structure keys are resolved once.
 Each of the four workers reuses its PostgreSQL connection, discarding it on
 query error. Slow successful batches log queue, connection, query and decoding
 milliseconds separately. SQL errors retain the chateau context and fail the
 request as before.
 
-Trip, route and agency candidates use chateau and public GTFS IDs only. Compiled feed and attempt IDs are response correlation keys, not lookup filters or ranking preferences. Completed production imports win over incomplete imports, with recency breaking ties (trip route match takes precedence). Duplicate public IDs within a chateau may resolve to a different feed.
+Trip, route and agency candidates use chateau and public GTFS IDs only. Compiled feed and attempt IDs are response correlation keys, not lookup filters or ranking preferences. The current SQL uses LIMIT 1 with no import-status ranking. Duplicate public IDs within a chateau may resolve to a different feed or attempt; this patch does not change that selection policy.
 
 Parameterized lateral lookups probe the physical trip and route tables by
-chateau and public GTFS ID. Import ranking is applied only to matching rows. Once a trip is selected, its physical feed/attempt provenance keeps pattern and shape joins unambiguous and permits full primary-key probes. Agency lookup is chateau-scoped. GTFS agency and shape IDs can repeat between feeds and attempts.
+chateau and public GTFS ID. No import registry or ranking query is executed. Once a trip is selected, its physical feed/attempt provenance keeps pattern and shape joins unambiguous and permits full primary-key probes. Agency lookup is chateau-scoped. GTFS agency and shape IDs can repeat between feeds and attempts.
 Non-detailed responses retain shape color fallbacks but skip `ST_AsGeoJSON` and
 shape transfer/decoding.
 
@@ -27,7 +27,7 @@ complete response performs PostgreSQL enrichment and requested geometry after
 all routing searches (`enrichmentPending: false`). HTTP remains fully enriched.
 The response query bypasses the source-registry and Gentian compatibility
 views. Each distinct selected pattern first probes the physical Maple v2
-trip-major unique key. If present, the unified stop table is read by its
+trip-major unique key. If present, the unified stop table is read once per distinct
 structure key; only the first departure offset is decoded, including sparse
 exceptions. Otherwise, the legacy itinerary_pattern primary key is used.
 The branches are mutually exclusive. This requires the unified-stop contract
@@ -45,7 +45,6 @@ No migration is needed. These indexes already exist in the migration history:
 | Trip candidate | `trips_compressed_idx_chateau_id_trip_id (chateau, trip_id)` |
 | Route candidate | `idx_chateau_route (chateau, route_id)` |
 | Agency candidate | `idx_agencies_chateau_agency_id (chateau, agency_id)` |
-| Import status | `ingested_static` primary key `(onestop_feed_id, attempt_id)` |
 | Itinerary pattern | `itinerary_pattern_meta` primary key `(onestop_feed_id, attempt_id, itinerary_pattern_id)` |
 | Maple v2 pattern | `maple_v2_trip_major` unique key `(onestop_feed_id, attempt_id, itinerary_pattern_id)` |
 | Maple v2 stops | `maple_v2_stop_unified` primary key `(onestop_feed_id, attempt_id, structure_id, stop_index)` |
@@ -60,10 +59,8 @@ statistics and `EXPLAIN (ANALYZE, BUFFERS)` for representative batches before
 attributing remaining latency to an index. Use the six parameters in
 `metadata_for_chateau`: chateau, compiled feeds, compiled attempts, trip IDs,
 route IDs and the detailed-geometry flag. Compare detailed on/off and multiple
-chateau requests with the corrected timings. Dedicated metadata connections disable JIT and request custom plans to avoid
-compilation overhead and generic-plan estimates for small, variable batches.
-These settings do not affect other database clients. Import-status lookups
-use bounded lateral probes on the existing primary key. Compare production
+chateau requests with the corrected timings. Dedicated metadata connections disable JIT, request custom plans, retain a prepared statement per connection. Normal scan cost settings are preserved. Public-key candidate CTEs separate the LIMIT 1 row goal from physical lookup planning. Pattern geometry is serialized once per selected pattern rather than once per trip.
+These settings do not affect other database clients. Compare production
 plans and query timings before and after deploying; these changes do not
 establish the cause of a particular production stall.
 
