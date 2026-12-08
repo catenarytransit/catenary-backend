@@ -38,6 +38,15 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/source_id_test
     steps:
       - uses: actions/checkout@v4
+      - name: Reject deployment-specific storage in migrations
+        run: |
+          if git grep -nEi '(^|[^[:alnum:]_])(tablespace|default_tablespace|temp_tablespaces)([^[:alnum:]_]|$)|/(mnt|media|dev)/' -- migrations/; then
+            echo "::error::Migrations must use PostgreSQL default storage; configure external tablespaces outside Diesel migrations."
+            exit 1
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then exit "$status"; fi
+          fi
       - run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Test expand, new attempt registration, scoping, rollback
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/source_id_migration_fixture.sql
