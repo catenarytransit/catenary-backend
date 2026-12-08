@@ -2153,6 +2153,30 @@ impl DirectionalOccurrences {
         }
         result
     }
+    // Compact the CSR once at index load, preserving route IDs, scan steps,
+    // order and empty stop ranges. Full-guard routes never use this adjacency.
+    fn retain_routes(&mut self, keep: impl Fn(usize) -> bool) {
+        for direction in 0..2 {
+            let offsets = &mut self.offsets[direction];
+            let entries = &mut self.entries[direction];
+            let mut start = 0;
+            let mut out = 0;
+            for end in offsets.iter_mut().skip(1) {
+                let old_end = *end;
+                for i in start..old_end {
+                    let entry = entries[i];
+                    if keep(entry.0 as usize) {
+                        entries[out] = entry;
+                        out += 1;
+                    }
+                }
+                *end = out;
+                start = old_end;
+            }
+            entries.truncate(out);
+            entries.shrink_to_fit();
+        }
+    }
     fn len(&self)->usize{self.offsets[0].len().saturating_sub(1)}
     fn at(&self,stop:usize,reverse:bool)->&[(u32,u32)]{
         let d=usize::from(reverse);
@@ -2774,8 +2798,12 @@ impl Index {
         if restricted.iter().any(|&keep|keep){
             pure_enabled.resize(self.pure_routes.len(),0u64);
             for (id,pure) in self.pure_routes.iter().enumerate(){
-                pure_enabled[id]=pure.members.iter().filter(|m|restricted[m.route.idx()])
-                    .fold(0u64,|bits,m|bits|(1u64<<m.cell));
+                // original_masked_routes creates exactly one original route
+                // per task. All its groups share eligibility and cell.
+                // Do not traverse every service-day/position-pattern member.
+                if restricted[pure.members[0].route.idx()] {
+                    pure_enabled[id]=pure.cells;
+                }
             }
         }
         if mode!="mask-only" && routes.iter().all(|&v|v) && pure_enabled.iter().all(|&m|m==0) {
@@ -2825,7 +2853,7 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
     idx.sparse=Arc::new(map_cr(path,&metadata,&idx,tt)?);
     let mode = std::env::var("MHYPRAPTOR_QUERY_MODE").unwrap_or_default();
     let native = matches!(mode.as_str(), "native" | "native-calendar");
-    let (mut pure_routes,pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt,
+    let (mut pure_routes,mut pure_at)=original_masked_routes(&idx.sparse,&idx.levels[0].cells,tt,
         !native && !matches!(mode.as_str(), "retained-routes" | "unrestricted" | "mask-only"));
     if native {
         attach_native_lanes(&mut pure_routes, transports, tt.header().day_count as usize, mode == "native-calendar")?;
@@ -2844,6 +2872,14 @@ pub(crate) fn load_for_timetable(timetable:&Path,tt:&ZeroCopyTimetable<'_>,trans
         idx.prefer_full.iter().filter(|&&x|x).count(),shared.iter().filter(|&&x|x).count());
     eprintln!("HypRAPTOR original masked routes={} retained position groups={}",
         pure_routes.len(),idx.sparse.iter().flatten().map(|r|r.groups.len()).sum::<usize>());
+    // Every route marked prefer_full is scanned through original adjacency
+    // for every query in which it is eligible. Remove its permanently dead
+    // pure-route occurrences, rather than rejecting them at every marked stop.
+    // No timetable routes, footpaths, calendars or witnesses are discarded.
+    let before = pure_at.entries.iter().map(Vec::len).sum::<usize>();
+    pure_at.retain_routes(|id| !idx.prefer_full[pure_routes[id].members[0].route.idx()]);
+    let after = pure_at.entries.iter().map(Vec::len).sum::<usize>();
+    eprintln!("HypRAPTOR guarded pure adjacency occurrences={before}->{after}");
     idx.pure_routes=Arc::new(pure_routes);
     idx.pure_at=Arc::new(pure_at);
     let level=&idx.levels[0];
@@ -2936,6 +2972,30 @@ pub(crate) fn all_pure_routes_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guarded_pure_adjacency_preserves_direction_steps_and_empty_stops() {
+        let mut at = DirectionalOccurrences::from_lists([
+            vec![vec![(0, 2), (1, 4)], vec![], vec![(1, 7)], vec![(2, 3), (0, 8)]],
+            vec![vec![(1, 9)], vec![(2, 5), (0, 1)], vec![], vec![(1, 2)]],
+        ]);
+        at.retain_routes(|id| id != 1);
+        assert_eq!(at.len(), 4);
+        assert_eq!(at.at(0, false), &[(0, 2)]);
+        assert!(at.at(1, false).is_empty());
+        assert!(at.at(2, false).is_empty());
+        assert_eq!(at.at(3, false), &[(2, 3), (0, 8)]);
+        assert!(at.at(0, true).is_empty());
+        assert_eq!(at.at(1, true), &[(2, 5), (0, 1)]);
+        assert!(at.at(2, true).is_empty());
+        assert!(at.at(3, true).is_empty());
+        at.retain_routes(|_| false);
+        assert_eq!(at.len(), 4);
+        for stop in 0..4 {
+            assert!(at.at(stop, false).is_empty());
+            assert!(at.at(stop, true).is_empty());
+        }
+    }
+
     #[test]
     fn native_position_bits_skip_word_boundaries_in_both_directions() {
         let mask = PositionBits::new(&[0, 1, 63, 64, 65, 129, 130], 131);
