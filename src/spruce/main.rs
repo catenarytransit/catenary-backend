@@ -325,9 +325,14 @@ async fn main() -> std::io::Result<()> {
         let addr = BulkFetchCoordinator::start_in_arbiter(&arbiter.handle(), {
             let aspen_chateau_cache = aspen_chateau_cache.clone();
             let aspen_client_manager = aspen_client_manager.clone();
+            let postgres_pool = pool.clone();
 
             move |_| {
-                BulkFetchCoordinator::new(aspen_chateau_cache.clone(), aspen_client_manager.clone())
+                BulkFetchCoordinator::new(
+                    aspen_chateau_cache.clone(),
+                    aspen_client_manager.clone(),
+                    postgres_pool.clone(),
+                )
             }
         });
 
