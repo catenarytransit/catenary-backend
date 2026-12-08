@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+// Three independently planned, bounded physical-table batches. Only timing
+// storage needs the selected trip's physical provenance (Maple v2 has no
+// chateau column); compiled feed/attempt never select database metadata.
 const METADATA_SQL: &str = r#"
 WITH wanted AS MATERIALIZED (
     SELECT * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
@@ -81,9 +84,48 @@ WITH wanted AS MATERIALIZED (
         SELECT * FROM candidates LIMIT 1
     ) a ON TRUE
 ), pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT trip_feed, trip_attempt, itinerary_pattern_id
-    FROM selected_trips
-    WHERE trip_feed IS NOT NULL AND itinerary_pattern_id IS NOT NULL
+    SELECT DISTINCT itinerary_pattern_id FROM selected_trips
+    WHERE itinerary_pattern_id IS NOT NULL
+), patterns AS MATERIALIZED (
+    SELECT k.itinerary_pattern_id, m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
+    FROM pattern_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
+            FROM gtfs.itinerary_pattern_meta m
+            WHERE m.chateau = $1 AND m.itinerary_pattern_id = k.itinerary_pattern_id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) m ON TRUE
+), direction_keys AS MATERIALIZED (
+    SELECT DISTINCT direction_pattern_id FROM patterns WHERE direction_pattern_id IS NOT NULL
+), directions AS MATERIALIZED (
+    SELECT k.direction_pattern_id, d.gtfs_shape_id
+    FROM direction_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
+            WHERE d.chateau = $1 AND d.direction_pattern_id = k.direction_pattern_id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) d ON TRUE
+)
+SELECT t.feed, t.attempt, t.trip, COALESCE(t.selected_route, ''),
+       r.short_name, r.long_name, t.trip_short_name, p.trip_headsign,
+       r.agency_id, a.agency_name, a.agency_url, r.color, r.text_color,
+       r.route_type, t.direction_id, p.shape_id, d.gtfs_shape_id,
+       p.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
+       t.trip_feed, t.trip_attempt, t.itinerary_pattern_id
+FROM selected_trips t
+LEFT JOIN routes r ON r.route_id = t.selected_route
+LEFT JOIN agencies a ON a.agency_id = r.agency_id
+LEFT JOIN patterns p ON p.itinerary_pattern_id = t.itinerary_pattern_id
+LEFT JOIN directions d ON d.direction_pattern_id = p.direction_pattern_id
+"#;
+const METADATA_TIMING_SQL: &str = r#"
+WITH pattern_keys AS MATERIALIZED (
+    SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+        AS k(trip_feed, trip_attempt, itinerary_pattern_id)
 ), pattern_storage AS MATERIALIZED (
     SELECT k.*, v.structure_id, v.payload, v.byte_width,
            v.exception_indices, v.exception_departures
@@ -139,63 +181,35 @@ WITH wanted AS MATERIALIZED (
           AND r.attempt_id = k.trip_attempt
           AND r.itinerary_pattern_id = k.itinerary_pattern_id
     ) p
-), pattern_metadata AS MATERIALIZED (
-    -- Geometry and presentation metadata belong to a pattern, not a trip.
-    -- Serialize the same shape once even when many returned trips share it.
-    SELECT k.*, m.trip_headsign, m.timezone,
-           CASE WHEN $6::boolean THEN
-               COALESCE(ST_AsGeoJSON(s.linestring, 6), ST_AsGeoJSON(ds.linestring, 6))
-           END AS shape_geojson,
-           s.color AS shape_color, s.text_color AS shape_text_color,
-           ds.color AS direction_color, ds.text_color AS direction_text_color
-    FROM pattern_keys k
-    -- Unique full-key probes. LIMIT prevents flattening these small lateral
-    -- lookups into hash joins over large tables, including the PostGIS heap.
-    LEFT JOIN LATERAL (
-        SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
-        FROM gtfs.itinerary_pattern_meta m
-        WHERE m.onestop_feed_id = k.trip_feed AND m.attempt_id = k.trip_attempt
-          AND m.itinerary_pattern_id = k.itinerary_pattern_id
-        LIMIT 1
-    ) m ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT s.linestring, s.color, s.text_color
-        FROM gtfs.shapes s
-        WHERE s.onestop_feed_id = k.trip_feed AND s.attempt_id = k.trip_attempt
-          AND s.shape_id = m.shape_id
-        LIMIT 1
-    ) s ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
-        WHERE d.onestop_feed_id = k.trip_feed AND d.attempt_id = k.trip_attempt
-          AND d.direction_pattern_id = m.direction_pattern_id
-        LIMIT 1
-    ) d ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT ds.linestring, ds.color, ds.text_color
-        FROM gtfs.shapes ds
-        WHERE ds.onestop_feed_id = k.trip_feed AND ds.attempt_id = k.trip_attempt
-          AND ds.shape_id = d.gtfs_shape_id
-        LIMIT 1
-    ) ds ON TRUE
 )
-SELECT t.feed, t.attempt, t.trip,
-       COALESCE(t.selected_route, ''),
-       r.short_name, r.long_name, t.trip_short_name, pm.trip_headsign,
-       r.agency_id, a.agency_name, a.agency_url, r.color, r.text_color,
-       r.route_type, t.direction_id,
-       pm.shape_geojson,
-       pm.shape_color, pm.shape_text_color, pm.direction_color, pm.direction_text_color,
-       pm.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
-       COALESCE(p.stop_sequences, ARRAY[]::bigint[]),
-       p.first_departure_offset
-FROM selected_trips t
-LEFT JOIN pattern_details p ON p.trip_feed = t.trip_feed
-    AND p.trip_attempt = t.trip_attempt AND p.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN routes r ON r.route_id = t.selected_route
-LEFT JOIN pattern_metadata pm ON pm.trip_feed = t.trip_feed
-    AND pm.trip_attempt = t.trip_attempt AND pm.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN agencies a ON a.agency_id = r.agency_id
+SELECT trip_feed, trip_attempt, itinerary_pattern_id, stop_sequences, first_departure_offset
+FROM pattern_details
+"#;
+const METADATA_SHAPE_SQL: &str = r#"
+WITH pairs AS MATERIALIZED (
+    SELECT DISTINCT * FROM unnest($2::text[], $3::text[]) AS k(primary_id, fallback_id)
+), shape_keys AS MATERIALIZED (
+    SELECT primary_id AS id FROM pairs WHERE primary_id IS NOT NULL
+    UNION
+    SELECT fallback_id AS id FROM pairs WHERE fallback_id IS NOT NULL
+), shape_rows AS MATERIALIZED (
+    SELECT k.id, s.color, s.text_color, s.linestring
+    FROM shape_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT s.color, s.text_color, s.linestring FROM gtfs.shapes s
+            WHERE s.chateau = $1 AND s.shape_id = k.id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) s ON TRUE
+), geometry_keys AS MATERIALIZED (
+    SELECT DISTINCT CASE WHEN s.linestring IS NOT NULL THEN p.primary_id ELSE p.fallback_id END AS id
+    FROM pairs p LEFT JOIN shape_rows s ON s.id = p.primary_id
+    WHERE $4::boolean
+)
+SELECT s.id, s.color, s.text_color,
+       CASE WHEN $4::boolean AND g.id IS NOT NULL THEN ST_AsGeoJSON(s.linestring, 6) END
+FROM shape_rows s LEFT JOIN geometry_keys g ON g.id = s.id
 "#;
 
 #[derive(Clone, Default)]
@@ -357,61 +371,125 @@ fn metadata_for_chateau(
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
     let started = Instant::now();
     let feeds: Vec<_> = keys.iter().map(|k| k.feed.as_str()).collect();
-    // Compiled feed and attempt identify response legs only; neither selects DB metadata.
     let attempts: Vec<_> = keys.iter().map(|k| k.attempt.as_str()).collect();
     let trips: Vec<_> = keys.iter().map(|k| k.trip.as_str()).collect();
     let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
-    // Reuse one connection per metadata worker; discard on error.
+    // Keep prepared statements, never metadata results. Generic plans avoid
+    // repeatedly planning the same bounded point-probe batches.
     thread_local! {
-        static CONNECTION: std::cell::RefCell<Option<(String, Client, Statement)>> =
+        static CONNECTION: std::cell::RefCell<Option<(String, Client, [Statement; 3])>> =
             const { std::cell::RefCell::new(None) };
     }
-    let (rows, connect_ms, query_ms) = CONNECTION.with(|slot| -> Result<_> {
-        let mut cached = slot.borrow_mut();
-        let connecting = Instant::now();
-        if !cached.as_ref().is_some_and(|(key, db, _)| key == url && !db.is_closed()) {
-            *cached = None;
-            let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
-            // These dedicated connections execute small indexed lookups, not analytical scans.
-            db.batch_execute("SET jit = off; SET plan_cache_mode = force_custom_plan;")
-                .context("configuring metadata query planner")?;
-            let statement = db.prepare(METADATA_SQL).context("preparing metadata query")?;
-            *cached = Some((url.to_owned(), db, statement));
-        }
-        let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
-        let querying = Instant::now();
-        let (_, db, statement) = cached.as_mut().unwrap();
-        let rows = db.query(
-            &*statement,
-            &[&chateau, &feeds, &attempts, &trips, &routes, &detailed],
-        );
-        let query_ms = querying.elapsed().as_secs_f64() * 1000.0;
-        if rows.is_err() {
-            *cached = None;
-        }
-        Ok((rows?, connect_ms, query_ms))
-    })?;
+    let (rows, timings, shape_rows, connect_ms, public_ms, timing_ms, shape_ms) =
+        CONNECTION.with(|slot| -> Result<_> {
+            let mut cached = slot.borrow_mut();
+            let connecting = Instant::now();
+            if !cached.as_ref().is_some_and(|(key, db, _)| key == url && !db.is_closed()) {
+                *cached = None;
+                let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+                db.batch_execute("SET jit = off; SET plan_cache_mode = force_generic_plan;")
+                    .context("configuring metadata query planner")?;
+                let statements = [
+                    db.prepare(METADATA_SQL).context("preparing public metadata")?,
+                    db.prepare(METADATA_TIMING_SQL).context("preparing timing metadata")?,
+                    db.prepare(METADATA_SHAPE_SQL).context("preparing shape metadata")?,
+                ];
+                *cached = Some((url.to_owned(), db, statements));
+            }
+            let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
+            let (_, db, statements) = cached.as_mut().unwrap();
+            let fetched = (|| -> Result<_> {
+                // Keep the same database snapshot across the three stages,
+                // even when Maple publishes/deletes an import concurrently.
+                let public_start = Instant::now();
+                let mut tx = db.build_transaction()
+                    .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()?;
+                let rows = tx.query(&statements[0], &[&chateau, &feeds, &attempts, &trips, &routes])
+                    .context("public metadata")?;
+                let public_ms = public_start.elapsed().as_secs_f64() * 1000.0;
+                let timing_start = Instant::now();
+                let mut pattern_keys = std::collections::BTreeSet::new();
+                let mut shape_pairs = std::collections::BTreeSet::new();
+                for row in &rows {
+                    if let (Some(feed), Some(attempt), Some(pattern)) = (
+                        row.get::<_, Option<String>>(21),
+                        row.get::<_, Option<String>>(22),
+                        row.get::<_, Option<String>>(23),
+                    ) {
+                        pattern_keys.insert((feed, attempt, pattern));
+                    }
+                    let pair = (row.get::<_, Option<String>>(15), row.get::<_, Option<String>>(16));
+                    if pair.0.is_some() || pair.1.is_some() {
+                        shape_pairs.insert(pair);
+                    }
+                }
+                let pf: Vec<_> = pattern_keys.iter().map(|k| k.0.as_str()).collect();
+                let pa: Vec<_> = pattern_keys.iter().map(|k| k.1.as_str()).collect();
+                let pi: Vec<_> = pattern_keys.iter().map(|k| k.2.as_str()).collect();
+                let timings = if pf.is_empty() { Vec::new() } else {
+                    tx.query(&statements[1], &[&pf, &pa, &pi]).context("timing metadata")?
+                };
+                let timing_ms = timing_start.elapsed().as_secs_f64() * 1000.0;
+                let shape_start = Instant::now();
+                let primary: Vec<_> = shape_pairs.iter().map(|p| p.0.as_deref()).collect();
+                let fallback: Vec<_> = shape_pairs.iter().map(|p| p.1.as_deref()).collect();
+                let shape_rows = if primary.is_empty() { Vec::new() } else {
+                    tx.query(&statements[2], &[&chateau, &primary, &fallback, &detailed])
+                        .context("shape metadata")?
+                };
+                tx.commit()?;
+                let shape_ms = shape_start.elapsed().as_secs_f64() * 1000.0;
+                Ok((rows, timings, shape_rows, connect_ms, public_ms, timing_ms, shape_ms))
+            })();
+            if fetched.is_err() {
+                *cached = None;
+            }
+            fetched
+        })?;
     let decoding = Instant::now();
+    let timing_by_pattern: HashMap<(String, String, String), (Vec<i64>, Option<i32>)> = timings
+        .into_iter()
+        .map(|r| ((r.get(0), r.get(1), r.get(2)), (r.get(3), r.get(4))))
+        .collect();
+    type ShapeMetadata = (Option<String>, Option<String>, Option<Vec<[f64; 2]>>);
+    let shapes: HashMap<String, ShapeMetadata> = shape_rows.into_iter()
+        .map(|r| {
+            let geometry: Option<String> = r.get(3);
+            // Preserve COALESCE semantics even for an unparsable primary geometry.
+            let points = geometry.map(|s| parse_linestring(&s).unwrap_or_default());
+            (r.get(0), (r.get(1), r.get(2), points))
+        })
+        .collect();
     let mut result = BTreeMap::new();
     for row in rows {
-        let shape_geojson: Option<String> = row.get(15);
-        let shape = shape_geojson
-            .as_deref()
-            .and_then(parse_linestring)
-            .unwrap_or_default();
         let id: String = row.get(2);
         let feed: String = row.get(0);
         let attempt: String = row.get(1);
         let route_color: Option<String> = row.get(11);
         let route_text_color: Option<String> = row.get(12);
-        let shape_color: Option<String> = row.get(16);
-        let shape_text_color: Option<String> = row.get(17);
-        let direction_color: Option<String> = row.get(18);
-        let direction_text_color: Option<String> = row.get(19);
+        let primary_id: Option<String> = row.get(15);
+        let fallback_id: Option<String> = row.get(16);
+        let primary = primary_id.as_ref().and_then(|id| shapes.get(id));
+        let fallback = fallback_id.as_ref().and_then(|id| shapes.get(id));
+        let shape = primary.and_then(|s| s.2.as_ref())
+            .or_else(|| fallback.and_then(|s| s.2.as_ref()))
+            .cloned().unwrap_or_default();
+        let timing_key = match (
+            row.get::<_, Option<String>>(21),
+            row.get::<_, Option<String>>(22),
+            row.get::<_, Option<String>>(23),
+        ) {
+            (Some(f), Some(a), Some(p)) => Some((f, a, p)),
+            _ => None,
+        };
+        let (stop_sequences, first_departure_offset) = timing_key
+            .as_ref().and_then(|k| timing_by_pattern.get(k)).cloned().unwrap_or_default();
         result.insert(
             (feed, attempt, id.clone()),
             TripInfo {
-                chateau: None, // populated authoritatively from timetable trip source
+                chateau: None,
                 id,
                 route_id: row.get(3),
                 short_name: row.get(4),
@@ -423,31 +501,32 @@ fn metadata_for_chateau(
                 agency_url: row.get(10),
                 route_color: first_normalized_color(&[
                     route_color.as_deref(),
-                    shape_color.as_deref(),
-                    direction_color.as_deref(),
+                    primary.and_then(|s| s.0.as_deref()),
+                    fallback.and_then(|s| s.0.as_deref()),
                 ]),
                 route_text_color: first_normalized_color(&[
                     route_text_color.as_deref(),
-                    shape_text_color.as_deref(),
-                    direction_text_color.as_deref(),
+                    primary.and_then(|s| s.1.as_deref()),
+                    fallback.and_then(|s| s.1.as_deref()),
                 ]),
                 route_type: row.get(13),
                 direction_id: row.get(14),
                 shape,
-                timezone: row.get(20),
-                start_time: row.get(21),
-                has_frequencies: row.get::<_, Option<bool>>(22).unwrap_or(false),
-                frequencies: row.get(23),
-                stop_sequences: row.get(24),
-                first_departure_offset: row.get(25),
+                timezone: row.get(17),
+                start_time: row.get(18),
+                has_frequencies: row.get::<_, Option<bool>>(19).unwrap_or(false),
+                frequencies: row.get(20),
+                stop_sequences,
+                first_departure_offset,
             },
         );
     }
     let queue_ms = started.duration_since(queued_at).as_secs_f64() * 1000.0;
     let decode_ms = decoding.elapsed().as_secs_f64() * 1000.0;
+    let query_ms = public_ms + timing_ms + shape_ms;
     if queue_ms + connect_ms + query_ms + decode_ms >= 1000.0 {
         eprintln!(
-            "Edelweiss slow metadata: chateau={chateau} trips={} detailed={detailed} queue_ms={queue_ms:.1} connect_ms={connect_ms:.1} query_ms={query_ms:.1} decode_ms={decode_ms:.1}",
+            "Edelweiss slow metadata: chateau={chateau} trips={} detailed={detailed} queue_ms={queue_ms:.1} connect_ms={connect_ms:.1} query_ms={query_ms:.1} public_ms={public_ms:.1} timing_ms={timing_ms:.1} shape_ms={shape_ms:.1} decode_ms={decode_ms:.1}",
             keys.len()
         );
     }
@@ -1598,21 +1677,26 @@ mod tests {
     #[test]
     fn metadata_lookups_do_not_filter_on_compiled_attempts() {
         assert!(METADATA_SQL.contains("AS w(feed, attempt, trip, route_id)"));
-        assert!(!METADATA_SQL.contains("= wanted.attempt"));
-        assert!(!METADATA_SQL.contains("gtfs.ingested_static"));
-        assert!(METADATA_SQL.contains("tc.chateau = $1 AND tc.trip_id = k.trip"));
-        assert!(METADATA_SQL.contains("rr.chateau = $1 AND rr.route_id = k.route_id"));
-        assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed"));
-        assert!(!METADATA_SQL.contains("rr.onestop_feed_id = COALESCE"));
-        assert!(!METADATA_SQL.contains("aa.static_onestop_id = r.onestop_feed_id"));
-        // Physical storage probes, never the registry/UNION compatibility views.
-        assert!(!METADATA_SQL.contains("gtfs.source_"));
-        assert!(!METADATA_SQL.contains("gtfs.itinerary_pattern_gentian"));
-        assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_trip_major"));
-        assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_stop_unified"));
-        assert!(METADATA_SQL.contains("FROM pattern_storage WHERE structure_id IS NULL"));
-        assert!(METADATA_SQL.contains("r.onestop_feed_id = k.trip_feed"));
-        assert!(METADATA_SQL.contains("r.attempt_id = k.trip_attempt"));
+        for predicate in [
+            "tc.chateau = $1 AND tc.trip_id = k.trip",
+            "rr.chateau = $1 AND rr.route_id = k.route_id",
+            "aa.chateau = $1 AND aa.agency_id = k.agency_id",
+            "m.chateau = $1 AND m.itinerary_pattern_id = k.itinerary_pattern_id",
+            "d.chateau = $1 AND d.direction_pattern_id = k.direction_pattern_id",
+        ] {
+            assert!(METADATA_SQL.contains(predicate));
+        }
+        assert!(METADATA_SHAPE_SQL.contains("s.chateau = $1 AND s.shape_id = k.id"));
+        assert!(!METADATA_SQL.contains(".attempt_id ="));
+        assert!(!METADATA_SHAPE_SQL.contains(".attempt_id ="));
+        for sql in [METADATA_SQL, METADATA_TIMING_SQL, METADATA_SHAPE_SQL] {
+            assert!(!sql.contains("gtfs.source_"));
+            assert!(!sql.contains("gtfs.ingested_static"));
+            assert!(!sql.contains("gtfs.itinerary_pattern_gentian"));
+        }
+        assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_trip_major"));
+        assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_stop_unified"));
+        assert!(METADATA_TIMING_SQL.contains("FROM pattern_storage WHERE structure_id IS NULL"));
     }
 
     #[test]
