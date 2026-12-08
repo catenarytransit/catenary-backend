@@ -438,7 +438,7 @@ fn metadata_for_chateau_mode(
                     .map(|pattern| {
                         let direction_id: Option<String> = pattern.get(4);
                         let direction = direction_id.as_ref().and_then(|id| directions.get(id));
-                        (pattern.get(3), optional_column(direction, 1))
+                        (pattern.get::<_, Option<String>>(3), optional_column(direction, 1))
                     })
                     .filter(|pair| pair.0.is_some() || pair.1.is_some())
                     .collect();
