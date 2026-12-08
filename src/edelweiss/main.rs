@@ -346,6 +346,27 @@ fn should_emit_routing_metrics(headers: &actix_web::http::header::HeaderMap) -> 
     !catenary::observability::is_synthetics_request(headers)
 }
 
+/// PONG callbacks must not wait for PostgreSQL or detailed geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponsePhase {
+    Provisional,
+    Final,
+}
+
+impl ResponsePhase {
+    fn pending(self) -> bool {
+        self == Self::Provisional
+    }
+
+    fn database_url(self, url: Option<&str>) -> Option<&str> {
+        if self.pending() { None } else { url }
+    }
+
+    fn detailed(self, requested: bool) -> bool {
+        !self.pending() && requested
+    }
+}
+
 fn run_query_observed(
     router: &Router,
     mut request: Request,
@@ -612,9 +633,8 @@ fn run_query_observed(
     let deadline = route_started + Duration::from_secs(u64::from(options.timeout_seconds));
     let paged = request.page.number_of_results_before.is_some()
         || request.page.number_of_results_after.is_some();
-    // Enrich only new/changed journeys, with one cache shared by partial and
-    // final responses. Snapshot transport never forces repeated OSR geometry
-    // or PostgreSQL metadata work for an unchanged itinerary.
+    // Cache timetable-only snapshots during PONG. Render the authoritative
+    // final page with full metadata and requested geometry after routing.
     let timetable = router.timetable_for(&selection.transit_region)?;
     let index = router.metadata_for(&selection.transit_region)?;
     let platform = router.platform_metadata_for(&selection.transit_region)?;
@@ -625,12 +645,20 @@ fn run_query_observed(
     // Count each distinct GTFS source once per logical query, even when the
     // client receives progressive WS results and cancels before completion.
     let mut counted_chateaus = HashSet::<String>::new();
-    let mut render = |journeys: &[Journey], stats: &RaptorStats| -> Result<serde_json::Value> {
+    let mut render = |journeys: &[Journey],
+                      stats: &RaptorStats,
+                      phase: ResponsePhase|
+     -> Result<serde_json::Value> {
         anyhow::ensure!(
             !cancelled.load(Ordering::Relaxed),
             "routing request cancelled"
         );
         let start = Instant::now();
+        if !phase.pending() {
+            // Provisional entries do not contain final enrichment.
+            cache.clear();
+            template = None;
+        }
         let ids = journeys
             .iter()
             .map(pagination::journey_id)
@@ -653,8 +681,8 @@ fn run_query_observed(
                 &selection.origin_osr_region,
                 &selection.destination_osr_region,
                 osr,
-                url,
-                detailed_legs,
+                phase.database_url(url),
+                phase.detailed(detailed_legs),
                 access_mode.name(),
                 egress_mode.name(),
                 access_mode.name(),
@@ -701,6 +729,7 @@ fn run_query_observed(
         cache.retain(|id, _| ids.contains(id));
         let (before, after) = pagination::cursors(journeys, &key)?;
         response["requestId"] = serde_json::json!(request_id);
+        response["enrichmentPending"] = serde_json::json!(phase.pending());
         response["previousPageCursor"] = serde_json::json!(before);
         response["nextPageCursor"] = serde_json::json!(after);
         response["debugOutput"] = serde_json::json!({
@@ -742,7 +771,7 @@ fn run_query_observed(
             .map(pagination::journey_id)
             .collect::<Result<Vec<_>>>()?;
         if ids != last_snapshot {
-            observer(render(journeys, stats)?)?;
+            observer(render(journeys, stats, ResponsePhase::Provisional)?)?;
             last_snapshot = ids;
         }
         Ok(())
@@ -886,7 +915,8 @@ fn run_query_observed(
         final_stats = routing.raptor_stats;
     }
     drop(publish);
-    let mut response = render(&completed, &final_stats)?;
+    // No database work occurred in the observer. Hydrate the final page only.
+    let mut response = render(&completed, &final_stats, ResponsePhase::Final)?;
     drop(render);
     response["debugOutput"]["pages"] = serde_json::Value::Object(side_stats);
     timings.raptor_ms = milliseconds(route_started) - rendering_total;
@@ -1454,6 +1484,19 @@ mod tests {
             body,
             serde_json::json!({"service": "edelweiss", "status": "ok"})
         );
+    }
+
+    #[test]
+    fn provisional_snapshots_cannot_request_database_metadata_or_detailed_geometry() {
+        let url = Some("postgresql://example.invalid/db");
+        assert!(ResponsePhase::Provisional.pending());
+        assert_eq!(ResponsePhase::Provisional.database_url(url), None);
+        assert!(!ResponsePhase::Provisional.detailed(true));
+        assert!(!ResponsePhase::Final.pending());
+        assert_eq!(ResponsePhase::Final.database_url(url), url);
+        assert_eq!(ResponsePhase::Final.database_url(None), None);
+        assert!(ResponsePhase::Final.detailed(true));
+        assert!(!ResponsePhase::Final.detailed(false));
     }
 
     #[test]
