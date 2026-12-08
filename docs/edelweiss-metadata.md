@@ -22,8 +22,8 @@ matching GTFS ID in the same chateau can provide metadata. Import ranking still
 prefers completed production imports over incomplete/newer imports within that
 source. Compiled attempt IDs only identify response legs and never filter DB rows.
 
-Materialized candidate CTEs load import status once per distinct candidate rather
-than repeating those joins for every returned ride. Once a trip or route is
+Parameterized lateral lookups probe the physical trip and route tables by
+chateau and public GTFS ID. Import ranking is applied only to matching rows. Once a trip or route is
 selected, its feed/attempt provenance keeps agency, pattern and shape joins
 unambiguous. GTFS agency and shape IDs can repeat between feeds and attempts.
 Non-detailed responses retain shape color fallbacks but skip `ST_AsGeoJSON` and
@@ -32,9 +32,16 @@ shape transfer/decoding.
 WebSocket snapshots are timetable-only (`enrichmentPending: true`); the final
 complete response performs PostgreSQL enrichment and requested geometry after
 all routing searches (`enrichmentPending: false`). HTTP remains fully enriched.
-The selected feed/attempt and numeric source ID constrain compatibility-view
-joins, and each distinct selected itinerary pattern is read once for stop
-sequences and first departure offset. No compiled attempt filter is added.
+The response query bypasses the source-registry and Gentian compatibility
+views. Each distinct selected pattern first probes the physical Maple v2
+trip-major unique key. If present, the unified stop table is read by its
+structure key; only the first departure offset is decoded, including sparse
+exceptions. Otherwise, the legacy itinerary_pattern primary key is used.
+The branches are mutually exclusive. This requires the unified-stop contract
+migration (2026-11-28-101000) to be deployed; do not deploy against a partially
+backfilled transitional schema. Direction-pattern compaction is independent:
+the query reads only direction_pattern_meta, not direction_pattern rows.
+No compiled attempt filter is added.
 
 ## Existing indexes
 
@@ -47,6 +54,9 @@ No migration is needed. These indexes already exist in the migration history:
 | Agency candidate | `idx_agencies_chateau_agency_id (chateau, agency_id)` |
 | Import status | `ingested_static` primary key `(onestop_feed_id, attempt_id)` |
 | Itinerary pattern | `itinerary_pattern_meta` primary key `(onestop_feed_id, attempt_id, itinerary_pattern_id)` |
+| Maple v2 pattern | `maple_v2_trip_major` unique key `(onestop_feed_id, attempt_id, itinerary_pattern_id)` |
+| Maple v2 stops | `maple_v2_stop_unified` primary key `(onestop_feed_id, attempt_id, structure_id, stop_index)` |
+| Legacy stops | `itinerary_pattern` primary key `(onestop_feed_id, attempt_id, itinerary_pattern_id, stop_sequence)` |
 | Direction pattern | `direction_pattern_meta` primary key `(onestop_feed_id, attempt_id, direction_pattern_id)` |
 | Shape | `shapes` primary key `(onestop_feed_id, attempt_id, shape_id)` |
 
@@ -77,8 +87,10 @@ Cases cover import rotation, incomplete imports, duplicate GTFS IDs in different
 feeds/chateaux, changed feed identity, missing-trip route fallback, missing public
 route ID, exact pattern/shape/agency provenance, direction shape fallback,
 non-detailed serialization bypass and distinct compiled response identities.
-The plan check disables sequential scans **only inside this isolated fixture**
-to verify index eligibility. It is not a production query-plan benchmark.
+The plan check adds 30,000 unrelated rows to each large fixture table, runs
+ANALYZE and uses EXPLAIN (ANALYZE, BUFFERS) with normal planner settings.
+It checks executed index probes and that the unused storage branch has zero
+actual loops. It is not a production query-plan benchmark.
 
 ## Stop timezones
 
