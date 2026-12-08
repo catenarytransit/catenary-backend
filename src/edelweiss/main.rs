@@ -1556,6 +1556,7 @@ mod tests {
             raptor_ms: 625.0,
             metadata_ms: 8.0,
             response_build_ms: 20.0,
+            snapshot_drain_ms: 3.0,
             query_total_ms: 740.0,
         };
         let mut response = serde_json::json!({
@@ -1576,6 +1577,7 @@ mod tests {
             serde_json::to_value(&timings).unwrap()
         );
         assert_eq!(response["debugOutput"]["timings"]["raptor_ms"], 625.0);
+        assert_eq!(response["debugOutput"]["timings"]["snapshot_drain_ms"], 3.0);
         assert_eq!(
             response["debugOutput"]["timings"]["osr_parallel_wall_ms"],
             100.0
