@@ -13,13 +13,13 @@ use catenary::routing_common::{
     timetable::{Clasz, RouteIdx, TransportIdx, ZeroCopyTimetable},
 };
 use chrono::{TimeZone, Utc};
-use postgres::{Client, NoTls};
+use postgres::{Client, NoTls, Statement};
 use prost::Message;
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const METADATA_SQL: &str = r#"
 WITH wanted AS MATERIALIZED (
@@ -85,17 +85,54 @@ WITH wanted AS MATERIALIZED (
           AND r.itinerary_pattern_id = k.itinerary_pattern_id
         HAVING v.structure_id IS NULL
     ) p
+), pattern_metadata AS MATERIALIZED (
+    -- Geometry and presentation metadata belong to a pattern, not a trip.
+    -- Serialize the same shape once even when many returned trips share it.
+    SELECT k.*, m.trip_headsign, m.timezone,
+           CASE WHEN $6::boolean THEN
+               COALESCE(ST_AsGeoJSON(s.linestring, 6), ST_AsGeoJSON(ds.linestring, 6))
+           END AS shape_geojson,
+           s.color AS shape_color, s.text_color AS shape_text_color,
+           ds.color AS direction_color, ds.text_color AS direction_text_color
+    FROM pattern_keys k
+    -- Unique full-key probes. LIMIT prevents flattening these small lateral
+    -- lookups into hash joins over large tables, including the PostGIS heap.
+    LEFT JOIN LATERAL (
+        SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
+        FROM gtfs.itinerary_pattern_meta m
+        WHERE m.onestop_feed_id = k.trip_feed AND m.attempt_id = k.trip_attempt
+          AND m.itinerary_pattern_id = k.itinerary_pattern_id
+        LIMIT 1
+    ) m ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT s.linestring, s.color, s.text_color
+        FROM gtfs.shapes s
+        WHERE s.onestop_feed_id = k.trip_feed AND s.attempt_id = k.trip_attempt
+          AND s.shape_id = m.shape_id
+        LIMIT 1
+    ) s ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
+        WHERE d.onestop_feed_id = k.trip_feed AND d.attempt_id = k.trip_attempt
+          AND d.direction_pattern_id = m.direction_pattern_id
+        LIMIT 1
+    ) d ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT ds.linestring, ds.color, ds.text_color
+        FROM gtfs.shapes ds
+        WHERE ds.onestop_feed_id = k.trip_feed AND ds.attempt_id = k.trip_attempt
+          AND ds.shape_id = d.gtfs_shape_id
+        LIMIT 1
+    ) ds ON TRUE
 )
 SELECT t.feed, t.attempt, t.trip,
        COALESCE(NULLIF(t.route_id, ''), t.trip_route, ''),
-       r.short_name, r.long_name, t.trip_short_name, m.trip_headsign,
+       r.short_name, r.long_name, t.trip_short_name, pm.trip_headsign,
        r.agency_id, a.agency_name, a.agency_url, r.color, r.text_color,
        r.route_type, t.direction_id,
-       CASE WHEN $6::boolean THEN
-           COALESCE(ST_AsGeoJSON(s.linestring, 6), ST_AsGeoJSON(ds.linestring, 6))
-       END,
-       s.color, s.text_color, ds.color, ds.text_color,
-       m.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
+       pm.shape_geojson,
+       pm.shape_color, pm.shape_text_color, pm.direction_color, pm.direction_text_color,
+       pm.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
        COALESCE(p.stop_sequences, ARRAY[]::bigint[]),
        p.first_departure_offset
 FROM selected_trips t
@@ -108,35 +145,8 @@ LEFT JOIN LATERAL (
     WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
     LIMIT 1
 ) r ON TRUE
--- Unique full-key probes. LIMIT prevents flattening these small lateral
--- lookups into hash joins over large tables, including the PostGIS heap.
-LEFT JOIN LATERAL (
-    SELECT m.trip_headsign, m.timezone, m.shape_id, m.direction_pattern_id
-    FROM gtfs.itinerary_pattern_meta m
-    WHERE m.onestop_feed_id = t.trip_feed AND m.attempt_id = t.trip_attempt
-      AND m.itinerary_pattern_id = t.itinerary_pattern_id
-    LIMIT 1
-) m ON TRUE
-LEFT JOIN LATERAL (
-    SELECT s.linestring, s.color, s.text_color
-    FROM gtfs.shapes s
-    WHERE s.onestop_feed_id = t.trip_feed AND s.attempt_id = t.trip_attempt
-      AND s.shape_id = m.shape_id
-    LIMIT 1
-) s ON TRUE
-LEFT JOIN LATERAL (
-    SELECT d.gtfs_shape_id FROM gtfs.direction_pattern_meta d
-    WHERE d.onestop_feed_id = t.trip_feed AND d.attempt_id = t.trip_attempt
-      AND d.direction_pattern_id = m.direction_pattern_id
-    LIMIT 1
-) d ON TRUE
-LEFT JOIN LATERAL (
-    SELECT ds.linestring, ds.color, ds.text_color
-    FROM gtfs.shapes ds
-    WHERE ds.onestop_feed_id = t.trip_feed AND ds.attempt_id = t.trip_attempt
-      AND ds.shape_id = d.gtfs_shape_id
-    LIMIT 1
-) ds ON TRUE
+LEFT JOIN pattern_metadata pm ON pm.trip_feed = t.trip_feed
+    AND pm.trip_attempt = t.trip_attempt AND pm.itinerary_pattern_id = t.itinerary_pattern_id
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
     FROM gtfs.agencies aa
@@ -178,6 +188,104 @@ struct TripKey {
     attempt: String,
     trip: String,
     route: String,
+}
+
+impl TripKey {
+    fn response_key(&self) -> (String, String, String) {
+        (self.feed.clone(), self.attempt.clone(), self.trip.clone())
+    }
+
+    fn public_key(&self) -> (String, String, String) {
+        (self.chateau.clone(), self.trip.clone(), self.route.clone())
+    }
+
+    fn cache_key(&self, url: &str, detailed: bool) -> MetadataCacheKey {
+        (url.to_owned(), self.chateau.clone(), self.trip.clone(), self.route.clone(), detailed)
+    }
+}
+
+// Compiled feed/attempt IDs only correlate response legs. The public metadata
+// identity is scoped by database, chateau, trip, route and geometry mode.
+type MetadataCacheKey = (String, String, String, String, bool);
+const METADATA_CACHE_ENTRIES: usize = 4096;
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(30);
+const METADATA_CACHE_ENTRY_BYTES: usize = 16 * 1024;
+
+struct MetadataCache {
+    entries: HashMap<MetadataCacheKey, TripInfo>,
+    order: VecDeque<(Instant, MetadataCacheKey)>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl MetadataCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, key)) = self.order.pop_front() {
+            self.entries.remove(&key);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self.order.front().is_some_and(|(inserted, _)| now.duration_since(*inserted) >= self.ttl) {
+            self.evict_oldest();
+        }
+    }
+
+    fn get(&mut self, key: &MetadataCacheKey, now: Instant) -> Option<TripInfo> {
+        self.expire(now);
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: MetadataCacheKey, info: &TripInfo, now: Instant) {
+        self.expire(now);
+        // Never cache a missing trip, missing route or incomplete pattern.
+        // Avoid keeping large intercity shapes / frequency arrays resident.
+        if self.max_entries == 0 || self.entries.contains_key(&key)
+            || info.timezone.is_none() || info.route_type.is_none() || info.stop_sequences.is_empty()
+            || !metadata_cache_entry_fits(&key, info)
+        {
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            self.evict_oldest();
+        }
+        self.order.push_back((now, key.clone()));
+        self.entries.insert(key, info.clone());
+    }
+}
+
+fn metadata_cache_entry_fits(key: &MetadataCacheKey, info: &TripInfo) -> bool {
+    let key_bytes = key.0.len() + key.1.len() + key.2.len() + key.3.len();
+    let strings = [
+        info.chateau.as_ref(), info.short_name.as_ref(), info.long_name.as_ref(),
+        info.trip_short_name.as_ref(), info.headsign.as_ref(), info.agency_id.as_ref(),
+        info.agency_name.as_ref(), info.agency_url.as_ref(), info.route_color.as_ref(),
+        info.route_text_color.as_ref(), info.timezone.as_ref(),
+    ];
+    // Keys are stored twice (map + expiry queue). Cloned vectors/strings
+    // allocate based on their lengths. Include inline struct storage.
+    let bytes = 2 * (std::mem::size_of::<MetadataCacheKey>() + key_bytes)
+        + std::mem::size_of::<TripInfo>()
+        + info.id.len() + info.route_id.len()
+        + strings.into_iter().flatten().map(|s| s.len()).sum::<usize>()
+        + info.shape.len() * std::mem::size_of::<[f64; 2]>()
+        + info.stop_sequences.len() * std::mem::size_of::<i64>()
+        + info.frequencies.as_ref().map_or(0, |v| v.len());
+    bytes <= METADATA_CACHE_ENTRY_BYTES
+}
+
+fn metadata_cache() -> &'static Mutex<MetadataCache> {
+    static CACHE: OnceLock<Mutex<MetadataCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MetadataCache::new(METADATA_CACHE_ENTRIES, METADATA_CACHE_TTL)))
 }
 
 fn ride_identity(
@@ -254,7 +362,7 @@ fn metadata(
         for leg in &journey.legs {
             if let Leg::Ride { transport, .. } = leg {
                 if let Some(k) = ride_identity(tt, index, *transport) {
-                    keys.insert((k.feed.clone(), k.attempt.clone(), k.trip.clone()), k);
+                    keys.insert(k.response_key(), k);
                 }
             }
         }
@@ -262,7 +370,27 @@ fn metadata(
     if keys.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let groups = group_metadata_keys(keys.into_values());
+    // Do not queue a database worker for already-resolved public identities.
+    let mut result = BTreeMap::new();
+    let mut misses = Vec::new();
+    {
+        let mut cache = metadata_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        for key in keys.into_values() {
+            if let Some(info) = cache.get(&key.cache_key(url, detailed), now) {
+                result.insert(key.response_key(), info);
+            } else {
+                misses.push(key);
+            }
+        }
+    }
+    if misses.is_empty() {
+        return Ok(result);
+    }
+    // Old/new compiled attempts for the same public trip+route select the
+    // same database metadata. Query once, then fan out to response identities.
+    let public_misses = group_public_metadata_keys(misses);
+    let groups = group_metadata_keys(public_misses.values().map(|keys| keys[0].clone()));
     static WORKERS: OnceLock<std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
         OnceLock::new();
     let pool = WORKERS
@@ -284,7 +412,31 @@ fn metadata(
             })
             .collect()
     });
-    Ok(batches?.into_iter().flatten().collect())
+    let mut fetched: BTreeMap<_, _> = batches?.into_iter().flatten().collect();
+    {
+        let mut cache = metadata_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        for keys in public_misses.into_values() {
+            let representative = &keys[0];
+            let info = fetched.remove(&representative.response_key())
+                .context("metadata query omitted a requested public identity")?;
+            cache.insert(representative.cache_key(url, detailed), &info, now);
+            for key in keys {
+                result.insert(key.response_key(), info.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn group_public_metadata_keys(
+    keys: impl IntoIterator<Item = TripKey>,
+) -> BTreeMap<(String, String, String), Vec<TripKey>> {
+    let mut groups = BTreeMap::<_, Vec<TripKey>>::new();
+    for key in keys {
+        groups.entry(key.public_key()).or_default().push(key);
+    }
+    groups
 }
 
 fn group_metadata_keys(keys: impl IntoIterator<Item = TripKey>) -> BTreeMap<String, Vec<TripKey>> {
@@ -310,24 +462,30 @@ fn metadata_for_chateau(
     let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
     // Reuse one connection per metadata worker; discard on error.
     thread_local! {
-        static CONNECTION: std::cell::RefCell<Option<(String, Client)>> =
+        static CONNECTION: std::cell::RefCell<Option<(String, Client, Statement)>> =
             const { std::cell::RefCell::new(None) };
     }
     let (rows, connect_ms, query_ms) = CONNECTION.with(|slot| -> Result<_> {
         let mut cached = slot.borrow_mut();
         let connecting = Instant::now();
-        if !cached.as_ref().is_some_and(|(key, db)| key == url && !db.is_closed()) {
+        if !cached.as_ref().is_some_and(|(key, db, _)| key == url && !db.is_closed()) {
             *cached = None;
             let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
             // These dedicated connections execute small indexed lookups, not analytical scans.
-            db.batch_execute("SET jit = off; SET plan_cache_mode = force_custom_plan;")
-                .context("configuring metadata query planner")?;
-            *cached = Some((url.to_owned(), db));
+            // LIMIT 1 can otherwise favor a sequential scan on a large,
+            // skewed chateau. Discourage it on these metadata-only sessions.
+            db.batch_execute(
+                "SET jit = off; SET plan_cache_mode = force_custom_plan; SET enable_seqscan = off;",
+            )
+            .context("configuring metadata query planner")?;
+            let statement = db.prepare(METADATA_SQL).context("preparing metadata query")?;
+            *cached = Some((url.to_owned(), db, statement));
         }
         let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
         let querying = Instant::now();
-        let rows = cached.as_mut().unwrap().1.query(
-            METADATA_SQL,
+        let (_, db, statement) = cached.as_mut().unwrap();
+        let rows = db.query(
+            &*statement,
             &[&chateau, &feeds, &attempts, &trips, &routes, &detailed],
         );
         let query_ms = querying.elapsed().as_secs_f64() * 1000.0;
@@ -1538,6 +1696,49 @@ mod tests {
         assert_ne!(baseline, key(Some(LocationIdx(1)), 600, "BIKE", 4.0));
         assert_ne!(baseline, key(Some(LocationIdx(1)), 900, "WALK", 4.0));
         assert_ne!(baseline, key(Some(LocationIdx(1)), 900, "BIKE", 6.0));
+    }
+
+    #[test]
+    fn metadata_cache_is_bounded_expires_and_does_not_cache_missing_trips() {
+        let now = Instant::now();
+        let mut cache = MetadataCache::new(1, Duration::from_secs(30));
+        let key = ("db".into(), "metro".into(), "T".into(), "R".into(), false);
+        let other = ("db".into(), "metro".into(), "T".into(), "R".into(), true);
+        let good = TripInfo {
+            timezone: Some("UTC".into()),
+            route_type: Some(3),
+            stop_sequences: vec![1, 2],
+            ..TripInfo::default()
+        };
+        cache.insert(key.clone(), &TripInfo::default(), now);
+        assert!(cache.get(&key, now).is_none());
+        cache.insert(key.clone(), &good, now);
+        assert!(cache.get(&key, now).is_some());
+        assert!(cache.get(&other, now).is_none());
+        let huge = TripInfo { shape: vec![[0.0, 0.0]; 2048], ..good.clone() };
+        cache.insert(other.clone(), &huge, now);
+        assert!(cache.get(&key, now).is_some());
+        assert!(cache.get(&other, now).is_none());
+        cache.insert(other.clone(), &good, now);
+        assert!(cache.get(&key, now).is_none());
+        assert!(cache.get(&other, now + Duration::from_secs(29)).is_some());
+        assert!(cache.get(&other, now + Duration::from_secs(30)).is_none());
+    }
+
+    #[test]
+    fn public_metadata_deduplicates_attempts_but_not_chateaux_or_routes() {
+        let key = TripKey {
+            chateau: "metro".into(), feed: "f".into(), attempt: "a".into(),
+            trip: "T".into(), route: "R".into(),
+        };
+        let second = TripKey { attempt: "b".into(), ..key.clone() };
+        let third = TripKey { chateau: "other".into(), ..key.clone() };
+        let fourth = TripKey { route: "other".into(), ..key.clone() };
+        assert_eq!(key.cache_key("db", false), second.cache_key("db", false));
+        assert_ne!(key.response_key(), second.response_key());
+        let grouped = group_public_metadata_keys([key.clone(), second, third, fourth]);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[&key.public_key()].len(), 2);
     }
 
     #[test]
