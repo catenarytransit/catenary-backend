@@ -8,7 +8,12 @@ const { PGlite } = await import(process.env.PGLITE_MODULE || '@electric-sql/pgli
 const db = new PGlite();
 const source = await readFile(new URL('../src/edelweiss/motis_response.rs', import.meta.url), 'utf8');
 const extract = name => source.match(new RegExp('const '+name+': &str = r#"([\\s\\S]*?)"#;'))[1];
-const sql = extract('METADATA_SQL');
+const trips = extract('METADATA_SQL');
+const routes = extract('METADATA_ROUTE_SQL');
+const agencies = extract('METADATA_AGENCY_SQL');
+const patterns = extract('METADATA_PATTERN_SQL');
+const directions = extract('METADATA_DIRECTION_SQL');
+const colors = extract('METADATA_COLOR_SQL');
 const timing = extract('METADATA_TIMING_SQL');
 const shapes = extract('METADATA_SHAPE_SQL');
 // Geometry is deliberately stubbed: these tests cover joins, import selection,
@@ -144,14 +149,16 @@ UPDATE gtfs.itinerary_pattern_meta SET chateau='different-chateau' WHERE attempt
 UPDATE gtfs.shapes SET chateau='different-chateau' WHERE attempt_id='old' OR onestop_feed_id='other-feed';
 `);
 const query = async (text, params) => (await db.query(text, params, {rowMode:'array'})).rows;
-const publicRows = await query(sql, ['metro',['renamed-feed','feed'],['gone','other'],['T','removed'],['','R']]);
-const hit = publicRows.find(r=>r[2]==='T'), miss = publicRows.find(r=>r[2]==='removed');
-assert.deepEqual(hit.slice(0,8), ['renamed-feed','gone','T','R','current route',null,'current trip','correct headsign']);
-assert.equal(hit[9], 'correct agency');
-assert.deepEqual(hit.slice(15,17), ['S','fallback']);
-assert.deepEqual(hit.slice(21,24), ['feed','current','P']);
-assert.equal(miss[4], 'current route');
-assert.equal(miss[21], null);
+const hit = (await query(trips, ['metro',['T','T','removed']]))[0];
+assert.deepEqual(hit.slice(0,7), ['T','feed','current','R','current trip','P',true]);
+assert.equal((await query(trips,['metro',['removed']])).length,0);
+const route = (await query(routes,['metro',['R']]))[0];
+assert.deepEqual(route.slice(0,5), ['R','current route',null,'A','123456']);
+assert.deepEqual((await query(agencies,['metro',['A']]))[0].slice(0,2),['A','correct agency']);
+assert.deepEqual((await query(patterns,['metro',['P']]))[0],['P','correct headsign',null,'S','D']);
+assert.deepEqual((await query(directions,['metro',['D']]))[0],['D','fallback']);
+assert.deepEqual((await query(colors,['metro',['S']]))[0],['S','abcdef',null]);
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),0);
 let rows = await query(timing, [['feed','other-feed'],['current','current'],['P','P']]);
 let v2=rows.find(r=>r[0]==='feed'), legacy=rows.find(r=>r[0]==='other-feed');
 assert.deepEqual(v2[3].map(Number), [10,15]); assert.equal(v2[4],30);
@@ -170,10 +177,11 @@ assert.equal(rows.find(r=>r[0]==='fallback')[3],'fallback shape');
 await db.exec("TRUNCATE geometry_calls; UPDATE gtfs.shapes SET linestring='must-not-serialize' WHERE chateau='metro'");
 rows=await query(shapes,['metro',['S'],['fallback'],false]);
 assert.ok(rows.every(r=>r[3]===null));
+assert.deepEqual((await query(colors,['metro',['S']]))[0],['S','abcdef',null]);
 assert.equal(rows.find(r=>r[0]==='S')[1],'abcdef');
 assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),0);
 await db.exec('DROP TABLE gtfs.ingested_static');
-assert.equal((await query(sql,['metro',['f'],['a'],['T'],['R']]))[0][6],'current trip');
+assert.equal((await query(trips,['metro',['T']]))[0][4],'current trip');
 console.log('PASS: raw chateau presentation, missing-trip fallback, timing provenance, sparse exceptions, geometry deduplication and fallback');
 
 await db.exec(`
@@ -204,8 +212,14 @@ function indexed(nodes, relations) {
         assert.ok(!nodes.some(n=>n['Relation Name']===relation && n['Node Type']==='Seq Scan' && n['Actual Loops']>0), 'unexpected heap scan: '+relation);
     }
 }
-indexed(await plan(sql,['metro',['f'],['a'],['T'],['R']]), ['trips_compressed','routes','itinerary_pattern_meta','direction_pattern_meta']);
-indexed(await plan(sql,['metro',['f'],['a'],['missing'],['missing']]), ['trips_compressed','routes']);
+for (const [sql,relation,id] of [
+    [trips,'trips_compressed','T'], [routes,'routes','R'],
+    [patterns,'itinerary_pattern_meta','P'], [directions,'direction_pattern_meta','D'],
+    [colors,'shapes','S']
+]) {
+    indexed(await plan(sql,['metro',[id]]),[relation]);
+    indexed(await plan(sql,['metro',['missing']]),[relation]);
+}
 indexed(await plan(shapes,['metro',['S'],['fallback'],false]), ['shapes']);
 const v2Plan=await plan(timing,[['feed'],['current'],['P']]);
 indexed(v2Plan,['maple_v2_trip_major','maple_v2_stop_unified']);

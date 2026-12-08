@@ -19,7 +19,7 @@ pub type Runner = dyn Fn(
         Value,
         String,
         Arc<AtomicBool>,
-        &mut dyn FnMut(Value) -> anyhow::Result<()>,
+        &mut (dyn FnMut(Value) -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<Value>
     + Send
     + Sync;
