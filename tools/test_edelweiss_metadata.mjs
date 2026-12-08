@@ -7,13 +7,16 @@ import { readFile } from 'node:fs/promises';
 const { PGlite } = await import(process.env.PGLITE_MODULE || '@electric-sql/pglite');
 const db = new PGlite();
 const source = await readFile(new URL('../src/edelweiss/motis_response.rs', import.meta.url), 'utf8');
-const sql = source.match(/const METADATA_SQL: &str = r#"([\s\S]*?)"#;/)[1];
+const extract = name => source.match(new RegExp('const '+name+': &str = r#"([\\s\\S]*?)"#;'))[1];
+const sql = extract('METADATA_SQL');
+const timing = extract('METADATA_TIMING_SQL');
+const shapes = extract('METADATA_SHAPE_SQL');
 // Geometry is deliberately stubbed: these tests cover joins, import selection,
 // index eligibility and whether serialization is skipped, not PostGIS itself.
 await db.exec(`
 CREATE SCHEMA gtfs;
 CREATE TABLE geometry_calls (value text);
-CREATE FUNCTION ST_AsGeoJSON(text, integer) RETURNS text LANGUAGE plpgsql AS $
+CREATE FUNCTION ST_AsGeoJSON(text, integer) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO geometry_calls VALUES ($1);
     IF $1 = 'must-not-serialize' THEN RAISE EXCEPTION 'unexpected shape serialization'; END IF;
@@ -127,138 +130,89 @@ INSERT INTO gtfs.maple_v2_stop_unified VALUES
     ('feed', 'current', 'structure', 1, 15),
     ('feed', 'current', 'structure', 0, 10);
 `);
-// Positional rows match postgres::Row in Rust; retain duplicate column names.
-async function query(feed = 'feed', trip = 'T', route = 'R', detailed = true) {
-    return (await db.query(sql, ['metro', [feed], ['compiled-gone'], [trip], [route], detailed],
-        { rowMode: 'array' })).rows;
-}
-let rows = await query();
-assert.equal(rows.length, 1);
-assert.deepEqual(rows[0].slice(0, 8), [
-    'feed', 'compiled-gone', 'T', 'R', 'current route', null, 'current trip', 'correct headsign',
-]);
-assert.equal(rows[0][9], 'correct agency');
-assert.equal(rows[0][15], 'correct shape');
-assert.equal(rows[0][16], 'abcdef');
-assert.deepEqual(rows[0][24].map(Number), [10, 15]);
-assert.equal(rows[0][25], 30);
-console.log('PASS: direct public lookup and exact shape provenance');
-rows = await query('renamed-feed');
-assert.equal(rows.length, 1);
-assert.equal(rows[0][6], 'current trip'); // compiled feed does not select metadata
-assert.equal(rows[0][4], 'current route');
-assert.equal(rows[0][9], 'correct agency');
-assert.deepEqual(rows[0][24].map(Number), [10, 15]);
-assert.equal(rows[0][25], 30);
-console.log('PASS: chateau/GTFS ID fallback after feed identity changes');
-rows = await query('feed', 'removed-trip');
-assert.equal(rows.length, 1);
-assert.equal(rows[0][4], 'current route');
-assert.equal(rows[0][6], null);
-assert.deepEqual(rows[0][24], []);
-assert.equal(rows[0][25], null);
-assert.equal(rows[0][9], 'correct agency');
-console.log('PASS: missing trip retains route fallback');
-rows = await query('feed', 'T', '');
-assert.equal(rows[0][3], 'R');
-assert.equal(rows[0][4], 'current route');
-console.log('PASS: trip supplies missing public route ID');
-await db.exec(`UPDATE gtfs.shapes SET linestring = NULL WHERE onestop_feed_id = 'feed' AND attempt_id = 'current' AND shape_id = 'S'`);
-assert.equal((await query())[0][15], 'fallback shape');
-console.log('PASS: direction shape fallback');
-await db.exec(`UPDATE gtfs.shapes SET linestring = 'must-not-serialize' WHERE onestop_feed_id = 'feed' AND attempt_id = 'current'`);
-rows = await query('feed', 'T', 'R', false);
-assert.equal(rows[0][15], null);
-assert.equal(rows[0][16], 'abcdef');
-console.log('PASS: non-detailed results skip serialization and retain shape colors');
-const many = await db.query(sql, ['metro', ['feed', 'feed'], ['a', 'b'], ['T', 'T'], ['R', 'R'], false], { rowMode: 'array' });
-assert.equal(many.rows.length, 2);
-assert.deepEqual(many.rows.map(r => r[1]).sort(), ['a', 'b']);
-assert.ok(many.rows.every(r => r[24].map(Number).join(',') === '10,15' && r[25] === 30));
-console.log('PASS: compiled response identities remain distinct');
-// Multiple distinct trips sharing one pattern must serialize its geometry once.
-await db.exec(`UPDATE gtfs.shapes SET linestring = 'correct shape' WHERE onestop_feed_id = 'feed' AND attempt_id = 'current' AND shape_id = 'S';
-INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id,route_id,itinerary_pattern_id)
-VALUES ('metro','feed','current','T2','R','P');
-TRUNCATE geometry_calls;`);
-const shared = await db.query(sql, ['metro', ['feed','feed'], ['a','b'], ['T','T2'], ['R','R'], true], { rowMode: 'array' });
-assert.equal(shared.rows.length, 2);
-assert.ok(shared.rows.every(r => r[15] === 'correct shape'));
-assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n), 1);
-await db.exec('TRUNCATE geometry_calls');
-await query('feed', 'T', 'R', false);
-assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n), 0);
-console.log('PASS: shared pattern serialized once, non-detailed never serialized');
-// The matching feed exists in a different chateau; it must never win.
-rows = await query('elsewhere', 'T', 'R', false);
-assert.equal(rows[0][6], 'current trip');
-assert.equal(rows[0][4], 'current route');
-console.log('PASS: chateau is mandatory; compiled feed is ignored');
-await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_indices=ARRAY[0], exception_departures=ARRAY[NULL]::integer[]");
-assert.equal((await query('feed', 'T', 'R', false))[0][25], null);
-await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_departures=ARRAY[17]");
-assert.equal((await query('feed', 'T', 'R', false))[0][25], 17);
-console.log('PASS: first-departure sparse exceptions, including NULL');
-// Populate unrelated rows so the normal cost-based planner has a reason to
-// choose index probes. No enable_seqscan override for this regression.
+
 await db.exec(`
-INSERT INTO gtfs.itinerary_pattern SELECT 'noise', 'current', 'P'||g, 0, 1, 0 FROM generate_series(1,30000) g;
+ALTER TABLE gtfs.itinerary_pattern_meta ADD COLUMN chateau text DEFAULT 'metro';
+ALTER TABLE gtfs.direction_pattern_meta ADD COLUMN chateau text DEFAULT 'metro';
+ALTER TABLE gtfs.shapes ADD COLUMN chateau text DEFAULT 'metro';
+CREATE INDEX ON gtfs.itinerary_pattern_meta(chateau, itinerary_pattern_id);
+CREATE INDEX ON gtfs.direction_pattern_meta(chateau, direction_pattern_id);
+CREATE INDEX ON gtfs.shapes(chateau, shape_id);
+-- Public IDs are unique in this fixture's chateau; overlapping imports
+-- outside it must not contaminate the presentation rows.
+UPDATE gtfs.itinerary_pattern_meta SET chateau='different-chateau' WHERE attempt_id='old' OR onestop_feed_id='other-feed';
+UPDATE gtfs.shapes SET chateau='different-chateau' WHERE attempt_id='old' OR onestop_feed_id='other-feed';
+`);
+const query = async (text, params) => (await db.query(text, params, {rowMode:'array'})).rows;
+const publicRows = await query(sql, ['metro',['renamed-feed','feed'],['gone','other'],['T','removed'],['','R']]);
+const hit = publicRows.find(r=>r[2]==='T'), miss = publicRows.find(r=>r[2]==='removed');
+assert.deepEqual(hit.slice(0,8), ['renamed-feed','gone','T','R','current route',null,'current trip','correct headsign']);
+assert.equal(hit[9], 'correct agency');
+assert.deepEqual(hit.slice(15,17), ['S','fallback']);
+assert.deepEqual(hit.slice(21,24), ['feed','current','P']);
+assert.equal(miss[4], 'current route');
+assert.equal(miss[21], null);
+let rows = await query(timing, [['feed','other-feed'],['current','current'],['P','P']]);
+let v2=rows.find(r=>r[0]==='feed'), legacy=rows.find(r=>r[0]==='other-feed');
+assert.deepEqual(v2[3].map(Number), [10,15]); assert.equal(v2[4],30);
+assert.deepEqual(legacy[3].map(Number), [42,45]); assert.equal(legacy[4],null);
+await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_indices=ARRAY[0], exception_departures=ARRAY[NULL]::integer[]");
+assert.equal((await query(timing,[['feed'],['current'],['P']]))[0][4],null);
+await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_departures=ARRAY[17]");
+assert.equal((await query(timing,[['feed'],['current'],['P']]))[0][4],17);
+rows=await query(shapes,['metro',['S','S'],['fallback','fallback'],true]);
+assert.equal(rows.find(r=>r[0]==='S')[3],'correct shape');
+assert.equal(rows.find(r=>r[0]==='fallback')[3],null);
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),1);
+await db.exec("TRUNCATE geometry_calls; UPDATE gtfs.shapes SET linestring=NULL WHERE chateau='metro' AND shape_id='S'");
+rows=await query(shapes,['metro',['S'],['fallback'],true]);
+assert.equal(rows.find(r=>r[0]==='fallback')[3],'fallback shape');
+await db.exec("TRUNCATE geometry_calls; UPDATE gtfs.shapes SET linestring='must-not-serialize' WHERE chateau='metro'");
+rows=await query(shapes,['metro',['S'],['fallback'],false]);
+assert.ok(rows.every(r=>r[3]===null));
+assert.equal(rows.find(r=>r[0]==='S')[1],'abcdef');
+assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),0);
+await db.exec('DROP TABLE gtfs.ingested_static');
+assert.equal((await query(sql,['metro',['f'],['a'],['T'],['R']]))[0][6],'current trip');
+console.log('PASS: raw chateau presentation, missing-trip fallback, timing provenance, sparse exceptions, geometry deduplication and fallback');
+
+await db.exec(`
+INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.routes (chateau,onestop_feed_id,attempt_id,route_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.itinerary_pattern_meta (chateau,onestop_feed_id,attempt_id,itinerary_pattern_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.direction_pattern_meta (chateau,onestop_feed_id,attempt_id,direction_pattern_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.shapes (chateau,onestop_feed_id,attempt_id,shape_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.itinerary_pattern SELECT 'noise','current','P'||g,0,1,0 FROM generate_series(1,30000) g;
 INSERT INTO gtfs.maple_v2_trip_major SELECT 'noise','current','S'||g,0,'P'||g,2,decode('0000','hex'),ARRAY[]::integer[],ARRAY[]::integer[] FROM generate_series(1,30000) g;
 INSERT INTO gtfs.maple_v2_stop_unified SELECT 'noise','current','S'||g,0,1 FROM generate_series(1,30000) g;
-INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id) SELECT 'metro','noise','current','T'||g FROM generate_series(1,30000) g;
-INSERT INTO gtfs.routes (chateau,onestop_feed_id,attempt_id,route_id) SELECT 'metro','noise','current','R'||g FROM generate_series(1,30000) g;
 ANALYZE;
 `);
-const planResult = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
-    ['metro', ['feed'], ['a'], ['T'], ['R'], false]);
-const nodes = [];
-function visit(x) {
-    if (!x || typeof x !== 'object') return;
-    if (x['Node Type']) nodes.push(x);
-    for (const v of Object.values(x)) visit(v);
+async function plan(text, params) {
+    const result = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+text, params);
+    const nodes=[];
+    function walk(v) {
+        if(!v || typeof v !== 'object') return;
+        if(v['Node Type']) nodes.push(v);
+        for(const child of Object.values(v)) walk(child);
+    }
+    walk(result.rows);
+    return nodes;
 }
-visit(planResult.rows);
-const legacy = nodes.filter(n => n['Relation Name'] === 'itinerary_pattern');
-assert.ok(legacy.length && legacy.every(n => n['Actual Loops'] === 0), 'legacy heap must not execute for Maple v2');
-for (const relation of ['maple_v2_trip_major','maple_v2_stop_unified','trips_compressed','routes']) {
-    assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing executed index probe: '+relation);
+function indexed(nodes, relations) {
+    for(const relation of relations) {
+        assert.ok(nodes.some(n=>n['Relation Name']===relation && /Index/.test(n['Node Type']) && n['Actual Loops']>0), 'missing index probe: '+relation);
+        assert.ok(!nodes.some(n=>n['Relation Name']===relation && n['Node Type']==='Seq Scan' && n['Actual Loops']>0), 'unexpected heap scan: '+relation);
+    }
 }
-// A London-like skew: all noise trips/routes belong to the same chateau.
- // Check both an absent public ID and a batch sharing route and stop structure.
-const missingPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
-    ['metro', ['feed'], ['a'], ['missing-trip'], ['missing-route'], false]);
-nodes.length = 0;
-visit(missingPlan.rows);
-for (const relation of ['trips_compressed','routes']) {
-    assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing-ID lookup must use index: '+relation);
-    assert.ok(!nodes.some(n => n['Relation Name'] === relation && n['Node Type'] === 'Seq Scan' && n['Actual Loops'] > 0), 'missing-ID lookup scanned heap: '+relation);
-}
-await db.exec(`
-INSERT INTO gtfs.maple_v2_trip_major VALUES
- ('feed','current','structure',1,'P2',2,decode('28007800','hex'),ARRAY[]::integer[],ARRAY[]::integer[]);
-INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id,route_id,itinerary_pattern_id)
- VALUES ('metro','feed','current','T3','R','P2');
-`);
-const sharedStructurePlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
-    ['metro', ['feed','feed','feed'], ['a','b','c'], ['T','T','T3'], ['R','R','R'], false]);
-nodes.length = 0;
-visit(sharedStructurePlan.rows);
-for (const relation of ['routes','maple_v2_stop_unified','agencies']) {
-    const scans = nodes.filter(n => n['Relation Name'] === relation && n['Actual Loops'] > 0);
-    assert.ok(scans.length && scans.every(n => n['Actual Loops'] === 1), 'shared key should be probed once: '+relation);
-}
-const sharedStructureRows = await db.query(sql,
-    ['metro', ['feed','feed'], ['a','b'], ['T','T3'], ['R','R'], false], {rowMode:'array'});
-assert.equal(sharedStructureRows.rows.length,2);
-assert.ok(sharedStructureRows.rows.every(r => r[24].map(Number).join(',') === '10,15'));
-assert.deepEqual(sharedStructureRows.rows.map(r => r[25]).sort((a,b)=>a-b), [17,40]);
-console.log('PASS: missing public IDs and one probe per shared route, agency and stop structure');
-await db.exec('DROP TABLE gtfs.ingested_static');
-const legacyPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
-    ['metro', ['other-feed'], ['a'], ['legacy-T'], ['legacy-R'], false]);
-nodes.length = 0;
-visit(legacyPlan.rows);
-assert.ok(nodes.some(n => n['Relation Name'] === 'itinerary_pattern' && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0));
-assert.ok(nodes.filter(n => n['Relation Name'] === 'maple_v2_stop_unified').every(n => n['Actual Loops'] === 0));
-console.log('PASS: normal planner indexed probes and mutually exclusive physical storage branches');
+indexed(await plan(sql,['metro',['f'],['a'],['T'],['R']]), ['trips_compressed','routes','itinerary_pattern_meta','direction_pattern_meta']);
+indexed(await plan(sql,['metro',['f'],['a'],['missing'],['missing']]), ['trips_compressed','routes']);
+indexed(await plan(shapes,['metro',['S'],['fallback'],false]), ['shapes']);
+const v2Plan=await plan(timing,[['feed'],['current'],['P']]);
+indexed(v2Plan,['maple_v2_trip_major','maple_v2_stop_unified']);
+assert.ok(v2Plan.filter(n=>n['Relation Name']==='itinerary_pattern').every(n=>n['Actual Loops']===0));
+const legacyPlan=await plan(timing,[['other-feed'],['current'],['P']]);
+indexed(legacyPlan,['itinerary_pattern']);
+assert.ok(legacyPlan.filter(n=>n['Relation Name']==='maple_v2_stop_unified').every(n=>n['Actual Loops']===0));
+console.log('PASS: indexed raw probes with 30,000 unrelated same-chateau rows and exclusive timing branches');
 await db.close();
+
