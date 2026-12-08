@@ -950,6 +950,82 @@ mod route_metadata_tests {
         assert_eq!(reconnect.len(), 1);
     }
 
+    fn test_bounds() -> BoundsInputV3 {
+        let level = |z: u32| crate::map_coordinator::BoundsInputPerLevel {
+            min_x: 0,
+            min_y: 0,
+            max_x: (1u32 << z) - 1,
+            max_y: (1u32 << z) - 1,
+        };
+        BoundsInputV3 {
+            level5: level(5),
+            level7: level(7),
+            level8: level(8),
+            level12: level(12),
+        }
+    }
+
+    fn v2_snapshot(color: Option<&str>) -> Arc<PrecomputedChateauMap> {
+        use crate::map_coordinator::{precompute_chateau_map, route_metadata_lookup_tests};
+        let response = route_metadata_lookup_tests::response();
+        Arc::new(precompute_chateau_map(
+            &response,
+            route_metadata_lookup_tests::lookup(&response, color),
+        ))
+    }
+
+    fn android_subscription(include: bool) -> crate::SubscribeMapV2Params {
+        let value = serde_json::json!({
+            "type": "subscribe_map_v2",
+            "categories": ["bus"],
+            "bounds_input": test_bounds(),
+            "include_route_metadata": include
+        });
+        match serde_json::from_value::<crate::ClientMessage>(value).unwrap() {
+            crate::ClientMessage::SubscribeMapV2 { params } => params,
+            _ => panic!("expected map subscription"),
+        }
+    }
+
+    #[test]
+    fn android_first_frame_has_postgres_route_metadata_without_aspen_cache() {
+        let (_, text, sent) = LiveLocationsWebSocket::build_map_update_message_v2(
+            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(true), None,
+        ).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
+        assert_eq!(frame["type"], "map_update");
+        let chateau = &frame["chateaus"]["test"];
+        let xs = chateau["categories"]["bus"]["vehicle_positions"].as_object().unwrap();
+        let vehicles = xs.values().next().unwrap().as_object().unwrap().values().next().unwrap();
+        let route_id = vehicles["v"]["trip"]["route_id"].as_str().unwrap();
+        assert_eq!(route_id, "canonical");
+        assert_eq!(chateau["route_metadata"][route_id]["color"], "ff6600");
+        assert_eq!(chateau["route_metadata"][route_id]["text_color"], "ffffff");
+        assert!(LiveLocationsWebSocket::build_map_update_message_v2(
+            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(true), Some(sent),
+        ).is_none());
+        let (_, text, _) = LiveLocationsWebSocket::build_map_update_message_v2(
+            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(false), None,
+        ).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
+        assert!(frame["chateaus"]["test"].get("route_metadata").is_none());
+        assert_eq!(frame["chateaus"]["test"]["categories"]["bus"]["list_of_agency_ids"][0], "agency");
+    }
+
+    #[test]
+    fn late_postgres_colors_reach_stationary_vehicles_without_position_resend() {
+        let (_, _, sent) = LiveLocationsWebSocket::build_map_update_message_v2(
+            "test".into(), v2_snapshot(None), android_subscription(true), None,
+        ).unwrap();
+        let (_, text, _) = LiveLocationsWebSocket::build_map_update_message_v2(
+            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(true), Some(sent),
+        ).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
+        let chateau = &frame["chateaus"]["test"];
+        assert!(chateau["categories"].is_null());
+        assert_eq!(chateau["route_metadata"]["canonical"]["color"], "ff6600");
+    }
+
     #[test]
     fn legacy_wire_format_omits_empty_metadata() {
         let response = EachChateauResponseV2 {
