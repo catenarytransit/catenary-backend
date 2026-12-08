@@ -179,13 +179,13 @@ SELECT
 "#;
 
 #[derive(QueryableByName)]
-pub struct NearbyDirectionRow {
+struct NearbyDirectionRow {
     #[diesel(sql_type = Text)]
-    pub direction_pattern_id: String,
+    direction_pattern_id: String,
     #[diesel(sql_type = Text)]
-    pub stop_id: String,
+    stop_id: String,
     #[diesel(sql_type = Nullable<SmallInt>)]
-    pub stop_headsign_idx: Option<i16>,
+    stop_headsign_idx: Option<i16>,
 }
 
 #[derive(QueryableByName)]
@@ -301,7 +301,7 @@ impl NearbyDirectionStorage {
     }
 }
 
-// Shared physical direction readers for Spruce and departure boards. The
+// Physical direction reader for shared departure boards. The
 // nearby hot path uses the lightweight stop projection, requiring no registry
 // translation. Full responses still need the historical feed/attempt strings.
 const UNCOMPACTED_FULL_DIRECTION_SQL: &str = r#"
@@ -342,7 +342,7 @@ async fn physical_direction_storage(
     )
 }
 
-pub async fn load_physical_direction_rows(
+pub(crate) async fn load_physical_direction_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     chateau: &str,
     direction_ids: &[String],
@@ -360,59 +360,6 @@ pub async fn load_physical_direction_rows(
         .load::<crate::models::DirectionPatternRow>(conn)
         .await
         .map_err(|e| e.to_string())
-}
-
-pub async fn load_physical_direction_stops(
-    conn: &mut diesel_async::AsyncPgConnection,
-    chateau: &str,
-    stop_ids: &[String],
-) -> Result<Vec<NearbyDirectionRow>, String> {
-    if stop_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let storage = physical_direction_storage(conn).await?;
-    sql_query(storage.rows_sql())
-        .bind::<Text, _>(chateau)
-        .bind::<Array<Text>, _>(stop_ids)
-        .load::<NearbyDirectionRow>(conn)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[derive(QueryableByName)]
-struct PhysicalDirectionId {
-    #[diesel(sql_type = Text)]
-    direction_pattern_id: String,
-}
-
-const COMPACT_DIRECTION_IDS_SQL: &str = r#"
-SELECT DISTINCT direction_pattern_id FROM gtfs.direction_pattern_compact
-WHERE chateau = $1 AND stop_id = ANY($2::text[])
-"#;
-const UNCOMPACTED_DIRECTION_IDS_SQL: &str = r#"
-SELECT DISTINCT direction_pattern_id FROM gtfs.direction_pattern
-WHERE chateau = $1 AND stop_id = ANY($2::text[])
-"#;
-
-pub async fn load_physical_direction_ids(
-    conn: &mut diesel_async::AsyncPgConnection,
-    chateau: &str,
-    stop_ids: &[String],
-) -> Result<Vec<String>, String> {
-    if stop_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let statement = match physical_direction_storage(conn).await? {
-        NearbyDirectionStorage::Compact => COMPACT_DIRECTION_IDS_SQL,
-        NearbyDirectionStorage::Uncompacted => UNCOMPACTED_DIRECTION_IDS_SQL,
-    };
-    let rows = sql_query(statement)
-        .bind::<Text, _>(chateau)
-        .bind::<Array<Text>, _>(stop_ids)
-        .load::<PhysicalDirectionId>(conn)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|r| r.direction_pattern_id).collect())
 }
 
 // Both embedded structs read the same itinerary_pattern_id column; the
@@ -3627,7 +3574,7 @@ mod nearby_metadata_projection_tests {
         assert!(UNCOMPACTED_FULL_DIRECTION_SQL.contains("FROM gtfs.direction_pattern\n"));
         assert!(COMPACT_FULL_DIRECTION_SQL.contains("FROM gtfs.direction_pattern_compact"));
         assert!(COMPACT_FULL_DIRECTION_SQL.contains("SELECT DISTINCT source_id FROM selected"));
-        for sql in [UNCOMPACTED_FULL_DIRECTION_SQL, COMPACT_FULL_DIRECTION_SQL, COMPACT_DIRECTION_IDS_SQL, UNCOMPACTED_DIRECTION_IDS_SQL] {
+        for sql in [UNCOMPACTED_FULL_DIRECTION_SQL, COMPACT_FULL_DIRECTION_SQL] {
             assert!(!sql.contains("gtfs.source_direction_pattern"));
         }
     }

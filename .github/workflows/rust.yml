@@ -45,3 +45,7 @@ jobs:
       run: |
         cargo test --lib nearby_metadata_projection_tests -- --nocapture
         cargo test --lib stop_first_query_uses_complete_metadata_keys -- --nocapture
+    - name: Test Spruce trip and live protocol after nearby removal
+      run: cargo test --bin spruce nearby_departures_are_not_part_of_spruce_protocol -- --nocapture
+    - name: Test Ramonda nearby protocol
+      run: cargo test --bin ramonda nearby::tests -- --nocapture

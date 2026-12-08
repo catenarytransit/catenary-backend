@@ -222,15 +222,6 @@ pub fn nearby_chateaus(
     );
     result
 }
-/// Emit one Spruce usage count per distinct chateau in a logical request.
-pub fn record_spruce_chateaus(country: &str, chateaus: impl IntoIterator<Item = String>) {
-    for chateau in chateaus {
-        count(
-            "spruce.chateau_requests",
-            &[("chateau", &chateau), ("country", country)],
-        );
-    }
-}
 /// Record one count per chateau actually present on a returned stop/station board.
 /// No metrics are emitted for empty boards or purely looked-up candidate feeds.
 pub fn record_stop_board_chateaus(
