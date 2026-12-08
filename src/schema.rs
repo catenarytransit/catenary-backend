@@ -944,6 +944,8 @@ pub mod gtfs {
         source_direction_pattern_meta,
         source_routes,
     );
+    diesel::allow_tables_to_appear_in_same_query!(source_direction_pattern, direction_pattern_meta);
+    diesel::allow_tables_to_appear_in_same_query!(source_direction_pattern, routes);
 
     diesel::table! {
         use diesel::sql_types::*;
