@@ -1,0 +1,164 @@
+[
+  {
+    "id": "london-kings-cross",
+    "name": "London King's Cross / St Pancras",
+    "lat": 51.5308,
+    "lon": -0.1238
+  },
+  {
+    "id": "london-victoria",
+    "name": "London Victoria",
+    "lat": 51.4952,
+    "lon": -0.1441
+  },
+  {
+    "id": "london-waterloo",
+    "name": "London Waterloo",
+    "lat": 51.5031,
+    "lon": -0.1132
+  },
+  {
+    "id": "london-liverpool-street",
+    "name": "London Liverpool Street",
+    "lat": 51.5179,
+    "lon": -0.0823
+  },
+  {
+    "id": "london-oxford-circus",
+    "name": "London Oxford Circus",
+    "lat": 51.5152,
+    "lon": -0.1419
+  },
+  {
+    "id": "london-westminster",
+    "name": "Palace of Westminster",
+    "lat": 51.4995,
+    "lon": -0.1248
+  },
+  {
+    "id": "london-stratford",
+    "name": "London Stratford",
+    "lat": 51.5413,
+    "lon": -0.0033
+  },
+  {
+    "id": "london-camden",
+    "name": "Camden Market",
+    "lat": 51.5411,
+    "lon": -0.1467
+  },
+  {
+    "id": "birmingham-new-street",
+    "name": "Birmingham New Street",
+    "lat": 52.4778,
+    "lon": -1.8988
+  },
+  {
+    "id": "manchester-piccadilly",
+    "name": "Manchester Piccadilly",
+    "lat": 53.4774,
+    "lon": -2.2309
+  },
+  {
+    "id": "liverpool-lime-street",
+    "name": "Liverpool Lime Street",
+    "lat": 53.4074,
+    "lon": -2.9785
+  },
+  {
+    "id": "leeds-station",
+    "name": "Leeds station",
+    "lat": 53.7944,
+    "lon": -1.5477
+  },
+  {
+    "id": "sheffield-station",
+    "name": "Sheffield station",
+    "lat": 53.378,
+    "lon": -1.4622
+  },
+  {
+    "id": "newcastle-central",
+    "name": "Newcastle Central",
+    "lat": 54.9684,
+    "lon": -1.6173
+  },
+  {
+    "id": "bristol-temple-meads",
+    "name": "Bristol Temple Meads",
+    "lat": 51.449,
+    "lon": -2.581
+  },
+  {
+    "id": "oxford-city-centre",
+    "name": "Oxford Radcliffe Camera",
+    "lat": 51.7538,
+    "lon": -1.2541
+  },
+  {
+    "id": "cambridge-station",
+    "name": "Cambridge station",
+    "lat": 52.194,
+    "lon": -0.137
+  },
+  {
+    "id": "brighton-pier",
+    "name": "Brighton Palace Pier",
+    "lat": 50.819,
+    "lon": -0.137
+  },
+  {
+    "id": "cardiff-central",
+    "name": "Cardiff Central",
+    "lat": 51.4755,
+    "lon": -3.1794
+  },
+  {
+    "id": "swansea-station",
+    "name": "Swansea station",
+    "lat": 51.625,
+    "lon": -3.941
+  },
+  {
+    "id": "edinburgh-waverley",
+    "name": "Edinburgh Waverley",
+    "lat": 55.952,
+    "lon": -3.189
+  },
+  {
+    "id": "glasgow-central",
+    "name": "Glasgow Central",
+    "lat": 55.858,
+    "lon": -4.258
+  },
+  {
+    "id": "aberdeen-station",
+    "name": "Aberdeen station",
+    "lat": 57.143,
+    "lon": -2.098
+  },
+  {
+    "id": "inverness-station",
+    "name": "Inverness station",
+    "lat": 57.48,
+    "lon": -4.224
+  },
+  {
+    "id": "york-minster",
+    "name": "York Minster",
+    "lat": 53.9624,
+    "lon": -1.0819
+  },
+  {
+    "id": "windermere-station",
+    "name": "Windermere station",
+    "lat": 54.3793,
+    "lon": -2.9033
+  },
+  {
+    "id": "penzance-station",
+    "name": "Penzance station",
+    "lat": 50.1226,
+    "lon": -5.5327
+  }
+]

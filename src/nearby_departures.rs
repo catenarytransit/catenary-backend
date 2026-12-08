@@ -68,81 +68,42 @@ struct NearbyItineraryPatternMeta {
     row_count: i32,
 }
 
-// A stop-first optimization fence is intentional: the unrestricted three-way
-// join can start from routes, repeatedly scan all metadata for a feed/attempt,
-// then read entire itinerary patterns just to discard non-nearby occurrences.
-// Materialize the selected stop rows, deduplicate complete metadata/route keys,
-// and keep the LATERAL lookups parameterized (OFFSET 0 prevents pull-up).
-// All stages run in one statement on the same snapshot. Do not change global
-// planner settings or introduce additional indexes to enforce this order.
+// Keep the indexed chateau/stop scan as the outer relation. Parameterized
+// probes of the existing complete primary keys preserve source identity and
+// let PostgreSQL memoize repeated keys instead of building five request-local
+// materialized relations and joining the stop rows back to them.
 const NEARBY_ITINERARY_SQL: &str = r#"
-WITH stop_rows AS MATERIALIZED (
-    SELECT
-        ip.onestop_feed_id,
-        ip.attempt_id,
-        ip.itinerary_pattern_id,
-        ip.stop_sequence,
-        ip.arrival_time_since_start,
-        ip.departure_time_since_start,
-        ip.interpolated_time_since_start,
-        ip.stop_id,
-        ip.chateau,
-        ip.gtfs_stop_sequence,
-        ip.timepoint,
-        ip.stop_headsign_idx,
-        ip.pickup_type,
-        ip.drop_off_type
-    FROM gtfs.itinerary_pattern ip
-    WHERE ip.chateau = $1
-      AND ip.stop_id = ANY($2)
-),
-pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
-    FROM stop_rows
-),
-metadata AS MATERIALIZED (
-    SELECT k.onestop_feed_id, k.attempt_id, k.itinerary_pattern_id,
-           m.route_id, m.direction_pattern_id, m.timezone, m.row_count
-    FROM pattern_keys k
+SELECT
+    ip.onestop_feed_id, ip.attempt_id, ip.itinerary_pattern_id,
+    ip.stop_sequence, ip.arrival_time_since_start,
+    ip.departure_time_since_start, ip.interpolated_time_since_start,
+    ip.stop_id, ip.chateau, ip.gtfs_stop_sequence, ip.timepoint,
+    ip.stop_headsign_idx, ip.pickup_type, ip.drop_off_type,
+    m.route_id, m.direction_pattern_id, m.timezone, m.row_count
+FROM gtfs.itinerary_pattern ip
+CROSS JOIN LATERAL (
+    SELECT im.route_id, im.direction_pattern_id, im.timezone, im.row_count
+    FROM gtfs.itinerary_pattern_meta im
     CROSS JOIN LATERAL (
-        SELECT im.route_id, im.direction_pattern_id, im.timezone, im.row_count
-        FROM gtfs.itinerary_pattern_meta im
-        WHERE im.onestop_feed_id = k.onestop_feed_id
-          AND im.attempt_id = k.attempt_id
-          AND im.itinerary_pattern_id = k.itinerary_pattern_id
-          AND im.chateau = $1
-          AND im.direction_pattern_id = ANY($3)
-          AND ($4::text[] IS NULL OR im.route_id = ANY($4))
-        OFFSET 0
-    ) m
-),
-route_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, route_id
-    FROM metadata
-),
-eligible_routes AS MATERIALIZED (
-    SELECT k.onestop_feed_id, k.attempt_id, k.route_id
-    FROM route_keys k
-    CROSS JOIN LATERAL (
-        SELECT 1
-        FROM gtfs.routes r
-        WHERE r.onestop_feed_id = k.onestop_feed_id
-          AND r.attempt_id = k.attempt_id
-          AND r.route_id = k.route_id
+        SELECT 1 FROM gtfs.routes r
+        WHERE r.onestop_feed_id = im.onestop_feed_id
+          AND r.attempt_id = im.attempt_id
+          AND r.route_id = im.route_id
           AND r.chateau = $1
           AND r.route_type <> $6
           AND (r.route_type <> ALL(ARRAY[0, 1, 3]::smallint[])
                OR r.route_id <> ALL($5))
-        OFFSET 0
-    ) r
-)
-SELECT s.*, m.route_id, m.direction_pattern_id, m.timezone, m.row_count
-FROM stop_rows s
-JOIN metadata m USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
-JOIN eligible_routes r
-    ON r.onestop_feed_id = m.onestop_feed_id
-    AND r.attempt_id = m.attempt_id
-    AND r.route_id = m.route_id
+        LIMIT 1
+    ) eligible
+    WHERE im.onestop_feed_id = ip.onestop_feed_id
+      AND im.attempt_id = ip.attempt_id
+      AND im.itinerary_pattern_id = ip.itinerary_pattern_id
+      AND im.chateau = $1
+      AND im.direction_pattern_id = ANY($3)
+      AND ($4::text[] IS NULL OR im.route_id = ANY($4))
+    OFFSET 0
+) m
+WHERE ip.chateau = $1 AND ip.stop_id = ANY($2)
 "#;
 
 // Compaction is operator-driven, not a regular Diesel migration. Before
@@ -212,26 +173,23 @@ FROM gtfs.direction_pattern
 WHERE chateau = $1 AND stop_id = ANY($2::text[])
 "#;
 
-// Start at the compact chateau/stop index. Translate each distinct source
-// once, only because route/direction metadata still have physical text PKs.
+// Deduplicate stop/direction occurrences once, then probe metadata and routes
+// directly. Only compact storage needs a source-registry lookup; no
+// compatibility view or chateau-wide metadata scan is involved.
 const COMPACT_PRIORITY_PREFIX: &str = r#"
-WITH compact_rows AS MATERIALIZED (
-    SELECT DISTINCT source_id, direction_pattern_id, stop_id
-    FROM gtfs.direction_pattern_compact
-    WHERE chateau = $1 AND stop_id = ANY($2::text[])
-), sources AS MATERIALIZED (
-    SELECT DISTINCT source_id FROM compact_rows
-), source_keys AS MATERIALIZED (
-    SELECT s.source_id, s.onestop_feed_id, s.attempt_id
-    FROM sources k JOIN gtfs.source_registry s USING (source_id)
-), stop_rows AS MATERIALIZED (
-    SELECT s.onestop_feed_id, s.attempt_id, d.direction_pattern_id, d.stop_id
-    FROM compact_rows d JOIN source_keys s USING (source_id)
+WITH stop_rows AS NOT MATERIALIZED (
+    SELECT DISTINCT s.onestop_feed_id, s.attempt_id, d.direction_pattern_id, d.stop_id
+    FROM (
+        SELECT DISTINCT source_id, direction_pattern_id, stop_id
+        FROM gtfs.direction_pattern_compact
+        WHERE chateau = $1 AND stop_id = ANY($2::text[])
+    ) d
+    JOIN gtfs.source_registry s USING (source_id)
 )
 "#;
 
 const UNCOMPACTED_PRIORITY_PREFIX: &str = r#"
-WITH stop_rows AS MATERIALIZED (
+WITH stop_rows AS NOT MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id, stop_id
     FROM gtfs.direction_pattern
     WHERE chateau = $1 AND stop_id = ANY($2::text[])
@@ -239,39 +197,25 @@ WITH stop_rows AS MATERIALIZED (
 "#;
 
 const PRIORITY_ROUTE_SUFFIX: &str = r#"
-, direction_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id
-    FROM stop_rows
-), metadata AS MATERIALIZED (
-    SELECT k.*, m.route_id
-    FROM direction_keys k
-    CROSS JOIN LATERAL (
-        SELECT m.route_id
-        FROM gtfs.direction_pattern_meta m
-        WHERE m.chateau = $1 AND m.onestop_feed_id = k.onestop_feed_id
-          AND m.attempt_id = k.attempt_id
-          AND m.direction_pattern_id = k.direction_pattern_id
-          AND m.route_id IS NOT NULL
-        OFFSET 0
-    ) m
-), route_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, route_id FROM metadata
-), eligible_routes AS MATERIALIZED (
-    SELECT k.*, r.route_type, r.agency_id
-    FROM route_keys k
-    CROSS JOIN LATERAL (
-        SELECT r.route_type, r.agency_id
-        FROM gtfs.routes r
-        WHERE r.chateau = $1 AND r.onestop_feed_id = k.onestop_feed_id
-          AND r.attempt_id = k.attempt_id AND r.route_id = k.route_id
-          AND r.route_type <> $3
-        LIMIT 1
-    ) r
-)
 SELECT DISTINCT d.stop_id, r.route_id, r.route_type, r.agency_id
 FROM stop_rows d
-JOIN metadata m USING (onestop_feed_id, attempt_id, direction_pattern_id)
-JOIN eligible_routes r USING (onestop_feed_id, attempt_id, route_id)
+CROSS JOIN LATERAL (
+    SELECT m.route_id
+    FROM gtfs.direction_pattern_meta m
+    WHERE m.chateau = $1 AND m.onestop_feed_id = d.onestop_feed_id
+      AND m.attempt_id = d.attempt_id
+      AND m.direction_pattern_id = d.direction_pattern_id
+      AND m.route_id IS NOT NULL
+    OFFSET 0
+) m
+CROSS JOIN LATERAL (
+    SELECT r.route_id, r.route_type, r.agency_id
+    FROM gtfs.routes r
+    WHERE r.chateau = $1 AND r.onestop_feed_id = d.onestop_feed_id
+      AND r.attempt_id = d.attempt_id AND r.route_id = m.route_id
+      AND r.route_type <> $3
+    LIMIT 1
+) r
 "#;
 
 impl NearbyDirectionStorage {
@@ -3505,7 +3449,8 @@ mod nearby_metadata_projection_tests {
         assert!(!compact.rows_sql().contains("source_registry"));
         let priority = compact.priority_sql();
         assert!(priority.contains("FROM gtfs.direction_pattern_compact"));
-        assert!(priority.contains("SELECT DISTINCT source_id FROM compact_rows"));
+        assert!(priority.contains("SELECT DISTINCT source_id, direction_pattern_id, stop_id"));
+        assert!(!priority.contains(" AS MATERIALIZED"));
         assert!(priority.contains("FROM gtfs.direction_pattern_meta"));
         assert!(priority.contains("FROM gtfs.routes"));
         for sql in [compact.rows_sql(), priority.as_str()] {
@@ -3518,24 +3463,17 @@ mod nearby_metadata_projection_tests {
     }
 
     #[test]
-    fn stop_first_itinerary_sql_has_materialization_fences() {
+    fn stop_first_itinerary_sql_uses_parameterized_probes_without_materialized_joins() {
         let sql = NEARBY_ITINERARY_SQL;
-        for cte in [
-            "stop_rows",
-            "pattern_keys",
-            "metadata",
-            "route_keys",
-            "eligible_routes",
-        ] {
-            assert!(sql.contains(&format!("{cte} AS MATERIALIZED")));
-        }
-        assert_eq!(sql.matches("OFFSET 0").count(), 2);
+        assert!(!sql.contains(" AS MATERIALIZED"));
+        assert_eq!(sql.matches("OFFSET 0").count(), 1);
+        assert!(sql.contains("LIMIT 1"));
         assert!(!sql.contains("trip_ids"));
         assert!(sql.contains("ip.stop_id = ANY($2)"));
-        assert!(sql.contains("im.onestop_feed_id = k.onestop_feed_id"));
-        assert!(sql.contains("im.attempt_id = k.attempt_id"));
-        assert!(sql.contains("r.onestop_feed_id = k.onestop_feed_id"));
-        assert!(sql.contains("r.attempt_id = k.attempt_id"));
+        assert!(sql.contains("im.onestop_feed_id = ip.onestop_feed_id"));
+        assert!(sql.contains("im.attempt_id = ip.attempt_id"));
+        assert!(sql.contains("r.onestop_feed_id = im.onestop_feed_id"));
+        assert!(sql.contains("r.attempt_id = im.attempt_id"));
         assert!(!sql.contains("gtfs.source_"));
         assert!(sql.contains("im.direction_pattern_id = ANY($3)"));
         assert!(sql.contains("$4::text[] IS NULL"));

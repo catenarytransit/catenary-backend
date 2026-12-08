@@ -1,0 +1,263 @@
+name: UK Nearby Departures first-result A/B
+
+on:
+  pull_request:
+    paths:
+      - 'src/nearby_departures.rs'
+      - 'src/maple_v2_reader.rs'
+      - 'src/ramonda/**'
+      - 'benchmarks/uk_nearby_first_result.py'
+      - 'benchmarks/uk_landmarks.json'
+      - 'benchmarks/nearby_full.py'
+      - '.github/workflows/uk-nearby-first-result-ab.yml'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Paired measured requests per landmark
+        default: '3'
+        type: string
+      radius:
+        description: Search radius in metres (production default 5000)
+        default: '5000'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uk-nearby-first-result-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  uk-nearby:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      MAPLE_V2_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      PYTHONUNBUFFERED: '1'
+      BENCH_ROUNDS: ${{ inputs.rounds || '3' }}
+      BENCH_RADIUS: ${{ inputs.radius || '5000' }}
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.9
+        env:
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://0.0.0.0:2379
+        ports: ['2379:2379']
+
+    steps:
+      - name: Checkout exact PR merge and baseline without unused submodules
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git fetch --no-tags origin "refs/pull/$PR_NUMBER/merge"
+          else
+            git fetch --no-tags origin "$GITHUB_REF"
+          fi
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ -z "$BASE_SHA" ]; then
+            git fetch --no-tags origin main
+            BASE_SHA="$(git merge-base HEAD FETCH_HEAD)"
+            if [ "$BASE_SHA" = "$GITHUB_SHA" ]; then
+              BASE_SHA="$(git rev-parse HEAD^1)"
+            fi
+          else
+            git fetch --no-tags origin "$BASE_SHA"
+          fi
+          test "$BASE_SHA" != "$GITHUB_SHA"
+          echo "BASELINE_REV=$BASE_SHA" >> "$GITHUB_ENV"
+          mkdir -p benchmark-results benchmark-bin
+          printf 'Baseline: %s\nCandidate: %s\n' "$BASE_SHA" "$GITHUB_SHA" \
+            | tee benchmark-results/commits.txt
+          lscpu > benchmark-results/cpu.txt
+          free -h > benchmark-results/memory.txt
+          df -h > benchmark-results/disk-before.txt
+
+      - name: Free disk for all regional GB feeds
+        run: |
+          # Only disposable GitHub-hosted runner SDKs, not PostgreSQL data.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: transitland-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: uk-nearby-first-result-gcc14
+          cache-targets: false
+
+      - name: Install build and benchmark dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld \
+            libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config \
+            cmake ninja-build libcoinutils-dev coinor-libcbc-dev \
+            postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq
+          python -m pip install 'psycopg[binary]==3.2.3' 'websockets==15.0.1'
+          if ! command -v diesel >/dev/null 2>&1; then
+            cargo install diesel_cli --no-default-features --features postgres --locked
+          fi
+          python -m py_compile benchmarks/uk_nearby_first_result.py
+
+      - name: Test SQL semantics on real PostgreSQL temporary tables
+        run: |
+          set -euo pipefail
+          cargo test --release --lib stop_first_itinerary_query_preserves_rows_and_phase_filters -- --ignored
+          cargo test --release --lib nearby_direction_metadata_postgres_parity -- --ignored
+
+      - name: Build candidate Maple, Ramonda and station importer
+        run: |
+          set -euo pipefail
+          cargo build --release --bin maple --bin ramonda --bin osmstationimport
+          cp target/release/ramonda benchmark-bin/candidate-ramonda
+          cp target/release/maple benchmark-bin/maple
+          cp target/release/osmstationimport benchmark-bin/osmstationimport
+
+      - name: Build baseline Ramonda on the same runner and free build disk
+        run: |
+          set -euo pipefail
+          git worktree add --detach /tmp/uk-nearby-baseline "$BASELINE_REV"
+          (
+            cd /tmp/uk-nearby-baseline
+            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --bin ramonda
+          )
+          cp target/release/ramonda benchmark-bin/baseline-ramonda
+          git worktree remove --force /tmp/uk-nearby-baseline
+          # Preserve any dynamically linked Rust/C++ build artifacts before
+          # removing the large target tree (notably the OSR bridge if linked).
+          mkdir -p benchmark-bin/lib
+          for binary in benchmark-bin/baseline-ramonda benchmark-bin/candidate-ramonda benchmark-bin/maple benchmark-bin/osmstationimport; do
+            ldd "$binary" || true
+          done > benchmark-results/linked-libraries.txt
+          awk '$2 == "=>" && $3 ~ /\/target\// {print $3}' \
+            benchmark-results/linked-libraries.txt | sort -u | while IFS= read -r lib; do
+              cp -L "$lib" benchmark-bin/lib/
+            done
+          cargo clean
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/benchmark-bin/lib"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          for binary in benchmark-bin/baseline-ramonda benchmark-bin/candidate-ramonda benchmark-bin/maple benchmark-bin/osmstationimport; do
+            if ldd "$binary" 2>/dev/null | grep -q 'not found'; then
+              ldd "$binary"
+              exit 1
+            fi
+          done
+          df -h | tee benchmark-results/disk-before-import.txt
+
+      - name: Select every DfT static GTFS feed and National Rail
+        run: |
+          set -euo pipefail
+          git -C transitland-atlas rev-parse HEAD > benchmark-results/atlas-sha.txt
+          feed_ids="$(python benchmarks/uk_nearby_first_result.py prepare)"
+          test -n "$feed_ids"
+          echo "ONLY_FEED_IDS=$feed_ids" >> "$GITHUB_ENV"
+          jq 'length' benchmark-results/expected-feeds.json
+          mkdir -p temp/gtfs_zip temp/gtfs_uncompressed temp/osm-stations
+          cat > catenaryconfig.toml <<'EOF'
+          [maple]
+          transitland = "./transitland-atlas"
+          use_girolle = false
+          no_elastic = true
+          delete_before_ingest = false
+          threads_gtfs = 2
+          force_ingest_all = true
+          bypass_temp_delete = false
+          gtfs_zip_temp = "./temp/gtfs_zip"
+          gtfs_uncompressed_temp = "./temp/gtfs_uncompressed"
+
+          [postgres]
+          database_url = "postgres://postgres:postgres@localhost:5432/catenary"
+          max_connections = 64
+
+          [ramonda]
+          worker_amount = 4
+          etcd_urls = ["localhost:2379"]
+
+          [aspen]
+          etcd_urls = ["localhost:2379"]
+          channels = 4
+          port = 40427
+          EOF
+
+      - name: Migrate production PostgreSQL schema
+        run: diesel migration run
+
+      - name: Download and import the same rail-station OSM snapshot
+        run: |
+          set -euo pipefail
+          pbf=temp/osm-stations/railstations-europe-latest.osm.pbf
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors \
+            https://github.com/catenarytransit/osm-filter/releases/download/latest/railstations-europe-latest.osm.pbf \
+            --output "$pbf"
+          test -s "$pbf"
+          sha256sum "$pbf" | tee benchmark-results/osm-sha256.txt
+          ./benchmark-bin/osmstationimport --file "$pbf" --skip-elasticsearch \
+            > benchmark-results/osm-station-import.log 2>&1 || {
+              tail -n 150 benchmark-results/osm-station-import.log
+              exit 1
+            }
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'ANALYZE gtfs.osm_stations'
+          rm "$pbf"
+
+      - name: Maple import all selected DfT and National Rail GTFS into one database
+        run: |
+          set -euo pipefail
+          ./benchmark-bin/maple > benchmark-results/maple.log 2>&1 || {
+            tail -n 180 benchmark-results/maple.log
+            exit 1
+          }
+          tail -n 60 benchmark-results/maple.log
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'ANALYZE'
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
+            "SELECT onestop_feed_id, chateau, count(*) AS trips FROM gtfs.trips_compressed GROUP BY 1,2 ORDER BY 1,2" \
+            > benchmark-results/import-summary.txt
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
+            "SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname='gtfs' AND tablename IN ('stops','itinerary_pattern','itinerary_pattern_meta','routes','direction_pattern','direction_pattern_compact','direction_pattern_meta','maple_v2_stop_unified','maple_v2_trip_major','trips_compressed')" \
+            > benchmark-results/indexes.txt
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
+            "SELECT relname, pg_total_relation_size(relid) FROM pg_stat_user_tables WHERE schemaname='gtfs' ORDER BY 2 DESC" \
+            > benchmark-results/table-bytes.txt
+          df -h | tee benchmark-results/disk-after-import.txt
+
+      - name: Benchmark first usable progressive WebSocket result and all phases
+        run: |
+          set -euo pipefail
+          python benchmarks/uk_nearby_first_result.py run \
+            --rounds "$BENCH_ROUNDS" --radius "$BENCH_RADIUS"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uk-nearby-first-result-ab
+          path: benchmark-results/
+          retention-days: 14
+          if-no-files-found: warn
