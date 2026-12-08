@@ -61,18 +61,27 @@ CREATE TABLE gtfs.itinerary_pattern (
     stop_sequence integer, gtfs_stop_sequence bigint, departure_time_since_start integer,
     PRIMARY KEY (onestop_feed_id, attempt_id, itinerary_pattern_id, stop_sequence)
 );
-CREATE TABLE gtfs.maple_v2_pattern_fixture (LIKE gtfs.itinerary_pattern INCLUDING ALL);
-CREATE VIEW gtfs.itinerary_pattern_gentian AS
-SELECT * FROM gtfs.maple_v2_pattern_fixture
-UNION ALL SELECT r.* FROM gtfs.itinerary_pattern r WHERE NOT EXISTS (
-    SELECT 1 FROM gtfs.maple_v2_pattern_fixture v
-    WHERE v.onestop_feed_id=r.onestop_feed_id AND v.attempt_id=r.attempt_id
-      AND v.itinerary_pattern_id=r.itinerary_pattern_id
+CREATE TABLE gtfs.maple_v2_trip_major (
+    onestop_feed_id text, attempt_id text, structure_id text, timing_index integer,
+    itinerary_pattern_id text, byte_width integer, payload bytea,
+    exception_indices integer[], exception_departures integer[],
+    PRIMARY KEY (onestop_feed_id, attempt_id, structure_id, timing_index),
+    UNIQUE (onestop_feed_id, attempt_id, itinerary_pattern_id)
 );
-CREATE TABLE gtfs.source_registry (
-    source_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    onestop_feed_id text, attempt_id text, UNIQUE (onestop_feed_id, attempt_id)
+CREATE TABLE gtfs.maple_v2_stop_unified (
+    onestop_feed_id text, attempt_id text, structure_id text, stop_index integer,
+    gtfs_stop_sequence bigint,
+    PRIMARY KEY (onestop_feed_id, attempt_id, structure_id, stop_index)
 );
+CREATE FUNCTION gtfs.maple_v2_primary(data bytea, byte_width integer, idx integer)
+RETURNS integer LANGUAGE SQL IMMUTABLE STRICT AS $$
+    SELECT (get_byte(data, idx * byte_width)::bigint
+         + (get_byte(data, idx * byte_width + 1)::bigint << 8)
+         + CASE WHEN byte_width = 4 THEN
+             (get_byte(data, idx * byte_width + 2)::bigint << 16)
+           + (get_byte(data, idx * byte_width + 3)::bigint << 24)
+           ELSE 0 END)::integer
+$$;
 INSERT INTO gtfs.ingested_static VALUES
     ('feed', 'old', false, true, false, false, false, 1),
     ('feed', 'current', true, true, false, false, false, 2),
@@ -105,25 +114,16 @@ INSERT INTO gtfs.shapes VALUES
     ('feed', 'current', 'S', 'correct shape', 'abcdef', NULL),
     ('feed', 'current', 'fallback', 'fallback shape', 'fedcba', NULL),
     ('other-feed', 'current', 'S', 'collision shape', NULL, NULL);
-INSERT INTO gtfs.source_registry(onestop_feed_id, attempt_id)
-    SELECT onestop_feed_id, attempt_id FROM gtfs.ingested_static;
-CREATE VIEW gtfs.source_ingested_static AS SELECT s.source_id, t.* FROM gtfs.ingested_static t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_trips_compressed AS SELECT s.source_id, t.* FROM gtfs.trips_compressed t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_routes AS SELECT s.source_id, t.* FROM gtfs.routes t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_shapes AS SELECT s.source_id, t.* FROM gtfs.shapes t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_itinerary_pattern_meta AS SELECT s.source_id, t.* FROM gtfs.itinerary_pattern_meta t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_direction_pattern_meta AS SELECT s.source_id, t.* FROM gtfs.direction_pattern_meta t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_itinerary_pattern_gentian AS SELECT s.source_id, t.* FROM gtfs.itinerary_pattern_gentian t JOIN gtfs.source_registry s USING (onestop_feed_id, attempt_id);
-CREATE VIEW gtfs.source_agencies AS SELECT s.source_id, t.*
-    FROM gtfs.agencies t JOIN gtfs.source_registry s ON s.onestop_feed_id=t.static_onestop_id AND s.attempt_id=t.attempt_id;
 INSERT INTO gtfs.itinerary_pattern VALUES
     ('feed', 'old', 'P', 0, 90, 999),
     ('feed', 'current', 'P', 0, 100, 999),
     ('other-feed', 'current', 'P', 0, 42, NULL),
     ('other-feed', 'current', 'P', 1, 45, 33);
-INSERT INTO gtfs.maple_v2_pattern_fixture VALUES
-    ('feed', 'current', 'P', 1, 15, 120),
-    ('feed', 'current', 'P', 0, 10, 30);
+INSERT INTO gtfs.maple_v2_trip_major VALUES
+    ('feed', 'current', 'structure', 0, 'P', 2, decode('1e007800','hex'), ARRAY[]::integer[], ARRAY[]::integer[]);
+INSERT INTO gtfs.maple_v2_stop_unified VALUES
+    ('feed', 'current', 'structure', 1, 15),
+    ('feed', 'current', 'structure', 0, 10);
 `);
 // Positional rows match postgres::Row in Rust; retain duplicate column names.
 async function query(feed = 'feed', trip = 'T', route = 'R', detailed = true) {
@@ -174,14 +174,45 @@ assert.equal(many.rows.length, 2);
 assert.deepEqual(many.rows.map(r => r[1]).sort(), ['a', 'b']);
 assert.ok(many.rows.every(r => r[24].map(Number).join(',') === '10,15' && r[25] === 30));
 console.log('PASS: compiled response identities remain distinct');
-// Force index preference only to check eligibility, not claim production plans.
-await db.exec('SET enable_seqscan = off');
-const plan = await db.query('EXPLAIN (FORMAT JSON) ' + sql,
+// The matching feed exists in a different chateau; it must never win.
+rows = await query('elsewhere', 'T', 'R', false);
+assert.equal(rows[0][6], 'collision trip');
+assert.equal(rows[0][4], 'collision route');
+console.log('PASS: chateau is mandatory; feed is only a preference');
+await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_indices=ARRAY[0], exception_departures=ARRAY[NULL]::integer[]");
+assert.equal((await query('feed', 'T', 'R', false))[0][25], null);
+await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_departures=ARRAY[17]");
+assert.equal((await query('feed', 'T', 'R', false))[0][25], 17);
+console.log('PASS: first-departure sparse exceptions, including NULL');
+// Populate unrelated rows so the normal cost-based planner has a reason to
+// choose index probes. No enable_seqscan override for this regression.
+await db.exec(`
+INSERT INTO gtfs.itinerary_pattern SELECT 'noise', 'current', 'P'||g, 0, 1, 0 FROM generate_series(1,30000) g;
+INSERT INTO gtfs.maple_v2_trip_major SELECT 'noise','current','S'||g,0,'P'||g,2,decode('0000','hex'),ARRAY[]::integer[],ARRAY[]::integer[] FROM generate_series(1,30000) g;
+INSERT INTO gtfs.maple_v2_stop_unified SELECT 'noise','current','S'||g,0,1 FROM generate_series(1,30000) g;
+INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id) SELECT 'metro','noise','current','T'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.routes (chateau,onestop_feed_id,attempt_id,route_id) SELECT 'metro','noise','current','R'||g FROM generate_series(1,30000) g;
+ANALYZE;
+`);
+const planResult = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
     ['metro', ['feed'], ['a'], ['T'], ['R'], false]);
-const text = JSON.stringify(plan.rows);
-for (const index of ['trips_compressed_idx_chateau_id_trip_id', 'idx_chateau_route']) {
-    assert.ok(text.includes(index), `index is not eligible: ${index}`);
+const nodes = [];
+function visit(x) {
+    if (!x || typeof x !== 'object') return;
+    if (x['Node Type']) nodes.push(x);
+    for (const v of Object.values(x)) visit(v);
 }
-assert.ok(text.includes('idx_agencies_chateau_agency_id') || text.includes('agencies_pkey'));
-console.log('PASS: existing trip/route composite indexes and agency indexes support the query');
+visit(planResult.rows);
+const legacy = nodes.filter(n => n['Relation Name'] === 'itinerary_pattern');
+assert.ok(legacy.length && legacy.every(n => n['Actual Loops'] === 0), 'legacy heap must not execute for Maple v2');
+for (const relation of ['maple_v2_trip_major','maple_v2_stop_unified','trips_compressed','routes']) {
+    assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing executed index probe: '+relation);
+}
+const legacyPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
+    ['metro', ['other-feed'], ['a'], ['T'], ['R'], false]);
+nodes.length = 0;
+visit(legacyPlan.rows);
+assert.ok(nodes.some(n => n['Relation Name'] === 'itinerary_pattern' && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0));
+assert.ok(nodes.filter(n => n['Relation Name'] === 'maple_v2_stop_unified').every(n => n['Actual Loops'] === 0));
+console.log('PASS: normal planner indexed probes and mutually exclusive physical storage branches');
 await db.close();
