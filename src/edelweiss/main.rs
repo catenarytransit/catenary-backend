@@ -346,7 +346,7 @@ fn should_emit_routing_metrics(headers: &actix_web::http::header::HeaderMap) -> 
     !catenary::observability::is_synthetics_request(headers)
 }
 
-/// PONG callbacks must not wait for PostgreSQL or detailed geometry.
+/// First snapshots include presentation metadata; only timing and detailed geometry wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResponsePhase {
     Provisional,
@@ -359,7 +359,11 @@ impl ResponsePhase {
     }
 
     fn database_url(self, url: Option<&str>) -> Option<&str> {
-        if self.pending() { None } else { url }
+        url
+    }
+
+    fn include_timing(self) -> bool {
+        !self.pending()
     }
 
     fn detailed(self, requested: bool) -> bool {
@@ -633,8 +637,8 @@ fn run_query_observed(
     let deadline = route_started + Duration::from_secs(u64::from(options.timeout_seconds));
     let paged = request.page.number_of_results_before.is_some()
         || request.page.number_of_results_after.is_some();
-    // Cache timetable-only snapshots during PONG. Render the authoritative
-    // final page with full metadata and requested geometry after routing.
+    // Reuse rendered journey IDs within this request only. First snapshots
+    // include presentation metadata; the final page adds timing and geometry.
     let timetable = router.timetable_for(&selection.transit_region)?;
     let index = router.metadata_for(&selection.transit_region)?;
     let platform = router.platform_metadata_for(&selection.transit_region)?;
@@ -654,6 +658,7 @@ fn run_query_observed(
             "routing request cancelled"
         );
         let start = Instant::now();
+        let mut snapshot_metadata_ms = 0.0;
         if !phase.pending() {
             // Provisional entries do not contain final enrichment.
             cache.clear();
@@ -683,6 +688,7 @@ fn run_query_observed(
                 osr,
                 phase.database_url(url),
                 phase.detailed(detailed_legs),
+                phase.include_timing(),
                 access_mode.name(),
                 egress_mode.name(),
                 access_mode.name(),
@@ -690,6 +696,7 @@ fn run_query_observed(
                 cycling_speed,
             )?;
             metadata_total += metadata_ms;
+            snapshot_metadata_ms = metadata_ms;
             let mut response = response;
             if v2 {
                 route_v2::enrich(
@@ -734,6 +741,7 @@ fn run_query_observed(
         response["nextPageCursor"] = serde_json::json!(after);
         response["debugOutput"] = serde_json::json!({
             "raptor":stats, "timetableView":request.timetable_view, "arriveBy":arrive_by,
+            "snapshotMetadataMs":snapshot_metadata_ms,
             "routingEngine":if realtime_snapshot.is_some() { "nigiri-raptor-pong-realtime-v1" }
                 else if request.timetable_view { "nigiri-raptor-labels-pong-v5" } else { "point-raptor" },
             "realtimeSnapshotRevision":realtime_snapshot.as_ref().map(|rt| rt.publication_seq),
@@ -915,7 +923,7 @@ fn run_query_observed(
         final_stats = routing.raptor_stats;
     }
     drop(publish);
-    // No database work occurred in the observer. Hydrate the final page only.
+    // Complete the deferred timing and requested geometry for the final page.
     let mut response = render(&completed, &final_stats, ResponsePhase::Final)?;
     drop(render);
     response["debugOutput"]["pages"] = serde_json::Value::Object(side_stats);
@@ -1487,10 +1495,12 @@ mod tests {
     }
 
     #[test]
-    fn provisional_snapshots_cannot_request_database_metadata_or_detailed_geometry() {
+    fn provisional_snapshots_include_presentation_metadata_but_defer_timing_and_geometry() {
         let url = Some("postgresql://example.invalid/db");
         assert!(ResponsePhase::Provisional.pending());
-        assert_eq!(ResponsePhase::Provisional.database_url(url), None);
+        assert_eq!(ResponsePhase::Provisional.database_url(url), url);
+        assert!(!ResponsePhase::Provisional.include_timing());
+        assert!(ResponsePhase::Final.include_timing());
         assert!(!ResponsePhase::Provisional.detailed(true));
         assert!(!ResponsePhase::Final.pending());
         assert_eq!(ResponsePhase::Final.database_url(url), url);
