@@ -78,7 +78,6 @@ struct NearbyItineraryPatternMeta {
 const NEARBY_ITINERARY_SQL: &str = r#"
 WITH stop_rows AS MATERIALIZED (
     SELECT
-        ip.source_id,
         ip.onestop_feed_id,
         ip.attempt_id,
         ip.itinerary_pattern_id,
@@ -93,22 +92,23 @@ WITH stop_rows AS MATERIALIZED (
         ip.stop_headsign_idx,
         ip.pickup_type,
         ip.drop_off_type
-    FROM gtfs.source_itinerary_pattern ip
+    FROM gtfs.itinerary_pattern ip
     WHERE ip.chateau = $1
       AND ip.stop_id = ANY($2)
 ),
 pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT source_id, itinerary_pattern_id
+    SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
     FROM stop_rows
 ),
 metadata AS MATERIALIZED (
-    SELECT k.source_id, k.itinerary_pattern_id,
+    SELECT k.onestop_feed_id, k.attempt_id, k.itinerary_pattern_id,
            m.route_id, m.direction_pattern_id, m.timezone, m.row_count
     FROM pattern_keys k
     CROSS JOIN LATERAL (
         SELECT im.route_id, im.direction_pattern_id, im.timezone, im.row_count
-        FROM gtfs.source_itinerary_pattern_meta im
-        WHERE im.source_id = k.source_id
+        FROM gtfs.itinerary_pattern_meta im
+        WHERE im.onestop_feed_id = k.onestop_feed_id
+          AND im.attempt_id = k.attempt_id
           AND im.itinerary_pattern_id = k.itinerary_pattern_id
           AND im.chateau = $1
           AND im.direction_pattern_id = ANY($3)
@@ -117,16 +117,17 @@ metadata AS MATERIALIZED (
     ) m
 ),
 route_keys AS MATERIALIZED (
-    SELECT DISTINCT source_id, route_id
+    SELECT DISTINCT onestop_feed_id, attempt_id, route_id
     FROM metadata
 ),
 eligible_routes AS MATERIALIZED (
-    SELECT k.source_id, k.route_id
+    SELECT k.onestop_feed_id, k.attempt_id, k.route_id
     FROM route_keys k
     CROSS JOIN LATERAL (
         SELECT 1
-        FROM gtfs.source_routes r
-        WHERE r.source_id = k.source_id
+        FROM gtfs.routes r
+        WHERE r.onestop_feed_id = k.onestop_feed_id
+          AND r.attempt_id = k.attempt_id
           AND r.route_id = k.route_id
           AND r.chateau = $1
           AND r.route_type <> $6
@@ -137,9 +138,10 @@ eligible_routes AS MATERIALIZED (
 )
 SELECT s.*, m.route_id, m.direction_pattern_id, m.timezone, m.row_count
 FROM stop_rows s
-JOIN metadata m USING (source_id, itinerary_pattern_id)
+JOIN metadata m USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
 JOIN eligible_routes r
-    ON r.source_id = m.source_id
+    ON r.onestop_feed_id = m.onestop_feed_id
+    AND r.attempt_id = m.attempt_id
     AND r.route_id = m.route_id
 "#;
 
@@ -2859,8 +2861,8 @@ impl PreparedNearby {
                 let priority_timings = priority_timings.clone();
                 async move {
                     use crate::schema::gtfs::{
-                        source_direction_pattern as rows, source_direction_pattern_meta as meta,
-                        source_routes as routes,
+                        source_direction_pattern as rows, direction_pattern_meta as meta,
+                        routes,
                     };
                     let ids: Vec<String> = distances.keys().cloned().collect();
                     let input_ids = ids.len();
@@ -2871,13 +2873,15 @@ impl PreparedNearby {
                         .inner_join(
                             meta::table.on(rows::chateau
                                 .eq(meta::chateau)
-                                .and(rows::source_id.eq(meta::source_id))
+                                .and(rows::onestop_feed_id.eq(meta::onestop_feed_id))
+                                .and(rows::attempt_id.eq(meta::attempt_id))
                                 .and(rows::direction_pattern_id.eq(meta::direction_pattern_id))),
                         )
                         .inner_join(
                             routes::table.on(routes::chateau
                                 .eq(meta::chateau)
-                                .and(routes::source_id.eq(meta::source_id))
+                                .and(routes::onestop_feed_id.eq(meta::onestop_feed_id))
+                                .and(routes::attempt_id.eq(meta::attempt_id))
                                 .and(routes::route_id.nullable().eq(meta::route_id))),
                         )
                         .filter(rows::chateau.eq(&chateau))
@@ -3432,12 +3436,6 @@ INSERT INTO itinerary_pattern (
 ) VALUES
     ('f1', 'a1', 'same', 1, 30, 40, 'far', 'test', 2::oid, 0, 0),
     ('f1', 'a1', 'same', 2, 50, 60, 'near', 'test', 3::oid, 0, 0);
-CREATE TEMP TABLE source_registry (source_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, onestop_feed_id text NOT NULL, attempt_id text NOT NULL, UNIQUE(onestop_feed_id, attempt_id));
-INSERT INTO source_registry (onestop_feed_id, attempt_id)
-SELECT DISTINCT onestop_feed_id, attempt_id FROM itinerary_pattern_meta;
-CREATE TEMP VIEW source_itinerary_pattern AS SELECT s.source_id, t.* FROM itinerary_pattern t JOIN source_registry s USING (onestop_feed_id, attempt_id);
-CREATE TEMP VIEW source_itinerary_pattern_meta AS SELECT s.source_id, t.* FROM itinerary_pattern_meta t JOIN source_registry s USING (onestop_feed_id, attempt_id);
-CREATE TEMP VIEW source_routes AS SELECT s.source_id, t.* FROM routes t JOIN source_registry s USING (onestop_feed_id, attempt_id);
 
 "#,
         )
