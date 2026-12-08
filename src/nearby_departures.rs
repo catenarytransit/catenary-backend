@@ -78,7 +78,6 @@ struct NearbyItineraryPatternMeta {
 const NEARBY_ITINERARY_SQL: &str = r#"
 WITH stop_rows AS MATERIALIZED (
     SELECT
-        ip.source_id,
         ip.onestop_feed_id,
         ip.attempt_id,
         ip.itinerary_pattern_id,
@@ -93,22 +92,23 @@ WITH stop_rows AS MATERIALIZED (
         ip.stop_headsign_idx,
         ip.pickup_type,
         ip.drop_off_type
-    FROM gtfs.source_itinerary_pattern ip
+    FROM gtfs.itinerary_pattern ip
     WHERE ip.chateau = $1
       AND ip.stop_id = ANY($2)
 ),
 pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT source_id, itinerary_pattern_id
+    SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
     FROM stop_rows
 ),
 metadata AS MATERIALIZED (
-    SELECT k.source_id, k.itinerary_pattern_id,
+    SELECT k.onestop_feed_id, k.attempt_id, k.itinerary_pattern_id,
            m.route_id, m.direction_pattern_id, m.timezone, m.row_count
     FROM pattern_keys k
     CROSS JOIN LATERAL (
         SELECT im.route_id, im.direction_pattern_id, im.timezone, im.row_count
-        FROM gtfs.source_itinerary_pattern_meta im
-        WHERE im.source_id = k.source_id
+        FROM gtfs.itinerary_pattern_meta im
+        WHERE im.onestop_feed_id = k.onestop_feed_id
+          AND im.attempt_id = k.attempt_id
           AND im.itinerary_pattern_id = k.itinerary_pattern_id
           AND im.chateau = $1
           AND im.direction_pattern_id = ANY($3)
@@ -117,16 +117,17 @@ metadata AS MATERIALIZED (
     ) m
 ),
 route_keys AS MATERIALIZED (
-    SELECT DISTINCT source_id, route_id
+    SELECT DISTINCT onestop_feed_id, attempt_id, route_id
     FROM metadata
 ),
 eligible_routes AS MATERIALIZED (
-    SELECT k.source_id, k.route_id
+    SELECT k.onestop_feed_id, k.attempt_id, k.route_id
     FROM route_keys k
     CROSS JOIN LATERAL (
         SELECT 1
-        FROM gtfs.source_routes r
-        WHERE r.source_id = k.source_id
+        FROM gtfs.routes r
+        WHERE r.onestop_feed_id = k.onestop_feed_id
+          AND r.attempt_id = k.attempt_id
           AND r.route_id = k.route_id
           AND r.chateau = $1
           AND r.route_type <> $6
@@ -137,11 +138,168 @@ eligible_routes AS MATERIALIZED (
 )
 SELECT s.*, m.route_id, m.direction_pattern_id, m.timezone, m.row_count
 FROM stop_rows s
-JOIN metadata m USING (source_id, itinerary_pattern_id)
+JOIN metadata m USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
 JOIN eligible_routes r
-    ON r.source_id = m.source_id
+    ON r.onestop_feed_id = m.onestop_feed_id
+    AND r.attempt_id = m.attempt_id
     AND r.route_id = m.route_id
 "#;
+
+// Compaction is operator-driven, not a regular Diesel migration. Before
+// cutover the old name is a physical table; after cutover it is a view.
+// Inspect only catalog metadata and never SELECT from the compatibility view.
+// An incomplete candidate must not become visible just because it exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NearbyDirectionStorage {
+    Uncompacted,
+    Compact,
+}
+
+#[derive(QueryableByName)]
+struct DirectionStorageCheck {
+    #[diesel(sql_type = Bool)]
+    legacy_table: bool,
+    #[diesel(sql_type = Bool)]
+    cutover_view: bool,
+    #[diesel(sql_type = Bool)]
+    compact_table: bool,
+}
+
+const DIRECTION_STORAGE_SQL: &str = r#"
+SELECT
+    EXISTS (SELECT 1 FROM pg_catalog.pg_class
+            WHERE oid = to_regclass('gtfs.direction_pattern')
+              AND relkind IN ('r', 'p')) AS legacy_table,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_class
+            WHERE oid = to_regclass('gtfs.direction_pattern')
+              AND relkind = 'v') AS cutover_view,
+    EXISTS (SELECT 1 FROM pg_catalog.pg_class
+            WHERE oid = to_regclass('gtfs.direction_pattern_compact')
+              AND relkind IN ('r', 'p')) AS compact_table
+"#;
+
+#[derive(QueryableByName)]
+struct NearbyDirectionRow {
+    #[diesel(sql_type = Text)]
+    direction_pattern_id: String,
+    #[diesel(sql_type = Text)]
+    stop_id: String,
+    #[diesel(sql_type = Nullable<SmallInt>)]
+    stop_headsign_idx: Option<i16>,
+}
+
+#[derive(QueryableByName)]
+struct NearbyPriorityRouteRow {
+    #[diesel(sql_type = Text)]
+    stop_id: String,
+    #[diesel(sql_type = Text)]
+    route_id: String,
+    #[diesel(sql_type = SmallInt)]
+    route_type: i16,
+    #[diesel(sql_type = Nullable<Text>)]
+    agency_id: Option<String>,
+}
+
+const COMPACT_DIRECTION_ROWS_SQL: &str = r#"
+SELECT direction_pattern_id, stop_id, stop_headsign_idx
+FROM gtfs.direction_pattern_compact
+WHERE chateau = $1 AND stop_id = ANY($2::text[])
+"#;
+
+const UNCOMPACTED_DIRECTION_ROWS_SQL: &str = r#"
+SELECT direction_pattern_id, stop_id, stop_headsign_idx
+FROM gtfs.direction_pattern
+WHERE chateau = $1 AND stop_id = ANY($2::text[])
+"#;
+
+// Start at the compact chateau/stop index. Translate each distinct source
+// once, only because route/direction metadata still have physical text PKs.
+const COMPACT_PRIORITY_PREFIX: &str = r#"
+WITH compact_rows AS MATERIALIZED (
+    SELECT DISTINCT source_id, direction_pattern_id, stop_id
+    FROM gtfs.direction_pattern_compact
+    WHERE chateau = $1 AND stop_id = ANY($2::text[])
+), sources AS MATERIALIZED (
+    SELECT DISTINCT source_id FROM compact_rows
+), source_keys AS MATERIALIZED (
+    SELECT s.source_id, s.onestop_feed_id, s.attempt_id
+    FROM sources k JOIN gtfs.source_registry s USING (source_id)
+), stop_rows AS MATERIALIZED (
+    SELECT s.onestop_feed_id, s.attempt_id, d.direction_pattern_id, d.stop_id
+    FROM compact_rows d JOIN source_keys s USING (source_id)
+)
+"#;
+
+const UNCOMPACTED_PRIORITY_PREFIX: &str = r#"
+WITH stop_rows AS MATERIALIZED (
+    SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id, stop_id
+    FROM gtfs.direction_pattern
+    WHERE chateau = $1 AND stop_id = ANY($2::text[])
+)
+"#;
+
+const PRIORITY_ROUTE_SUFFIX: &str = r#"
+, direction_keys AS MATERIALIZED (
+    SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id
+    FROM stop_rows
+), metadata AS MATERIALIZED (
+    SELECT k.*, m.route_id
+    FROM direction_keys k
+    CROSS JOIN LATERAL (
+        SELECT m.route_id
+        FROM gtfs.direction_pattern_meta m
+        WHERE m.chateau = $1 AND m.onestop_feed_id = k.onestop_feed_id
+          AND m.attempt_id = k.attempt_id
+          AND m.direction_pattern_id = k.direction_pattern_id
+          AND m.route_id IS NOT NULL
+        OFFSET 0
+    ) m
+), route_keys AS MATERIALIZED (
+    SELECT DISTINCT onestop_feed_id, attempt_id, route_id FROM metadata
+), eligible_routes AS MATERIALIZED (
+    SELECT k.*, r.route_type, r.agency_id
+    FROM route_keys k
+    CROSS JOIN LATERAL (
+        SELECT r.route_type, r.agency_id
+        FROM gtfs.routes r
+        WHERE r.chateau = $1 AND r.onestop_feed_id = k.onestop_feed_id
+          AND r.attempt_id = k.attempt_id AND r.route_id = k.route_id
+          AND r.route_type <> $3
+        LIMIT 1
+    ) r
+)
+SELECT DISTINCT d.stop_id, r.route_id, r.route_type, r.agency_id
+FROM stop_rows d
+JOIN metadata m USING (onestop_feed_id, attempt_id, direction_pattern_id)
+JOIN eligible_routes r USING (onestop_feed_id, attempt_id, route_id)
+"#;
+
+impl NearbyDirectionStorage {
+    fn from_catalog(check: DirectionStorageCheck) -> Result<Self, String> {
+        if check.legacy_table {
+            Ok(Self::Uncompacted)
+        } else if check.cutover_view && check.compact_table {
+            Ok(Self::Compact)
+        } else {
+            Err("Nearby departures: no verified physical direction table layout".into())
+        }
+    }
+
+    fn rows_sql(self) -> &'static str {
+        match self {
+            Self::Compact => COMPACT_DIRECTION_ROWS_SQL,
+            Self::Uncompacted => UNCOMPACTED_DIRECTION_ROWS_SQL,
+        }
+    }
+
+    fn priority_sql(self) -> String {
+        let prefix = match self {
+            Self::Compact => COMPACT_PRIORITY_PREFIX,
+            Self::Uncompacted => UNCOMPACTED_PRIORITY_PREFIX,
+        };
+        format!("{prefix}{PRIORITY_ROUTE_SUFFIX}")
+    }
+}
 
 // Both embedded structs read the same itinerary_pattern_id column; the
 // complete-key join above guarantees the two IDs would be identical.
@@ -597,6 +755,12 @@ pub async fn prepare_nearby(
     let connection_start = Instant::now();
     let mut conn = pool.get().await.map_err(|e| e.to_string())?;
     let db_connection_time = connection_start.elapsed();
+    let direction_storage = NearbyDirectionStorage::from_catalog(
+        sql_query(DIRECTION_STORAGE_SQL)
+            .get_result::<DirectionStorageCheck>(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?,
+    )?;
     let input_point = geo::Point::new(query.lon, query.lat);
     let radius = query.radius.unwrap_or(5000.0);
     let spatial_resolution = crate::make_degree_length_as_distance_from_point(&input_point, radius);
@@ -647,6 +811,7 @@ pub async fn prepare_nearby(
     Ok(PreparedNearby {
         query,
         stops,
+        direction_storage,
         distance_limits,
         number_of_unique_osm_stations,
         start,
@@ -660,6 +825,7 @@ pub async fn prepare_nearby(
 pub struct PreparedNearby {
     query: NearbyFromCoordsV3,
     stops: Vec<crate::models::Stop>,
+    direction_storage: NearbyDirectionStorage,
     distance_limits: DepartureDistanceLimits,
     number_of_unique_osm_stations: usize,
     start: Instant,
@@ -1043,11 +1209,13 @@ impl PreparedNearby {
             );
 
             let selection = selection.clone();
+            let direction_storage = self.direction_storage;
             let sql_timings_for_chateau = sql_timings.clone();
             chateau_futures.push(async move {
                 fetch_chateau_data(
                     pool,
                     chateau_clone,
+                    direction_storage,
                     stop_ids_vec,
                     dep_time,
                     aspen_chateau_cache_clone,
@@ -1309,6 +1477,7 @@ impl PreparedNearby {
 async fn fetch_chateau_data(
     pool: Arc<CatenaryPostgresPool>,
     chateau: String,
+    direction_storage: NearbyDirectionStorage,
     stop_ids: Vec<String>,
     departure_time_chrono: chrono::DateTime<chrono::Utc>,
     aspen_chateau_cache: Arc<crate::aspen::lib::AspenChateauCache>,
@@ -1378,20 +1547,17 @@ async fn fetch_chateau_data(
         }
 
         if !stops_to_check.is_empty() {
-            let direction_rows: Vec<crate::models::DirectionPatternRow> = timed_nearby_sql!(
+            let direction_rows: Vec<NearbyDirectionRow> = timed_nearby_sql!(
                     sql_timings,
                     request_started,
                     &chateau,
                     "nearest_direction_rows",
                     stops_to_check.len(),
                     pool,
-                    crate::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                        .filter(crate::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
-                        .filter(
-                            crate::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stops_to_check),
-                        )
-                        .select(crate::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS),
-                    crate::models::DirectionPatternRow
+                    sql_query(direction_storage.rows_sql())
+                        .bind::<Text, _>(&chateau)
+                        .bind::<Array<Text>, _>(&stops_to_check),
+                    NearbyDirectionRow
                 )
             .unwrap_or_default();
 
@@ -1426,7 +1592,7 @@ async fn fetch_chateau_data(
     // Instead of fetching all trips then filtering, we calculate Active Services first.
 
     // A. Fetch Direction & Itinerary Meta
-    let direction_rows_list: Vec<crate::models::DirectionPatternRow> =
+    let direction_rows_list: Vec<NearbyDirectionRow> =
         load_pattern_batches(&final_stop_ids, &query_slots, |stop_batch| async {
             timed_nearby_sql!(
                 sql_timings,
@@ -1435,11 +1601,10 @@ async fn fetch_chateau_data(
                 "direction_rows",
                 stop_batch.len(),
                 pool,
-                crate::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                    .filter(crate::schema::gtfs::source_direction_pattern::chateau.eq(&chateau))
-                    .filter(crate::schema::gtfs::source_direction_pattern::stop_id.eq_any(stop_batch))
-                    .select(crate::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS),
-                crate::models::DirectionPatternRow
+                sql_query(direction_storage.rows_sql())
+                    .bind::<Text, _>(&chateau)
+                    .bind::<Array<Text>, _>(stop_batch),
+                NearbyDirectionRow
             )
         })
         .await
@@ -1832,15 +1997,6 @@ async fn fetch_chateau_data(
     let mut direction_meta: BTreeMap<String, crate::models::DirectionPatternMeta> = BTreeMap::new();
     for dm in direction_meta_result {
         direction_meta.insert(dm.direction_pattern_id.clone(), dm);
-    }
-
-    let mut direction_rows: BTreeMap<String, Vec<crate::models::DirectionPatternRow>> =
-        BTreeMap::new();
-    for dr in direction_rows_list {
-        direction_rows
-            .entry(dr.direction_pattern_id.clone())
-            .or_default()
-            .push(dr);
     }
 
     let mut routes: BTreeMap<String, crate::models::Route> = BTreeMap::new();
@@ -2852,44 +3008,23 @@ impl PreparedNearby {
             }
         }
         let priority_timings = self.priority_sql_timings.clone();
+        let direction_storage = self.direction_storage;
         let request_started = self.start;
         let parts: Vec<Vec<RouteCandidate>> = futures::stream::iter(by_chateau)
             .map(|(chateau, distances)| {
                 let pool = pool.clone();
                 let priority_timings = priority_timings.clone();
                 async move {
-                    use crate::schema::gtfs::{
-                        source_direction_pattern as rows, source_direction_pattern_meta as meta,
-                        source_routes as routes,
-                    };
                     let ids: Vec<String> = distances.keys().cloned().collect();
                     let input_ids = ids.len();
                     let checkout_started = Instant::now();
                     let mut conn = pool.get().await.map_err(|e| e.to_string())?;
                     let sql_started = Instant::now();
-                    let sql_result = rows::table
-                        .inner_join(
-                            meta::table.on(rows::chateau
-                                .eq(meta::chateau)
-                                .and(rows::source_id.eq(meta::source_id))
-                                .and(rows::direction_pattern_id.eq(meta::direction_pattern_id))),
-                        )
-                        .inner_join(
-                            routes::table.on(routes::chateau
-                                .eq(meta::chateau)
-                                .and(routes::source_id.eq(meta::source_id))
-                                .and(routes::route_id.nullable().eq(meta::route_id))),
-                        )
-                        .filter(rows::chateau.eq(&chateau))
-                        .filter(rows::stop_id.eq_any(ids))
-                        .filter(routes::route_type.ne(COACH_ROUTE_TYPE))
-                        .select((
-                            rows::stop_id,
-                            routes::route_id,
-                            routes::route_type,
-                            routes::agency_id,
-                        ))
-                        .load::<(CompactString, CompactString, i16, Option<String>)>(&mut conn)
+                    let sql_result = sql_query(direction_storage.priority_sql())
+                        .bind::<Text, _>(&chateau)
+                        .bind::<Array<Text>, _>(&ids)
+                        .bind::<SmallInt, _>(COACH_ROUTE_TYPE)
+                        .load::<NearbyPriorityRouteRow>(&mut conn)
                         .await;
                     record_sql_timing(
                         &priority_timings,
@@ -2904,7 +3039,11 @@ impl PreparedNearby {
                     let rows = sql_result.map_err(|e| e.to_string())?;
                     Ok::<_, String>(
                         rows.into_iter()
-                            .filter_map(|(stop, route, mode, agency_id)| {
+                            .filter_map(|row| {
+                                let NearbyPriorityRouteRow {
+                                    stop_id: stop, route_id: route,
+                                    route_type: mode, agency_id,
+                                } = row;
                                 let (distance, key) = distances.get(stop.as_str())?;
                                 if !limits.allows(mode, *distance) {
                                     return None;
@@ -3345,6 +3484,40 @@ mod nearby_metadata_projection_tests {
     }
 
     #[test]
+    fn direct_direction_storage_selects_only_the_authoritative_physical_table() {
+        for (legacy_table, cutover_view, compact_table, expected) in [
+            (true, false, false, Ok(NearbyDirectionStorage::Uncompacted)),
+            (true, false, true, Ok(NearbyDirectionStorage::Uncompacted)),
+            (false, true, true, Ok(NearbyDirectionStorage::Compact)),
+        ] {
+            assert_eq!(NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
+                legacy_table, cutover_view, compact_table,
+            }), expected);
+        }
+        assert!(NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
+            legacy_table: false, cutover_view: false, compact_table: true,
+        }).is_err());
+        assert!(NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
+            legacy_table: false, cutover_view: true, compact_table: false,
+        }).is_err());
+        let compact = NearbyDirectionStorage::Compact;
+        assert!(compact.rows_sql().contains("FROM gtfs.direction_pattern_compact"));
+        assert!(!compact.rows_sql().contains("source_registry"));
+        let priority = compact.priority_sql();
+        assert!(priority.contains("FROM gtfs.direction_pattern_compact"));
+        assert!(priority.contains("SELECT DISTINCT source_id FROM compact_rows"));
+        assert!(priority.contains("FROM gtfs.direction_pattern_meta"));
+        assert!(priority.contains("FROM gtfs.routes"));
+        for sql in [compact.rows_sql(), priority.as_str()] {
+            assert!(!sql.contains("gtfs.source_direction_pattern"));
+            assert!(!sql.contains("gtfs.source_routes"));
+        }
+        let old = NearbyDirectionStorage::Uncompacted.priority_sql();
+        assert!(old.contains("FROM gtfs.direction_pattern\n"));
+        assert!(!old.contains("source_registry"));
+    }
+
+    #[test]
     fn stop_first_itinerary_sql_has_materialization_fences() {
         let sql = NEARBY_ITINERARY_SQL;
         for cte in [
@@ -3359,8 +3532,11 @@ mod nearby_metadata_projection_tests {
         assert_eq!(sql.matches("OFFSET 0").count(), 2);
         assert!(!sql.contains("trip_ids"));
         assert!(sql.contains("ip.stop_id = ANY($2)"));
-        assert!(sql.contains("im.source_id = k.source_id"));
-        assert!(sql.contains("r.source_id = k.source_id"));
+        assert!(sql.contains("im.onestop_feed_id = k.onestop_feed_id"));
+        assert!(sql.contains("im.attempt_id = k.attempt_id"));
+        assert!(sql.contains("r.onestop_feed_id = k.onestop_feed_id"));
+        assert!(sql.contains("r.attempt_id = k.attempt_id"));
+        assert!(!sql.contains("gtfs.source_"));
         assert!(sql.contains("im.direction_pattern_id = ANY($3)"));
         assert!(sql.contains("$4::text[] IS NULL"));
         assert!(sql.contains("r.route_type <> ALL(ARRAY[0, 1, 3]::smallint[])"));
@@ -3432,12 +3608,6 @@ INSERT INTO itinerary_pattern (
 ) VALUES
     ('f1', 'a1', 'same', 1, 30, 40, 'far', 'test', 2::oid, 0, 0),
     ('f1', 'a1', 'same', 2, 50, 60, 'near', 'test', 3::oid, 0, 0);
-CREATE TEMP TABLE source_registry (source_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, onestop_feed_id text NOT NULL, attempt_id text NOT NULL, UNIQUE(onestop_feed_id, attempt_id));
-INSERT INTO source_registry (onestop_feed_id, attempt_id)
-SELECT DISTINCT onestop_feed_id, attempt_id FROM itinerary_pattern_meta;
-CREATE TEMP VIEW source_itinerary_pattern AS SELECT s.source_id, t.* FROM itinerary_pattern t JOIN source_registry s USING (onestop_feed_id, attempt_id);
-CREATE TEMP VIEW source_itinerary_pattern_meta AS SELECT s.source_id, t.* FROM itinerary_pattern_meta t JOIN source_registry s USING (onestop_feed_id, attempt_id);
-CREATE TEMP VIEW source_routes AS SELECT s.source_id, t.* FROM routes t JOIN source_registry s USING (onestop_feed_id, attempt_id);
 
 "#,
         )
