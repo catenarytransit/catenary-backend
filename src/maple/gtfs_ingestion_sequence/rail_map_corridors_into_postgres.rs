@@ -5,7 +5,6 @@ use crate::shapes_reader::MmapShapeReader;
 use catenary::maple_syrup::DirectionPattern;
 use catenary::models::RailMapCorridor;
 use catenary::postgres_tools::CatenaryPostgresPool;
-use catenary::schema::gtfs::rail_map_corridors::dsl::rail_map_corridors;
 use diesel_async::RunQueryDsl;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -314,14 +313,11 @@ impl Writer<'_> {
 
 async fn insert_rows(
     conn: &mut diesel_async::AsyncPgConnection,
+    source_id: i32,
     rows: &[RailMapCorridor],
 ) -> Result<()> {
     for batch in rows.chunks(250) {
-        diesel::insert_into(rail_map_corridors)
-            .values(batch)
-            .on_conflict_do_nothing()
-            .execute(conn)
-            .await?;
+        catenary::source_writers::insert_rail_map_corridors(conn, source_id, batch).await?;
     }
     Ok(())
 }
@@ -343,6 +339,7 @@ pub async fn write_rail_map_corridors(
         gtfs,
     };
     let mut conn = pool.get().await?;
+    let source_id = catenary::source_writers::require(&mut conn, feed_id, attempt_id).await?;
     let mut grouped: BTreeMap<Group, Vec<&gtfs_structures::Route>> = BTreeMap::new();
     let mut independent = Vec::new();
     for route in gtfs.routes.values() {
@@ -434,7 +431,7 @@ pub async fn write_rail_map_corridors(
                 // successfully represented. For grouped map routes this
                 // flag is disabled only after the replacement graph is written.
                 count += rows.len();
-                insert_rows(&mut conn, &rows).await?;
+                insert_rows(&mut conn, source_id, &rows).await?;
                 if combine && !rows.is_empty() {
                     display_route_ids.push(route.id.clone());
                     if let Some(geometry) = display_geometry {
@@ -455,7 +452,7 @@ pub async fn write_rail_map_corridors(
             );
             let rows = writer.rows(edges, group.route_type, group.agency.as_deref(), None, false);
             count += rows.len();
-            insert_rows(&mut conn, &rows).await?;
+            insert_rows(&mut conn, source_id, &rows).await?;
         }
         if !display_edges.is_empty() && (group.colour.is_none() || display_route_ids.len() > 1) {
             // Route memberships are unioned by the existing station-normalized
@@ -490,7 +487,7 @@ pub async fn write_rail_map_corridors(
                     false,
                 );
                 count += rows.len();
-                insert_rows(&mut conn, &rows).await?;
+                insert_rows(&mut conn, source_id, &rows).await?;
             }
             let mut rows = writer.rows(
                 edges,
@@ -520,10 +517,9 @@ pub async fn write_rail_map_corridors(
             display_route_ids.retain(|id| represented.contains(id.as_str()));
             if !rows.is_empty() {
                 count += rows.len();
-                insert_rows(&mut conn, &rows).await?;
-                diesel::sql_query("UPDATE gtfs.rail_map_corridors SET use_for_map = false WHERE onestop_feed_id = $1 AND attempt_id = $2 AND scope = 'route' AND route_id = ANY($3)")
-                    .bind::<diesel::sql_types::Text,_>(feed_id)
-                    .bind::<diesel::sql_types::Text,_>(attempt_id)
+                insert_rows(&mut conn, source_id, &rows).await?;
+                diesel::sql_query("SELECT gtfs.source_hide_corridor_routes($1,$2)")
+                    .bind::<diesel::sql_types::Integer,_>(source_id)
                     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>,_>(&display_route_ids)
                     .execute(&mut conn).await?;
             }
@@ -555,7 +551,7 @@ pub async fn write_rail_map_corridors(
             };
             let rows = writer.rows(edges, rt, None, Some(&route.id), false);
             count += rows.len();
-            insert_rows(&mut conn, &rows).await?;
+            insert_rows(&mut conn, source_id, &rows).await?;
         }
     }
     println!("Rail corridors {feed_id}: {count} rows, {skipped} routes retained as raw shapes");

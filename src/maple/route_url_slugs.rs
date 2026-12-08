@@ -219,33 +219,29 @@ pub async fn recompute_for_unified_agencies(
     }
 
     let mut updated = 0usize;
+    let mut source_cache = AHashMap::<(String,String),i32>::new();
     for chunk in assignments.chunks(UPDATE_CHUNK_SIZE) {
-        let feed_ids = chunk.iter().map(|row| row.0.clone()).collect::<Vec<_>>();
-        let attempt_ids = chunk.iter().map(|row| row.1.clone()).collect::<Vec<_>>();
+        let mut sources = Vec::with_capacity(chunk.len());
+        for (feed, attempt, _, _) in chunk {
+            let key = (feed.clone(), attempt.clone());
+            let source_id = match source_cache.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let id = catenary::source_writers::require(&mut conn, feed, attempt).await?;
+                    source_cache.insert(key, id);
+                    id
+                }
+            };
+            sources.push(source_id);
+        }
         let route_ids = chunk.iter().map(|row| row.2.clone()).collect::<Vec<_>>();
         let slugs = chunk.iter().map(|row| row.3.clone()).collect::<Vec<_>>();
-
-        updated += sql_query(
-            r#"
-            UPDATE gtfs.routes AS r
-            SET url_slug_for_unified_agency = u.slug
-            FROM unnest(
-                $1::text[],
-                $2::text[],
-                $3::text[],
-                $4::text[]
-            ) AS u(onestop_feed_id, attempt_id, route_id, slug)
-            WHERE r.onestop_feed_id = u.onestop_feed_id
-              AND r.attempt_id = u.attempt_id
-              AND r.route_id = u.route_id
-            "#,
-        )
-        .bind::<Array<Text>, _>(feed_ids)
-        .bind::<Array<Text>, _>(attempt_ids)
-        .bind::<Array<Text>, _>(route_ids)
-        .bind::<Array<Text>, _>(slugs)
-        .execute(&mut conn)
-        .await?;
+        updated += sql_query("SELECT gtfs.source_set_route_slugs($1,$2,$3) AS affected")
+            .bind::<Array<diesel::sql_types::Integer>,_>(sources)
+            .bind::<Array<Text>,_>(route_ids)
+            .bind::<Array<Text>,_>(slugs)
+            .get_result::<catenary::source_writers::Affected>(&mut conn)
+            .await?.count();
     }
 
     Ok(updated)

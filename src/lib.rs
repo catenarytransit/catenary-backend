@@ -57,6 +57,7 @@ pub mod ip_to_location;
 pub mod map_layer_category;
 pub mod maple_syrup;
 pub mod maple_v2_reader;
+pub mod source_writers;
 pub mod models;
 pub mod mta_gtfs_rt;
 pub mod pasque;

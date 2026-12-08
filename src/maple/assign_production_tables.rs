@@ -322,16 +322,11 @@ pub async fn assign_production_tables(
                 use catenary::schema::gtfs::ingested_static::dsl as ingested_static_columns;
                 use catenary::schema::gtfs::ingested_static::dsl::ingested_static;
 
-                use catenary::schema::gtfs::shapes::dsl as shapes_columns;
-                use catenary::schema::gtfs::shapes::dsl::shapes;
-
-                use catenary::schema::gtfs::stops::dsl as stops_columns;
-                use catenary::schema::gtfs::stops::dsl::stops;
-
                 //determine which one is active for map queries. All retained
                 // attempts stay in production; only the attempt whose effective
                 // feed_info date range contains today is spatially queriable.
                 for production_list_id in production_list_ids {
+                    let source_id = catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
                     let is_this_feed_spatial_queriable = current_feed_id
                         .as_ref()
                         .map(|current_feed_id| current_feed_id == &production_list_id)
@@ -342,62 +337,22 @@ pub async fn assign_production_tables(
                     // enter the map's partial spatial indexes.
                     let raw_shapes_queryable =
                         raw_shapes_spatially_queryable(&feed_id, is_this_feed_spatial_queriable);
-                    let _ = diesel::update(
-                        shapes
-                            .filter(shapes_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(shapes_columns::attempt_id.eq(&production_list_id))
-                            .filter(shapes_columns::allowed_spatial_query.ne(raw_shapes_queryable)),
-                    )
-                    .set(shapes_columns::allowed_spatial_query.eq(raw_shapes_queryable))
-                    .execute(conn)
-                    .await?;
-
-                    diesel::sql_query("UPDATE gtfs.rail_map_corridors SET allowed_spatial_query = $1 WHERE onestop_feed_id = $2 AND attempt_id = $3")
-                        .bind::<diesel::sql_types::Bool, _>(is_this_feed_spatial_queriable)
-                        .bind::<diesel::sql_types::Text, _>(&feed_id)
-                        .bind::<diesel::sql_types::Text, _>(&production_list_id)
-                        .execute(conn).await?;
-
-                    // Other feeds still need the overview raw-shape fallback.
-                    // National Rail never consults rail_segmented, so skip this
-                    // coverage calculation and its shape updates altogether.
-                    if feed_id != "f-networkrail" {
-                        // Cache complete route coverage once per attempt, rather than
-                        // probing the segment table for every raw shape in every tile.
-                        // Mixed or unknown memberships must remain eligible for fallback.
-                        diesel::sql_query(r#"
-                            WITH covered AS MATERIALIZED (
-                                SELECT DISTINCT route_id
-                                FROM gtfs.rail_map_corridors
-                                WHERE onestop_feed_id = $1 AND attempt_id = $2
-                                  AND scope = 'route' AND route_id IS NOT NULL
-                            )
-                            UPDATE gtfs.shapes raw
-                            SET rail_segmented = (
-                                NOT coalesce(raw.stop_to_stop_generated, false)
-                                AND coalesce(cardinality(raw.routes), 0) > 0
-                                AND NOT EXISTS (
-                                    SELECT 1 FROM unnest(raw.routes) AS r(id)
-                                    WHERE NOT EXISTS (SELECT 1 FROM covered c WHERE c.route_id = r.id)
-                                )
-                            )
-                            WHERE raw.onestop_feed_id = $1 AND raw.attempt_id = $2
-                              AND raw.route_type IN (0,1,2,5,7,12)
-                        "#)
-                            .bind::<diesel::sql_types::Text, _>(&feed_id)
-                            .bind::<diesel::sql_types::Text, _>(&production_list_id)
+                    for (table, allowed) in [
+                        ("shapes", raw_shapes_queryable),
+                        ("rail_map_corridors", is_this_feed_spatial_queriable),
+                        ("stops", is_this_feed_spatial_queriable),
+                    ] {
+                        diesel::sql_query("SELECT gtfs.source_set_spatial($1,$2,$3)")
+                            .bind::<diesel::sql_types::Text,_>(table)
+                            .bind::<diesel::sql_types::Integer,_>(source_id)
+                            .bind::<diesel::sql_types::Bool,_>(allowed)
                             .execute(conn).await?;
                     }
-
-                    //update the stops to be queriable
-                    let _ = diesel::update(
-                        stops
-                            .filter(stops_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(stops_columns::attempt_id.eq(&production_list_id)),
-                    )
-                    .set(stops_columns::allowed_spatial_query.eq(is_this_feed_spatial_queriable))
-                    .execute(conn)
-                    .await?;
+                    if feed_id != "f-networkrail" {
+                        diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
+                            .bind::<diesel::sql_types::Integer,_>(source_id)
+                            .execute(conn).await?;
+                    }
 
                     let _ = diesel::update(
                         ingested_static
@@ -413,6 +368,7 @@ pub async fn assign_production_tables(
                 }
 
                 for drop_id in drop_attempt_list_transaction {
+                    let source_id = catenary::source_writers::require(conn, feed_id, &drop_id).await?;
                     let _ = diesel::update(
                         ingested_static
                             .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
@@ -425,28 +381,10 @@ pub async fn assign_production_tables(
                     .execute(conn)
                     .await?;
 
-                    //delete all the shapes
-                    let _ = diesel::delete(
-                        shapes
-                            .filter(shapes_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(shapes_columns::attempt_id.eq(&drop_id)),
-                    )
-                    .execute(conn)
-                    .await?;
-
-                    diesel::sql_query("DELETE FROM gtfs.rail_map_corridors WHERE onestop_feed_id = $1 AND attempt_id = $2")
-                        .bind::<diesel::sql_types::Text, _>(&feed_id)
-                        .bind::<diesel::sql_types::Text, _>(&drop_id)
-                        .execute(conn).await?;
-
-                    //delete all the stops
-                    let _ = diesel::delete(
-                        stops
-                            .filter(stops_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(stops_columns::attempt_id.eq(&drop_id)),
-                    )
-                    .execute(conn)
-                    .await?;
+                    // Preserve existing spatial retirement order, scoped to exact source.
+                    for table in ["shapes", "rail_map_corridors", "stops"] {
+                        catenary::source_writers::delete_rows(conn, table, &[source_id]).await?;
+                    }
                 }
 
                 Ok(())
