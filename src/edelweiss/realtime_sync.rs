@@ -25,7 +25,6 @@ use catenary::routing_common::realtime_source::{
     RoutingTripUpdate,
 };
 use catenary::routing_common::route_manager::Router;
-use catenary::routing_common::routing_regions::RoutingRegionsConfig;
 use catenary::routing_common::timetable::SourceIdx;
 use futures::StreamExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -195,12 +194,11 @@ fn record_rejection(slot: &mut Option<ResolveIssue>, issue: ResolveIssue) {
 }
 
 impl RealtimeSources {
-    pub fn from_router(router: &Router, routing_config: &Path) -> Result<Self> {
+    pub fn from_router(router: &Router, _routing_config: &Path) -> Result<Self> {
         let mut region_sources = BTreeMap::new();
         let mut region_chateaux = BTreeMap::new();
         let mut region_snapshots = BTreeMap::new();
         let mut identity_catalogs = BTreeMap::new();
-        let config = RoutingRegionsConfig::load(routing_config)?;
         for region in &router.transit {
             let tt = region.timetable.view()?;
             let mut sources = Vec::with_capacity(tt.sources().len());
@@ -217,8 +215,7 @@ impl RealtimeSources {
                 .collect();
             region_chateaux.insert(region.id.clone(), expected.clone());
             region_sources.insert(region.id.clone(), sources);
-            let timetable_path = config.timetable_path(routing_config, &region.id, None)?;
-            let sidecar_path = timetable_path.with_extension("rt-identities.bin");
+            let sidecar_path = region.timetable_path.with_extension("rt-identities.bin");
             if sidecar_path.is_file() {
                 let data = std::fs::read(&sidecar_path)
                     .with_context(|| format!("reading {}", sidecar_path.display()))?;

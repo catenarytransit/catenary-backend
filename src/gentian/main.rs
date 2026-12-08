@@ -257,12 +257,14 @@ fn main() -> Result<()> {
     }
 
     if let Some(path) = args.precompute_routing_index.as_deref() {
-        let output = catenary::routing_common::routing_index::build_for_timetable(path)?;
+        let path = catenary::routing_common::timetable_mmap::resolve_published(path)?;
+        let output = catenary::routing_common::routing_index::build_for_timetable(&path)?;
         println!("Published precomputed routing index {}", output.display());
         return Ok(());
     }
     if let Some(path) = args.inspect_timetable.as_deref() {
-        return inspect_timetable(path, &args.inspect_footpaths_at);
+        let path = catenary::routing_common::timetable_mmap::resolve_published(path)?;
+        return inspect_timetable(&path, &args.inspect_footpaths_at);
     }
     if args.list_timetable_sizes {
         let config = RoutingRegionsConfig::load(&args.regions_config)?;
