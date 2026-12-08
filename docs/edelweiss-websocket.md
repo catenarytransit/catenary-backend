@@ -75,12 +75,14 @@ when merging pages into the UI. Ignore events belonging to an abandoned request.
 Only reconstructed, cursor-validated journeys are published, after a completed
 PING/PONG sweep. A raw PING candidate is never sent. The first snapshot can
 contain one or several connections. It is not guaranteed within a fixed number
-of milliseconds: the first sweep and lightweight rendering must finish first.
+of milliseconds: the first sweep and presentation enrichment must finish first.
+Very short or heavily contended searches may send only the authoritative `complete`.
 
 Streaming keeps searching past the original minimum until the wall budget, an
 empty PING, the timetable edge, or Nigiri's six-day cursor cap. Page sizes bound
 the emitted result set while the search continues. The budget starts after OSR
-access/egress preparation and includes lightweight snapshot rendering, excluding final PostgreSQL enrichment and detailed geometry. With both directions,
+access/egress preparation and includes the lightweight snapshot handoff, not
+presentation SQL, rendering, socket delivery or final enrichment. With both directions,
 the first side receives half the remaining time; the other receives the remainder.
 The requested timestamp direction is searched first. This is a cooperative soft
 budget, checked at complete sweep boundaries, so a sweep can overrun it.
@@ -89,12 +91,31 @@ distinguish partial searches from natural completion. `complete` means the worke
 finished, not that every timetable connection was enumerated.
 
 Only new/changed provisional itinerary IDs are rendered during search. Snapshots
-carry `enrichmentPending: true`; optional route names, agency information,
-GTFS instance/sequence metadata and geometry may be absent or empty. Clients
-must replace the snapshot with the fully enriched `complete` response even
-if IDs are unchanged (`enrichmentPending: false`). The socket handles delivery/heartbeats
-on the async runtime; routing and enrichment run on blocking workers. A bounded
-two-message channel applies backpressure between those workers and the socket.
+fetch actual presentation metadata before publication: route names, route and
+fallback colours, headsigns and agencies are present when available in GTFS.
+They carry `enrichmentPending: true` because GTFS instance/stop-sequence
+reconstruction and detailed geometry are deferred. Clients must replace the
+snapshot with the authoritative `complete` response even if IDs are unchanged
+(`enrichmentPending: false`). The per-snapshot
+`debugOutput.snapshotMetadataMs` includes metadata lookup for new journeys.
+RAPTOR hands off reconstructed pages and statistics to a separate process-wide
+four-thread rendering pool. Per request, one render may be in flight and only
+the newest pending replacement page is retained. Slow SQL or client delivery
+can delay or coalesce provisional frames but never blocks the search callback.
+A failed provisional render stops further provisional enrichment for the request;
+the final render still attempts the authoritative response. When routing ends,
+obsolete queued work is discarded and any in-flight work is joined before the
+final response, so snapshots cannot arrive after `complete`. Cancellation is
+checked before and after rendering; an already-running SQL call is not
+forcibly interrupted. The socket handles delivery/heartbeats on the async
+runtime, and its two-message channel backpressures the renderer only.
+
+Final `debugOutput` includes `snapshotCoalesced`,
+`snapshotDiscardedAtFinish`, and `snapshotWorkerFailed`.
+`timings.raptor_ms` measures search wall time before the join,
+`snapshot_drain_ms` measures the post-search join, and `response_build_ms`
+and `metadata_ms` accumulate render work including overlapping provisional
+work. These phase durations must not be added to calculate request wall time.
 
 ## Scroll later and request earlier
 
