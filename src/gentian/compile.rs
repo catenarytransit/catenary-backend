@@ -900,6 +900,7 @@ fn compile_source(
 ) -> Result<()> {
     let stops = load_stops(client, source_id)?;
     let lookup = add_locations(tt, source_idx, &stops)?;
+    drop(stops); // The source-local lookup owns IDs; release the duplicate stop records now.
     let collect_bus = bus_coverage.is_some();
     // Only one ID per itinerary that actually emits a schedule, rather
     // than retaining directional metadata per expanded frequency trip.
@@ -1180,7 +1181,7 @@ fn load_platform_metadata(
         let id = tt
             .string(tt.location_id[i])
             .context("invalid GTFS stop id")?;
-        index.insert((source, id.to_owned()), i);
+        index.insert((source, id), i);
     }
     let mut out = vec![PlatformStopMeta::default(); tt.coordinates.len()];
     for (source_idx, (source, &source_id)) in sources.iter().zip(source_ids).enumerate() {
@@ -1213,7 +1214,7 @@ fn load_platform_metadata(
                 let id: String = r.get(0);
                 let code: String = r.get(1);
                 let routes: Vec<Option<String>> = r.get(2);
-                if let Some(&i) = index.get(&(u16::try_from(source_idx)?, id)) {
+                if let Some(&i) = index.get(&(u16::try_from(source_idx)?, id.as_str())) {
                     out[i] = PlatformStopMeta {
                         platform_code: code,
                         route_names: routes
@@ -1245,6 +1246,7 @@ pub fn build(
     scratch_dir: Option<&Path>,
     schedule_memory_mib: usize,
     prune_redundant_bus_footpaths: bool,
+    transfer_workers: usize,
 ) -> Result<()> {
     ensure!((1..=512).contains(&day_count), "invalid timetable horizon");
     for source in sources {
@@ -1336,7 +1338,7 @@ pub fn build(
     let spilled = tt.spill_for_osr(scratch_root)?;
     eprintln!("Gentian: timetable columns spilled elapsed_ms={}", stage.elapsed().as_millis());
     eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
-    let raw_transfers = super::footpaths::compute(
+    let (raw_transfers, osr_candidates) = super::footpaths::compute(
         osr_dir,
         &mut tt,
         spilled.string_pool_path(),
@@ -1345,6 +1347,7 @@ pub fn build(
         candidate_meters,
         bus_limit.as_ref(),
         scratch_root,
+        transfer_workers,
     )?;
     // compute() owns the router and both native match stores. All have
     // been dropped before closure and before schedule publication.
@@ -1357,6 +1360,7 @@ pub fn build(
         &raw_transfers, max_seconds, scratch_root,
         bus_limit.as_ref().map(|limit| (limit, tt.coordinates.as_slice())),
         bus_coverage.as_ref(),
+        transfer_workers,
     )?;
     eprintln!(
         "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
@@ -1368,6 +1372,7 @@ pub fn build(
     // Derive both CSR directions from the same already-pruned graph.
     let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
     let mut footpath_columns = spilled.sections();
+    footpath_columns.push(osr_candidates.section());
     footpath_columns.extend([
         catenary::routing_common::timetable::ExternalTimetableSection {
             name: "footpaths_out",
@@ -1390,6 +1395,7 @@ pub fn build(
         &footpath_columns,
     )?;
     drop(footpath_columns);
+    drop(osr_candidates);
     drop(incoming);
     drop(closed_transfers);
     drop(spilled);
