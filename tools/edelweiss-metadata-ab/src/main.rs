@@ -31,6 +31,19 @@ fn random(seed: &mut u64, n: usize) -> usize {
     (*seed % n as u64) as usize
 }
 
+// Compare exactly the fields the first snapshot promises; defer only
+// timing payloads/sequence offsets and geometry. Include known colours.
+fn presentation(value: &Value) -> Value {
+    let mut copy = value.clone();
+    for entry in copy.as_array_mut().expect("metadata entries") {
+        let obj = entry[1].as_object_mut().expect("TripInfo");
+        for field in ["shape", "stop_sequences", "first_departure_offset"] {
+            obj.remove(field);
+        }
+    }
+    copy
+}
+
 fn main() -> Result<()> {
     let url = std::env::var("DATABASE_URL")?;
     let output = std::env::var("METADATA_RESULTS")?;
@@ -84,6 +97,8 @@ fn main() -> Result<()> {
     for (keys, detailed, _) in cases.iter().take(30) {
         b(&url,keys,*detailed)?;
         c(&url,keys,*detailed)?;
+        baseline::run_first(&url,keys,false)?;
+        candidate::run_first(&url,keys,false)?;
     }
     let mut out = BufWriter::new(std::fs::File::create(output)?);
     let mut errors = 0;
@@ -103,17 +118,43 @@ fn main() -> Result<()> {
         };
         let parity = b1.1==b2.1 && b1.1==c1.1 && b1.1==c2.1
             && b1.1.as_array().is_some_and(|a| a.len()==keys.len());
-        if !parity {
+        let (fb1,fc1,fc2,fb2) = if id%2==0 {
+            let a=baseline::run_first(&url,keys,false)?;
+            let b=candidate::run_first(&url,keys,false)?;
+            let c=candidate::run_first(&url,keys,false)?;
+            let d=baseline::run_first(&url,keys,false)?;
+            (a,b,c,d)
+        } else {
+            let b=candidate::run_first(&url,keys,false)?;
+            let a=baseline::run_first(&url,keys,false)?;
+            let d=baseline::run_first(&url,keys,false)?;
+            let c=candidate::run_first(&url,keys,false)?;
+            (a,b,c,d)
+        };
+        let expected=presentation(&b1.1);
+        let first_parity = expected==presentation(&fb1.1)
+            && expected==presentation(&fb2.1)
+            && expected==presentation(&fc1.1)
+            && expected==presentation(&fc2.1)
+            && fc1.1.as_array().is_some_and(|entries| entries.iter().all(|entry|
+                entry[1]["shape"].as_array().is_some_and(|a| a.is_empty())
+                && entry[1]["stop_sequences"].as_array().is_some_and(|a| a.is_empty())
+                && entry[1]["first_departure_offset"].is_null()));
+        let known_colors = expected.as_array().unwrap().iter()
+            .filter(|entry| entry[1]["route_color"].is_string()).count();
+        if !parity || !first_parity {
             errors+=1;
             if errors<=5 {
                 std::fs::write(format!("benchmark-results/parity-{id}.json"),
-                    serde_json::to_vec_pretty(&json!({"baseline":b1.1,"candidate":c1.1}))?)?;
+                    serde_json::to_vec_pretty(&json!({"baseline":b1.1,"candidate":c1.1,"first_baseline":fb1.1,"first_candidate":fc1.1}))?)?;
             }
         }
         writeln!(out,"{}",json!({"id":id,"chateau":chateau,"size":keys.len(),
             "trip_ids":keys.iter().map(|k|&k.trip).collect::<Vec<_>>(),
             "detailed":detailed,"route_local":route_local,"parity":parity,
-            "baseline_ns":[b1.0,b2.0],"candidate_ns":[c1.0,c2.0]}))?;
+            "baseline_ns":[b1.0,b2.0],"candidate_ns":[c1.0,c2.0],
+            "first_parity":first_parity,"known_colors":known_colors,
+            "baseline_first_ns":[fb1.0,fb2.0],"candidate_first_ns":[fc1.0,fc2.0]}))?;
         if id%100==99 { out.flush()?; eprintln!("measured {} / 1000 ({} parity errors)",id+1,errors); }
     }
     out.flush()?;

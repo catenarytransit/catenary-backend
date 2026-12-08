@@ -9,7 +9,7 @@ metadata; do not add it to `metadata_ms` when calculating totals.
 Only trips present in returned journeys are queried. Keys are deduplicated with
 the compiled feed/attempt/trip identity, then grouped by chateau. One batch runs
 per chateau on a dedicated four-thread Rayon pool shared by all HTTP requests.
-At most four metadata database operations run simultaneously in this process. Every request queries PostgreSQL; no cross-request metadata result cache is used. Within each SQL batch, distinct trip, route, agency, itinerary pattern and Maple v2 structure keys are resolved once.
+At most four metadata database operations run simultaneously in this process. Every request queries PostgreSQL; no cross-request metadata result cache is used. Each batch deduplicates trip, route, agency, itinerary pattern and shape IDs before direct table reads.
 Each of the four workers reuses its PostgreSQL connection, discarding it on
 query error. Slow successful batches log queue, connection, query and decoding
 milliseconds separately. SQL errors retain the chateau context and fail the
@@ -29,12 +29,24 @@ the compiled attempt, and retains the mutually exclusive legacy fallback.
 Removing those physical keys would mix stop sequences between imports and
 could corrupt realtime boarding sequences and service-date reconstruction.
 
-Three prepared stages share one read-only repeatable-read snapshot:
-1. Narrow public metadata, without geometry or schedule payload joins.
-2. Deduplicated physical pattern timing and stop sequence reads.
-3. Deduplicated public shape reads, with geometry serialized only for selected
-   primary/fallback shapes in detailed mode. Rust assembles by key, decoding
-   each geometry once. Empty stages are skipped.
+First WebSocket snapshots synchronously hydrate route names, colours, agencies,
+headsigns and other presentation fields for new journey IDs. They defer full
+stop-sequence/timing reconstruction and detailed geometry until the final
+response. Existing request-local rendered-journey reuse remains; no persistent
+metadata cache is added.
+
+Independent prepared SELECTs read each raw presentation table using
+`chateau = $1 AND public_id = ANY($2)` and narrow projections. Rust joins only
+the returned rows in request-local maps. Direction and shape queries are
+skipped if both route colours are valid and detailed geometry is not requested.
+When fallback colours are needed, the shape colour query does not select
+geometry. The full response retains the physical timing and deduplicated
+geometry queries from the previous implementation. All stages use a shared
+read-only repeatable-read snapshot.
+
+The first snapshot now waits for presentation metadata. This trades the
+previous blank result for a populated result, and may delay the search under
+disk contention; there is no hard production latency guarantee.
 
 The dedicated connections reuse prepared generic plans to avoid repeating
 planning for every batch; no metadata result cache. Normal planner cost
@@ -50,8 +62,15 @@ functions from each revision with identical dependencies. It alternates order,
 measures only metadata (including database round trips and Rust decoding),
 checks every field of every result and reports p50, p95 and paired geometric
 speedup. It is not an HTTP/RAPTOR benchmark; worker contention and production
-disk latency are not reproduced. The required target is 1.5x geometric speedup
-and at least 25% lower p95. No speedup is assumed until CI passes.
+disk latency are not reproduced. The first-presentation A/B compares main's existing non-detailed hydration
+(main actually sends blank provisional metadata) with the candidate's actual
+presentation-only function. Both variants' full-response metadata is also
+compared. Gates: first-presentation p95 strictly below 1 ms and geometric
+speedup at least 1.25x; full non-detailed p95 below 1 ms; no >5% full p95
+regression; exact full and presentation parity and nonzero colour coverage.
+Detailed geometry is reported separately and is not subject to the absolute
+1 ms gate. These are warm-connection, local database measurements, not a
+production guarantee. No speedup is assumed until CI passes.
 
 The standalone PostgreSQL fixture test checks public keys, missing trips,
 physical timing fallback, and geometry deduplication. See

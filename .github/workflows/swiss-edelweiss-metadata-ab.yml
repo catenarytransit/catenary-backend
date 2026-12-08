@@ -3,7 +3,8 @@ name: Swiss Edelweiss metadata A/B
 on:
   pull_request:
     paths:
-      - 'src/edelweiss/motis_response.rs'
+      - 'src/edelweiss/**'
+      - 'tools/edelweiss-stream-check/**'
       - 'migrations/**'
       - 'tools/edelweiss-metadata-ab/**'
       - 'tools/test_edelweiss_metadata.mjs'
@@ -100,6 +101,9 @@ jobs:
           set -euo pipefail
           PGLITE_MODULE=/tmp/edelweiss-test/node_modules/@electric-sql/pglite/dist/index.js node tools/test_edelweiss_metadata.mjs | tee benchmark-results/sql-regressions.log
           cargo build --release --bin maple --bin edelweiss
+          cargo test --release --bin edelweiss provisional_snapshots_include_presentation_metadata_but_defer_timing_and_geometry
+          cargo test --release --bin edelweiss metadata_lookups_do_not_filter_on_compiled_attempts
+          cargo test --release --manifest-path tools/edelweiss-stream-check/Cargo.toml
       - name: Compile both exact metadata implementations in one harness
         run: |
           set -euo pipefail
@@ -120,7 +124,7 @@ jobs:
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'ANALYZE'
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT chateau,onestop_feed_id,attempt_id,count(*) FROM gtfs.trips_compressed GROUP BY 1,2,3" | tee benchmark-results/import-summary.txt
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname='gtfs' AND tablename IN ('trips_compressed','routes','agencies','itinerary_pattern_meta','direction_pattern_meta','maple_v2_trip_major','maple_v2_stop_unified','shapes','itinerary_pattern')" > benchmark-results/indexes.txt
-      - name: Measure query and decode only (1000 paired batches)
+      - name: Measure first-snapshot and full metadata (1000 paired batches)
         run: |
           set -uo pipefail
           tools/edelweiss-metadata-ab/target/release/edelweiss-metadata-ab 2>&1 | tee benchmark-results/benchmark.log
