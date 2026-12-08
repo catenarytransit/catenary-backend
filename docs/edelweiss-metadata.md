@@ -15,17 +15,10 @@ query error. Slow successful batches log queue, connection, query and decoding
 milliseconds separately. SQL errors retain the chateau context and fail the
 request as before.
 
-Trip and route candidates use chateau and public GTFS IDs. Feed identity is a
-preference when IDs collide within a chateau, so an unrelated feed cannot replace
-an available matching source. If the compiled feed ID is no longer present, a
-matching GTFS ID in the same chateau can provide metadata. Import ranking still
-prefers completed production imports over incomplete/newer imports within that
-source. Compiled attempt IDs only identify response legs and never filter DB rows.
+Trip, route and agency candidates use chateau and public GTFS IDs only. Compiled feed and attempt IDs are response correlation keys, not lookup filters or ranking preferences. Completed production imports win over incomplete imports, with recency breaking ties (trip route match takes precedence). Duplicate public IDs within a chateau may resolve to a different feed.
 
 Parameterized lateral lookups probe the physical trip and route tables by
-chateau and public GTFS ID. Import ranking is applied only to matching rows. Once a trip or route is
-selected, its feed/attempt provenance keeps agency, pattern and shape joins
-unambiguous. GTFS agency and shape IDs can repeat between feeds and attempts.
+chateau and public GTFS ID. Import ranking is applied only to matching rows. Once a trip is selected, its physical feed/attempt provenance keeps pattern and shape joins unambiguous and permits full primary-key probes. Agency lookup is chateau-scoped. GTFS agency and shape IDs can repeat between feeds and attempts.
 Non-detailed responses retain shape color fallbacks but skip `ST_AsGeoJSON` and
 shape transfer/decoding.
 
