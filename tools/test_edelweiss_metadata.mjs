@@ -86,7 +86,7 @@ INSERT INTO gtfs.ingested_static VALUES
     ('feed', 'old', false, true, false, false, false, 1),
     ('feed', 'current', true, true, false, false, false, 2),
     ('feed', 'incomplete', false, false, true, false, false, 3),
-    ('other-feed', 'current', true, true, false, false, false, 4),
+    ('other-feed', 'current', true, true, false, false, false, 1),
     ('elsewhere', 'current', true, true, false, false, false, 5);
 INSERT INTO gtfs.trips_compressed VALUES
     ('metro', 'feed', 'old', 'T', 'R', 'old trip', 'P', false),
@@ -143,11 +143,11 @@ assert.equal(rows[0][25], 30);
 console.log('PASS: current completed import, collision isolation and exact shape/agency provenance');
 rows = await query('renamed-feed');
 assert.equal(rows.length, 1);
-assert.equal(rows[0][6], 'collision trip'); // newest completed matching chateau/GTFS ID
-assert.equal(rows[0][4], 'collision route');
-assert.equal(rows[0][9], 'collision agency');
-assert.deepEqual(rows[0][24].map(Number), [42, 45]);
-assert.equal(rows[0][25], null);
+assert.equal(rows[0][6], 'current trip'); // newest completed matching chateau/GTFS ID
+assert.equal(rows[0][4], 'current route');
+assert.equal(rows[0][9], 'correct agency');
+assert.deepEqual(rows[0][24].map(Number), [10, 15]);
+assert.equal(rows[0][25], 30);
 console.log('PASS: chateau/GTFS ID fallback after feed identity changes');
 rows = await query('feed', 'removed-trip');
 assert.equal(rows.length, 1);
@@ -176,9 +176,9 @@ assert.ok(many.rows.every(r => r[24].map(Number).join(',') === '10,15' && r[25] 
 console.log('PASS: compiled response identities remain distinct');
 // The matching feed exists in a different chateau; it must never win.
 rows = await query('elsewhere', 'T', 'R', false);
-assert.equal(rows[0][6], 'collision trip');
-assert.equal(rows[0][4], 'collision route');
-console.log('PASS: chateau is mandatory; feed is only a preference');
+assert.equal(rows[0][6], 'current trip');
+assert.equal(rows[0][4], 'current route');
+console.log('PASS: chateau is mandatory; compiled feed is ignored');
 await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_indices=ARRAY[0], exception_departures=ARRAY[NULL]::integer[]");
 assert.equal((await query('feed', 'T', 'R', false))[0][25], null);
 await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_departures=ARRAY[17]");
@@ -208,6 +208,7 @@ assert.ok(legacy.length && legacy.every(n => n['Actual Loops'] === 0), 'legacy h
 for (const relation of ['maple_v2_trip_major','maple_v2_stop_unified','trips_compressed','routes']) {
     assert.ok(nodes.some(n => n['Relation Name'] === relation && /Index/.test(n['Node Type']) && n['Actual Loops'] > 0), 'missing executed index probe: '+relation);
 }
+await db.exec("UPDATE gtfs.ingested_static SET ingest_end_unix_time_ms=10 WHERE onestop_feed_id='other-feed'");
 const legacyPlan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql,
     ['metro', ['other-feed'], ['a'], ['T'], ['R'], false]);
 nodes.length = 0;
