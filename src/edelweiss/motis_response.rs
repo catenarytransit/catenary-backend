@@ -17,34 +17,77 @@ use postgres::{Client, NoTls, Statement};
 use prost::Message;
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 const METADATA_SQL: &str = r#"
 WITH wanted AS MATERIALIZED (
     SELECT * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
         AS w(feed, attempt, trip, route_id)
-), selected_trips AS MATERIALIZED (
-    SELECT wanted.*, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
+), trip_keys AS MATERIALIZED (
+    SELECT DISTINCT trip FROM wanted
+), trips AS MATERIALIZED (
+    SELECT k.trip, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
            t.route_id AS trip_route, t.trip_short_name, t.itinerary_pattern_id,
            t.direction_id, t.start_time, t.has_frequencies, t.frequencies
-    FROM wanted
+    FROM trip_keys k
     LEFT JOIN LATERAL (
-        -- Probe the physical (chateau, trip_id) index for this one trip.
-        SELECT tc.*
-        FROM gtfs.trips_compressed tc
-        WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
-        LIMIT 1
+        -- Plan the exact public-key lookup for total cost, rather than a
+        -- LIMIT 1 row goal that can favor a chateau-wide scan on skewed data.
+        WITH candidates AS MATERIALIZED (
+            SELECT tc.onestop_feed_id, tc.attempt_id, tc.route_id,
+                   tc.trip_short_name, tc.itinerary_pattern_id, tc.direction_id,
+                   tc.start_time, tc.has_frequencies, tc.frequencies
+            FROM gtfs.trips_compressed tc
+            WHERE tc.chateau = $1 AND tc.trip_id = k.trip
+        )
+        SELECT * FROM candidates LIMIT 1
     ) t ON TRUE
+), selected_trips AS MATERIALIZED (
+    SELECT w.*, t.trip_feed, t.trip_attempt, t.trip_route, t.trip_short_name,
+           t.itinerary_pattern_id, t.direction_id, t.start_time,
+           t.has_frequencies, t.frequencies,
+           COALESCE(NULLIF(w.route_id, ''), t.trip_route) AS selected_route
+    FROM wanted w
+    LEFT JOIN trips t ON t.trip = w.trip
+), route_keys AS MATERIALIZED (
+    SELECT DISTINCT selected_route AS route_id FROM selected_trips
+    WHERE selected_route IS NOT NULL
+), routes AS MATERIALIZED (
+    SELECT k.route_id, r.short_name, r.long_name, r.agency_id,
+           r.color, r.text_color, r.route_type
+    FROM route_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT rr.short_name, rr.long_name, rr.agency_id,
+                   rr.color, rr.text_color, rr.route_type
+            FROM gtfs.routes rr
+            WHERE rr.chateau = $1 AND rr.route_id = k.route_id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) r ON TRUE
+), agency_keys AS MATERIALIZED (
+    SELECT DISTINCT agency_id FROM routes WHERE agency_id IS NOT NULL
+), agencies AS MATERIALIZED (
+    SELECT k.agency_id, a.agency_name, a.agency_url
+    FROM agency_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT aa.agency_name, aa.agency_url
+            FROM gtfs.agencies aa
+            WHERE aa.chateau = $1 AND aa.agency_id = k.agency_id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) a ON TRUE
 ), pattern_keys AS MATERIALIZED (
     SELECT DISTINCT trip_feed, trip_attempt, itinerary_pattern_id
     FROM selected_trips
     WHERE trip_feed IS NOT NULL AND itinerary_pattern_id IS NOT NULL
-), pattern_details AS MATERIALIZED (
-    SELECT k.*, p.stop_sequences, p.first_departure_offset
+), pattern_storage AS MATERIALIZED (
+    SELECT k.*, v.structure_id, v.payload, v.byte_width,
+           v.exception_indices, v.exception_departures
     FROM pattern_keys k
-    -- A single exact unique-key probe determines the storage representation.
     LEFT JOIN LATERAL (
         SELECT v.structure_id, v.payload, v.byte_width,
                v.exception_indices, v.exception_departures
@@ -54,36 +97,47 @@ WITH wanted AS MATERIALIZED (
           AND v.itinerary_pattern_id = k.itinerary_pattern_id
         LIMIT 1
     ) v ON TRUE
+), structure_keys AS MATERIALIZED (
+    -- Many timing patterns share the same physical stop sequence.
+    SELECT DISTINCT trip_feed, trip_attempt, structure_id
+    FROM pattern_storage WHERE structure_id IS NOT NULL
+), structure_details AS MATERIALIZED (
+    SELECT k.*, s.stop_sequences, s.first_index
+    FROM structure_keys k
     CROSS JOIN LATERAL (
-        -- Branches are mutually exclusive: never read the huge legacy heap
-        -- for an itinerary that has a Maple v2 trip-major row.
-        SELECT s.stop_sequences,
-               CASE WHEN s.first_index IS NULL THEN NULL
-                    WHEN array_position(v.exception_indices, s.first_index) IS NULL
-                    THEN gtfs.maple_v2_primary(v.payload, v.byte_width, s.first_index)
-                    ELSE v.exception_departures[array_position(v.exception_indices, s.first_index)]
-               END AS first_departure_offset
-        FROM LATERAL (
-            SELECT COALESCE(array_agg(u.gtfs_stop_sequence ORDER BY u.stop_index),
-                            ARRAY[]::bigint[]) AS stop_sequences,
-                   min(u.stop_index) AS first_index
-            FROM gtfs.maple_v2_stop_unified u
-            WHERE v.structure_id IS NOT NULL
-              AND u.onestop_feed_id = k.trip_feed
-              AND u.attempt_id = k.trip_attempt
-              AND u.structure_id = v.structure_id
-        ) s
-        WHERE v.structure_id IS NOT NULL
-        UNION ALL
+        SELECT COALESCE(array_agg(u.gtfs_stop_sequence ORDER BY u.stop_index),
+                        ARRAY[]::bigint[]) AS stop_sequences,
+               min(u.stop_index) AS first_index
+        FROM gtfs.maple_v2_stop_unified u
+        WHERE u.onestop_feed_id = k.trip_feed
+          AND u.attempt_id = k.trip_attempt
+          AND u.structure_id = k.structure_id
+    ) s
+), legacy_keys AS MATERIALIZED (
+    SELECT trip_feed, trip_attempt, itinerary_pattern_id
+    FROM pattern_storage WHERE structure_id IS NULL
+), pattern_details AS MATERIALIZED (
+    SELECT v.trip_feed, v.trip_attempt, v.itinerary_pattern_id,
+           s.stop_sequences,
+           CASE WHEN s.first_index IS NULL THEN NULL
+                WHEN array_position(v.exception_indices, s.first_index) IS NULL
+                THEN gtfs.maple_v2_primary(v.payload, v.byte_width, s.first_index)
+                ELSE v.exception_departures[array_position(v.exception_indices, s.first_index)]
+           END AS first_departure_offset
+    FROM pattern_storage v
+    JOIN structure_details s USING (trip_feed, trip_attempt, structure_id)
+    UNION ALL
+    SELECT k.*, p.stop_sequences, p.first_departure_offset
+    FROM legacy_keys k
+    CROSS JOIN LATERAL (
         SELECT COALESCE(array_agg(r.gtfs_stop_sequence::bigint ORDER BY r.stop_sequence),
-                        ARRAY[]::bigint[]),
+                        ARRAY[]::bigint[]) AS stop_sequences,
                (array_agg(r.departure_time_since_start ORDER BY r.stop_sequence))[1]
+                   AS first_departure_offset
         FROM gtfs.itinerary_pattern r
-        WHERE v.structure_id IS NULL
-          AND r.onestop_feed_id = k.trip_feed
+        WHERE r.onestop_feed_id = k.trip_feed
           AND r.attempt_id = k.trip_attempt
           AND r.itinerary_pattern_id = k.itinerary_pattern_id
-        HAVING v.structure_id IS NULL
     ) p
 ), pattern_metadata AS MATERIALIZED (
     -- Geometry and presentation metadata belong to a pattern, not a trip.
@@ -126,7 +180,7 @@ WITH wanted AS MATERIALIZED (
     ) ds ON TRUE
 )
 SELECT t.feed, t.attempt, t.trip,
-       COALESCE(NULLIF(t.route_id, ''), t.trip_route, ''),
+       COALESCE(t.selected_route, ''),
        r.short_name, r.long_name, t.trip_short_name, pm.trip_headsign,
        r.agency_id, a.agency_name, a.agency_url, r.color, r.text_color,
        r.route_type, t.direction_id,
@@ -138,21 +192,10 @@ SELECT t.feed, t.attempt, t.trip,
 FROM selected_trips t
 LEFT JOIN pattern_details p ON p.trip_feed = t.trip_feed
     AND p.trip_attempt = t.trip_attempt AND p.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN LATERAL (
-    -- Direct chateau/route point lookup; no import registry or sorting.
-    SELECT rr.*
-    FROM gtfs.routes rr
-    WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
-    LIMIT 1
-) r ON TRUE
+LEFT JOIN routes r ON r.route_id = t.selected_route
 LEFT JOIN pattern_metadata pm ON pm.trip_feed = t.trip_feed
     AND pm.trip_attempt = t.trip_attempt AND pm.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN LATERAL (
-    SELECT aa.agency_name, aa.agency_url
-    FROM gtfs.agencies aa
-    WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-    LIMIT 1
-) a ON TRUE
+LEFT JOIN agencies a ON a.agency_id = r.agency_id
 "#;
 
 #[derive(Clone, Default)]
@@ -188,104 +231,6 @@ struct TripKey {
     attempt: String,
     trip: String,
     route: String,
-}
-
-impl TripKey {
-    fn response_key(&self) -> (String, String, String) {
-        (self.feed.clone(), self.attempt.clone(), self.trip.clone())
-    }
-
-    fn public_key(&self) -> (String, String, String) {
-        (self.chateau.clone(), self.trip.clone(), self.route.clone())
-    }
-
-    fn cache_key(&self, url: &str, detailed: bool) -> MetadataCacheKey {
-        (url.to_owned(), self.chateau.clone(), self.trip.clone(), self.route.clone(), detailed)
-    }
-}
-
-// Compiled feed/attempt IDs only correlate response legs. The public metadata
-// identity is scoped by database, chateau, trip, route and geometry mode.
-type MetadataCacheKey = (String, String, String, String, bool);
-const METADATA_CACHE_ENTRIES: usize = 4096;
-const METADATA_CACHE_TTL: Duration = Duration::from_secs(30);
-const METADATA_CACHE_ENTRY_BYTES: usize = 16 * 1024;
-
-struct MetadataCache {
-    entries: HashMap<MetadataCacheKey, TripInfo>,
-    order: VecDeque<(Instant, MetadataCacheKey)>,
-    max_entries: usize,
-    ttl: Duration,
-}
-
-impl MetadataCache {
-    fn new(max_entries: usize, ttl: Duration) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries,
-            ttl,
-        }
-    }
-
-    fn evict_oldest(&mut self) {
-        if let Some((_, key)) = self.order.pop_front() {
-            self.entries.remove(&key);
-        }
-    }
-
-    fn expire(&mut self, now: Instant) {
-        while self.order.front().is_some_and(|(inserted, _)| now.duration_since(*inserted) >= self.ttl) {
-            self.evict_oldest();
-        }
-    }
-
-    fn get(&mut self, key: &MetadataCacheKey, now: Instant) -> Option<TripInfo> {
-        self.expire(now);
-        self.entries.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: MetadataCacheKey, info: &TripInfo, now: Instant) {
-        self.expire(now);
-        // Never cache a missing trip, missing route or incomplete pattern.
-        // Avoid keeping large intercity shapes / frequency arrays resident.
-        if self.max_entries == 0 || self.entries.contains_key(&key)
-            || info.timezone.is_none() || info.route_type.is_none() || info.stop_sequences.is_empty()
-            || !metadata_cache_entry_fits(&key, info)
-        {
-            return;
-        }
-        while self.entries.len() >= self.max_entries {
-            self.evict_oldest();
-        }
-        self.order.push_back((now, key.clone()));
-        self.entries.insert(key, info.clone());
-    }
-}
-
-fn metadata_cache_entry_fits(key: &MetadataCacheKey, info: &TripInfo) -> bool {
-    let key_bytes = key.0.len() + key.1.len() + key.2.len() + key.3.len();
-    let strings = [
-        info.chateau.as_ref(), info.short_name.as_ref(), info.long_name.as_ref(),
-        info.trip_short_name.as_ref(), info.headsign.as_ref(), info.agency_id.as_ref(),
-        info.agency_name.as_ref(), info.agency_url.as_ref(), info.route_color.as_ref(),
-        info.route_text_color.as_ref(), info.timezone.as_ref(),
-    ];
-    // Keys are stored twice (map + expiry queue). Cloned vectors/strings
-    // allocate based on their lengths. Include inline struct storage.
-    let bytes = 2 * (std::mem::size_of::<MetadataCacheKey>() + key_bytes)
-        + std::mem::size_of::<TripInfo>()
-        + info.id.len() + info.route_id.len()
-        + strings.into_iter().flatten().map(|s| s.len()).sum::<usize>()
-        + info.shape.len() * std::mem::size_of::<[f64; 2]>()
-        + info.stop_sequences.len() * std::mem::size_of::<i64>()
-        + info.frequencies.as_ref().map_or(0, |v| v.len());
-    bytes <= METADATA_CACHE_ENTRY_BYTES
-}
-
-fn metadata_cache() -> &'static Mutex<MetadataCache> {
-    static CACHE: OnceLock<Mutex<MetadataCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(MetadataCache::new(METADATA_CACHE_ENTRIES, METADATA_CACHE_TTL)))
 }
 
 fn ride_identity(
@@ -362,7 +307,7 @@ fn metadata(
         for leg in &journey.legs {
             if let Leg::Ride { transport, .. } = leg {
                 if let Some(k) = ride_identity(tt, index, *transport) {
-                    keys.insert(k.response_key(), k);
+                    keys.insert((k.feed.clone(), k.attempt.clone(), k.trip.clone()), k);
                 }
             }
         }
@@ -370,27 +315,7 @@ fn metadata(
     if keys.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // Do not queue a database worker for already-resolved public identities.
-    let mut result = BTreeMap::new();
-    let mut misses = Vec::new();
-    {
-        let mut cache = metadata_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        for key in keys.into_values() {
-            if let Some(info) = cache.get(&key.cache_key(url, detailed), now) {
-                result.insert(key.response_key(), info);
-            } else {
-                misses.push(key);
-            }
-        }
-    }
-    if misses.is_empty() {
-        return Ok(result);
-    }
-    // Old/new compiled attempts for the same public trip+route select the
-    // same database metadata. Query once, then fan out to response identities.
-    let public_misses = group_public_metadata_keys(misses);
-    let groups = group_metadata_keys(public_misses.values().map(|keys| keys[0].clone()));
+    let groups = group_metadata_keys(keys.into_values());
     static WORKERS: OnceLock<std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
         OnceLock::new();
     let pool = WORKERS
@@ -412,31 +337,7 @@ fn metadata(
             })
             .collect()
     });
-    let mut fetched: BTreeMap<_, _> = batches?.into_iter().flatten().collect();
-    {
-        let mut cache = metadata_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        for keys in public_misses.into_values() {
-            let representative = &keys[0];
-            let info = fetched.remove(&representative.response_key())
-                .context("metadata query omitted a requested public identity")?;
-            cache.insert(representative.cache_key(url, detailed), &info, now);
-            for key in keys {
-                result.insert(key.response_key(), info.clone());
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn group_public_metadata_keys(
-    keys: impl IntoIterator<Item = TripKey>,
-) -> BTreeMap<(String, String, String), Vec<TripKey>> {
-    let mut groups = BTreeMap::<_, Vec<TripKey>>::new();
-    for key in keys {
-        groups.entry(key.public_key()).or_default().push(key);
-    }
-    groups
+    Ok(batches?.into_iter().flatten().collect())
 }
 
 fn group_metadata_keys(keys: impl IntoIterator<Item = TripKey>) -> BTreeMap<String, Vec<TripKey>> {
@@ -472,12 +373,8 @@ fn metadata_for_chateau(
             *cached = None;
             let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
             // These dedicated connections execute small indexed lookups, not analytical scans.
-            // LIMIT 1 can otherwise favor a sequential scan on a large,
-            // skewed chateau. Discourage it on these metadata-only sessions.
-            db.batch_execute(
-                "SET jit = off; SET plan_cache_mode = force_custom_plan; SET enable_seqscan = off;",
-            )
-            .context("configuring metadata query planner")?;
+            db.batch_execute("SET jit = off; SET plan_cache_mode = force_custom_plan;")
+                .context("configuring metadata query planner")?;
             let statement = db.prepare(METADATA_SQL).context("preparing metadata query")?;
             *cached = Some((url.to_owned(), db, statement));
         }
@@ -1699,55 +1596,12 @@ mod tests {
     }
 
     #[test]
-    fn metadata_cache_is_bounded_expires_and_does_not_cache_missing_trips() {
-        let now = Instant::now();
-        let mut cache = MetadataCache::new(1, Duration::from_secs(30));
-        let key = ("db".into(), "metro".into(), "T".into(), "R".into(), false);
-        let other = ("db".into(), "metro".into(), "T".into(), "R".into(), true);
-        let good = TripInfo {
-            timezone: Some("UTC".into()),
-            route_type: Some(3),
-            stop_sequences: vec![1, 2],
-            ..TripInfo::default()
-        };
-        cache.insert(key.clone(), &TripInfo::default(), now);
-        assert!(cache.get(&key, now).is_none());
-        cache.insert(key.clone(), &good, now);
-        assert!(cache.get(&key, now).is_some());
-        assert!(cache.get(&other, now).is_none());
-        let huge = TripInfo { shape: vec![[0.0, 0.0]; 2048], ..good.clone() };
-        cache.insert(other.clone(), &huge, now);
-        assert!(cache.get(&key, now).is_some());
-        assert!(cache.get(&other, now).is_none());
-        cache.insert(other.clone(), &good, now);
-        assert!(cache.get(&key, now).is_none());
-        assert!(cache.get(&other, now + Duration::from_secs(29)).is_some());
-        assert!(cache.get(&other, now + Duration::from_secs(30)).is_none());
-    }
-
-    #[test]
-    fn public_metadata_deduplicates_attempts_but_not_chateaux_or_routes() {
-        let key = TripKey {
-            chateau: "metro".into(), feed: "f".into(), attempt: "a".into(),
-            trip: "T".into(), route: "R".into(),
-        };
-        let second = TripKey { attempt: "b".into(), ..key.clone() };
-        let third = TripKey { chateau: "other".into(), ..key.clone() };
-        let fourth = TripKey { route: "other".into(), ..key.clone() };
-        assert_eq!(key.cache_key("db", false), second.cache_key("db", false));
-        assert_ne!(key.response_key(), second.response_key());
-        let grouped = group_public_metadata_keys([key.clone(), second, third, fourth]);
-        assert_eq!(grouped.len(), 3);
-        assert_eq!(grouped[&key.public_key()].len(), 2);
-    }
-
-    #[test]
     fn metadata_lookups_do_not_filter_on_compiled_attempts() {
         assert!(METADATA_SQL.contains("AS w(feed, attempt, trip, route_id)"));
         assert!(!METADATA_SQL.contains("= wanted.attempt"));
         assert!(!METADATA_SQL.contains("gtfs.ingested_static"));
-        assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
-        assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
+        assert!(METADATA_SQL.contains("tc.chateau = $1 AND tc.trip_id = k.trip"));
+        assert!(METADATA_SQL.contains("rr.chateau = $1 AND rr.route_id = k.route_id"));
         assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed"));
         assert!(!METADATA_SQL.contains("rr.onestop_feed_id = COALESCE"));
         assert!(!METADATA_SQL.contains("aa.static_onestop_id = r.onestop_feed_id"));
@@ -1756,7 +1610,7 @@ mod tests {
         assert!(!METADATA_SQL.contains("gtfs.itinerary_pattern_gentian"));
         assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_trip_major"));
         assert!(METADATA_SQL.contains("FROM gtfs.maple_v2_stop_unified"));
-        assert!(METADATA_SQL.contains("WHERE v.structure_id IS NULL"));
+        assert!(METADATA_SQL.contains("FROM pattern_storage WHERE structure_id IS NULL"));
         assert!(METADATA_SQL.contains("r.onestop_feed_id = k.trip_feed"));
         assert!(METADATA_SQL.contains("r.attempt_id = k.trip_attempt"));
     }
