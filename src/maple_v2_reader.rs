@@ -307,28 +307,35 @@ CROSS JOIN LATERAL (
 ) m
 "#;
 
-// Nearby already knows its direction patterns. Read their metadata once per
-// native stop batch using the (chateau, direction_pattern_id) index, rather
-// than probing the metadata heap for each timing variant. The explicit
-// boolean test keeps route membership as a hashed subplan (rather than
-// pulling up a correlated EXISTS into a repeated feed-wide route scan).
-// The caller intersects the result with the complete timing mapping keys
-// from the same repeatable-read snapshot.
+// Select only requested direction metadata, then probe each distinct route
+// using its physical primary key. Never build a chateau-wide route hash or
+// join the source registry for these already source-scoped physical keys.
 const NEARBY_DIRECTION_METADATA_SQL: &str = r#"
-SELECT im.onestop_feed_id, im.attempt_id, im.itinerary_pattern_id,
-       im.chateau, ARRAY[]::text[] AS trip_ids, im.trip_headsign,
-       im.trip_headsign_translations, im.shape_id, im.timezone,
-       im.route_id, im.direction_pattern_id, im.row_count
-FROM gtfs.source_itinerary_pattern_meta im
-WHERE im.chateau = $1
-  AND im.direction_pattern_id = ANY($2::text[])
-  AND ($3::text[] IS NULL OR im.route_id = ANY($3))
-  AND ((im.source_id, im.route_id) IN (
-      SELECT r.source_id, r.route_id
-      FROM gtfs.source_routes r
-      WHERE r.chateau = $1 AND r.route_type <> 200
-        AND (r.route_type <> ALL(ARRAY[0,1,3]::smallint[]) OR r.route_id <> ALL($4::text[]))
-  )) IS TRUE
+WITH candidates AS MATERIALIZED (
+    SELECT im.onestop_feed_id, im.attempt_id, im.itinerary_pattern_id,
+           im.chateau, ARRAY[]::text[] AS trip_ids, im.trip_headsign,
+           im.trip_headsign_translations, im.shape_id, im.timezone,
+           im.route_id, im.direction_pattern_id, im.row_count
+    FROM gtfs.itinerary_pattern_meta im
+    WHERE im.chateau = $1
+      AND im.direction_pattern_id = ANY($2::text[])
+      AND ($3::text[] IS NULL OR im.route_id = ANY($3))
+), route_keys AS MATERIALIZED (
+    SELECT DISTINCT onestop_feed_id, attempt_id, route_id FROM candidates
+), eligible_routes AS MATERIALIZED (
+    SELECT k.*
+    FROM route_keys k
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM gtfs.routes r
+        WHERE r.onestop_feed_id = k.onestop_feed_id
+          AND r.attempt_id = k.attempt_id AND r.route_id = k.route_id
+          AND r.chateau = $1 AND r.route_type <> 200
+          AND (r.route_type <> ALL(ARRAY[0,1,3]::smallint[]) OR r.route_id <> ALL($4::text[]))
+        LIMIT 1
+    ) r
+)
+SELECT c.* FROM candidates c
+JOIN eligible_routes USING (onestop_feed_id, attempt_id, route_id)
 "#;
 
 const LOOKUP_BATCH_SIZE: usize = 512;
@@ -755,20 +762,15 @@ mod tests {
         assert!(
             NEARBY_DIRECTION_METADATA_SQL.contains("im.direction_pattern_id = ANY($2::text[])")
         );
-        assert!(
-            NEARBY_DIRECTION_METADATA_SQL
-                .contains("(im.source_id, im.route_id) IN")
-        );
-        assert!(
-            NEARBY_DIRECTION_METADATA_SQL
-                .contains("SELECT r.source_id, r.route_id")
-        );
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains(")) IS TRUE"));
+        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("route_keys AS MATERIALIZED"));
+        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.onestop_feed_id = k.onestop_feed_id"));
+        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.attempt_id = k.attempt_id"));
+        assert!(!NEARBY_DIRECTION_METADATA_SQL.contains("gtfs.source_"));
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.route_type <> 200"));
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.route_id <> ALL($4::text[])"));
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains("im.route_id = ANY($3)"));
         assert!(NEARBY_DIRECTION_METADATA_SQL.contains("ARRAY[]::text[] AS trip_ids"));
-        assert!(!NEARBY_DIRECTION_METADATA_SQL.contains("CROSS JOIN LATERAL"));
+        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("CROSS JOIN LATERAL"));
     }
 
     // Exercise the actual SQL constants against isolated PostgreSQL temp
