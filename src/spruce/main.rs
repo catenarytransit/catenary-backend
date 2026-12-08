@@ -14,9 +14,7 @@ mod live_websocket;
 use live_websocket::LiveLocationsWebSocket;
 
 mod chateau_rtree;
-mod departures_shared;
 mod map_coordinator;
-mod nearby_departures;
 pub mod trajectories;
 
 use catenary::trip_logic::{
@@ -57,13 +55,6 @@ pub enum ClientMessage {
         #[serde(flatten)]
         params: MapViewportUpdate,
     },
-    #[serde(rename = "nearby_departures")]
-    NearbyDepartures {
-        #[serde(flatten)]
-        params: nearby_departures::NearbyFromCoordsV3,
-        request_id: String,
-    },
-
     #[serde(rename = "subscribe_trajectories")]
     SubscribeTrajectories {
         #[serde(flatten)]
@@ -98,7 +89,6 @@ fn record_ws_message(
         Ok(ClientMessage::UnsubscribeTrip { .. }) => "unsubscribe_trip",
         Ok(ClientMessage::UnsubscribeAllTrips) => "unsubscribe_all_trips",
         Ok(ClientMessage::UpdateMap { .. }) => "update_map",
-        Ok(ClientMessage::NearbyDepartures { .. }) => "nearby_departures",
         Ok(ClientMessage::SubscribeTrajectories { .. }) => "subscribe_trajectories",
         Ok(ClientMessage::UnsubscribeTrajectories) => "unsubscribe_trajectories",
         Ok(ClientMessage::SubscribeMapV2 { .. }) => "subscribe_map_v2",
@@ -142,14 +132,6 @@ pub enum ServerMessage {
     Error { message: String },
     #[serde(rename = "map_update")]
     MapUpdate(BulkFetchResponseV2),
-    #[serde(rename = "nearby_departures_chunk")]
-    NearbyDeparturesChunk {
-        request_id: String,
-        chunk_index: usize,
-        total_chunks: usize,
-        is_hydration: bool,
-        data: nearby_departures::NearbyDeparturesV3Response,
-    },
     #[serde(rename = "buffer")]
     Buffer {
         timestamp: u64,
@@ -169,18 +151,12 @@ async fn index(
     pool: web::Data<Arc<CatenaryPostgresPool>>,
     aspen_chateau_cache: web::Data<Arc<catenary::aspen::lib::AspenChateauCache>>,
     aspen_client_manager: web::Data<Arc<AspenClientManager>>,
-    etcd_connection_ips: web::Data<Arc<EtcdConnectionIps>>,
-    etcd_connection_options: web::Data<Arc<Option<etcd_client::ConnectOptions>>>,
-    etcd_reuser: web::Data<Arc<tokio::sync::RwLock<Option<etcd_client::Client>>>>,
 ) -> Result<HttpResponse, Error> {
     ws::start(
         TripWebSocket::new(
             pool.as_ref().clone(),
             aspen_chateau_cache.as_ref().clone(),
             aspen_client_manager.as_ref().clone(),
-            etcd_connection_ips.as_ref().clone(),
-            etcd_connection_options.as_ref().clone(),
-            etcd_reuser.get_ref().clone(),
             catenary::observability::country_from_headers(req.headers()).to_owned(),
         ),
         &req,
@@ -287,14 +263,6 @@ async fn main() -> std::io::Result<()> {
 
     let aspen_client_manager = Arc::new(AspenClientManager::new());
 
-    // Etcd Reuser for BulkFetchCoordinator
-    // Note: The original code used a RwLock<Option<Client>>, we can create one here.
-    // However, the `etcd_client::Client` is cloneable and handles valid connection pool internally usually?
-    // But the code in `bulk_realtime_fetch_v3` manually checks status and reconnects.
-    // Let's replicate strict behavior: create an initial client (or None) and wrap in RwLock.
-
-    let etcd_reuser = Arc::new(tokio::sync::RwLock::new(None::<etcd_client::Client>));
-
     let aspen_chateau_cache = Arc::new(
         catenary::etcd_cache::EtcdCache::<catenary::aspen::lib::ChateauMetadataEtcd>::new(
             etcd_connection_ips.clone(),
@@ -343,19 +311,15 @@ async fn main() -> std::io::Result<()> {
                 catenary::observability::http_metrics,
             ))
             .app_data(web::Data::new(pool.clone()))
-            .app_data(web::Data::new(etcd_connection_ips.clone()))
-            .app_data(web::Data::new(etcd_connection_options.clone()))
             .app_data(web::Data::new(aspen_chateau_cache.clone()))
             .app_data(web::Data::new(aspen_client_manager.clone()))
             .app_data(web::Data::new(coordinator_pool.clone()))
-            .app_data(web::Data::new(etcd_reuser.clone()))
             .app_data(web::Data::new(chateau_rtree.clone()))
             .route("/ws/", web::get().to(index_live))
             .route("/ws/trip", web::get().to(index))
             .route("/ws/trip/", web::get().to(index))
             .route("/ws/live", web::get().to(index_live))
             .route("/ws/live/", web::get().to(index_live))
-            .service(nearby_departures::nearby_from_coords_v3)
             .route("/", web::get().to(index_root))
     })
     .workers(worker_amount)
@@ -365,4 +329,23 @@ async fn main() -> std::io::Result<()> {
     let result = server.await;
     drop(coordinator_arbiters);
     result
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[test]
+    fn nearby_departures_are_not_part_of_spruce_protocol() {
+        let legacy = r#"{"type":"nearby_departures","request_id":"old","lat":48.2,"lon":16.3}"#;
+        assert!(serde_json::from_str::<ClientMessage>(legacy).is_err());
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"ping"}"#),
+            Ok(ClientMessage::Ping)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"unsubscribe_all_trips"}"#),
+            Ok(ClientMessage::UnsubscribeAllTrips)
+        ));
+    }
 }

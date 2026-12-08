@@ -1,6 +1,5 @@
 use actix::prelude::*;
 use actix_web_actors::ws;
-use catenary::EtcdConnectionIps;
 use catenary::aspen::lib::connection_manager::AspenClientManager;
 use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::trip_logic::{
@@ -14,8 +13,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_INTERVAL: Duration = Duration::from_millis(300);
 
-use crate::{ClientMessage, ServerMessage, nearby_departures};
-use futures::StreamExt;
+use crate::{ClientMessage, ServerMessage};
 
 pub struct TripWebSocket {
     pub country: String,
@@ -24,10 +22,6 @@ pub struct TripWebSocket {
     pub aspen_client_manager: Arc<AspenClientManager>,
     pub subscriptions: HashMap<(String, QueryTripInformationParams), Option<u64>>,
     pub hb: Instant,
-
-    pub etcd_connection_ips: Arc<EtcdConnectionIps>,
-    pub etcd_connection_options: Arc<Option<etcd_client::ConnectOptions>>,
-    pub etcd_reuser: Arc<tokio::sync::RwLock<Option<etcd_client::Client>>>,
 
     pub aspen_endpoint_cache: HashMap<String, (std::net::SocketAddr, Instant)>,
     pub in_progress_trip_fetches: HashMap<(String, QueryTripInformationParams), Instant>,
@@ -38,9 +32,6 @@ impl TripWebSocket {
         pool: Arc<CatenaryPostgresPool>,
         aspen_chateau_cache: Arc<catenary::aspen::lib::AspenChateauCache>,
         aspen_client_manager: Arc<AspenClientManager>,
-        etcd_connection_ips: Arc<EtcdConnectionIps>,
-        etcd_connection_options: Arc<Option<etcd_client::ConnectOptions>>,
-        etcd_reuser: Arc<tokio::sync::RwLock<Option<etcd_client::Client>>>,
         country: String,
     ) -> Self {
         Self {
@@ -50,9 +41,6 @@ impl TripWebSocket {
             aspen_client_manager,
             subscriptions: HashMap::new(),
             hb: Instant::now(),
-            etcd_connection_ips,
-            etcd_connection_options,
-            etcd_reuser,
             aspen_endpoint_cache: HashMap::new(),
             in_progress_trip_fetches: HashMap::new(),
         }
@@ -230,56 +218,6 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for TripWebSocket {
                                 }
                             },
                         );
-                        ctx.spawn(fut);
-                    }
-                    Ok(ClientMessage::NearbyDepartures { params, request_id }) => {
-                        let context = nearby_departures::NearbyDeparturesContext {
-                            pool: self.pool.clone(),
-                            etcd_connection_ips: self.etcd_connection_ips.clone(),
-                            etcd_connection_options: self.etcd_connection_options.clone(),
-                            etcd_reuser: self.etcd_reuser.clone(),
-                        };
-
-                        let request_id_clone = request_id.clone();
-                        let country = self.country.clone();
-
-                        let fut = async move {
-                            let stream =
-                                nearby_departures::get_nearby_departures_stream(context, params)
-                                    .await;
-                            let mut chateaus = std::collections::HashSet::new();
-                            let responses = stream.collect::<Vec<_>>().await;
-                            let messages = responses
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, (response, is_hydration))| {
-                                    chateaus.extend(nearby_departures::spruce_nearby_chateaus(
-                                        &response,
-                                    ));
-                                    let msg = ServerMessage::NearbyDeparturesChunk {
-                                        request_id: request_id_clone.clone(),
-                                        chunk_index: idx,
-                                        total_chunks: 2,
-                                        is_hydration,
-                                        data: response,
-                                    };
-                                    serde_json::to_string(&msg).unwrap_or_default()
-                                })
-                                .collect::<Vec<String>>();
-                            catenary::observability::record_spruce_chateaus(&country, chateaus);
-                            messages
-                        };
-
-                        let fut = actix::fut::wrap_future(fut).map(
-                            |messages, _, ctx: &mut ws::WebsocketContext<Self>| {
-                                for text in messages {
-                                    if !text.is_empty() {
-                                        ctx.text(text);
-                                    }
-                                }
-                            },
-                        );
-
                         ctx.spawn(fut);
                     }
                     Ok(ClientMessage::Ping) => {
