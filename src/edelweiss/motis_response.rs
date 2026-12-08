@@ -34,16 +34,7 @@ WITH wanted AS MATERIALIZED (
         -- Probe the physical (chateau, trip_id) index for this one trip.
         SELECT tc.*
         FROM gtfs.trips_compressed tc
-        LEFT JOIN gtfs.ingested_static ti
-          ON ti.onestop_feed_id = tc.onestop_feed_id AND ti.attempt_id = tc.attempt_id
         WHERE tc.chateau = $1 AND tc.trip_id = wanted.trip
-        ORDER BY (tc.onestop_feed_id = wanted.feed) DESC,
-                 (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
-                 (ti.production AND ti.ingestion_successfully_finished
-                   AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
-                   AND NOT ti.deleted) DESC NULLS LAST,
-                 ti.ingest_end_unix_time_ms DESC NULLS LAST,
-                 tc.attempt_id DESC, tc.onestop_feed_id
         LIMIT 1
     ) t ON TRUE
 ), pattern_keys AS MATERIALIZED (
@@ -111,20 +102,10 @@ FROM selected_trips t
 LEFT JOIN pattern_details p ON p.trip_feed = t.trip_feed
     AND p.trip_attempt = t.trip_attempt AND p.itinerary_pattern_id = t.itinerary_pattern_id
 LEFT JOIN LATERAL (
-    -- Preserve ranking/fallback across current imports using the physical
-    -- (chateau, route_id) index instead of materializing a route candidate scan.
+    -- Direct chateau/route point lookup; no import registry or sorting.
     SELECT rr.*
     FROM gtfs.routes rr
-    LEFT JOIN gtfs.ingested_static ri
-      ON ri.onestop_feed_id = rr.onestop_feed_id AND ri.attempt_id = rr.attempt_id
     WHERE rr.chateau = $1 AND rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
-    ORDER BY (rr.onestop_feed_id = COALESCE(t.trip_feed, t.feed)) DESC,
-             (ri.production AND ri.ingestion_successfully_finished
-               AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
-               AND NOT ri.deleted) DESC NULLS LAST,
-             ri.ingest_end_unix_time_ms DESC NULLS LAST,
-             (rr.attempt_id = t.trip_attempt) DESC NULLS LAST,
-             rr.attempt_id DESC, rr.onestop_feed_id
     LIMIT 1
 ) r ON TRUE
 -- Unique full-key probes. LIMIT prevents flattening these small lateral
@@ -159,15 +140,7 @@ LEFT JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT aa.agency_name, aa.agency_url
     FROM gtfs.agencies aa
-    LEFT JOIN gtfs.ingested_static ai
-      ON ai.onestop_feed_id = aa.static_onestop_id AND ai.attempt_id = aa.attempt_id
     WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-      AND aa.static_onestop_id = r.onestop_feed_id
-    ORDER BY (aa.attempt_id = r.attempt_id) DESC NULLS LAST,
-             (ai.production AND ai.ingestion_successfully_finished
-              AND NOT ai.ingesting_in_progress AND NOT ai.ingestion_errored
-              AND NOT ai.deleted) DESC NULLS LAST,
-             ai.ingest_end_unix_time_ms DESC NULLS LAST, aa.attempt_id DESC
     LIMIT 1
 ) a ON TRUE
 "#;
@@ -331,7 +304,7 @@ fn metadata_for_chateau(
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
     let started = Instant::now();
     let feeds: Vec<_> = keys.iter().map(|k| k.feed.as_str()).collect();
-    // Compiled attempts identify response legs; they never filter DB metadata.
+    // Compiled feed and attempt identify response legs only; neither selects DB metadata.
     let attempts: Vec<_> = keys.iter().map(|k| k.attempt.as_str()).collect();
     let trips: Vec<_> = keys.iter().map(|k| k.trip.as_str()).collect();
     let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
@@ -345,7 +318,10 @@ fn metadata_for_chateau(
         let connecting = Instant::now();
         if !cached.as_ref().is_some_and(|(key, db)| key == url && !db.is_closed()) {
             *cached = None;
-            let db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+            let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+            // These dedicated connections execute small indexed lookups, not analytical scans.
+            db.batch_execute("SET jit = off; SET plan_cache_mode = force_custom_plan;")
+                .context("configuring metadata query planner")?;
             *cached = Some((url.to_owned(), db));
         }
         let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
@@ -1568,9 +1544,12 @@ mod tests {
     fn metadata_lookups_do_not_filter_on_compiled_attempts() {
         assert!(METADATA_SQL.contains("AS w(feed, attempt, trip, route_id)"));
         assert!(!METADATA_SQL.contains("= wanted.attempt"));
+        assert!(!METADATA_SQL.contains("gtfs.ingested_static"));
         assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
         assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
-        assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed\n"));
+        assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed"));
+        assert!(!METADATA_SQL.contains("rr.onestop_feed_id = COALESCE"));
+        assert!(!METADATA_SQL.contains("aa.static_onestop_id = r.onestop_feed_id"));
         // Physical storage probes, never the registry/UNION compatibility views.
         assert!(!METADATA_SQL.contains("gtfs.source_"));
         assert!(!METADATA_SQL.contains("gtfs.itinerary_pattern_gentian"));
