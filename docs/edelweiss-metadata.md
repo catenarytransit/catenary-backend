@@ -10,8 +10,9 @@ Only trips present in returned journeys are queried. Keys are deduplicated with
 the compiled feed/attempt/trip identity, then grouped by chateau. One batch runs
 per chateau on a dedicated four-thread Rayon pool shared by all HTTP requests.
 At most four metadata database operations run simultaneously in this process.
-Each batch currently opens its own PostgreSQL connection; there is no persistent
-metadata connection cache. SQL errors retain the chateau context and fail the
+Each of the four workers reuses its PostgreSQL connection, discarding it on
+query error. Slow successful batches log queue, connection, query and decoding
+milliseconds separately. SQL errors retain the chateau context and fail the
 request as before.
 
 Trip and route candidates use chateau and public GTFS IDs. Feed identity is a
@@ -27,6 +28,13 @@ selected, its feed/attempt provenance keeps agency, pattern and shape joins
 unambiguous. GTFS agency and shape IDs can repeat between feeds and attempts.
 Non-detailed responses retain shape color fallbacks but skip `ST_AsGeoJSON` and
 shape transfer/decoding.
+
+WebSocket snapshots are timetable-only (`enrichmentPending: true`); the final
+complete response performs PostgreSQL enrichment and requested geometry after
+all routing searches (`enrichmentPending: false`). HTTP remains fully enriched.
+The selected feed/attempt and numeric source ID constrain compatibility-view
+joins, and each distinct selected itinerary pattern is read once for stop
+sequences and first departure offset. No compiled attempt filter is added.
 
 ## Existing indexes
 
