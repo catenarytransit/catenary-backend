@@ -112,6 +112,7 @@ jobs:
       REQUESTED_MIN_FRACTION: ${{ inputs.min_cell_fraction || '0.05' }}
       REQUESTED_POLICY: ${{ inputs.footpath_policy || 'off' }}
       REQUESTED_AFFINITY: ${{ inputs.station_affinity || '1' }}
+      REQUESTED_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,19 +134,24 @@ jobs:
           import json, os, math
           # Each job also measures pinned main and same-binary unrestricted.
           # Keep full transfer geometry and completed cut-endpoint fill.
-          def case(name, epsilon, minimum, mode="native-calendar", factors="8", distance="0"):
-              return dict(name=name, factors=factors, weight="stop-events",
+          def case(name, epsilon, minimum, mode="native-calendar", factors="8", distance="0",
+                   weight="stop-events", footpaths=None):
+              return dict(name=name, factors=factors, weight=weight,
                           epsilon=epsilon, minimum=minimum, affinity="1",
                           adjacency="0", policy="off", mode=mode, cut="1",
-                          distance=distance, cost_guard="1")
+                          distance=distance, cost_guard="1",
+                          footpaths=footpaths or os.environ["REQUESTED_FOOTPATH_METERS"])
           cases = [
-              case("I-tight-guarded", "0.20", "0.25"),
-              case("J-relaxed55", "0.55", "0.05"),
-              case("K-relaxed85", "0.85", "0.05"),
-              case("L-relaxed85-compact", "0.85", "0.05", mode="cr"),
-              case("M-relaxed85-local-fallback", "0.85", "0.05", distance="20"),
-              case("N-relaxed55-12cells", "0.55", "0.05", factors="12"),
+              case("O-guarded-adjacency", "0.55", "0.05"),
+              case("P-local-fallback", "0.55", "0.05", distance="20"),
+              case("Q-fifo-slot-weight", "0.55", "0.05", weight="fifo-slots"),
+              case("R-12cells", "0.55", "0.05", factors="12"),
           ]
+          # Paper-inspired topology-only ablation: retain the real transfer
+          # graph in both fill computation and queries; only the partition
+          # objective excludes more distant walks.
+          if os.environ["REQUESTED_FOOTPATH_METERS"] == "all":
+              cases.append(case("S-partition-200m", "0.55", "0.05", footpaths="200"))
           if os.environ["REQUESTED_FACTORS"] != "matrix":
               factors = [int(v) for v in os.environ["REQUESTED_FACTORS"].split(",")]
               assert 1 <= len(factors) <= 6 and all(v >= 2 for v in factors) and math.prod(factors) <= 64
@@ -153,7 +159,8 @@ jobs:
                             weight=os.environ["REQUESTED_WEIGHT"], epsilon=os.environ["REQUESTED_EPSILON"],
                             minimum=os.environ["REQUESTED_MIN_FRACTION"],
                             affinity=os.environ["REQUESTED_AFFINITY"], adjacency="0", policy=os.environ["REQUESTED_POLICY"],
-                            mode="cr", cut="1", distance="0", cost_guard="1")]
+                            mode="cr", cut="1", distance="0", cost_guard="1",
+                            footpaths=os.environ["REQUESTED_FOOTPATH_METERS"])]
           else:
               # Change affinity across the entire matrix, not just one case.
               for case in cases:
@@ -215,7 +222,7 @@ jobs:
       MHYPRAPTOR_PARTITION_ONLY: ${{ inputs.partition_only && '1' || '0' }}
       MHYPRAPTOR_BACKBONE_KM: ${{ inputs.backbone_km || '0' }}
       BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
-      MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
+      MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ matrix.footpaths }}
       MHYPRAPTOR_PARTITION_THREADS: ${{ inputs.partition_threads || '2' }}
       MHYPRAPTOR_PARTITION_EPSILON: ${{ matrix.epsilon }}
       MHYPRAPTOR_MIN_CELL_FRACTION: ${{ matrix.minimum }}
@@ -328,6 +335,7 @@ jobs:
           cargo test --release --bin gentian transfer_rules::tests
           cargo test --release --bin gentian bus_transfer_distance_is_opt_in_and_positive
           cargo test --release --lib routing_common::mhypraptor
+          cargo test --release --lib native_sparse_lanes_match_compact_scan_across_days_and_directions
           cargo test --release --lib independent_pure_routes_match_all_original_routes_in_both_directions
           cargo test --release --lib consolidated_fifo_handles_unsorted_ids_overtaking_and_overnight
           cargo test --release --lib retained_service_days_filter_columns_and_overnight_events

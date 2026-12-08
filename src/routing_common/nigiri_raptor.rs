@@ -597,17 +597,9 @@ impl NigiriRaptor {
             .route_workers
             .min(rayon::current_num_threads())
             .min(tasks);
-        let work: usize = routes
-            .iter()
-            .map(|&r| {
-                let route = RouteIdx(r as u32);
-                tt.stops_on(route)
-                    .len()
-                    .saturating_mul(self.transports.chains(route).len())
-            })
-            .sum();
-        // Resolve each marked route's eligible lanes once per round, before
+         // Resolve each marked route's eligible lanes once per round, before
         // work estimation and either serial or parallel scan.
+        let estimate_work = workers > 1 && tasks >= workers * 8;
         let mut pure_work = 0usize;
         self.enabled_lanes.clear();
         self.enabled_lane_offsets.clear();
@@ -619,7 +611,9 @@ impl NigiriRaptor {
                     let lane = &route.chains[c];
                     let first = lane.first_step(self.compressed_first[id], route.stop_count, self.reverse);
                     if first >= lane.positions.len() { continue; }
-                    pure_work = pure_work.saturating_add(lane.positions.len() - first);
+                    if estimate_work {
+                        pure_work = pure_work.saturating_add(lane.positions.len() - first);
+                    }
                     self.enabled_lanes.push((c, first));
                 }
             }
@@ -628,8 +622,16 @@ impl NigiriRaptor {
         let lanes = &self.enabled_lanes;
         let offsets = &self.enabled_lane_offsets;
         let enabled_for = |i: usize| &lanes[offsets[i]..offsets[i + 1]];
-        let parallel = workers > 1 && tasks >= workers * 8
-            && work.saturating_add(pure_work) >= 32_768;
+        // Do not walk all marked routes merely to estimate parallel work
+        // when the worker/task threshold already requires a serial scan.
+        let parallel = estimate_work && {
+            let work: usize = routes.iter().map(|&r| {
+                let route = RouteIdx(r as u32);
+                tt.stops_on(route).len()
+                    .saturating_mul(self.transports.chains(route).len())
+            }).sum();
+            work.saturating_add(pure_work) >= 32_768
+        };
         let scan = RouteScan {
             reverse: self.reverse,
             base: self.base_,
