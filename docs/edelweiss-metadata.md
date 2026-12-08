@@ -39,9 +39,7 @@ Three prepared stages share one read-only repeatable-read snapshot:
 The dedicated connections reuse prepared generic plans to avoid repeating
 planning for every batch; no metadata result cache. Normal planner cost
 settings are retained. Slow logs split public, timing and shape milliseconds.
-The direction metadata migration adds the composite index for chateau +
-direction_pattern_id; existing trip, route, agency, itinerary and shape
-chateau/public-ID indexes are reused. It has no hard-coded tablespace.
+All public-ID probes reuse existing indexes, including `direction_pattern_meta_chateau_and_id` from the 2024-06-08-072911 interpolated-trips migration. No schema or index migration is required.
 
 ## Validation and Swiss A/B
 

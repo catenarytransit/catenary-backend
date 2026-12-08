@@ -1,1 +1,0 @@
-DROP INDEX CONCURRENTLY IF EXISTS gtfs.edelweiss_direction_meta_chateau_id_idx;
