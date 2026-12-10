@@ -214,7 +214,7 @@ pub fn compute(
     scratch_root: &Path,
     workers: usize,
 ) -> Result<(DiskFootpaths, OsrCandidateFile)> {
-    let pool = worker_pool(workers)?;
+    let transfer_pool = worker_pool(workers)?;
     ensure!(
         (1..=30_660).contains(&max_seconds),
         "invalid OSR transfer duration"
@@ -303,11 +303,11 @@ pub fn compute(
         // while this read-only map is alive.
         Some(unsafe { memmap2::MmapOptions::new().map(&pool_file)? })
     };
-    let pool: &[u8] = pool_map.as_deref().unwrap_or(&[]);
+    let string_pool: &[u8] = pool_map.as_deref().unwrap_or(&[]);
     let lookup_string = |r: catenary::routing_common::timetable::StringRef| {
         let start = r.offset as usize;
         let end = start.checked_add(r.len as usize)?;
-        std::str::from_utf8(pool.get(start..end)?).ok()
+        std::str::from_utf8(string_pool.get(start..end)?).ok()
     };
     let (mut candidate_file, mut candidate_writer) = OsrCandidateFile::create(scratch_root)?;
     let stage = Instant::now();
@@ -318,7 +318,7 @@ pub fn compute(
         let end = (start + workers).min(stops.len());
         let location_ids = &tt.location_id;
         let location_names = &tt.location_name;
-        let batch: Vec<Result<_>> = pool.install(|| {
+        let batch: Vec<Result<_>> = transfer_pool.install(|| {
             (start..end).into_par_iter().map(|i| {
                 let stop = stops[i];
                 let mut coordinate = ffi::Coordinate::outdoor(f64::from(stop.lat), f64::from(stop.lon));
@@ -382,7 +382,7 @@ pub fn compute(
     let mut rejected = 0u64;
     for start in (0..stops.len()).step_by(workers) {
         let end = (start + workers).min(stops.len());
-        let batch: Vec<Result<_>> = pool.install(|| {
+        let batch: Vec<Result<(Vec<(u32, u32)>, u64, u64)>> = transfer_pool.install(|| {
             (start..end).into_par_iter().map(|i| {
                 let origin = stops[i];
                 let mut short_searches = 0u64;
