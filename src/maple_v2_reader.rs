@@ -232,7 +232,7 @@ fn from_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> QueryR
 // retirement migration. Start from the indexed chateau/stop lookup, then
 // use the unified stop_id/feed/attempt index directly. No registry views.
 const STOP_SQL: &str = r#"
-WITH stop_keys AS MATERIALIZED (
+WITH stop_keys AS NOT MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, gtfs_id
     FROM gtfs.stops
     WHERE chateau = $1 AND gtfs_id = ANY($2)
@@ -311,10 +311,10 @@ CROSS JOIN LATERAL (
 ) m
 "#;
 
-// Read the requested direction metadata from its physical index. Deduplicate
-// exact route keys before indexed route probes: neither a registry join nor a
-// chateau-wide route hash belongs on this hot path. The caller intersects the
-// result with the exact timing mapping keys in the same read-only snapshot.
+// Retain the previous direction-wide SQL only as a parity oracle for the
+// exact stop/timing-key lookup. Production no longer scans all patterns of
+// every direction for each nearby stop batch.
+#[cfg(test)]
 const NEARBY_DIRECTION_METADATA_SQL: &str = r#"
 WITH candidates AS MATERIALIZED (
     SELECT im.onestop_feed_id, im.attempt_id, im.itinerary_pattern_id,
@@ -490,55 +490,34 @@ async fn load_v2_stops_inner(
         .collect();
     let mut metadata = HashMap::new();
     let started = Instant::now();
-    if let Some(directions) = directions.filter(|_| nearby) {
-        let rows = diesel::sql_query(NEARBY_DIRECTION_METADATA_SQL)
+    // The timing mappings already identify every possible itinerary for
+    // this stop batch. Probe those exact keys and apply the direction/route
+    // filters in SQL, instead of repeatedly materializing and transferring
+    // direction-wide metadata only to discard unmapped patterns in Rust.
+    let mut pattern_keys: Vec<Key> = pattern_keys.into_iter().collect();
+    pattern_keys.sort_unstable();
+    for batch in pattern_keys.chunks(LOOKUP_BATCH_SIZE) {
+        let (feeds, attempts, ids) = key_arrays(batch);
+        let rows = diesel::sql_query(METADATA_SQL)
+            .bind::<Array<Text>, _>(&feeds)
+            .bind::<Array<Text>, _>(&attempts)
+            .bind::<Array<Text>, _>(&ids)
             .bind::<Text, _>(chateau)
-            .bind::<Array<Text>, _>(directions)
+            .bind::<Nullable<Array<Text>>, _>(directions)
             .bind::<Nullable<Array<Text>>, _>(routes)
             .bind::<Array<Text>, _>(excluded_local)
+            .bind::<Bool, _>(nearby)
             .load::<ItineraryPatternMeta>(conn)
             .await?;
-        // A direction can contain legacy-only patterns, other feed attempts
-        // or patterns that never visit this stop batch. Keep only the exact
-        // keys represented by its timing mappings, not bare pattern IDs.
         for row in rows {
-            let key = (
-                row.onestop_feed_id.clone(),
-                row.attempt_id.clone(),
-                row.itinerary_pattern_id.clone(),
+            metadata.insert(
+                (
+                    row.onestop_feed_id.clone(),
+                    row.attempt_id.clone(),
+                    row.itinerary_pattern_id.clone(),
+                ),
+                row,
             );
-            if pattern_keys.contains(&key) {
-                metadata.insert(key, row);
-            }
-        }
-    } else {
-        // Stop-board, single-trip and direction-less callers retain their
-        // pattern-first, bounded lookup and existing filter semantics.
-        let mut pattern_keys: Vec<Key> = pattern_keys.into_iter().collect();
-        pattern_keys.sort_unstable();
-        for batch in pattern_keys.chunks(LOOKUP_BATCH_SIZE) {
-            let (feeds, attempts, ids) = key_arrays(batch);
-            let rows = diesel::sql_query(METADATA_SQL)
-                .bind::<Array<Text>, _>(&feeds)
-                .bind::<Array<Text>, _>(&attempts)
-                .bind::<Array<Text>, _>(&ids)
-                .bind::<Text, _>(chateau)
-                .bind::<Nullable<Array<Text>>, _>(directions)
-                .bind::<Nullable<Array<Text>>, _>(routes)
-                .bind::<Array<Text>, _>(excluded_local)
-                .bind::<Bool, _>(nearby)
-                .load::<ItineraryPatternMeta>(conn)
-                .await?;
-            for row in rows {
-                metadata.insert(
-                    (
-                        row.onestop_feed_id.clone(),
-                        row.attempt_id.clone(),
-                        row.itinerary_pattern_id.clone(),
-                    ),
-                    row,
-                );
-            }
         }
     }
     log_stage(chateau, "pattern_metadata", started, metadata.len());
