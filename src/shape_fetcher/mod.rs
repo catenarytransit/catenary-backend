@@ -1,4 +1,6 @@
-//cache the intercity rail feed from level 4-9
+// Unified rail cache limits are shared by Birch and Maple invalidation.
+pub const LOCAL_RAIL_V2_CACHE_MAX_ZOOM: u8 = 12;
+pub const INTERCITY_RAIL_V2_CACHE_MAX_ZOOM: u8 = 13;
 
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
@@ -117,13 +119,15 @@ pub async fn wipe_all_relevant_tiles_for_bbox(
     >,
     bbox: &BBox,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    for z in 0u8..=11u8 {
-        for category in [Category::IntercityRailV2, Category::LocalRailV2] {
+    for (category, max_zoom) in [
+        (Category::IntercityRailV2, INTERCITY_RAIL_V2_CACHE_MAX_ZOOM),
+        (Category::LocalRailV2, LOCAL_RAIL_V2_CACHE_MAX_ZOOM),
+    ] {
+        for z in 0..=max_zoom {
             delete_tile_storage_for_bbox_and_category_zoom(conn, bbox, &category, z).await?;
         }
-        if z < 4 {
-            continue;
-        }
+    }
+    for z in 4u8..=11u8 {
         delete_tile_storage_for_bbox_and_category_zoom(
             conn,
             bbox,
