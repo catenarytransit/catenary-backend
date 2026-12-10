@@ -29,8 +29,8 @@ pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
 
 // Corridors provide worldwide geometry at every zoom. Raw shapes are only
 // a low-zoom fallback for feeds that have not yet been fully segmented.
-fn use_original_shapes(mode: Mode, z: u8) -> bool {
-    z <= mode.cache_max_zoom()
+fn use_original_shapes(z: u8) -> bool {
+    z <= LOCAL_RAIL_V2_CACHE_MAX_ZOOM
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -461,7 +461,7 @@ pub(super) async fn build_tile(
             encode_row(&mut encoder, row, true)?;
         }
     }
-    if use_original_shapes(mode, z) {
+    if use_original_shapes(z) {
         let sql = original_sql(mode);
         // Only internal mode predicates are interpolated.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -574,8 +574,9 @@ mod tests {
     #[test]
     fn raw_fallback_and_cache_zoom_boundaries() {
         for z in 0..=22 {
-            assert_eq!(use_original_shapes(Mode::Local, z), z <= 12);
-            assert_eq!(use_original_shapes(Mode::Rail, z), z <= 13);
+            assert_eq!(use_original_shapes(z), z <= 12);
+            assert_eq!(z <= Mode::Local.cache_max_zoom(), z <= 12);
+            assert_eq!(z <= Mode::Rail.cache_max_zoom(), z <= 13);
         }
         for mode in [Mode::Rail, Mode::Local] {
             let sql = original_sql(mode);
