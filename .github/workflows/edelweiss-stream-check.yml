@@ -1,0 +1,25 @@
+name: Edelweiss WebSocket transport checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/edelweiss/websocket.rs'
+      - 'src/edelweiss/pagination.rs'
+      - 'src/routing_common/**'
+      - 'tools/edelweiss-stream-check/**'
+      - 'tools/raptor-check/**'
+      - '.github/workflows/edelweiss-stream-check.yml'
+  workflow_dispatch:
+
+jobs:
+  stream-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/edelweiss-stream-check
+      - name: WebSocket transport and pagination regressions
+        run: cargo test --locked --manifest-path tools/edelweiss-stream-check/Cargo.toml
