@@ -21,5 +21,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tools/edelweiss-stream-check
+      # The path dependency on raptor-check has gained dependencies since
+      # this harness's checked-in lockfile was generated. Resolve them once
+      # before testing, then preserve the resolved lock for reproducibility.
+      - name: Refresh transport harness lockfile
+        run: cargo metadata --format-version 1 --manifest-path tools/edelweiss-stream-check/Cargo.toml > /dev/null
       - name: WebSocket transport and pagination regressions
         run: cargo test --locked --manifest-path tools/edelweiss-stream-check/Cargo.toml
+      - name: Preserve resolved transport lockfile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: edelweiss-stream-check-lockfile
+          path: tools/edelweiss-stream-check/Cargo.lock
+          if-no-files-found: error
