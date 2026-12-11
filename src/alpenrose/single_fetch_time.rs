@@ -105,13 +105,13 @@ pub async fn single_fetch_time(
     assignments: Arc<RwLock<HashMap<String, RealtimeFeedFetch>>>,
     last_fetch_per_feed: Arc<DashMap<String, Instant>>,
     amtrak_gtfs: custom_rt_feeds::amtrak::AmtrakGtfsCache, //   etcd_client_addresses: Arc<RwLock<Vec<String>>>
-    chicago_text_str: Arc<RwLock<Option<String>>>,
-    chicago_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
+    // chicago_text_str: Arc<RwLock<Option<String>>>,
+    // chicago_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     marta_realtime: Arc<RwLock<Option<Arc<marta_gtfs_rt::MartaGtfsRt>>>>,
     rtcquebec_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     bridgeport_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     via_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
-    cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
+    // cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>>,
     flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>>,
     etcd_urls: Arc<Vec<String>>,
@@ -197,11 +197,11 @@ pub async fn single_fetch_time(
                 let amtrak_gtfs = Arc::clone(&amtrak_gtfs);
                 let rtcquebec_gtfs = rtcquebec_gtfs.clone();
                 let bridgeport_gtfs = bridgeport_gtfs.clone();
-                let chicago_text_str = chicago_text_str.clone();
-                let chicago_gtfs = chicago_gtfs.clone();
+                // let chicago_text_str = chicago_text_str.clone();
+                // let chicago_gtfs = chicago_gtfs.clone();
                 let marta_realtime = marta_realtime.clone();
                 let via_gtfs = via_gtfs.clone();
-                let cta_bus_gtfs = cta_bus_gtfs.clone();
+                // let cta_bus_gtfs = cta_bus_gtfs.clone();
                 let flixbus_us_aggregator = flixbus_us_aggregator.clone();
                 let flixbus_eu_aggregator = flixbus_eu_aggregator.clone();
                 let realtime_feed_cache = realtime_feed_cache.clone();
@@ -630,23 +630,23 @@ pub async fn single_fetch_time(
                                 )
                                 .await;
                             }
-                            "f-dp3-cta~rt" => {
-                                let chicago_text_lock = chicago_text_str.read().await;
-                                let chicago_gtfs_lock = chicago_gtfs.read().await;
-                                if let Some(chicago_text_str) = chicago_text_lock.as_ref() {
-                                    if let Some(chicago_gtfs) = chicago_gtfs_lock.as_ref() {
-                                        custom_rt_feeds::chicagotransit::fetch_chicago_data(
-                                            realtime_feed_cache.clone(),
-                                            &feed_id,
-                                            &client,
-                                            chicago_text_str.as_str(),
-                                            chicago_gtfs,
-                                            &assignment,
-                                        )
-                                        .await;
-                                    }
-                                }
-                            },
+                            // "f-dp3-cta~rt" => {
+                                // let chicago_text_lock = chicago_text_str.read().await;
+                                // let chicago_gtfs_lock = chicago_gtfs.read().await;
+                                // if let Some(chicago_text_str) = chicago_text_lock.as_ref() {
+                                    // if let Some(chicago_gtfs) = chicago_gtfs_lock.as_ref() {
+                                        // custom_rt_feeds::chicagotransit::fetch_chicago_data(
+                                            // realtime_feed_cache.clone(),
+                                            // &feed_id,
+                                            // &client,
+                                            // chicago_text_str.as_str(),
+                                            // chicago_gtfs,
+                                            // &assignment,
+                                        // )
+                                        // .await;
+                                    // }
+                                // }
+                            // },
                             "f-dnh-marta~catenary~rt" => {
                                 let converter = marta_realtime.read().await.clone();
                                 if let Some(converter) = converter {
@@ -694,18 +694,18 @@ pub async fn single_fetch_time(
                                 )
                                 .await;
                             }
-                            "f-dp3-cta~bus~rt" => {
-                                let cta_bus_lock = cta_bus_gtfs.read().await;
-                                if let Some(gtfs) = cta_bus_lock.as_ref() {
-                                    custom_rt_feeds::cta_bus::fetch_cta_bus_data(
-                                        realtime_feed_cache.clone(),
-                                        &feed_id,
-                                        gtfs,
-                                        &assignment,
-                                    )
-                                    .await;
-                                }
-                            }
+                            // "f-dp3-cta~bus~rt" => {
+                                // let cta_bus_lock = cta_bus_gtfs.read().await;
+                                // if let Some(gtfs) = cta_bus_lock.as_ref() {
+                                    // custom_rt_feeds::cta_bus::fetch_cta_bus_data(
+                                        // realtime_feed_cache.clone(),
+                                        // &feed_id,
+                                        // gtfs,
+                                        // &assignment,
+                                    // )
+                                    // .await;
+                                // }
+                            // }
                             "f-f244-sto~rt" => {
                                  let _ = custom_rt_feeds::sto_ca::recuperer_les_donnees_sto(
                                      realtime_feed_cache.clone(),
