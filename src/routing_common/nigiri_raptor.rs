@@ -127,7 +127,9 @@ pub(crate) struct NigiriRaptor {
     round_marks_: Vec<Marks>,
     best_mark_: Marks,
     tmp_mark_: Marks,
-    route_first_: Vec<usize>,
+    // Inclusive directional boarding span. Two u32 positions occupy the
+    // same space as the former usize first position on 64-bit hosts.
+    route_span_: Vec<(u32, u32)>,
     spare_bounds_: Vec<Vec<DeltaTime>>,
     pub(crate) reverse: bool,
     pub(crate) target: usize,
@@ -233,7 +235,7 @@ impl NigiriRaptor {
             round_marks_: (0..=q.max_boardings).map(|_| Marks::new(n)).collect(),
             best_mark_: Marks::new(n),
             tmp_mark_: Marks::new(n),
-            route_first_: vec![0; tt.route_transport_ranges().len()],
+            route_span_: vec![(0, 0); tt.route_transport_ranges().len()],
             spare_bounds_: Vec::new(),
             reverse,
             target,
@@ -421,9 +423,9 @@ impl NigiriRaptor {
             }
             self.update_time_at_dest(k, self.best_[self.target]);
             self.route_mark_.clear();
-            let marked = self.station_mark_.indices();
+            let marked = &self.station_mark_;
             let mut any_marked = false;
-            for &stop in &marked {
+            for stop in marked.iter() {
                 if stop == self.target {
                     continue;
                 }
@@ -437,16 +439,18 @@ impl NigiriRaptor {
                             && !crate::routing_common::mode_filter::allows_route(tt, route, self.allowed_modes)
                         { continue; }
                         self.route_mark_.set(id);
-                        self.route_first_[id] = step as usize;
+                        self.route_span_[id] = (step, step);
                     } else {
-                        self.route_first_[id] = self.route_first_[id].min(step as usize);
+                        let span = &mut self.route_span_[id];
+                        span.0 = span.0.min(step);
+                        span.1 = span.1.max(step);
                     }
                     any_marked = true;
                 }
             }
             if !any_marked
                 && self.realtime.as_ref().is_none_or(|rt| {
-                    !marked.iter().any(|&stop| {
+                    !marked.iter().any(|stop| {
                         stop < self.target && !rt.patterns_at(LocationIdx(stop as u32)).is_empty()
                     })
                 })
@@ -454,7 +458,7 @@ impl NigiriRaptor {
                 break;
             }
             self.stats_.rounds += 1;
-            self.stats_.marked_stops += marked.len() as u64;
+            self.stats_.marked_stops += marked.count as u64;
             std::mem::swap(&mut self.prev_station_mark_, &mut self.station_mark_);
             self.station_mark_.clear();
             let scan = Instant::now();
@@ -579,25 +583,28 @@ impl NigiriRaptor {
     }
 
     fn scan_routes(&mut self, tt: &ZeroCopyTimetable<'_>, k: usize) {
-        let routes = self.route_mark_.indices();
-        // Limit memory and scheduling overhead. Each worker keeps one i32 per
-        // stop, reset/merged only at touched stops, and shares all input labels.
+        // Limit memory and scheduling overhead. Avoid a route-list allocation
+        // and the work-estimation pass for rounds that must run serially.
+        let route_marks = &self.route_mark_;
+        let route_span = &self.route_span_;
         let workers = self
             .route_workers
             .min(rayon::current_num_threads())
-            .min(routes.len());
-        let work: usize = routes
-            .iter()
-            .map(|&r| {
-                let route = RouteIdx(r as u32);
-                tt.stops_on(route)
-                    .len()
-                    .saturating_sub(self.route_first_[r])
-                    .saturating_mul(self.transports.chains(route).len())
+            .min(route_marks.count);
+        let route_work = |r: usize| {
+            let route = RouteIdx(r as u32);
+            tt.stops_on(route)
+                .len()
+                .saturating_sub(route_span[r].0 as usize)
+                .saturating_mul(self.transports.chains(route).len())
+        };
+        let parallel = workers > 1 && route_marks.count >= workers * 8 && {
+            let mut work = 0usize;
+            route_marks.iter().any(|r| {
+                work = work.saturating_add(route_work(r));
+                work >= 32_768
             })
-            .sum();
-        let parallel = workers > 1 && routes.len() >= workers * 8 && work >= 32_768;
-        let route_first = &self.route_first_;
+        };
         let scan = RouteScan {
             reverse: self.reverse,
             base: self.base_,
@@ -616,8 +623,8 @@ impl NigiriRaptor {
         if !parallel {
             let tmp = &mut self.tmp_;
             let marks = &mut self.station_mark_;
-            for route in routes {
-                scan.update_route(tt, RouteIdx(route as u32), route_first[route], &mut self.stats_, |loc, time| {
+            for route in route_marks.iter() {
+                scan.update_route(tt, RouteIdx(route as u32), route_span[route], &mut self.stats_, |loc, time| {
                     tmp[loc] = best(time, tmp[loc], scan.reverse);
                     marks.set(loc);
                 });
@@ -635,12 +642,9 @@ impl NigiriRaptor {
         // chain count. Avoid sorting or allocating a task per stop event.
         let mut buckets = vec![Vec::new(); workers];
         let mut loads = vec![0usize; workers];
-        for &r in &routes {
+        for r in route_marks.iter() {
             let worker = (0..workers).min_by_key(|&w| loads[w]).unwrap();
-            let route = RouteIdx(r as u32);
-            loads[worker] = loads[worker].saturating_add(
-                tt.stops_on(route).len().saturating_sub(route_first[r])
-                    .saturating_mul(self.transports.chains(route).len()));
+            loads[worker] = loads[worker].saturating_add(route_work(r));
             buckets[worker].push(r);
         }
         self.route_buffers[..workers]
@@ -655,7 +659,7 @@ impl NigiriRaptor {
                     ..
                 } = buffer;
                 for &route in &buckets[worker] {
-                    scan.update_route(tt, RouteIdx(route as u32), route_first[route], stats, |loc, time| {
+                    scan.update_route(tt, RouteIdx(route as u32), route_span[route], stats, |loc, time| {
                         if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
                             touched.push(loc);
                         }
@@ -855,20 +859,20 @@ impl RouteScan<'_> {
         &self,
         tt: &ZeroCopyTimetable<'_>,
         route: RouteIdx,
-        first_step: usize,
+        boarding_span: (u32, u32),
         stats: &mut RaptorStats,
         emit: impl FnMut(usize, DeltaTime),
     ) {
         // Dispatch outside the chain and stop loops.
         match (self.reverse, self.realtime.is_some(), self.ping_bounds.is_some()) {
-            (false, false, false) => self.update_route_inner::<false, false, false>(tt, route, first_step, stats, emit),
-            (false, false, true) => self.update_route_inner::<false, false, true>(tt, route, first_step, stats, emit),
-            (false, true, false) => self.update_route_inner::<false, true, false>(tt, route, first_step, stats, emit),
-            (false, true, true) => self.update_route_inner::<false, true, true>(tt, route, first_step, stats, emit),
-            (true, false, false) => self.update_route_inner::<true, false, false>(tt, route, first_step, stats, emit),
-            (true, false, true) => self.update_route_inner::<true, false, true>(tt, route, first_step, stats, emit),
-            (true, true, false) => self.update_route_inner::<true, true, false>(tt, route, first_step, stats, emit),
-            (true, true, true) => self.update_route_inner::<true, true, true>(tt, route, first_step, stats, emit),
+            (false, false, false) => self.update_route_inner::<false, false, false>(tt, route, boarding_span, stats, emit),
+            (false, false, true) => self.update_route_inner::<false, false, true>(tt, route, boarding_span, stats, emit),
+            (false, true, false) => self.update_route_inner::<false, true, false>(tt, route, boarding_span, stats, emit),
+            (false, true, true) => self.update_route_inner::<false, true, true>(tt, route, boarding_span, stats, emit),
+            (true, false, false) => self.update_route_inner::<true, false, false>(tt, route, boarding_span, stats, emit),
+            (true, false, true) => self.update_route_inner::<true, false, true>(tt, route, boarding_span, stats, emit),
+            (true, true, false) => self.update_route_inner::<true, true, false>(tt, route, boarding_span, stats, emit),
+            (true, true, true) => self.update_route_inner::<true, true, true>(tt, route, boarding_span, stats, emit),
         }
     }
 
@@ -876,7 +880,7 @@ impl RouteScan<'_> {
         &self,
         tt: &ZeroCopyTimetable<'_>,
         route: RouteIdx,
-        first_step: usize,
+        boarding_span: (u32, u32),
         stats: &mut RaptorStats,
         mut emit: impl FnMut(usize, DeltaTime),
     ) {
@@ -884,10 +888,50 @@ impl RouteScan<'_> {
         let stops = tt.stops_on(route);
         // Gentian coalesces FIFO chains under a public route. Each chain is
         // an independent Nigiri loader route for transport selection.
-        let transports = self.transports;
-        for chain in transports.chains(route) {
+        let chains = self.transports.chains(route);
+        let (first_step, last_step) = (boarding_span.0 as usize, boarding_span.1 as usize);
+        // For short marked spans shared by several FIFO chains, compute the
+        // exact boarding-position mask once. While no vehicle is onboard we
+        // can jump directly to the next marked boardable occurrence. Do not
+        // skip any position after boarding: downstream arrivals (including
+        // repeated stops) must still be emitted.
+        let boarding_mask = if chains.len() > 1 && last_step - first_step < 64 {
+            let mut mask = 0u64;
+            for step in first_step..=last_step {
+                let pos = if REVERSE { stops.len() - step - 1 } else { step };
+                let stop = stops[pos];
+                let start = if REVERSE {
+                    stop.inbound() && pos > 0
+                } else {
+                    stop.outbound() && pos + 1 < stops.len()
+                };
+                if start && self.marked.test(stop.location().idx()) {
+                    mask |= 1u64 << (step - first_step);
+                }
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        for chain in chains {
             let mut onboard: Option<(DeltaTime, &[Delta])> = None;
-            for step in first_step..stops.len() {
+            let mut next_step = first_step;
+            while next_step < stops.len() {
+                if onboard.is_none() {
+                    // No remaining boarding opportunity in this round.
+                    if next_step > last_step {
+                        break;
+                    }
+                    if let Some(mask) = boarding_mask {
+                        let remaining = mask >> (next_step - first_step);
+                        if remaining == 0 {
+                            break;
+                        }
+                        next_step += remaining.trailing_zeros() as usize;
+                    }
+                }
+                let step = next_step;
+                next_step += 1;
                 let pos = if REVERSE {
                     stops.len() - step - 1
                 } else {
@@ -1194,6 +1238,49 @@ mod parallel_tests {
                 y.transport_lookup_skipped_onboard
             )
         );
+    }
+
+    #[test]
+    fn unboarded_chains_skip_unmarked_suffix_in_both_directions() {
+        let bytes = network(1, 256).encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let topology = LowerBoundTopology::build(&tt);
+        let transports = topology.transport_index();
+        let n = tt.coordinates().len();
+        let lower_bounds = vec![0; n];
+        let transfer_sensitive = topology.transfer_sensitive();
+        let base = 20_000 * 86_400i64;
+        for reverse in [false, true] {
+            // No service can be boarded beyond the timetable's active days.
+            let ready = if reverse { -7200 } else { 6 * 86_400 };
+            let bound = if reverse { ready - 3600 } else { ready + 3600 };
+            let mut previous = vec![if reverse { NEG_INF } else { INF }; n];
+            let mut marked = Marks::new(n);
+            let stop = if reverse { n - 1 } else { 0 };
+            previous[stop] = ready;
+            marked.set(stop);
+            let scan = RouteScan {
+                reverse,
+                base,
+                previous: &previous,
+                marked: &marked,
+                lower_bounds: &lower_bounds,
+                destination_bound: bound,
+                ping_bounds: None,
+                transports: &transports,
+                transfer_sensitive: &transfer_sensitive,
+                realtime: None,
+            };
+            let mut stats = RaptorStats::default();
+            scan.update_route(&tt, RouteIdx(0), (0, 0), &mut stats, |_, _| {
+                panic!("no active service should have been boarded");
+            });
+            assert_eq!(
+                stats.stop_events_scanned,
+                transports.chains(RouteIdx(0)).len() as u64
+            );
+            assert_eq!(stats.transport_lookup_calls, stats.stop_events_scanned);
+        }
     }
 
     #[test]

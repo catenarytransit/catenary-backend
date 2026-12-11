@@ -84,9 +84,10 @@ impl TransportChain {
         let patterns: &[usize] = &self.patterns;
         let offsets: &[u32] = &self.offsets;
         let row = &offsets[slot * self.n_patterns..(slot + 1) * self.n_patterns];
+        let single_pattern = self.n_patterns == 1;
         let event_offset = |col: usize| {
             i64::from(first_departures[col]) +
-                i64::from(row[if self.n_patterns == 1 { 0 } else { patterns[col] }])
+                i64::from(row[if single_pattern { 0 } else { patterns[col] }])
         };
         let transports: &[TransportIdx] = &self.transports;
         let calendars: &[BitfieldIdx] = &self.calendars;
@@ -111,8 +112,24 @@ impl TransportChain {
             stats.transport_bound_prunes += 1;
             return None;
         }
+        // The builder partitions by the entire vector of event-day offsets.
+        // Therefore all columns of this slot have the same start-day shift,
+        // and the modulo-day FIFO order is also the absolute offset order.
+        let day_shift = event_offset(0) / DAY;
+        let day_offset = day_shift * DAY;
+        let cutoff = second + day_offset;
+        let last_service_event_day = day_shift + day_count as i64 - 1;
         let last_day = (limit - base).div_euclid(DAY);
-        let mut day = first_day;
+        let last_day = if reverse {
+            last_day.max(day_shift)
+        } else {
+            last_day.min(last_service_event_day)
+        };
+        let mut day = if reverse {
+            first_day.min(last_service_event_day)
+        } else {
+            first_day.max(day_shift)
+        };
         while if reverse {
             day >= last_day
         } else {
@@ -131,11 +148,11 @@ impl TransportChain {
                     while first < hi {
                         let mid = first + (hi - first) / 2;
                         stats.transport_lookup_probes += 1;
-                        let value = event_offset(column(mid)) % DAY;
+                        let value = event_offset(column(mid));
                         if if reverse {
-                            value > second
+                            value > cutoff
                         } else {
-                            value < second
+                            value < cutoff
                         } {
                             first = mid + 1;
                         } else {
@@ -145,11 +162,8 @@ impl TransportChain {
                 }
                 // For long chains, skip inactive columns a whole machine word
                 // at a time. Realtime replacement/cancellation still uses allow().
-                let start_day = day - event_offset(0) / DAY;
-                if start_day < 0 || start_day >= day_count as i64 {
-                    day += if reverse { -1 } else { 1 };
-                    continue;
-                }
+                // The day loop is clipped to the valid service-day interval.
+                let start_day = (day - day_shift) as usize;
                 let mask = if n >= 128 {
                     let masks = self.active_columns.get_or_init(|| {
                         let mut masks = vec![0u64; words * day_count];
@@ -165,7 +179,7 @@ impl TransportChain {
                         }
                         masks
                     });
-                    Some(&masks[start_day as usize * words..(start_day as usize + 1) * words])
+                    Some(&masks[start_day * words..(start_day + 1) * words])
                 } else { None };
                 let mut pos = first;
                 while pos < n {
@@ -177,8 +191,7 @@ impl TransportChain {
                     } else { column(pos) };
                     pos += 1;
                     stats.transport_lookup_probes += 1;
-                    let offset = event_offset(col);
-                    let event = base + day * DAY + offset % DAY;
+                    let event = base + start_day as i64 * DAY + event_offset(col);
                     if if reverse {
                         event < limit
                     } else {
@@ -187,18 +200,17 @@ impl TransportChain {
                         stats.transport_bound_prunes += 1;
                         return None;
                     }
-                    let start_day = day - offset / DAY;
-                    if start_day < 0 || start_day >= i64::from(tt.header().day_count) {
-                        continue;
-                    }
-                    if !bitfields[calendars[col].idx()].test(start_day as usize)
-                        || !allow(transports[col], start_day as usize)
+                    // A selected bit in the long-chain mask already proves
+                    // calendar eligibility. Realtime suppression is still
+                    // evaluated for every candidate transport-day instance.
+                    if (mask.is_none() && !bitfields[calendars[col].idx()].test(start_day))
+                        || !allow(transports[col], start_day)
                     {
                         continue;
                     }
                     return Some(SelectedTransport {
                         transport: transports[col],
-                        start_day: start_day as usize,
+                        start_day,
                         event,
                     });
                 }
@@ -550,6 +562,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn long_chain_masks_preserve_overnight_and_realtime_filtered_selection() {
+        // Every event is on the next UTC day relative to its service day.
+        // Eligible columns straddle a 64-bit mask boundary; cancel the first
+        // eligible column in each direction, leaving the other one.
+        let profiles: Vec<_> = (0..130u32)
+            .map(|i| vec![86_400 + i * 10, 86_600 + i * 10])
+            .collect();
+        let days: Vec<_> = (0..130)
+            .map(|i| if i == 63 || i == 65 { vec![0] } else { vec![1] })
+            .collect();
+        let bytes = fixture(&profiles, &days, 2).encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let index = TransportIndex::build(&tt);
+        let chains = index.chains(RouteIdx(0));
+        assert_eq!(chains.len(), 1);
+        let base = 20_000 * DAY;
+        for reverse in [false, true] {
+            let ready = base + DAY + if reverse { 2000 } else { 0 };
+            let bound = base + DAY + if reverse { 0 } else { 2000 };
+            let suppressed = if reverse { 65 } else { 63 };
+            let expected = if reverse { 63 } else { 65 };
+            let selected = chains[0]
+                .select_filtered(
+                    &tt, 0, ready, reverse, bound, 0, &mut RaptorStats::default(),
+                    |transport, service_day| transport.0 != suppressed && service_day == 0,
+                )
+                .unwrap();
+            assert_eq!(selected.transport.0, expected);
+            assert_eq!(selected.start_day, 0);
+            assert_eq!(selected.event, base + DAY + i64::from(expected) * 10);
         }
     }
 
