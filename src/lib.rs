@@ -560,12 +560,8 @@ pub fn contains_rail_or_metro_lines(gtfs: &gtfs_structures::Gtfs) -> bool {
 
     for route in gtfs.routes.values() {
         let is_rail_line = matches!(
-            route.route_type,
-            RouteType::Tramway
-                | RouteType::Subway
-                | RouteType::Rail
-                | RouteType::CableCar
-                | RouteType::Funicular
+            enum_to_int::route_type_to_int(&route.route_type),
+            0 | 1 | 2 | 5 | 7
         );
 
         if is_rail_line {
@@ -1126,4 +1122,47 @@ pub async fn invalidate_etcd_client(
 ) {
     let mut lock = etcd_reuser.write().await;
     *lock = None;
+}
+
+/// GTFS civil dates use Jiff; PostgreSQL and public schedule models retain Chrono.
+pub fn gtfs_date_to_chrono(date: jiff::civil::Date) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(date.year() as i32, date.month() as u32, date.day() as u32)
+        .expect("Jiff civil dates are representable by Chrono")
+}
+
+/// Convert a service date without passing through a timestamp or timezone.
+pub fn chrono_to_gtfs_date(date: chrono::NaiveDate) -> jiff::civil::Date {
+    jiff::civil::Date::new(
+        i16::try_from(date.year()).expect("GTFS service year out of range"),
+        date.month() as i8,
+        date.day() as i8,
+    )
+    .expect("valid GTFS service date")
+}
+
+#[cfg(test)]
+mod gtfs_date_migration_tests {
+    use super::*;
+
+    #[test]
+    fn gtfs_calendar_types_match_conversion_helpers() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let mut gtfs = gtfs_structures::Gtfs::default();
+        let exception = gtfs_structures::CalendarDate {
+            service_id: "added".to_string(),
+            date: chrono_to_gtfs_date(day),
+            exception_type: gtfs_structures::Exception::Added,
+        };
+        assert_eq!(gtfs_date_to_chrono(exception.date), day);
+        gtfs.calendar_dates.insert("added".to_string(), vec![exception]);
+        assert!(gtfs.trip_days("added", chrono_to_gtfs_date(day)).contains(&0));
+    }
+
+    #[test]
+    fn civil_dates_round_trip_without_timezone_or_day_shift() {
+        for (year, month, day) in [(2024, 2, 29), (2026, 1, 1), (2026, 12, 31)] {
+            let chrono_date = chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
+            assert_eq!(gtfs_date_to_chrono(chrono_to_gtfs_date(chrono_date)), chrono_date);
+        }
+    }
 }

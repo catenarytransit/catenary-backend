@@ -1924,7 +1924,7 @@ pub async fn gtfs_process_feed(
 
                 if !is_rail {
                     route.short_name = Some(format!("ONTC {}", route.id));
-                    route.route_type = gtfs_structures::RouteType::Coach;
+                    route.route_type = gtfs_structures::RouteType::Extended(gtfs_structures::ExtendedRouteType::Coach);
                 }
             }
 
@@ -2456,8 +2456,8 @@ pub async fn gtfs_process_feed(
     };
 
     if let Some(feed_info) = &feed_info {
-        gtfs_summary.feed_start_date = feed_info.start_date;
-        gtfs_summary.feed_end_date = feed_info.end_date;
+        gtfs_summary.feed_start_date = feed_info.start_date.map(catenary::gtfs_date_to_chrono);
+        gtfs_summary.feed_end_date = feed_info.end_date.map(catenary::gtfs_date_to_chrono);
 
         if let Some(default_lang) = &feed_info.default_lang {
             gtfs_summary.default_lang = Some(default_lang.clone());
@@ -3371,8 +3371,8 @@ pub async fn gtfs_process_feed(
             feed_publisher_name: feed_info.name.clone(),
             feed_publisher_url: feed_info.url.clone(),
             feed_lang: feed_info.lang.clone(),
-            feed_start_date: feed_info.start_date,
-            feed_end_date: feed_info.end_date,
+            feed_start_date: feed_info.start_date.map(catenary::gtfs_date_to_chrono),
+            feed_end_date: feed_info.end_date.map(catenary::gtfs_date_to_chrono),
             feed_version: feed_info.version.clone(),
             feed_contact_email: feed_info.contact_email.clone(),
             feed_contact_url: feed_info.contact_url.clone(),
