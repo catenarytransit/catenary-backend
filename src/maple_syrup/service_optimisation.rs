@@ -183,8 +183,8 @@ fn resolve_active_dates(
 
     // Start with calendar
     if let Some(cal) = gtfs.calendar.get(service_id) {
-        let mut curr = cal.start_date;
-        while curr <= cal.end_date {
+        let mut curr = crate::gtfs_date_to_chrono(cal.start_date);
+        while curr <= crate::gtfs_date_to_chrono(cal.end_date) {
             let active = match curr.weekday() {
                 chrono::Weekday::Mon => cal.monday,
                 chrono::Weekday::Tue => cal.tuesday,
@@ -206,10 +206,10 @@ fn resolve_active_dates(
         for d in dates_list {
             match d.exception_type {
                 Exception::Added => {
-                    dates.insert(d.date);
+                    dates.insert(crate::gtfs_date_to_chrono(d.date));
                 }
                 Exception::Deleted => {
-                    dates.remove(&d.date);
+                    dates.remove(&crate::gtfs_date_to_chrono(d.date));
                 }
             }
         }
@@ -274,8 +274,8 @@ fn find_optimal_calendar(
         // Candidate Calendar
         let candidate_cal = Calendar {
             id: service_id.to_string(),
-            start_date: min_date,
-            end_date: max_date,
+            start_date: crate::chrono_to_gtfs_date(min_date),
+            end_date: crate::chrono_to_gtfs_date(max_date),
             monday,
             tuesday,
             wednesday,
@@ -310,8 +310,8 @@ fn calculate_exceptions(
     let mut score = 0;
 
     // Iterate from start to end
-    let mut curr = cal.start_date;
-    while curr <= cal.end_date {
+    let mut curr = crate::gtfs_date_to_chrono(cal.start_date);
+    while curr <= crate::gtfs_date_to_chrono(cal.end_date) {
         let should_be_active = match curr.weekday() {
             chrono::Weekday::Mon => cal.monday,
             chrono::Weekday::Tue => cal.tuesday,
@@ -328,7 +328,7 @@ fn calculate_exceptions(
             // Needed, but not in target -> Delete
             exceptions.push(CalendarDate {
                 service_id: cal.id.clone(),
-                date: curr,
+                date: crate::chrono_to_gtfs_date(curr),
                 exception_type: Exception::Deleted,
             });
             score += 1;
@@ -336,7 +336,7 @@ fn calculate_exceptions(
             // Not needed by pattern, but is in target -> Add
             exceptions.push(CalendarDate {
                 service_id: cal.id.clone(),
-                date: curr,
+                date: crate::chrono_to_gtfs_date(curr),
                 exception_type: Exception::Added,
             });
             score += 1;

@@ -6,7 +6,6 @@ use geo::{
     Area, BooleanOps, BoundingRect, Coord, Distance, Haversine, LineString, MultiPoint,
     MultiPolygon, Point, Polygon,
 };
-use gtfs_structures::RouteType;
 use std::f64::consts::PI;
 
 use super::ocean_exclusions::open_ocean_exclusions;
@@ -18,10 +17,10 @@ pub fn hull_from_gtfs(gtfs: &gtfs_structures::Gtfs, feed_id: &str) -> Option<Pol
     let bus_only = gtfs
         .routes
         .iter()
-        .all(|(_, route)| route.route_type == RouteType::Bus);
+        .all(|(_, route)| catenary::enum_to_int::route_type_to_int(&route.route_type) == 3);
 
     let contains_metro_and_bus_only = gtfs.routes.iter().any(|(_, route)| {
-        route.route_type == RouteType::Subway || route.route_type == RouteType::Bus
+        matches!(catenary::enum_to_int::route_type_to_int(&route.route_type), 1 | 3)
     });
 
     let shape_point_count = gtfs.shapes.iter().map(|(_, x)| x.len()).sum::<usize>();

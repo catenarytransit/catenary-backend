@@ -8,7 +8,7 @@ pub async fn fetch_via_data(
     >,
     feed_id: &str,
     _client: &reqwest::Client,
-    gtfs: &gtfs_structures_rt::Gtfs,
+    gtfs: &gtfs_structures::Gtfs,
 ) {
     let fetch_assigned_node_meta = realtime_feed_cache.get(feed_id);
 
