@@ -1895,7 +1895,7 @@ pub async fn gtfs_process_feed(
             let mut gtfs = gtfs;
 
             for route in gtfs.routes.values_mut() {
-                let is_rail = false;
+                let mut is_rail = false;
                 if let Some(long_name) = route.long_name.as_deref() {
                     match long_name {
                         "Northlander Northbound" => {
@@ -1923,8 +1923,8 @@ pub async fn gtfs_process_feed(
                 }
 
                 if !is_rail {
-                    route.short_name = Some("ONTC ".to_string() + route.id);
-                    route.route_type = gtfs_structures::RouteType::Extended(gtfs_structures::ExtendedRouteType::Coach);
+                    route.short_name = Some(format!("ONTC {}", route.id));
+                    route.route_type = gtfs_structures::RouteType::Coach;
                 }
             }
 
