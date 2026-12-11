@@ -1145,6 +1145,20 @@ mod gtfs_date_migration_tests {
     use super::*;
 
     #[test]
+    fn gtfs_calendar_types_match_conversion_helpers() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let mut gtfs = gtfs_structures::Gtfs::default();
+        let exception = gtfs_structures::CalendarDate {
+            service_id: "added".to_string(),
+            date: chrono_to_gtfs_date(day),
+            exception_type: gtfs_structures::Exception::Added,
+        };
+        assert_eq!(gtfs_date_to_chrono(exception.date), day);
+        gtfs.calendar_dates.insert("added".to_string(), vec![exception]);
+        assert!(gtfs.trip_days("added", chrono_to_gtfs_date(day)).contains(&0));
+    }
+
+    #[test]
     fn civil_dates_round_trip_without_timezone_or_day_shift() {
         for (year, month, day) in [(2024, 2, 29), (2026, 1, 1), (2026, 12, 31)] {
             let chrono_date = chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
