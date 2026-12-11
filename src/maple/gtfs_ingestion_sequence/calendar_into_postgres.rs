@@ -1,6 +1,4 @@
 use catenary::postgres_tools::CatenaryPostgresPool;
-use catenary::schema::gtfs::calendar_dates;
-use diesel_async::RunQueryDsl;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
@@ -16,6 +14,7 @@ pub async fn calendar_into_postgres(
     let conn_pool = arc_conn_pool.as_ref();
     let conn_pre = conn_pool.get().await;
     let conn = &mut conn_pre?;
+    let source_id = catenary::source_writers::require(conn, feed_id, attempt_id).await?;
 
     let mut vec_of_calendar = Vec::new();
 
@@ -40,10 +39,7 @@ pub async fn calendar_into_postgres(
     }
 
     for calendar_chunk in vec_of_calendar.chunks(1000) {
-        let _ = diesel::insert_into(catenary::schema::gtfs::calendar::table)
-            .values(calendar_chunk)
-            .execute(conn)
-            .await?;
+        let _ = catenary::source_writers::insert_calendar(conn, source_id, calendar_chunk).await?;
     }
 
     let mut vec_of_calendar_dates = Vec::new();
@@ -71,10 +67,7 @@ pub async fn calendar_into_postgres(
     }
 
     for calendar_date_chunk in vec_of_calendar_dates.chunks(2000) {
-        let _ = diesel::insert_into(calendar_dates::table)
-            .values(calendar_date_chunk)
-            .execute(conn)
-            .await?;
+        let _ = catenary::source_writers::insert_calendar_dates(conn, source_id, calendar_date_chunk).await?;
     }
 
     Ok(())

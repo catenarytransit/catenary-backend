@@ -43,13 +43,13 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 mod postgis_download;
+mod rail_mvt;
 use postgis_download::*;
 mod alerts;
 use alerts::*;
 mod departures_at_osm_station;
 mod departures_at_stop;
 mod departures_shared;
-mod directory;
 mod osm_station_lookup;
 mod osm_station_search;
 mod transfer_calc;
@@ -806,20 +806,8 @@ async fn ip_addr_to_geo_api(
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    catenary::observability::init("birch");
     let catenary_config = catenaryconfig::config();
-
-    let region_names_directory =
-        std::env::var("REGION_NAMES_DIR").unwrap_or_else(|_| "region_config".to_string());
-    let region_names_store = Arc::new(
-        catenary::region_names::RegionNamesStore::load_from_dir(&region_names_directory).map_err(
-            |error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("failed to load RegionNames from {region_names_directory}: {error}"),
-                )
-            },
-        )?,
-    );
 
     // Connect to the database.
     let pool = Arc::new(make_async_pool().await.unwrap());
@@ -920,6 +908,9 @@ async fn main() -> std::io::Result<()> {
     // Create a new HTTP server.
     let builder = HttpServer::new(move || {
         App::new()
+            .wrap(actix_web::middleware::from_fn(
+                catenary::observability::http_metrics,
+            ))
             .wrap(
                 DefaultHeaders::new()
                     .add(("Access-Control-Allow-Origin", "*"))
@@ -955,16 +946,18 @@ async fn main() -> std::io::Result<()> {
                     Either::Right(srv.call(req))
                 }
             })
+            // Response wrappers run in registration order: measure before Compress.
+            .wrap(middleware::from_fn(catenary::response_size::response_size))
             .wrap(
                 actix_cors::Cors::default()
                     .allow_any_origin()
                     .allow_any_method()
-                    .allow_any_header(),
+                    .allow_any_header()
+                    .expose_headers([catenary::response_size::RESPONSE_SIZE_HEADER]),
             )
             .wrap(actix_block_ai_crawling::BlockAi)
             .wrap(middleware::Compress::default())
             .app_data(actix_web::web::Data::new(Arc::clone(&sqlx_pool)))
-            .app_data(actix_web::web::Data::new(Arc::clone(&region_names_store)))
             .app_data(actix_web::web::Data::new(Arc::clone(&pool)))
             .app_data(actix_web::web::Data::new(aspen_chateau_cache.clone()))
             .app_data(actix_web::web::Data::new(Arc::clone(&elasticclient)))
@@ -988,6 +981,10 @@ async fn main() -> std::io::Result<()> {
             .service(shapes_not_bus_meta)
             .service(shapes_bus)
             .service(shapes_bus_meta)
+            .service(shapes_coach)
+            .service(shapes_coach_meta)
+            .service(coach_stops)
+            .service(coach_stops_meta)
             .service(routesofchateau)
             .service(bus_stops_meta)
             .service(bus_stops)
@@ -1022,20 +1019,24 @@ async fn main() -> std::io::Result<()> {
             .service(ip_addr_to_geo_api)
             .service(route_info::route_info)
             .service(route_info::route_info_v2)
-            .service(directory::directory_locales)
-            .service(directory::directory_regions)
-            .service(directory::directory_region)
-            .service(directory::directory_agency)
-            .service(directory::directory_route)
             .service(shapes::get_shape)
             .service(shapes::get_shapes)
             .service(route_at_point::routes_at_point)
             .service(proxy_for_watchduty_tiles)
             .service(gtfs_rt_api::gtfs_rt)
+            .service(gtfs_rt_api::gtfs_rt_timestamps)
             .service(shapes_local_rail)
             .service(shapes_local_rail_meta)
             .service(shapes_intercity_rail)
             .service(shapes_intercity_rail_meta)
+            .service(rail_shape_segments_tile)
+            .service(rail_shape_segments_meta)
+            .service(rail_shapes_unprocessed_tile)
+            .service(rail_shapes_unprocessed_meta)
+            .service(shapes_intercity_rail_v2_tile)
+            .service(shapes_intercity_rail_v2_meta)
+            .service(shapes_local_rail_v2_tile)
+            .service(shapes_local_rail_v2_meta)
             .service(shapes_ferry)
             .service(shapes_ferry_meta)
             .service(get_agencies::get_agencies_raw)

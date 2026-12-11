@@ -7,6 +7,7 @@ use ahash::AHashMap;
 use ahash::AHashSet;
 use catenary::EtcdConnectionIps;
 use catenary::aspen::lib::ChateauMetadataEtcd;
+use catenary::nearby_departures::{dense_nearby_bus_radius, is_bus_route_type};
 use catenary::postgres_tools::CatenaryPostgresPool;
 use chrono::NaiveDate;
 use chrono::TimeZone;
@@ -28,11 +29,9 @@ use std::time::Instant;
 
 // Import logic from shared modules
 use crate::departures_shared::{
-    AlertIndex, ItinOption, StopDataResult, ValidTripSet, estimate_service_date,
-    fetch_stop_data_for_chateau,
+    ItinOption, StopDataResult, ValidTripSet, estimate_service_date, fetch_stop_data_for_chateau,
 };
 use catenary::aspen::lib::AspenRpcClient;
-use catenary::aspen_dataset::{AspenisedAlert, AspenisedTripUpdate};
 use catenary::gtfs_schedule_protobuf::protobuf_to_frequencies;
 use catenary::make_calendar_structure_from_pg;
 
@@ -64,6 +63,25 @@ pub struct NearbyDeparturesV3Response {
     pub routes: HashMap<String, HashMap<String, RouteInfoExport>>,
     pub stops: HashMap<String, HashMap<String, StopOutputV3>>,
     pub debug: NearbyDeparturesDebug,
+}
+
+/// Return distinct chateaus represented in a Spruce nearby response, including
+/// both regional and long-distance departures. Each logical request is counted
+/// once per chateau, not once per route, stop, or realtime hydration frame.
+pub fn spruce_nearby_chateaus(
+    response: &NearbyDeparturesV3Response,
+) -> std::collections::HashSet<String> {
+    let mut result = std::collections::HashSet::new();
+    result.extend(response.routes.keys().cloned());
+    result.extend(response.stops.keys().cloned());
+    result.extend(response.local.iter().map(|route| route.chateau_id.clone()));
+    result.extend(response.long_distance.iter().flat_map(|station| {
+        station
+            .departures
+            .iter()
+            .map(|departure| departure.chateau_id.clone())
+    }));
+    result
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -280,6 +298,7 @@ pub async fn nearby_from_coords_v3(
     let mut stop_full_info_map: HashMap<String, catenary::models::Stop> = HashMap::new();
 
     let number_of_osm_stations = stops.iter().filter(|s| s.osm_station_id.is_some()).count();
+    let dense_bus_radius = dense_nearby_bus_radius(input_point, &stops);
 
     for stop in &stops {
         let stop_point = geo::Point::new(
@@ -289,6 +308,18 @@ pub async fn nearby_from_coords_v3(
         let dist = Haversine.distance(input_point, stop_point);
 
         // Distance filtering
+        if dense_bus_radius.is_some_and(|limit| dist > limit)
+            && stop.primary_route_type.is_some_and(is_bus_route_type)
+            && stop
+                .route_types
+                .iter()
+                .chain(&stop.children_route_types)
+                .flatten()
+                .copied()
+                .all(is_bus_route_type)
+        {
+            continue;
+        }
         if stop.primary_route_type == Some(3) {
             if stops.len() > 100 && dist > 4000.0 {
                 continue;
@@ -379,6 +410,7 @@ pub async fn nearby_from_coords_v3(
         db_connection_time,
         stops_fetch_time,
         start,
+        dense_bus_radius,
     )
     .await;
 
@@ -396,6 +428,12 @@ pub async fn nearby_from_coords_v3(
     )
     .await;
 
+    if !catenary::observability::is_synthetics_request(req.headers()) {
+        catenary::observability::record_spruce_chateaus(
+            catenary::observability::country_from_headers(req.headers()),
+            spruce_nearby_chateaus(&final_response),
+        );
+    }
     HttpResponse::Ok().json(final_response)
 }
 
@@ -411,6 +449,7 @@ async fn fetch_chateau_intermediate(
     stop_full_info_map: HashMap<String, catenary::models::Stop>,
     stop_dist_map: HashMap<String, f64>,
     query_point: geo::Point<f64>,
+    dense_bus_radius: Option<f64>,
 ) -> Option<ChateauIntermediate> {
     // 1. Determine Date Window
     let lookback_days = match chateau.as_str() {
@@ -444,12 +483,12 @@ async fn fetch_chateau_intermediate(
         if !stops_to_check.is_empty() {
             let mut conn = pool.get().await.unwrap();
             let direction_rows: Vec<catenary::models::DirectionPatternRow> =
-                catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                    .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
+                catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                    .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
                     .filter(
-                        catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stops_to_check),
+                        catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stops_to_check),
                     )
-                    .select(catenary::models::DirectionPatternRow::as_select())
+                    .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                     .load(&mut conn)
                     .await
                     .unwrap_or_default();
@@ -479,10 +518,10 @@ async fn fetch_chateau_intermediate(
     // 3. Optimized Fetch Pipeline (The "OSM-ification")
     let mut dir_conn = pool.get().await.unwrap();
     let direction_rows_list: Vec<catenary::models::DirectionPatternRow> =
-        catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-            .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
-            .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&final_stop_ids))
-            .select(catenary::models::DirectionPatternRow::as_select())
+        catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+            .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
+            .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&final_stop_ids))
+            .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
             .load(&mut dir_conn)
             .await
             .unwrap_or_default();
@@ -534,19 +573,15 @@ async fn fetch_chateau_intermediate(
     let (itins_result, direction_meta_result, routes_result) = tokio::join!(
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-                .filter(catenary::schema::gtfs::itinerary_pattern::chateau.eq(chateau_clone_itin))
-                .filter(
-                    catenary::schema::gtfs::itinerary_pattern::itinerary_pattern_id
-                        .eq_any(&filtered_itinerary_ids),
-                )
-                .filter(
-                    catenary::schema::gtfs::itinerary_pattern::stop_id.eq_any(&direction_stop_ids),
-                )
-                .select(catenary::models::ItineraryPatternRow::as_select())
-                .load::<catenary::models::ItineraryPatternRow>(&mut conn)
-                .await
-                .unwrap_or_default()
+            // Read only matched stop occurrences, including loop stops.
+            catenary::maple_v2_reader::load_stop_rows(
+                &mut conn,
+                &chateau_clone_itin,
+                &filtered_itinerary_ids,
+                &direction_stop_ids,
+            )
+            .await
+            .unwrap_or_default()
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
@@ -575,6 +610,31 @@ async fn fetch_chateau_intermediate(
         }
     );
 
+    // Keep mixed-mode stops available to rail but drop distant bus calls
+    // before loading compressed trips or calendars.
+    let mut itins_result = itins_result;
+    if let Some(limit) = dense_bus_radius {
+        let modes: HashMap<_, _> = routes_result
+            .iter()
+            .map(|route| (route.route_id.as_str(), route.route_type))
+            .collect();
+        let bus_patterns: HashSet<_> = itin_meta_list
+            .iter()
+            .filter(|meta| {
+                modes
+                    .get(meta.route_id.as_str())
+                    .is_some_and(|mode| is_bus_route_type(*mode))
+            })
+            .map(|meta| meta.itinerary_pattern_id.as_str())
+            .collect();
+        itins_result.retain(|row| {
+            !bus_patterns.contains(row.itinerary_pattern_id.as_str())
+                || stop_dist_map
+                    .get(row.stop_id.as_str())
+                    .is_some_and(|distance| *distance <= limit)
+        });
+    }
+
     let actual_itinerary_ids: Vec<String> = itins_result
         .iter()
         .map(|r| r.itinerary_pattern_id.clone())
@@ -582,6 +642,16 @@ async fn fetch_chateau_intermediate(
         .into_iter()
         .collect();
 
+    let route_ids: Vec<CompactString> = if dense_bus_radius.is_some() {
+        let approved: HashSet<_> = actual_itinerary_ids.iter().map(String::as_str).collect();
+        itin_meta_list
+            .iter()
+            .filter(|meta| approved.contains(meta.itinerary_pattern_id.as_str()))
+            .map(|meta| meta.route_id.clone())
+            .collect()
+    } else {
+        route_ids
+    };
     let trips_compressed_raw: Vec<catenary::models::CompressedTrip> = {
         let chateau_clone_trips = chateau.clone();
         let mut conn = pool.get().await.unwrap();
@@ -757,7 +827,7 @@ async fn fetch_chateau_intermediate(
         let t_to_find_schedule_for = catenary::TripToFindScheduleFor {
             trip_id: trip.trip_id.clone(),
             chateau: chateau.clone(),
-            timezone: chrono_tz::Tz::from_str(timezone_str).unwrap_or(chrono_tz::UTC),
+            timezone: catenary_time::Tz::from_str(timezone_str).unwrap_or(catenary_time::UTC),
             time_since_start_of_service_date: chrono::TimeDelta::new(time_since_start.into(), 0)
                 .unwrap(),
             frequency: freq_converted.clone(),
@@ -800,7 +870,7 @@ async fn fetch_chateau_intermediate(
                     let t = ValidTripSet {
                         chateau_id: chateau.clone(),
                         trip_id: CompactString::from(trip.trip_id.as_str()),
-                        timezone: chrono_tz::Tz::from_str(timezone_str).ok(),
+                        timezone: catenary_time::Tz::from_str(timezone_str).ok(),
                         frequencies: freq_converted.clone(),
                         trip_service_date: date.0,
                         itinerary_options: Arc::new(itin_options.clone()),
@@ -825,14 +895,7 @@ async fn fetch_chateau_intermediate(
     if chateau == "île~de~france~mobilités" && !filtered_itinerary_ids.is_empty() {
         let mut conn = pool.get().await.unwrap();
         let itin_rows_all: Vec<catenary::models::ItineraryPatternRow> =
-            catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-                .filter(catenary::schema::gtfs::itinerary_pattern::chateau.eq(chateau.clone()))
-                .filter(
-                    catenary::schema::gtfs::itinerary_pattern::itinerary_pattern_id
-                        .eq_any(&filtered_itinerary_ids),
-                )
-                .select(catenary::models::ItineraryPatternRow::as_select())
-                .load::<catenary::models::ItineraryPatternRow>(&mut conn)
+            catenary::maple_v2_reader::load_trip_rows(&mut conn, &chateau, &filtered_itinerary_ids)
                 .await
                 .unwrap_or_default();
 
@@ -975,6 +1038,7 @@ pub async fn get_nearby_departures_stream(
     let mut stop_full_info_map: HashMap<String, catenary::models::Stop> = HashMap::new();
 
     let number_of_osm_stations = stops.iter().filter(|s| s.osm_station_id.is_some()).count();
+    let dense_bus_radius = dense_nearby_bus_radius(input_point, &stops);
 
     for stop in &stops {
         let stop_point = geo::Point::new(
@@ -984,6 +1048,18 @@ pub async fn get_nearby_departures_stream(
         let dist = Haversine.distance(input_point, stop_point);
 
         // Distance filtering (reused)
+        if dense_bus_radius.is_some_and(|limit| dist > limit)
+            && stop.primary_route_type.is_some_and(is_bus_route_type)
+            && stop
+                .route_types
+                .iter()
+                .chain(&stop.children_route_types)
+                .flatten()
+                .copied()
+                .all(is_bus_route_type)
+        {
+            continue;
+        }
         if stop.primary_route_type == Some(3) {
             if stops.len() > 100 && dist > 4000.0 {
                 continue;
@@ -1095,6 +1171,7 @@ pub async fn get_nearby_departures_stream(
                     db_connection_time,
                     stops_fetch_time,
                     start,
+                    dense_bus_radius,
                 )
                 .await;
 
@@ -1174,6 +1251,7 @@ async fn fetch_chunk_intermediates(
     db_connection_time: std::time::Duration,
     stops_fetch_time: std::time::Duration,
     total_start_time: Instant,
+    dense_bus_radius: Option<f64>,
 ) -> Vec<Option<ChateauIntermediate>> {
     if station_groups.is_empty() {
         return Vec::new();
@@ -1278,6 +1356,7 @@ async fn fetch_chunk_intermediates(
                 full_info_map_unwrap,
                 stop_dist_map_unwrap,
                 input_point_clone,
+                dense_bus_radius,
             )
             .await
         });
@@ -1309,7 +1388,6 @@ async fn render_chateau_response(
     HashMap<String, StopOutputV3>,
 ) {
     let mut rt_data: Option<catenary::aspen::lib::TripsSelectionResponse> = None;
-    let mut rt_alerts: BTreeMap<String, catenary::aspen_dataset::AspenisedAlert> = BTreeMap::new();
     let chateau = intermediate.chateau.clone();
 
     if !skip_realtime {
@@ -1335,20 +1413,15 @@ async fn render_chateau_response(
                             if let Ok(client) =
                                 catenary::aspen::lib::spawn_aspen_client_from_ip(&meta.socket).await
                             {
-                                let (t, a) = tokio::join!(
-                                    client.get_all_trips_with_route_ids(
+                                let t = client
+                                    .get_all_trips_with_route_ids(
                                         tarpc::context::current(),
                                         chateau.clone(),
-                                        route_ids.into_iter().map(|x| x.into()).collect()
-                                    ),
-                                    client
-                                        .get_all_alerts(tarpc::context::current(), chateau.clone())
-                                );
+                                        route_ids.into_iter().map(|x| x.into()).collect(),
+                                    )
+                                    .await;
                                 if let Ok(Some(tr)) = t {
                                     rt_data = Some(tr);
-                                }
-                                if let Ok(Some(al)) = a {
-                                    rt_alerts = al.into_iter().collect();
                                 }
                             }
                         }
@@ -1367,7 +1440,6 @@ async fn render_chateau_response(
     let mut route_info_map: HashMap<String, RouteInfoExport> = HashMap::new();
     let mut stop_output_map: HashMap<String, StopOutputV3> = HashMap::new();
 
-    let alert_index = AlertIndex::new(&rt_alerts);
     let relevant_stop_ids: HashSet<String> = intermediate
         .stop_to_key_map
         .keys()
@@ -1454,22 +1526,8 @@ async fn render_chateau_response(
                     let mut is_cancelled = false;
                     let mut is_delayed = false;
 
-                    // Alerts
-                    let relevant_alerts = alert_index.search(route_id.as_str(), trip_id.as_str());
-                    for alert in relevant_alerts {
-                        if alert.effect == Some(1) {
-                            let is_active = alert.active_period.iter().any(|ap| {
-                                let start = ap.start.unwrap_or(0);
-                                let end = ap.end.unwrap_or(u64::MAX);
-                                (departure_ts as u64) >= start && (departure_ts as u64) <= end
-                            });
-                            if is_active {
-                                // Under the GTFS specification, this is not allowed to mark the trip as cancelled
-                            }
-                        }
-                    }
-
-                    // Trip Updates
+                    // Service alerts are advisory; only matching trip updates can
+                    // cancel a departure or mark its stop as skipped.
                     let mut active_update: Option<&catenary::aspen_dataset::AspenisedTripUpdate> =
                         None;
                     if let Some(data) = &rt_data {
@@ -1500,18 +1558,15 @@ async fn render_chateau_response(
                     }
 
                     if let Some(update) = active_update {
-                        if let Some(stu) = update.stop_time_update.iter().find(|s| {
-                            s.stop_sequence == Some(row.gtfs_stop_sequence as u16)
-                                || s.stop_id
-                                    .as_ref()
-                                    .map(|sid| {
-                                        catenary::stop_matching::rt_stop_matches_scheduled_simple(
-                                            sid,
-                                            row.stop_id.as_str(),
-                                        )
-                                    })
-                                    .unwrap_or(false)
-                        }) {
+                        if let Some(stu) = catenary::stop_matching::find_stop_time_update(
+                            &update.stop_time_update,
+                            row.gtfs_stop_sequence,
+                            row.stop_id.as_str(),
+                            valid_trip
+                                .itinerary_options
+                                .iter()
+                                .map(|r| r.stop_id.as_str()),
+                        ) {
                             if let Some(d) = &stu.departure {
                                 if let Some(t) = d.time {
                                     rt_dep = Some(t as u64);

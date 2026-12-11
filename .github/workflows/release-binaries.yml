@@ -1,0 +1,229 @@
+name: Publish main release binaries
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-binaries.yml'
+      - 'scripts/update-release.sh'
+      - 'tests/release_update.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CC: gcc-14
+  CXX: g++-14
+  CARGO_BUILD_JOBS: '2'
+  OSR_BUILD_JOBS: '2'
+  SQLX_OFFLINE: 'true'
+
+jobs:
+  updater-test:
+    name: Test release updater safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout test revision
+        run: |
+          git init .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - run: bash -n scripts/update-release.sh
+      - run: bash tests/release_update.sh
+
+  build:
+    needs: updater-test
+    name: Build Linux x86_64 release binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      # Match the benchmark checkout workaround for the unused gitlink that
+      # has no URL in .gitmodules. No submodule checkout is required.
+      - name: Checkout exact revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-14 g++-14 build-essential binutils lld libtbb-dev \
+            protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build \
+            libcoinutils-dev coinor-libcbc-dev libboost-all-dev libzstd-dev \
+            liblz4-dev patchelf jq
+
+      # The repository ignores Cargo.lock. Resolve once, before computing the
+      # cache key, and keep the resolved versions for all subsequent builds.
+      - name: Resolve dependencies
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          cargo generate-lockfile --manifest-path src/osm_manager/Cargo.toml
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: main-release-linux-x86_64-gcc14
+          cache-targets: true
+          cache-workspace-crates: true
+          cache-on-failure: true
+          save-if: "${{ github.ref == 'refs/heads/main' }}"
+          workspaces: |
+            . -> target
+            src/osm_manager -> target
+
+      - name: Compile all release executables
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bins
+          cargo build --release --locked --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
+          bash src/osm_manager/build_matched_extractor.sh
+
+      - name: Package executables and matching native OSR library
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/catenary-release"
+          assets="$RUNNER_TEMP/release-assets"
+          mkdir -p "$bundle/lib" "$assets"
+
+          # Discover all binary targets from Cargo rather than maintaining a
+          # second manifest or accidentally publishing stale cached binaries.
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "catenary-backend") | .targets[] | select(.kind | index("bin")) | .name' \
+            > "$RUNNER_TEMP/release-bins.txt"
+          mapfile -t bins < "$RUNNER_TEMP/release-bins.txt"
+          test "${#bins[@]}" -gt 0
+          for bin in "${bins[@]}"; do
+            install -m 755 "target/release/$bin" "$bundle/$bin"
+          done
+
+          install -m 755 src/osm_manager/target/release/osm_manager "$bundle/osm_manager"
+          install -m 755 ./osr-extract "$bundle/osr-extract"
+
+          # Use the actual bridge loaded by this Gentian build, not an
+          # arbitrary .so from a potentially stale cached Cargo OUT_DIR.
+          bridge="$(ldd target/release/gentian | awk '$1 == "libcatenary_osr_bridge.so" && $2 == "=>" && $3 != "not" { print $3 }')"
+          test -n "$bridge" && test -f "$bridge"
+          install -m 755 "$bridge" "$bundle/lib/libcatenary_osr_bridge.so"
+
+          # Remove CI-specific absolute paths. The distribution layout is
+          # executables at the archive root and the OSR bridge in ./lib.
+          # System libraries (glibc, libpq, TBB, CBC, etc.) remain system deps.
+          patchelf --set-rpath '$ORIGIN' "$bundle/lib/libcatenary_osr_bridge.so"
+          for bin in "${bins[@]}" osm_manager osr-extract; do
+            patchelf --set-rpath '$ORIGIN/lib' "$bundle/$bin"
+            linkage="$(env -u LD_LIBRARY_PATH ldd "$bundle/$bin")"
+            printf '%s\n%s\n' "$bin" "$linkage"
+            if grep -Fq 'not found' <<< "$linkage"; then
+              echo "::error::Missing runtime dependency for $bin"
+              exit 1
+            fi
+            if patchelf --print-needed "$bundle/$bin" | grep -Fxq libcatenary_osr_bridge.so; then
+              loaded="$(awk '$1 == "libcatenary_osr_bridge.so" && $2 == "=>" { print $3 }' <<< "$linkage")"
+              test "$(realpath "$loaded")" = "$(realpath "$bundle/lib/libcatenary_osr_bridge.so")"
+            fi
+          done
+
+          # A real process launch verifies that the CXX bridge's Rust-owned
+          # symbols resolve; ldd -r on the isolated library is not appropriate.
+          env -u LD_LIBRARY_PATH "$bundle/gentian" --help >/dev/null
+          env -u LD_LIBRARY_PATH "$bundle/osr_worker" --help >/dev/null
+          env -u LD_LIBRARY_PATH "$bundle/osm_manager" --help >/dev/null
+
+          install -m 644 LICENSE "$bundle/LICENSE"
+          install -m 644 Cargo.lock "$bundle/Cargo.lock"
+          install -m 644 src/osm_manager/Cargo.lock "$bundle/osm_manager.Cargo.lock"
+          {
+            printf 'commit=%s\n' "$GITHUB_SHA"
+            rustc --version --verbose
+            "$CXX" --version
+            ldd --version
+          } > "$bundle/BUILD-INFO.txt"
+
+          archive=catenary-backend-linux-x86_64.tar.gz
+          tar -C "$bundle" -czf "$assets/$archive" .
+          (
+            cd "$assets"
+            sha256sum "$archive" > "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+            ls -lh
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-release
+          path: "${{ runner.temp }}/release-assets/"
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+
+  publish:
+    name: Publish as GitHub Latest Release
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: catenary-main-release-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-release
+          path: release-assets
+
+      - name: Publish complete release for this commit
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GH_REPO: "${{ github.repository }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A slow or rerun older build must not replace a newer main release.
+          main_sha() {
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+          }
+          if [[ "$(main_sha)" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded main revision $GITHUB_SHA"
+            exit 0
+          fi
+
+          archive=catenary-backend-linux-x86_64.tar.gz
+          (cd release-assets && sha256sum -c "$archive.sha256")
+
+          # Publish a new immutable commit tag rather than deleting the
+          # previous working release. Draft until both assets are uploaded.
+          tag="main-$GITHUB_SHA"
+          if draft="$(gh release view "$tag" --json isDraft --jq '.isDraft')"; then
+            if [[ "$draft" != true ]]; then
+              echo "Release $tag has already been published"
+              exit 0
+            fi
+          else
+            notes="$(printf 'Automated release build of main commit %s.\n\nLinux x86_64, built on Ubuntu 24.04 with GCC 14. Includes all backend Cargo binaries, osm_manager, the matching osr-extract and lib/libcatenary_osr_bridge.so. Keep the lib directory next to the binaries. System runtime libraries are not bundled.\n\nBuild: %s/%s/actions/runs/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "Main ${{ github.sha }}" --notes "$notes"
+          fi
+          gh release upload "$tag" \
+            "release-assets/$archive" "release-assets/$archive.sha256" --clobber
+
+          if [[ "$(main_sha)" != "$GITHUB_SHA" ]]; then
+            echo "Main advanced during upload; leaving $tag as a draft."
+            exit 0
+          fi
+          gh release edit "$tag" --draft=false --latest

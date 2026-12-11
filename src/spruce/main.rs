@@ -83,10 +83,42 @@ pub enum ClientMessage {
     Ping,
 }
 
+/// Low-cardinality counters that identify the actual Spruce WebSocket message
+/// type; HTTP upgrade counters alone cannot tell whether any messages arrive.
+fn record_ws_message(
+    endpoint: &'static str,
+    country: &str,
+    message: &Result<ClientMessage, serde_json::Error>,
+) {
+    if !catenary::observability::enabled() {
+        return;
+    }
+    let kind = match message {
+        Ok(ClientMessage::SubscribeTrip { .. }) => "subscribe_trip",
+        Ok(ClientMessage::UnsubscribeTrip { .. }) => "unsubscribe_trip",
+        Ok(ClientMessage::UnsubscribeAllTrips) => "unsubscribe_all_trips",
+        Ok(ClientMessage::UpdateMap { .. }) => "update_map",
+        Ok(ClientMessage::NearbyDepartures { .. }) => "nearby_departures",
+        Ok(ClientMessage::SubscribeTrajectories { .. }) => "subscribe_trajectories",
+        Ok(ClientMessage::UnsubscribeTrajectories) => "unsubscribe_trajectories",
+        Ok(ClientMessage::SubscribeMapV2 { .. }) => "subscribe_map_v2",
+        Ok(ClientMessage::UnsubscribeMapV2) => "unsubscribe_map_v2",
+        Ok(ClientMessage::Ping) => "ping",
+        Err(_) => "invalid",
+    };
+    catenary::observability::count(
+        "spruce.ws.messages",
+        &[("endpoint", endpoint), ("type", kind), ("country", country)],
+    );
+}
+
 #[derive(Deserialize, Clone)]
 pub struct SubscribeMapV2Params {
     pub categories: Vec<String>,
     pub bounds_input: BoundsInputV3,
+    /// Opt in to incremental route metadata on map_update messages.
+    #[serde(default)]
+    pub include_route_metadata: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -94,6 +126,9 @@ pub struct MapViewportUpdate {
     pub chateaus: Vec<String>,
     pub categories: Vec<String>,
     pub bounds_input: BoundsInputV3,
+    /// Opt in to incremental route metadata on map_update messages.
+    #[serde(default)]
+    pub include_route_metadata: bool,
 }
 
 #[derive(Serialize)]
@@ -146,6 +181,7 @@ async fn index(
             etcd_connection_ips.as_ref().clone(),
             etcd_connection_options.as_ref().clone(),
             etcd_reuser.get_ref().clone(),
+            catenary::observability::country_from_headers(req.headers()).to_owned(),
         ),
         &req,
         stream,
@@ -168,6 +204,7 @@ async fn index_live(
             aspen_client_manager.as_ref().clone(),
             coordinator_pool.get_ref().clone(),
             chateau_rtree.get_ref().clone(),
+            catenary::observability::country_from_headers(req.headers()).to_owned(),
         ),
         &req,
         stream,
@@ -177,12 +214,13 @@ async fn index_live(
 async fn index_root() -> HttpResponse {
     HttpResponse::Ok().body(format!(
         "Hello World from Catenary Spruce! {}",
-        Utc::now().to_rfc3339()
+        catenary_time::utc_now().to_rfc3339()
     ))
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    catenary::observability::init("spruce");
     // std::env::set_var("RUST_LOG", "debug");
     // env_logger::init();
 
@@ -287,9 +325,14 @@ async fn main() -> std::io::Result<()> {
         let addr = BulkFetchCoordinator::start_in_arbiter(&arbiter.handle(), {
             let aspen_chateau_cache = aspen_chateau_cache.clone();
             let aspen_client_manager = aspen_client_manager.clone();
+            let postgres_pool = pool.clone();
 
             move |_| {
-                BulkFetchCoordinator::new(aspen_chateau_cache.clone(), aspen_client_manager.clone())
+                BulkFetchCoordinator::new(
+                    aspen_chateau_cache.clone(),
+                    aspen_client_manager.clone(),
+                    postgres_pool.clone(),
+                )
             }
         });
 
@@ -301,6 +344,9 @@ async fn main() -> std::io::Result<()> {
 
     let server = HttpServer::new(move || {
         App::new()
+            .wrap(actix_web::middleware::from_fn(
+                catenary::observability::http_metrics,
+            ))
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(etcd_connection_ips.clone()))
             .app_data(web::Data::new(etcd_connection_options.clone()))

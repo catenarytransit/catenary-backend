@@ -23,6 +23,10 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use tarpc::{client, tokio_serde::formats::Bincode};
 
+#[path = "feed_timestamps.rs"]
+pub mod feed_timestamps;
+pub use feed_timestamps::GtfsRtTimestamps;
+
 #[derive(serde::Deserialize, Clone, serde::Serialize, Debug)]
 pub struct TripsSelectionResponse {
     pub trip_updates: AHashMap<String, AspenisedTripUpdate>,
@@ -61,6 +65,11 @@ pub trait AspenRpc {
         chateau_id: String,
         stop_ids: Vec<String>,
     ) -> Option<AHashMap<String, AspenisedStop>>;
+
+    /// Bounded routing-only realtime source snapshot, backed by compressed Aspen RAM.
+    async fn get_routing_source_page(
+        request: crate::routing_common::realtime_source::RoutingSourcePageRequest,
+    ) -> Option<crate::routing_common::realtime_source::RoutingSourcePage>;
 
     async fn full_trip_updates_dataset_dump(
         chateau_id: String,
@@ -203,6 +212,15 @@ pub trait AspenRpc {
         operation_date: Option<String>,
         agency_name: String,
     ) -> Option<crate::sbb_formation_types::SbbFormationData>;
+
+    /// Publisher header timestamps in Unix seconds; absent data/timestamps are None.
+    async fn get_gtfs_rt_timestamps(realtime_feed_id: String) -> GtfsRtTimestamps;
+    /// Indexed board lookup: includes detours into stops absent from the static trip.
+    async fn get_departure_realtime(
+        chateau_id: String,
+        trip_ids: Vec<String>,
+        stop_ids: Vec<String>,
+    ) -> Option<crate::departure_realtime::DepartureRealtime>;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

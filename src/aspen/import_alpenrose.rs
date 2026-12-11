@@ -49,6 +49,19 @@ fn is_nyct_subway_feed(chateau_id: &str, realtime_feed_id: &str) -> bool {
         )
 }
 
+// Long Beach Transit publishes non-display text as a realtime trip short name.
+fn normalize_rt_trip_properties(
+    realtime_feed_id: &str,
+    mut properties: Option<AspenTripProperties>,
+) -> Option<AspenTripProperties> {
+    if realtime_feed_id == "f-longbeachtransit~rt" {
+        if let Some(properties) = properties.as_mut() {
+            properties.trip_short_name = None;
+        }
+    }
+    properties
+}
+
 fn parse_gtfs_rt_date(date: &Option<String>) -> Option<chrono::NaiveDate> {
     date.as_ref()
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y%m%d").ok())
@@ -71,9 +84,8 @@ fn index_trip_update_id(
         .or_insert(vec![entity_id]);
 }
 
-use catenary::compact_formats::{
-    CompactFeedMessage, CompactItineraryPatternRow, CompactStopTimeUpdate,
-};
+use catenary::compact_formats::{CompactItineraryPatternRow, CompactStopTimeUpdate};
+use catenary::compact_rt_v2::CompactFeedMessageV2;
 use lazy_static::lazy_static;
 
 use crate::async_threads_alpenrose::set_stage;
@@ -548,11 +560,13 @@ fn metrlink_coord_to_f32(coord: &CompactString) -> Option<f32> {
 //For example, the delay
 //then we write some indexes, so that way the realtime data can quickly be found by certain IDs
 pub async fn new_rt_data(
-    authoritative_data_store: Arc<SccHashMap<String, Arc<catenary::aspen_dataset::AspenisedData>>>,
+    authoritative_data_store: Arc<
+        SccHashMap<String, Arc<catenary::compressed_aspen_dataset::CompressedAspenisedData>>,
+    >,
     authoritative_trajectory_data_store: Arc<
         SccHashMap<String, Arc<catenary::aspen_dataset::AspenTrajectoryStore>>,
     >,
-    authoritative_gtfs_rt: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessage>>>,
+    authoritative_gtfs_rt: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessageV2>>>,
     chateau_id: &str,
     realtime_feed_id: &str,
     has_vehicles: bool,
@@ -604,7 +618,7 @@ pub async fn new_rt_data(
     let (mut compressed_trip_internal_cache, previous_authoritative_data_store) =
         match authoritative_data_store.get_async(chateau_id).await {
             Some(data) => (
-                data.compressed_trip_internal_cache.clone(),
+                data.metadata().compressed_trip_internal_cache.clone(),
                 Some(Arc::clone(data.get())),
             ),
             None => (CompressedTripInternalCache::new(), None),
@@ -726,8 +740,17 @@ pub async fn new_rt_data(
     }
 
     if chateau_id == "nationalrailuk" {
-        let darwin_url =
-            std::env::var("DARWIN_RT_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+        // An environment override remains highest priority for existing deployments.
+        let configured_darwin_url = catenary::catenaryconfig::config()
+            .alpenrose
+            .darwin_rt_base_url();
+        let darwin_url_override = std::env::var("DARWIN_RT_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty());
+        let darwin_url = darwin_url_override
+            .as_deref()
+            .unwrap_or(configured_darwin_url)
+            .trim_end_matches('/');
         let client = reqwest::Client::new();
 
         let rid_res = client
@@ -915,7 +938,7 @@ pub async fn new_rt_data(
     // chateau, so checking only the feed that triggered this job is not enough.
     // Processing these captured Arcs also guarantees that the fingerprint below
     // describes the exact alert inputs used by this rebuild.
-    let mut alert_feed_snapshot: AHashMap<String, Arc<CompactFeedMessage>> = AHashMap::new();
+    let mut alert_feed_snapshot: AHashMap<String, Arc<CompactFeedMessageV2>> = AHashMap::new();
     let mut alert_input_hasher = Sha256::new();
 
     for source_realtime_feed_id in this_chateau.realtime_feeds.iter().flatten() {
@@ -928,7 +951,7 @@ pub async fn new_rt_data(
             let alert_feed = Arc::clone(alert_feed.get());
             alert_input_hasher.update([1_u8]);
 
-            for entity in &alert_feed.entity {
+            for entity in alert_feed.entities().iter() {
                 if let Some(alert) = &entity.alert {
                     hash_len_prefixed(&mut alert_input_hasher, entity.id.as_bytes());
                     let encoded = alert.encode_to_vec();
@@ -953,7 +976,7 @@ pub async fn new_rt_data(
             Some(previous_fingerprint)
                 if *previous_fingerprint.get() == current_alert_input_fingerprint =>
             {
-                Some(Arc::clone(&previous_data.aspenised_alerts))
+                Some(Arc::clone(&previous_data.metadata().aspenised_alerts))
             }
             _ => None,
         }
@@ -1049,7 +1072,7 @@ pub async fn new_rt_data(
             let vehicle_gtfs_rt_for_feed_id = vehicle_gtfs_rt_for_feed_id.get();
             let cpu_started = current_thread_cpu_time();
 
-            for vehicle_entity in vehicle_gtfs_rt_for_feed_id.entity.iter() {
+            for vehicle_entity in vehicle_gtfs_rt_for_feed_id.entities().iter() {
                 if let Some(vehicle_pos) = &vehicle_entity.vehicle {
                     let assigned_trip_id =
                         if chateau_id == "deutschland" && realtime_feed_id == "f-tlms~rt" {
@@ -1081,7 +1104,7 @@ pub async fn new_rt_data(
             let trip_gtfs_rt_for_feed_id = trip_gtfs_rt_for_feed_id.get();
             let cpu_started = current_thread_cpu_time();
 
-            for trip_entity in trip_gtfs_rt_for_feed_id.entity.iter() {
+            for trip_entity in trip_gtfs_rt_for_feed_id.entities().iter() {
                 if let Some(trip_update) = &trip_entity.trip_update {
                     if let Some(trip_id) = &trip_update.trip.trip_id {
                         trip_ids_to_lookup.insert(trip_id.clone());
@@ -1115,7 +1138,7 @@ pub async fn new_rt_data(
             let alert_gtfs_rt_for_feed_id = alert_gtfs_rt_for_feed_id.get();
             let cpu_started = current_thread_cpu_time();
 
-            for alert_entity in alert_gtfs_rt_for_feed_id.entity.iter() {
+            for alert_entity in alert_gtfs_rt_for_feed_id.entities().iter() {
                 if let Some(alert) = &alert_entity.alert {
                     for entity in alert.informed_entity.iter() {
                         if let Some(trip) = &entity.trip {
@@ -1220,6 +1243,18 @@ pub async fn new_rt_data(
         );
 
         let cpu_started = current_thread_cpu_time();
+        // Amtrak's static feed can be replaced while its trains are still running.
+        // Refresh active trip metadata periodically rather than retaining a stale
+        // trip_short_name (or itinerary) for the lifetime of the realtime trip.
+        let now = catenary_time::utc_now();
+        if chateau_id == "amtrak"
+            && now.signed_duration_since(compressed_trip_internal_cache.last_time_full_refreshed)
+                >= chrono::Duration::minutes(5)
+        {
+            compressed_trip_internal_cache.compressed_trips.clear();
+            compressed_trip_internal_cache.last_time_full_refreshed = now;
+        }
+
         // Remove trips not in the current lookup set using retain (avoids intermediate Vec allocation)
         compressed_trip_internal_cache
             .compressed_trips
@@ -1254,6 +1289,22 @@ pub async fn new_rt_data(
             AHashMap::new();
 
         for trip in trips {
+            // Multiple static ingests can contain the same Amtrak trip_id.
+            // Prefer a row with a public train number, then the newer ingest,
+            // rather than depending on PostgreSQL's unspecified row order.
+            if chateau_id == "amtrak" {
+                let should_replace = trip_id_to_trip.get(&trip.trip_id).map_or(true, |existing| {
+                    let has_name = |trip: &catenary::models::CompressedTrip| {
+                        trip.trip_short_name
+                            .as_deref()
+                            .is_some_and(|name| !name.trim().is_empty())
+                    };
+                    (has_name(&trip), &trip.attempt_id) > (has_name(existing), &existing.attempt_id)
+                });
+                if !should_replace {
+                    continue;
+                }
+            }
             trip_id_to_trip.insert(trip.trip_id.clone(), trip);
         }
 
@@ -1319,8 +1370,12 @@ pub async fn new_rt_data(
                         );
 
                     use std::str::FromStr;
-                    let tz = chrono_tz::Tz::from_str("Europe/Paris").unwrap_or(chrono_tz::UTC);
-                    let today = chrono::Utc::now().with_timezone(&tz).naive_local().date();
+                    let tz =
+                        catenary_time::Tz::from_str("Europe/Paris").unwrap_or(catenary_time::UTC);
+                    let today = catenary_time::utc_now()
+                        .with_timezone(&tz)
+                        .naive_local()
+                        .date();
 
                     let mut trips_by_short_name: AHashMap<
                         String,
@@ -1609,21 +1664,28 @@ pub async fn new_rt_data(
             let cpu_started = current_thread_cpu_time();
             let ref_epoch = trip_gtfs_rt_for_feed_id.reference_epoch;
 
-            for trip_entity in trip_gtfs_rt_for_feed_id.entity.iter() {
+            for trip_entity in trip_gtfs_rt_for_feed_id.entities().iter() {
+                // A realtime-only terminal platform may inherit its parent's name.
+                if let Some(parent) = trip_entity
+                    .stop
+                    .as_ref()
+                    .and_then(|stop| stop.parent_station.as_ref())
+                {
+                    stop_ids_to_lookup.insert(parent.clone());
+                }
+
                 if let Some(trip_update) = &trip_entity.trip_update {
                     if let Some(trip_id) = &trip_update.trip.trip_id {
-                        if missing_trip_ids.contains(trip_id) {
-                            if let Some(trip_id) = &trip_update.trip.trip_id {
-                                let last_non_skipped_stop_id = trip_update
-                                    .stop_time_update
-                                    .iter()
-                                    .filter(|x| x.schedule_relationship != Some(1))
-                                    .last()
-                                    .and_then(|x| x.stop_id.clone());
-
-                                if let Some(last_non_skipped_stop_id) = last_non_skipped_stop_id {
-                                    stop_ids_to_lookup.insert(last_non_skipped_stop_id.to_string());
-                                }
+                        if catenary::departure_realtime::needs_departure_stop_index_compact(
+                            trip_update,
+                            trip_id_to_trip.contains_key(trip_id.as_str()),
+                        ) {
+                            if let Some(terminal) =
+                                catenary::departure_realtime::compact_headsign_terminal_stop_id(
+                                    trip_update,
+                                )
+                            {
+                                stop_ids_to_lookup.insert(terminal.to_string());
                             }
                         }
 
@@ -1754,14 +1816,9 @@ pub async fn new_rt_data(
                 .get()
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-                .filter(catenary::schema::gtfs::itinerary_pattern::dsl::chateau.eq(&chateau_ipr))
-                .filter(
-                    catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern_id
-                        .eq_any(&list_ip_2),
-                )
-                .select(catenary::models::ItineraryPatternRow::as_select())
-                .load::<catenary::models::ItineraryPatternRow>(&mut conn)
+            // Full itinerary timing is needed for realtime stop matching.
+            // The reader prefers v2 trip-major data and falls back per itinerary.
+            catenary::maple_v2_reader::load_trip_rows(&mut conn, &chateau_ipr, &list_ip_2)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         };
@@ -2035,7 +2092,7 @@ pub async fn new_rt_data(
                 let vehicle_gtfs_rt_for_feed_id = vehicle_gtfs_rt_for_feed_id.get();
                 let cpu_started = current_thread_cpu_time();
 
-                for vehicle_entity in vehicle_gtfs_rt_for_feed_id.entity.iter() {
+                for vehicle_entity in vehicle_gtfs_rt_for_feed_id.entities().iter() {
                     if let Some(vehicle_pos) = &vehicle_entity.vehicle {
                         let assigned_trip_id = if chateau_id == "deutschland"
                             && realtime_feed_id == "f-tlms~rt"
@@ -2322,11 +2379,13 @@ pub async fn new_rt_data(
                                     None => 3,
                                 },
                             },
-                            current_status: vehicle_pos.current_status,
-                            current_stop_sequence: vehicle_pos.current_stop_sequence,
-                            occupancy_status: vehicle_pos.occupancy_status,
-                            occupancy_percentage: vehicle_pos.occupancy_percentage,
-                            congestion_level: vehicle_pos.congestion_level,
+                            current_status: vehicle_pos.current_status.map(|x| x as u8),
+                            current_stop_sequence: vehicle_pos
+                                .current_stop_sequence
+                                .map(|x| x as u16),
+                            occupancy_status: vehicle_pos.occupancy_status.map(|x| x as u8),
+                            occupancy_percentage: vehicle_pos.occupancy_percentage.map(|x| x as u8),
+                            congestion_level: vehicle_pos.congestion_level.map(|x| x as u8),
                             consist: None,
                         };
 
@@ -2392,7 +2451,7 @@ pub async fn new_rt_data(
                 let mut trip_update_cpu = TripUpdateCpuTimings::default();
                 let ref_epoch = trip_updates_gtfs_rt_for_feed_id.reference_epoch;
 
-                for trip_update_entity in trip_updates_gtfs_rt_for_feed_id.entity.iter() {
+                for trip_update_entity in trip_updates_gtfs_rt_for_feed_id.entities().iter() {
                     let mut trip_update_phase_started = current_thread_cpu_time();
                     if let Some(trip_update) = &trip_update_entity.trip_update {
                         let trip_id = trip_update.trip.trip_id.clone();
@@ -2424,7 +2483,7 @@ pub async fn new_rt_data(
 
                         let timezone = itinerary_meta
                             .map(|itinerary_meta| {
-                                chrono_tz::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
+                                catenary_time::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
                             })
                             .flatten();
 
@@ -2435,7 +2494,10 @@ pub async fn new_rt_data(
                             })
                             .unwrap_or(&empty_scheduled_stops_option);
 
-                        if compressed_trip.is_none() {
+                        if catenary::departure_realtime::needs_departure_stop_index_compact(
+                            trip_update,
+                            compressed_trip.is_some(),
+                        ) {
                             for trip_update in trip_update.stop_time_update.iter() {
                                 if let Some(stop_id) = &trip_update.stop_id {
                                     stop_id_to_non_scheduled_trip_ids
@@ -2448,37 +2510,14 @@ pub async fn new_rt_data(
                             }
                         }
 
-                        let last_non_cancelled_stop_id = trip_update
-                            .stop_time_update
-                            .iter()
-                            .filter(|x| x.schedule_relationship != Some(1))
-                            .last()
-                            .and_then(|x| x.stop_id.clone());
-
-                        let mut trip_headsign = match &trip_id {
-                            Some(trip_id) => match missing_trip_ids.contains(trip_id) {
-                                true => match last_non_cancelled_stop_id {
-                                    Some(last_non_cancelled_stop_id) => {
-                                        stop_id_to_stop_from_postgres
-                                            .get(last_non_cancelled_stop_id.as_ref())
-                                            .and_then(|s| s.name.as_deref())
-                                            .map(|hs| {
-                                                if let Some(existing) = headsign_cache.get(hs) {
-                                                    existing.clone()
-                                                } else {
-                                                    let arc: Arc<str> = Arc::from(hs);
-                                                    headsign_cache
-                                                        .insert(hs.to_string(), arc.clone());
-                                                    arc
-                                                }
-                                            })
-                                    }
-                                    None => None,
-                                },
-                                false => None,
-                            },
-                            None => None,
-                        };
+                        // Resolve fallback destinations after all realtime Stop entities
+                        // have been assembled, including added trips reusing static IDs.
+                        let trip_headsign = trip_update
+                            .trip_properties
+                            .as_ref()
+                            .and_then(|properties| properties.trip_headsign.as_deref())
+                            .filter(|headsign| !headsign.trim().is_empty())
+                            .map(Arc::<str>::from);
 
                         let mut trip_descriptor: AspenRawTripInfo = trip_update.trip.clone().into();
 
@@ -3152,7 +3191,7 @@ pub async fn new_rt_data(
                                                                 let platform_name = track.departure_platform
                                                                     .clone()
                                                                     .or_else(|| track.arrival_platform.clone());
-                                                                
+
                                                                 if let Some(platform_val) = platform_name {
                                                                     platform_resp = Some(platform_val.clone().into());
                                                                     platform = Some(catenary::formation_v1::AspenisedPlatformInfo {
@@ -3363,6 +3402,7 @@ pub async fn new_rt_data(
                                 Some(previous_authoritative_data_store) => {
                                     let previous_trip_update_id =
                                         match previous_authoritative_data_store
+                                            .metadata()
                                             .trip_updates_lookup_by_trip_id_to_trip_update_ids
                                             .get(trip_id.as_str())
                                         {
@@ -3371,11 +3411,12 @@ pub async fn new_rt_data(
                                                     .iter()
                                                     .filter(|possible_match_trip_id| {
                                                         previous_authoritative_data_store
-                                                            .trip_updates
+                                                            .trip_updates()
                                                             .get(possible_match_trip_id.as_str())
                                                             .is_some_and(|possible_old_trip| {
-                                                                possible_old_trip.trip
-                                                                    == trip_descriptor
+                                                                possible_old_trip
+                                                                    .trip()
+                                                                    .matches(&trip_descriptor)
                                                             })
                                                     });
 
@@ -3394,7 +3435,7 @@ pub async fn new_rt_data(
                                     previous_trip_update_id.as_ref().and_then(
                                         |previous_trip_update_id| {
                                             previous_authoritative_data_store
-                                                .trip_updates
+                                                .trip_updates()
                                                 .get(previous_trip_update_id.as_str())
                                         },
                                     )
@@ -3406,7 +3447,7 @@ pub async fn new_rt_data(
 
                         let stop_time_update = match previous_trip_update {
                             Some(previous_trip_update) => {
-                                let old_stop_time_update = &previous_trip_update.stop_time_update;
+                                let old_stop_time_update = previous_trip_update.stops();
                                 let mut current_stop_time_update = stop_time_update;
 
                                 // Fast path: feeds normally remove already-passed stops,
@@ -3418,18 +3459,19 @@ pub async fn new_rt_data(
                                     let prefix_len =
                                         old_stop_time_update.len() - current_stop_time_update.len();
 
-                                    let is_suffix = old_stop_time_update[prefix_len..]
-                                        .iter()
+                                    let is_suffix = old_stop_time_update
+                                        .clone()
+                                        .skip(prefix_len)
                                         .zip(current_stop_time_update.iter())
                                         .all(|(old_stu, current_stu)| {
-                                            if old_stu.stop_id.as_deref()
-                                                != current_stu.stop_id.as_deref()
-                                            {
+                                            if old_stu.stop_id() != current_stu.stop_id.as_deref() {
                                                 return false;
                                             }
 
-                                            match (old_stu.stop_sequence, current_stu.stop_sequence)
-                                            {
+                                            match (
+                                                old_stu.stop_sequence(),
+                                                current_stu.stop_sequence,
+                                            ) {
                                                 (Some(old_sequence), Some(current_sequence)) => {
                                                     old_sequence == current_sequence
                                                 }
@@ -3449,11 +3491,12 @@ pub async fn new_rt_data(
                                             prefix_len + current_stop_time_update.len(),
                                         );
 
-                                        for old_stu in &old_stop_time_update[..prefix_len] {
+                                        for old_stu in old_stop_time_update.clone().take(prefix_len)
+                                        {
                                             // Preserve existing behavior: old entries without a
                                             // stop_id are not carried forward.
-                                            if old_stu.stop_id.is_some() {
-                                                let mut old_stu = old_stu.clone();
+                                            if old_stu.stop_id().is_some() {
+                                                let mut old_stu = old_stu.to_owned();
                                                 old_stu.old_rt_data = true;
                                                 merged.push(old_stu);
                                             }
@@ -3485,15 +3528,13 @@ pub async fn new_rt_data(
                                             }
 
                                             for old_stu in old_stop_time_update {
-                                                let should_preserve = old_stu
-                                                    .stop_id
-                                                    .as_deref()
-                                                    .is_some_and(|stop_id| {
+                                                let should_preserve =
+                                                    old_stu.stop_id().is_some_and(|stop_id| {
                                                         !current_stop_ids.contains(stop_id)
                                                     });
 
                                                 if should_preserve {
-                                                    let mut old_stu = old_stu.clone();
+                                                    let mut old_stu = old_stu.to_owned();
                                                     old_stu.old_rt_data = true;
                                                     old_data_to_add.push(old_stu);
                                                 }
@@ -3664,10 +3705,10 @@ pub async fn new_rt_data(
                             stop_time_update: stop_time_update,
                             timestamp: trip_update.timestamp,
                             delay: delay,
-                            trip_properties: trip_update
-                                .trip_properties
-                                .clone()
-                                .map(|x| (*x).into()),
+                            trip_properties: normalize_rt_trip_properties(
+                                realtime_feed_id.as_str(),
+                                trip_update.trip_properties.clone().map(|x| (*x).into()),
+                            ),
                             last_seen: catenary::duration_since_unix_epoch().as_millis() as u64,
                             consist: consist.map(Box::new),
                         };
@@ -3850,6 +3891,17 @@ pub async fn new_rt_data(
 
                     if let Some(stop_rt) = &trip_update_entity.stop {
                         if let Some(stop_id) = &stop_rt.stop_id {
+                            if let Some(parent) = &stop_rt.parent_station {
+                                stop_id_to_parent_id
+                                    .insert(stop_id.as_str().into(), parent.as_str().into());
+                                let children = parent_id_to_children_ids
+                                    .entry(parent.as_str().into())
+                                    .or_default();
+                                let child: CompactString = stop_id.as_str().into();
+                                if !children.contains(&child) {
+                                    children.push(child);
+                                }
+                            }
                             stop_id_to_stop.entry(stop_id.clone().into()).or_insert(
                                 AspenisedStop {
                                     stop_id: stop_id.clone().into(),
@@ -3892,7 +3944,7 @@ pub async fn new_rt_data(
                 {
                     let cpu_started = current_thread_cpu_time();
 
-                    for alert_entity in alert_updates_gtfs_rt.entity.iter() {
+                    for alert_entity in alert_updates_gtfs_rt.entities().iter() {
                         if let Some(alert) = &alert_entity.alert {
                             let alert_id = Arc::from(alert_entity.id.as_str());
                             let aspenised_alert: AspenisedAlert = (*alert.clone()).into();
@@ -3936,7 +3988,7 @@ pub async fn new_rt_data(
                     eprintln!("Failed to load SNCF SIRI Situation Exchange alerts: {error}");
 
                     if let Some(previous_data) = &previous_authoritative_data_store {
-                        for (alert_id, alert) in previous_data.aspenised_alerts.iter() {
+                        for (alert_id, alert) in previous_data.metadata().aspenised_alerts.iter() {
                             if alert_id.starts_with("sncf-siri-sx:") {
                                 alerts.insert(Arc::clone(alert_id), alert.clone());
                             }
@@ -4196,7 +4248,7 @@ pub async fn new_rt_data(
     vehicle_routes_cache.shrink_to_fit();
     trip_updates.shrink_to_fit();
 
-    for (_, x) in trip_updates_lookup_by_trip_id_to_trip_update_ids.iter_mut() {
+    for x in trip_updates_lookup_by_trip_id_to_trip_update_ids.values_mut() {
         {
             if x.len() > 1 {
                 x.sort();
@@ -4227,8 +4279,10 @@ pub async fn new_rt_data(
             } else {
                 // Within the grace period, preserve old trip updates not present in the new feed
                 // to prevent UI flickering during transient data drops.
-                for (trip_update_id, old_trip_update) in &previous_data.trip_updates {
+                for (trip_update_id, old_trip_update) in previous_data.trip_updates().iter() {
                     if !trip_updates.contains_key(trip_update_id) {
+                        let trip_update_id = CompactString::new(trip_update_id);
+                        let old_trip_update = old_trip_update.to_owned();
                         trip_updates.insert(trip_update_id.clone(), old_trip_update.clone());
 
                         if let Some(trip_id) = &old_trip_update.trip.trip_id {
@@ -4263,7 +4317,10 @@ pub async fn new_rt_data(
                                 .or_insert(vec![trip_update_id.clone()]);
                         }
 
-                        if !old_trip_update.found_schedule_trip_id {
+                        if catenary::departure_realtime::needs_departure_stop_index(
+                            &old_trip_update,
+                            old_trip_update.found_schedule_trip_id,
+                        ) {
                             for stop_time_update in &old_trip_update.stop_time_update {
                                 if let Some(stop_id) = &stop_time_update.stop_id {
                                     stop_id_to_non_scheduled_trip_ids
@@ -4280,6 +4337,50 @@ pub async fn new_rt_data(
             }
         }
         cpu_timings.add_since("previous_trip_grace_merge", cpu_started);
+    }
+
+    drop(previous_authoritative_data_store);
+
+    // All feeds and realtime Stop entities are now available. Populate the
+    // existing trip_headsign field before compression, RPCs and history output.
+    for update in trip_updates.values_mut() {
+        catenary::departure_realtime::fill_unscheduled_headsign(update, |id| {
+            let stop = stop_id_to_stop.get(id)?;
+            catenary::departure_realtime::stop_display_name(stop).or_else(|| {
+                stop.parent_station
+                    .as_deref()
+                    .and_then(|parent| stop_id_to_stop.get(parent))
+                    .and_then(catenary::departure_realtime::stop_display_name)
+            })
+        });
+        // Preserve destination recovery for vehicle entities now that headsign
+        // inference happens after the earlier vehicle/trip merge.
+        if !update.found_schedule_trip_id {
+            if let Some(headsign) = catenary::departure_realtime::realtime_trip_headsign(update) {
+                for trip_id in update.trip.trip_id.iter().chain(
+                    update
+                        .trip_properties
+                        .iter()
+                        .filter_map(|p| p.trip_id.as_ref()),
+                ) {
+                    if let Some(ids) = trip_id_to_vehicle_gtfs_rt_id.get(trip_id) {
+                        for id in ids {
+                            if let Some(vehicle) = aspenised_vehicle_positions.get_mut(id) {
+                                if let Some(trip) = vehicle.trip.as_mut() {
+                                    if trip
+                                        .trip_headsign
+                                        .as_deref()
+                                        .is_none_or(|name| name.trim().is_empty())
+                                    {
+                                        trip.trip_headsign = Some(Arc::from(headsign));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let cpu_started = current_thread_cpu_time();
@@ -4317,7 +4418,7 @@ pub async fn new_rt_data(
             .await
         {
             let cpu_started = current_thread_cpu_time();
-            for entity in &vehicle_feed.get().entity {
+            for entity in vehicle_feed.get().entities().iter() {
                 if let Some(vehicle_position) = aspenised_vehicle_positions.get(entity.id.as_str())
                 {
                     history_vehicle_positions.insert(entity.id.clone(), vehicle_position.clone());
@@ -4332,7 +4433,7 @@ pub async fn new_rt_data(
             .await
         {
             let cpu_started = current_thread_cpu_time();
-            for entity in &trip_feed.get().entity {
+            for entity in trip_feed.get().entities().iter() {
                 if let Some(trip_update) = trip_updates.get(entity.id.as_str()) {
                     history_trip_updates
                         .insert(CompactString::new(&entity.id), trip_update.clone());
@@ -4392,7 +4493,7 @@ pub async fn new_rt_data(
         compressed_trip_internal_cache,
         itinerary_pattern_internal_cache: ItineraryPatternInternalCache {
             itinerary_patterns: accumulated_itinerary_patterns,
-            last_time_full_refreshed: chrono::Utc::now(),
+            last_time_full_refreshed: catenary_time::utc_now(),
         },
         last_updated_time_ms: catenary::duration_since_unix_epoch().as_millis() as u64,
         trip_updates_lookup_by_route_id_to_trip_update_ids:
@@ -4408,9 +4509,6 @@ pub async fn new_rt_data(
         parent_id_to_children_ids,
     };
 
-    // Insert the aspenised data - clone only for persistence, move into map when possible
-    let aspenised_data = Arc::new(aspenised_data);
-    let aspenised_data_for_persist = Arc::clone(&aspenised_data);
     cpu_timings.add_since("snapshot_assembly", cpu_started);
 
     let crate::trajectory::TrajectoryBuildResult {
@@ -4421,12 +4519,55 @@ pub async fn new_rt_data(
         chateau_id,
         realtime_feed_id,
         total_started,
-        aspenised_data_for_persist.as_ref(),
+        &aspenised_data,
         authoritative_trajectory_data_store.as_ref(),
         pool.as_ref(),
     )
     .await;
     cpu_timings.add_duration("trajectories", trajectory_cpu_time);
+
+    let stage = Instant::now();
+    set_stage(chateau_id, realtime_feed_id, "persist_data", total_started);
+
+    let should_save = match LAST_SAVE_TIME.get_async(chateau_id).await {
+        Some(last_save) => Instant::now().duration_since(*last_save.get()) > SAVE_INTERVAL,
+        None => true,
+    };
+
+    if should_save {
+        if let Err(e) = persistence::save_chateau_data(chateau_id, &aspenised_data) {
+            eprintln!("Failed to save chateau data for {}: {}", chateau_id, e);
+        } else {
+            if let Err(e) =
+                crate::trajectory::save_trajectory_store(chateau_id, store.as_ref(), static_changed)
+            {
+                eprintln!("Failed to save trajectory data for {}: {}", chateau_id, e);
+            }
+            LAST_SAVE_TIME
+                .entry_async(chateau_id.to_string())
+                .await
+                .and_modify(|t| *t = Instant::now())
+                .or_insert(Instant::now());
+        }
+    }
+
+    // Consume the mutable working dataset; the resident store retains only compact rows.
+    set_stage(
+        chateau_id,
+        realtime_feed_id,
+        "compress_authoritative_snapshot",
+        total_started,
+    );
+    let (aspenised_data, compression_cpu_time) = tokio::task::spawn_blocking(move || {
+        let cpu_started = current_thread_cpu_time();
+        let snapshot = Arc::new(aspenised_data.into_compressed());
+        (
+            snapshot,
+            current_thread_cpu_time().saturating_sub(cpu_started),
+        )
+    })
+    .await?;
+    cpu_timings.add_duration("compress_authoritative_snapshot", compression_cpu_time);
 
     set_stage(
         chateau_id,
@@ -4435,7 +4576,7 @@ pub async fn new_rt_data(
         total_started,
     );
 
-    let published_at_ms = aspenised_data.last_updated_time_ms;
+    let published_at_ms = aspenised_data.metadata().last_updated_time_ms;
 
     let authoritative_entry = authoritative_data_store
         .entry_async(chateau_id.to_string())
@@ -4443,14 +4584,14 @@ pub async fn new_rt_data(
     let cpu_started = current_thread_cpu_time();
     authoritative_entry
         .and_modify(|current| {
-            if published_at_ms >= current.last_updated_time_ms {
+            if published_at_ms >= current.metadata().last_updated_time_ms {
                 *current = Arc::clone(&aspenised_data);
             } else {
                 tracing::warn!(
                     chateau_id,
                     realtime_feed_id,
                     candidate_timestamp = published_at_ms,
-                    current_timestamp = current.last_updated_time_ms,
+                    current_timestamp = current.metadata().last_updated_time_ms,
                     "Refusing to overwrite newer authoritative snapshot"
                 );
             }
@@ -4490,38 +4631,56 @@ pub async fn new_rt_data(
     )
     .await;
 
-    let stage = Instant::now();
-    set_stage(chateau_id, realtime_feed_id, "persist_data", total_started);
-
-    let should_save = match LAST_SAVE_TIME.get_async(chateau_id).await {
-        Some(last_save) => Instant::now().duration_since(*last_save.get()) > SAVE_INTERVAL,
-        None => true,
-    };
-
-    if should_save {
-        if let Err(e) =
-            persistence::save_chateau_data(chateau_id, aspenised_data_for_persist.as_ref())
-        {
-            eprintln!("Failed to save chateau data for {}: {}", chateau_id, e);
-        } else {
-            if let Err(e) =
-                crate::trajectory::save_trajectory_store(chateau_id, store.as_ref(), static_changed)
-            {
-                eprintln!("Failed to save trajectory data for {}: {}", chateau_id, e);
-            }
-            LAST_SAVE_TIME
-                .entry_async(chateau_id.to_string())
-                .await
-                .and_modify(|t| *t = Instant::now())
-                .or_insert(Instant::now());
-        }
-    }
-
     cpu_timings.print(chateau_id, realtime_feed_id, total_started.elapsed());
 
     //println!("Updated Chateau {}", chateau_id);
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_trip_properties() -> AspenTripProperties {
+        AspenTripProperties {
+            trip_id: Some("trip-1".into()),
+            start_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 28),
+            start_time: Some("09:00:00".into()),
+            shape_id: Some("shape-1".into()),
+            trip_headsign: Some("Downtown".into()),
+            trip_short_name: Some("1234".into()),
+        }
+    }
+
+    #[test]
+    fn long_beach_drops_only_realtime_trip_short_name() {
+        let original = sample_trip_properties();
+        let normalized =
+            normalize_rt_trip_properties("f-longbeachtransit~rt", Some(original.clone())).unwrap();
+
+        assert_eq!(normalized.trip_short_name, None);
+        assert_eq!(normalized.trip_id, original.trip_id);
+        assert_eq!(normalized.start_date, original.start_date);
+        assert_eq!(normalized.start_time, original.start_time);
+        assert_eq!(normalized.shape_id, original.shape_id);
+        assert_eq!(normalized.trip_headsign, original.trip_headsign);
+    }
+
+    #[test]
+    fn other_feeds_keep_realtime_trip_short_name() {
+        for feed_id in ["f-metrolinktrains~rt", "f-longbeachtransit~rt~other"] {
+            let original = sample_trip_properties();
+            let normalized = normalize_rt_trip_properties(feed_id, Some(original.clone())).unwrap();
+            assert_eq!(normalized.trip_short_name, original.trip_short_name);
+        }
+    }
+
+    #[test]
+    fn absent_trip_properties_remain_absent() {
+        assert!(normalize_rt_trip_properties("f-longbeachtransit~rt", None).is_none());
+        assert!(normalize_rt_trip_properties("f-metrolinktrains~rt", None).is_none());
+    }
 }
 
 //Assisted-by: Gemini 3 via Google Antigravity

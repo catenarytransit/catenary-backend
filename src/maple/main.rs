@@ -70,9 +70,11 @@ mod agency_metadata;
 mod assign_production_tables;
 mod chateau_postprocess;
 mod cleanup;
+mod feed_lock;
 mod gtfs_handlers;
 mod gtfs_ingestion_sequence;
 mod gtfs_process;
+mod successful_cleanup;
 //mod large_gtfs_insertion;
 pub mod osm_station_matching;
 mod raw_file_agency_remover;
@@ -125,6 +127,15 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Retire superseded successful imports without downloading or ingesting feeds.
+    Cleanup {
+        /// Restrict cleanup to a single static feed.
+        #[arg(long)]
+        feed_id: Option<String>,
+        /// Report eligible attempts without deleting data.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Only run OSM station matching for a specific feed (prevents re-ingestion)
     MatchOsm {
         #[arg(long)]
@@ -148,10 +159,67 @@ fn get_threads_gtfs(maple_config: &catenaryconfig::MapleConfig) -> usize {
     }
 }
 
+// Present the effective download/ingestion scope in Discord notifications.
+fn discord_feed_scope(restrict_to_feed_ids: Option<&HashSet<String>>) -> String {
+    match restrict_to_feed_ids {
+        None => "Scope: all eligible GTFS feeds".to_string(),
+        Some(ids) => {
+            let mut ids = ids.iter().collect::<Vec<_>>();
+            ids.sort();
+            let shown = ids.iter().take(15).map(|id| format!("`{id}`")).join(", ");
+            let extra = ids.len().saturating_sub(15);
+            let extra_text = if extra > 0 {
+                format!(", and {extra} more")
+            } else {
+                String::new()
+            };
+            let ids_text = if ids.is_empty() {
+                String::new()
+            } else {
+                format!(": {shown}")
+            };
+            format!(
+                "Scope: {} selected feed ID(s){}{}",
+                ids.len(),
+                ids_text,
+                extra_text
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod discord_status_tests {
+    use super::*;
+    #[test]
+    fn unrestricted_scope() {
+        assert_eq!(discord_feed_scope(None), "Scope: all eligible GTFS feeds");
+    }
+    #[test]
+    fn restricted_scope_is_sorted() {
+        let ids = HashSet::from(["f-b".to_string(), "f-a".to_string()]);
+        assert_eq!(
+            discord_feed_scope(Some(&ids)),
+            "Scope: 2 selected feed ID(s): `f-a`, `f-b`"
+        );
+    }
+    #[test]
+    fn empty_scope_is_still_restricted() {
+        assert_eq!(
+            discord_feed_scope(Some(&HashSet::new())),
+            "Scope: 0 selected feed ID(s)"
+        );
+    }
+}
+
 async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
+    let args = Args::parse();
+    if let Some(Commands::Cleanup { feed_id, dry_run }) = &args.command {
+        return successful_cleanup::run(feed_id.as_deref(), *dry_run).await;
+    }
+
     let catenary_config = catenaryconfig::config();
     let maple_config = &catenary_config.maple;
-    let args = Args::parse();
 
     if args.recompute_route_url_slugs {
         let conn_pool: CatenaryPostgresPool = make_async_pool().await?;
@@ -187,6 +255,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
     }
 
     if let Some(Commands::DeleteStaleAttempts { feed_id }) = &args.command {
+        let _feed_lock = feed_lock::acquire(feed_id).await?;
         // get connection pool from database pool
         let conn_pool: CatenaryPostgresPool = make_async_pool().await.unwrap();
         let arc_conn_pool: Arc<CatenaryPostgresPool> = Arc::new(conn_pool);
@@ -317,6 +386,8 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
         },
     };
 
+    let discord_scope = discord_feed_scope(restrict_to_feed_ids.as_ref());
+
     let gtfs_temp_storage = std::env::var("GTFS_ZIP_TEMP")
         .ok()
         .or_else(|| maple_config.gtfs_zip_temp.clone())
@@ -391,9 +462,30 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
         dmfr_result.operator_hashmap.len()
     );
 
+    let mut updated_feeds_count = 0usize;
+    let mut scheduled_feeds_count = 0usize;
+
     // The DMFR result dataset looks genuine, with over 200 pieces of data!
     if dmfr_result.feed_hashmap.len() > 200 && dmfr_result.operator_hashmap.len() > 100 {
         if let Some(discord_log_env) = &discord_log_env {
+            let start_message = if restrict_to_feed_ids.is_some() {
+                format!(
+                    "Checking selected feeds for updates.\n{}\nStarted: {}",
+                    discord_scope,
+                    catenary_time::utc_now().to_rfc3339()
+                )
+            } else {
+                format!(
+                    "Checking {} GTFS feeds listed in Transitland for updates.\n{}\nStarted: {}",
+                    dmfr_result
+                        .feed_hashmap
+                        .values()
+                        .filter(|feed| feed.spec == dmfr::FeedSpec::Gtfs)
+                        .count(),
+                    discord_scope,
+                    catenary_time::utc_now().to_rfc3339()
+                )
+            };
             let hook_result = Webhook::new(discord_log_env.as_str())
                 .username("Catenary Maple")
                 .avatar_url("https://images.pexels.com/photos/255381/pexels-photo-255381.jpeg")
@@ -401,15 +493,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                 .add_embed(
                     Embed::new()
                         .title("Maple Downloads Starting")
-                        .description(format!(
-                            "Downloading {} feeds, start time at {}",
-                            dmfr_result
-                                .feed_hashmap
-                                .values()
-                                .filter(|x| x.spec == dmfr::FeedSpec::Gtfs)
-                                .count(),
-                            chrono::Utc::now().to_rfc3339()
-                        )),
+                        .description(start_message),
                 )
                 .send();
         }
@@ -478,11 +562,12 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                 .avatar_url("https://images.pexels.com/photos/255381/pexels-photo-255381.jpeg")
                 .content("")
                 .add_embed(Embed::new().title("Download finished").description(format!(
-                    "{:?} eligible feeds, {:?} bytes, {:?} bytes to import, time `{}`",
+                    "{:?} eligible feeds, {:?} bytes, {:?} bytes to import.\n{}\nFinished: {}",
                     counter_of_eligible_feeds,
                     total_downloaded_bytes.map(|x| bytefmt::format(x)),
                     total_downloaded_bytes_to_import.map(|x| bytefmt::format(x)),
-                    chrono::Utc::now().to_rfc3339()
+                    discord_scope,
+                    catenary_time::utc_now().to_rfc3339()
                 )))
                 .send();
 
@@ -530,7 +615,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                             "Error feeds page {} of {}, `{}`:\n{}",
                             page_num,
                             page_count,
-                            chrono::Utc::now().to_rfc3339(),
+                            catenary_time::utc_now().to_rfc3339(),
                             error_feeds_text,
                         ))
                         .send();
@@ -750,8 +835,11 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
             let attempt_ids: AHashMap<String, String> = {
                 let mut attempt_ids = AHashMap::new();
                 for (feed_id, _) in check_for_stops_ids.iter() {
-                    let attempt_id =
-                        format!("{}-{}", feed_id, chrono::Utc::now().timestamp_millis());
+                    let attempt_id = format!(
+                        "{}-{}",
+                        feed_id,
+                        catenary_time::utc_now().timestamp_millis()
+                    );
                     attempt_ids.insert(feed_id.clone(), attempt_id);
                 }
                 attempt_ids
@@ -779,6 +867,8 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                 .collect();
 
             let total_feeds_to_process = feeds_to_process.len() as u16;
+            scheduled_feeds_count = feeds_to_process.len();
+            let feeds_updated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             println!("Processing {} feeds", total_feeds_to_process);
 
@@ -791,9 +881,10 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                         Embed::new()
                             .title("Feed processing starting")
                             .description(format!(
-                                "Processing {} feeds, start time at {}",
+                                "Processing {} feed(s).\n{}\nStarted: {}",
                                 total_feeds_to_process,
-                                chrono::Utc::now().to_rfc3339()
+                                discord_scope,
+                                catenary_time::utc_now().to_rfc3339()
                             )),
                     )
                     .send();
@@ -812,10 +903,21 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                 let country_index = Arc::clone(&country_index);
                 let elasticclient = elasticclient.clone();
                 let discord_log_env = discord_log_env.clone();
+                let feeds_updated = Arc::clone(&feeds_updated);
 
                 let handle = async move {
                     // Acquire semaphore permit for concurrency control
                     let _permit = sem.acquire().await.unwrap();
+
+                    // Serialize writes, production assignment and cleanup for this feed
+                    // across Maple processes without locking unrelated feeds.
+                    let _feed_lock = match feed_lock::acquire(&feed_id).await {
+                        Ok(lock) => lock,
+                        Err(error) => {
+                            eprintln!("Failed to lock feed {feed_id} for ingestion: {error}");
+                            return;
+                        }
+                    };
 
                     let this_download_data = download_feed_info_hashmap.get(&feed_id).unwrap();
 
@@ -878,7 +980,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                             }
                         }
 
-                        let start_time = chrono::Utc::now().timestamp_millis();
+                        let start_time = catenary_time::utc_now().timestamp_millis();
 
                         // call function to process GTFS feed, accepting feed_id, diesel pool args, chateau_id, attempt_id
                         let gtfs_process_result = gtfs_process_feed(
@@ -921,8 +1023,9 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                         .unwrap()
                                 ),
                                 ingest_start_unix_time_ms: start_time,
-                                ingest_end_unix_time_ms: chrono::Utc::now().timestamp_millis(),
-                                ingest_duration_ms: (chrono::Utc::now().timestamp_millis()
+                                ingest_end_unix_time_ms: catenary_time::utc_now()
+                                    .timestamp_millis(),
+                                ingest_duration_ms: (catenary_time::utc_now().timestamp_millis()
                                     - start_time)
                                     as i32,
                                 ingesting_in_progress: false,
@@ -978,6 +1081,12 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                         gtfs_process_result.as_ref().unwrap().bbox,
                                     )
                                     .await;
+                                if assign_prod_tables.is_ok() {
+                                    feeds_updated
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    eprintln!("Failed to assign production tables for {}", feed_id);
+                                }
 
                                 // Capture both old and new unified-agency memberships before stale
                                 // attempts are deleted. If an agency moved, both sides are recomputed.
@@ -1275,6 +1384,9 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
 
             // Wait for all tasks to complete
             futures::future::join_all(handles).await;
+            updated_feeds_count = feeds_updated
+                .as_ref()
+                .load(std::sync::atomic::Ordering::Relaxed);
 
             // delete static feeds that no longer exist
 
@@ -1290,6 +1402,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
 
             for feed in inserted_feeds {
                 if !dmfr_result.feed_hashmap.contains_key(&feed.onestop_feed_id) {
+                    let _feed_lock = feed_lock::acquire(&feed.onestop_feed_id).await?;
                     println!(
                         "Deleting whole feed {}, no longer exists",
                         feed.onestop_feed_id
@@ -1368,8 +1481,11 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                 Embed::new()
                     .title("Ingestion completed")
                     .description(format!(
-                        "Time of completion: {}",
-                        chrono::Utc::now().to_rfc3339()
+                        "Successfully updated {} feed(s) out of {} scheduled for processing.\n{}\nCompletion time: {}",
+                        updated_feeds_count,
+                        scheduled_feeds_count,
+                        discord_scope,
+                        catenary_time::utc_now().to_rfc3339()
                     )),
             )
             .send();
@@ -1387,6 +1503,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
 }
 
 async fn run_match_only(feed_id: String) -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
+    let _feed_lock = feed_lock::acquire(&feed_id).await?;
     println!("Running OSM matching for feed: {}", feed_id);
 
     println!("Initializing database connection");

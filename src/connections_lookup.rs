@@ -1,6 +1,7 @@
 use crate::postgres_tools::CatenaryPostgresPool;
 use crate::schema::gtfs::routes as routes_pg_schema;
 use crate::schema::gtfs::stops as stops_pg_schema;
+use crate::transfer_connection_filters::exclude_coaches_from_transfer_connections;
 use ahash::AHashMap;
 use ahash::AHashSet;
 use diesel::ExpressionMethods;
@@ -310,9 +311,9 @@ pub async fn connections_lookup(
         }
 
         // Remove this route itself from transfer connections
-        for (_stop_id, per_chateau) in connections_per_stop.iter_mut() {
+        for per_chateau in connections_per_stop.values_mut() {
             if let Some(routes) = per_chateau.get_mut(input_chateau) {
-                routes.retain(|rid| rid != &input_route);
+                routes.retain(|rid| rid.as_str() != input_route);
             }
         }
 
@@ -377,6 +378,14 @@ pub async fn connections_lookup(
             }
         }
     }
+
+    // Transfer suggestions must not advertise coach services, even when a
+    // mixed-mode stop lists coaches alongside local transit routes.
+    exclude_coaches_from_transfer_connections(
+        &mut response_connecting_routes,
+        &mut connections_per_stop,
+        |route| route.route_type,
+    );
 
     let end_timer = std::time::Instant::now();
     let duration = end_timer.duration_since(start_timer);

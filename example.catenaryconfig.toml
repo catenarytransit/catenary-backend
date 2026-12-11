@@ -19,6 +19,7 @@ grand_lyon_username = ""
 grand_lyon_password = ""
 de_username = ""
 de_password = ""
+nsw_api_key = ""
 
 [aspen]
 etcd_urls = ["localhost:2379"]
@@ -42,6 +43,15 @@ etcd_urls = ["localhost:2379"]
 #only_feed_ids = []
 etcd_username = ""
 etcd_password = ""
+# Darwin formations API base URL (rid-to-trip-id, formations, formations-v1).
+# The DARWIN_RT_URL environment variable takes precedence.
+# darwin_rt_url = "http://localhost:3000"
+
+# Specify full platform endpoint URLs; omitted entries retain the current defaults.
+[alpenrose.platform_endpoints]
+# ile_de_france = "http://localhost:46299/platforms"
+# danmark = "http://localhost:46372/platforms"
+# darwin = "http://localhost:26993/platforms-v2"
 
 [birch]
 worker_amount = 4
@@ -69,3 +79,30 @@ urls = ["http://localhost:9200"]
 [postgres]
 database_url = "postgres://user:pass@localhost:5432/catenary"
 max_connections = 128
+
+# Worker metadata read modes for routing.bin and rtree_meta.bin only.
+# Unlisted regions default to ordinary in-memory reads.
+[osr_worker]
+excluded_regions = []
+
+[osr_worker.region_load_modes]
+# "asia/japan" = "mmap"
+# "europe/germany" = "read"
+
+# One-time advice after Edelweiss finishes initialization (Linux 5.4+).
+# Applies to transit timetables and OSR file mappings; does not release heap data.
+# none: preserve current behavior; cold: prefer reclaim; pageout: request reclaim.
+[edelweiss]
+startup_mmap_advice = "none"
+
+# Server-side push subscriptions. The service account file must be readable only
+# by the journey-notifier process; never commit it or include it in an APK.
+[journey_notifier]
+listen = "127.0.0.1:40521"
+poll_interval_seconds = 45
+retention_hours = 6
+max_monitor_days = 30
+
+[journey_notifier.firebase]
+project_id = "" # Firebase project ID associated with the Android app
+service_account_path = "" # e.g. /run/secrets/catenary-fcm-service-account.json

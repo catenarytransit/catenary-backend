@@ -1,6 +1,6 @@
 use catenary::aspen::lib::*;
 use catenary::aspen_dataset::GtfsRtType;
-use catenary::compact_formats::CompactFeedMessage;
+use catenary::compact_rt_v2::CompactFeedMessageV2;
 use catenary::postgres_tools::CatenaryPostgresPool;
 use crossbeam::deque::{Injector, Steal};
 
@@ -154,8 +154,10 @@ impl Default for AlpenroseWorkQueue {
 
 pub async fn alpenrose_process_threads(
     alpenrose_to_process_queue: AlpenroseWorkQueue,
-    authoritative_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessage>>>,
-    authoritative_data_store: Arc<SccHashMap<String, Arc<catenary::aspen_dataset::AspenisedData>>>,
+    authoritative_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessageV2>>>,
+    authoritative_data_store: Arc<
+        SccHashMap<String, Arc<catenary::compressed_aspen_dataset::CompressedAspenisedData>>,
+    >,
     authoritative_trajectory_data_store: Arc<
         SccHashMap<String, Arc<catenary::aspen_dataset::AspenTrajectoryStore>>,
     >,
@@ -296,8 +298,10 @@ pub async fn alpenrose_process_threads(
 pub async fn process_one_alpenrose_task(
     alpenrose_to_process_queue: AlpenroseWorkQueue,
     new_ingest_task: ProcessAlpenroseData,
-    authoritative_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessage>>>,
-    authoritative_data_store: Arc<SccHashMap<String, Arc<catenary::aspen_dataset::AspenisedData>>>,
+    authoritative_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessageV2>>>,
+    authoritative_data_store: Arc<
+        SccHashMap<String, Arc<catenary::compressed_aspen_dataset::CompressedAspenisedData>>,
+    >,
     authoritative_trajectory_data_store: Arc<
         SccHashMap<String, Arc<catenary::aspen_dataset::AspenTrajectoryStore>>,
     >,

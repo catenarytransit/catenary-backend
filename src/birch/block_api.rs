@@ -92,15 +92,9 @@ pub async fn block_api(
         .map(|x| x.clone())
         .collect::<BTreeSet<String>>();
 
+    let itin_ids: Vec<String> = itin_id_list.iter().cloned().collect();
     let itin_rows: Vec<catenary::models::ItineraryPatternRow> =
-        catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-            .filter(
-                catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern_id
-                    .eq_any(&itin_id_list),
-            )
-            .filter(catenary::schema::gtfs::itinerary_pattern::dsl::chateau.eq(&query.chateau))
-            .select(catenary::models::ItineraryPatternRow::as_select())
-            .load(conn)
+        catenary::maple_v2_reader::load_trip_rows(conn, &query.chateau, &itin_ids)
             .await
             .unwrap();
 
@@ -139,7 +133,7 @@ pub async fn block_api(
 
     //get tz
 
-    let tz = chrono_tz::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
+    let tz = catenary_time::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
 
     //sort itin rows into a HashMap of vecs
 

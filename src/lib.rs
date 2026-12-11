@@ -35,7 +35,12 @@
 #[macro_use]
 extern crate diesel_derive_newtype;
 
+pub mod departure_realtime;
+pub mod departure_realtime_loader;
+pub mod departures_shared;
 pub mod formation_v1;
+pub mod nearby_departures;
+pub mod observability;
 pub mod sbb_formation_types;
 #[macro_use]
 extern crate serde;
@@ -49,12 +54,16 @@ pub mod gtfs_rt_handlers;
 pub mod gtfs_rt_rough_hash;
 pub mod id_cleanup;
 pub mod ip_to_location;
+pub mod map_layer_category;
 pub mod maple_syrup;
+pub mod maple_v2_reader;
+pub mod source_writers;
 pub mod models;
 pub mod mta_gtfs_rt;
 pub mod pasque;
 pub mod postgis_to_diesel;
 pub mod postgres_tools;
+pub mod response_size;
 pub mod santa_cruz;
 pub mod schema;
 pub mod validate_gtfs_rt;
@@ -101,6 +110,8 @@ pub mod agency_specific_types;
 pub mod aspen_dataset;
 pub mod catenaryconfig;
 pub mod compact_formats;
+pub mod compact_rt_v2;
+pub mod compressed_aspen_dataset;
 pub mod connections_lookup;
 pub mod etcd_cache;
 pub mod genentech_auth;
@@ -108,6 +119,7 @@ pub mod graph_formats;
 pub mod proxy_pool;
 pub mod region_names;
 pub mod stop_matching;
+pub mod transfer_connection_filters;
 pub mod trip_logic;
 
 lazy_static! {
@@ -490,10 +502,63 @@ pub fn is_null_island(x: f64, y: f64) -> bool {
     x.abs() < 0.1 && y.abs() < 0.1
 }
 
+/// Valid geographic coordinates for static GTFS geometry (longitude, latitude).
+/// Some feeds use (-1, -1) as a missing-coordinate sentinel, with small
+/// perturbations from coordinate processing. Require both axes to match so
+/// valid points on the -1 degree meridian or parallel are not discarded.
+pub fn is_valid_gtfs_coordinate(lon: f64, lat: f64) -> bool {
+    const NEGATIVE_ONE_TOLERANCE: f64 = 0.001;
+    lon.is_finite()
+        && lat.is_finite()
+        && lon.abs() <= 180.0
+        && lat.abs() <= 90.0
+        && !is_null_island(lon, lat)
+        && !((lon + 1.0).abs() <= NEGATIVE_ONE_TOLERANCE
+            && (lat + 1.0).abs() <= NEGATIVE_ONE_TOLERANCE)
+}
+
+#[cfg(test)]
+mod gtfs_coordinate_tests {
+    use super::is_valid_gtfs_coordinate;
+
+    #[test]
+    fn rejects_placeholder_pairs_and_invalid_coordinates() {
+        for (lon, lat) in [
+            (0.0, 0.0),
+            (0.0003, -0.0002),
+            (-1.0, -1.0),
+            (-1.0000975, -0.9996776),
+            (-0.9996776, -1.0000975),
+            (-0.9995, -1.0005),
+            (f64::NAN, 34.0),
+            (0.0, f64::INFINITY),
+            (181.0, 34.0),
+            (1.0, -91.0),
+        ] {
+            assert!(!is_valid_gtfs_coordinate(lon, lat), "{lon}, {lat}");
+        }
+    }
+
+    #[test]
+    fn retains_real_coordinates_on_zero_and_negative_one_axes() {
+        for (lon, lat) in [
+            (0.0, 51.48),
+            (-1.0, 51.0),
+            (36.8, -1.0),
+            (37.0, 0.0),
+            (-1.01, -1.0),
+            (-1.0, -0.99),
+            (-118.25, 34.05),
+        ] {
+            assert!(is_valid_gtfs_coordinate(lon, lat), "{lon}, {lat}");
+        }
+    }
+}
+
 pub fn contains_rail_or_metro_lines(gtfs: &gtfs_structures::Gtfs) -> bool {
     let mut answer = false;
 
-    for (_, route) in gtfs.routes.iter() {
+    for route in gtfs.routes.values() {
         let is_rail_line = matches!(
             route.route_type,
             RouteType::Tramway
@@ -621,7 +686,7 @@ impl CalendarUnified {
 pub struct TripToFindScheduleFor {
     pub trip_id: String,
     pub chateau: String,
-    pub timezone: chrono_tz::Tz,
+    pub timezone: catenary_time::Tz,
     pub time_since_start_of_service_date: chrono::Duration,
     pub frequency: Option<Vec<gtfs_structures::Frequency>>,
     pub itinerary_id: String,
@@ -634,7 +699,7 @@ pub fn find_service_ranges(
     input_time: chrono::DateTime<chrono::Utc>,
     back_duration: chrono::Duration,
     forward_duration: chrono::Duration,
-) -> Vec<(chrono::NaiveDate, chrono::DateTime<chrono_tz::Tz>)> {
+) -> Vec<(chrono::NaiveDate, chrono::DateTime<catenary_time::Tz>)> {
     let start_chrono = input_time - back_duration;
 
     let additional_lookback = match &trip_instance.frequency {
@@ -690,7 +755,7 @@ pub fn find_service_ranges(
 
             (*nd, starting_time)
         })
-        .collect::<Vec<(chrono::NaiveDate, chrono::DateTime<chrono_tz::Tz>)>>();
+        .collect::<Vec<(chrono::NaiveDate, chrono::DateTime<catenary_time::Tz>)>>();
 
     results
 }
@@ -748,7 +813,7 @@ mod test_calendar {
         let trip_instance = TripToFindScheduleFor {
             trip_id: "11499201".to_string(),
             chateau: "orangecountytransportationauthority".to_string(),
-            timezone: chrono_tz::Tz::UTC,
+            timezone: catenary_time::Tz::UTC,
             time_since_start_of_service_date: chrono::Duration::zero(),
             frequency: None,
             itinerary_id: "9936372064990961207".to_string(),

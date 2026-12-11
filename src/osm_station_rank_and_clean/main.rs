@@ -2,6 +2,10 @@
 // Catenary Transit Initiatives
 // OSM Station Ranking and Cleaning Tool
 
+mod ranking_region;
+
+use ranking_region::{GreaterLondon, RankingRegion};
+
 use catenary::models::*;
 use catenary::postgres_tools::make_async_pool;
 use chrono::Utc;
@@ -164,7 +168,41 @@ struct StationWithTier<'a> {
     tier: i16,
 }
 
+// London has a dense rail and Underground network. Keep the highest rail
+// tiers intact, but defer more mid-ranked stations to higher zoom levels.
+fn london_rail_tier(percentile: f64) -> i16 {
+    if percentile > 0.998 {
+        1
+    } else if percentile > 0.997 {
+        2
+    } else if percentile > 0.990 {
+        3
+    } else if percentile > 0.985 {
+        4
+    } else if percentile > 0.980 {
+        5
+    } else {
+        6
+    }
+}
+
+fn non_rail_tier(percentile: f64, region: RankingRegion) -> i16 {
+    let (tier_7, tier_8) = if region == RankingRegion::GreaterLondon {
+        (0.95, 0.75)
+    } else {
+        (0.90, 0.50)
+    };
+    if percentile > tier_7 {
+        7
+    } else if percentile > tier_8 {
+        8
+    } else {
+        9
+    }
+}
+
 fn score_and_tier_stations<'a>(
+    region: RankingRegion,
     stations: &[&'a OsmStation],
     platform_counts: &HashMap<i64, i32>,
     stops_counts: &HashMap<i64, i32>,
@@ -262,7 +300,9 @@ fn score_and_tier_stations<'a>(
             .map(|c| c == "CH" || c == "BE" || c == "SE" || c == "NO")
             .unwrap_or(false);
 
-        let tier = if is_country_to_rank_stricter {
+        let tier = if region == RankingRegion::GreaterLondon {
+            london_rail_tier(percentile)
+        } else if is_country_to_rank_stricter {
             if percentile > 0.999 {
                 1
             } else if percentile > 0.997 {
@@ -297,13 +337,7 @@ fn score_and_tier_stations<'a>(
     let num_non_rail = non_rail_stations.len();
     for (idx, item) in non_rail_stations.into_iter().enumerate() {
         let percentile = (idx + 1) as f64 / num_non_rail as f64;
-        let tier = if percentile > 0.90 {
-            7
-        } else if percentile > 0.50 {
-            8
-        } else {
-            9
-        };
+        let tier = non_rail_tier(percentile, region);
         stations_with_tiers.push(StationWithTier { scored: item, tier });
     }
 
@@ -392,6 +426,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         country_rtree.size()
     );
 
+    let greater_london = GreaterLondon::load()?;
+
     let pool = make_async_pool().await?;
     let mut conn = pool.get().await?;
 
@@ -404,7 +440,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .unwrap_or(0)
         + 1;
 
-    let run_start_time = Utc::now();
+    let run_start_time = catenary_time::utc_now();
     let new_run = OsmStationsRankingRunInsert {
         run_id,
         time_start: run_start_time,
@@ -503,14 +539,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .into_iter()
             .filter(|s|
             //removes station platforms
-        !(s.local_ref.is_some() && 
-            match &s.station_type {
-                Some(station_type) => {
-                     station_type.as_str() == "stop_position"
-                },
-                None => false
-            }
-    ))
+            !(s.local_ref.is_some() && 
+                match &s.station_type {
+                    Some(station_type) => {
+                        station_type.as_str() == "stop_position"
+                    },
+                    None => false
+                }
+            ))
             .collect::<Vec<_>>();
 
         for s in &parent_stations {
@@ -604,29 +640,26 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                          s.osm_station_id, \
                          COUNT(DISTINCT (dpm.chateau, dpm.route_id))::bigint as terminal_count \
                      FROM gtfs.stops s \
-                     JOIN gtfs.direction_pattern dp \
+                     JOIN gtfs.source_direction_pattern dp \
                        ON s.chateau = dp.chateau \
                       AND s.gtfs_id = dp.stop_id \
-                     JOIN gtfs.direction_pattern_meta dpm \
-                       ON dp.onestop_feed_id = dpm.onestop_feed_id \
-                      AND dp.attempt_id = dpm.attempt_id \
+                     JOIN gtfs.source_direction_pattern_meta dpm \
+                       ON dp.source_id = dpm.source_id \
                       AND dp.direction_pattern_id = dpm.direction_pattern_id \
                      WHERE s.osm_station_id = ANY($1) \
                        AND dpm.route_type IS DISTINCT FROM 3 \
                        AND ( \
                            dp.stop_sequence = ( \
                                SELECT MIN(dp_sub.stop_sequence) \
-                               FROM gtfs.direction_pattern dp_sub \
-                               WHERE dp_sub.onestop_feed_id = dp.onestop_feed_id \
-                                 AND dp_sub.attempt_id = dp.attempt_id \
+                               FROM gtfs.source_direction_pattern dp_sub \
+                               WHERE dp_sub.source_id = dp.source_id \
                                  AND dp_sub.direction_pattern_id = dp.direction_pattern_id \
                            ) \
                            OR \
                            dp.stop_sequence = ( \
                                SELECT MAX(dp_sub.stop_sequence) \
-                               FROM gtfs.direction_pattern dp_sub \
-                               WHERE dp_sub.onestop_feed_id = dp.onestop_feed_id \
-                                 AND dp_sub.attempt_id = dp.attempt_id \
+                               FROM gtfs.source_direction_pattern dp_sub \
+                               WHERE dp_sub.source_id = dp.source_id \
                                  AND dp_sub.direction_pattern_id = dp.direction_pattern_id \
                            ) \
                        ) \
@@ -647,10 +680,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let chunk_shapes = diesel::sql_query(
                     "WITH associated_shape_keys AS ( \
                           SELECT DISTINCT s.osm_station_id, dpm.onestop_feed_id, dpm.attempt_id, dpm.gtfs_shape_id as shape_id \
-                          FROM gtfs.direction_pattern_meta dpm \
-                          JOIN gtfs.direction_pattern dp \
-                            ON dpm.onestop_feed_id = dp.onestop_feed_id \
-                           AND dpm.attempt_id = dp.attempt_id \
+                          FROM gtfs.source_direction_pattern_meta dpm \
+                          JOIN gtfs.source_direction_pattern dp \
+                            ON dpm.source_id = dp.source_id \
                            AND dp.direction_pattern_id = dpm.direction_pattern_id \
                           JOIN gtfs.stops s \
                             ON dp.chateau = s.chateau \
@@ -661,7 +693,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                           UNION \
                           SELECT DISTINCT s.osm_station_id, ipm.onestop_feed_id, ipm.attempt_id, ipm.shape_id \
                           FROM gtfs.itinerary_pattern_meta ipm \
-                          JOIN gtfs.itinerary_pattern ip \
+                          JOIN gtfs.itinerary_pattern_stop_reader ip \
                             ON ipm.onestop_feed_id = ip.onestop_feed_id \
                            AND ipm.attempt_id = ip.attempt_id \
                            AND ip.itinerary_pattern_id = ipm.itinerary_pattern_id \
@@ -706,11 +738,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let chunk_centralities = diesel::sql_query(
                     "WITH our_dp_rows AS ( \
                           SELECT \
-                              dp.onestop_feed_id, \
-                              dp.attempt_id, \
+                              dp.source_id, \
                               dp.direction_pattern_id, \
                               dp.stop_sequence \
-                          FROM gtfs.direction_pattern dp \
+                          FROM gtfs.source_direction_pattern dp \
                           JOIN gtfs.stops s \
                             ON dp.chateau = s.chateau \
                            AND dp.stop_id = s.gtfs_id \
@@ -719,30 +750,27 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                       ordered_dp AS ( \
                           SELECT \
                               dp.chateau, \
-                              dp.onestop_feed_id, \
-                              dp.attempt_id, \
+                              dp.source_id, \
                               dp.direction_pattern_id, \
                               dp.stop_sequence, \
                               dp.stop_id, \
-                              LAG(dp.stop_id) OVER (PARTITION BY dp.onestop_feed_id, dp.attempt_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as prev_stop_id, \
-                              LEAD(dp.stop_id) OVER (PARTITION BY dp.onestop_feed_id, dp.attempt_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as next_stop_id \
-                          FROM gtfs.direction_pattern dp \
-                          WHERE (dp.onestop_feed_id, dp.attempt_id, dp.direction_pattern_id) IN ( \
-                              SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id FROM our_dp_rows \
+                              LAG(dp.stop_id) OVER (PARTITION BY dp.source_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as prev_stop_id, \
+                              LEAD(dp.stop_id) OVER (PARTITION BY dp.source_id, dp.direction_pattern_id ORDER BY dp.stop_sequence) as next_stop_id \
+                          FROM gtfs.source_direction_pattern dp \
+                          WHERE (dp.source_id, dp.direction_pattern_id) IN ( \
+                              SELECT DISTINCT source_id, direction_pattern_id FROM our_dp_rows \
                           ) \
                       ), \
                       adj_stops AS ( \
                           SELECT DISTINCT \
-                              r.onestop_feed_id, \
-                              r.attempt_id, \
+                              r.source_id, \
                               r.direction_pattern_id, \
                               r.stop_sequence, \
                               s_curr.osm_station_id as current_osm_id, \
                               unnest(ARRAY[od.prev_stop_id, od.next_stop_id]) as adj_stop_id \
                           FROM ordered_dp od \
                           JOIN our_dp_rows r \
-                            ON od.onestop_feed_id = r.onestop_feed_id \
-                           AND od.attempt_id = r.attempt_id \
+                            ON od.source_id = r.source_id \
                            AND od.direction_pattern_id = r.direction_pattern_id \
                            AND od.stop_sequence = r.stop_sequence \
                           JOIN gtfs.stops s_curr \
@@ -753,9 +781,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                           a.current_osm_id as osm_station_id, \
                           COUNT(DISTINCT COALESCE(s.osm_station_id::text, s.gtfs_id))::bigint as centrality \
                       FROM adj_stops a \
-                      JOIN gtfs.stops s \
-                        ON a.onestop_feed_id = s.onestop_feed_id \
-                       AND a.attempt_id = s.attempt_id \
+                      JOIN gtfs.source_stops s \
+                        ON a.source_id = s.source_id \
                        AND a.adj_stop_id = s.gtfs_id \
                       WHERE a.adj_stop_id IS NOT NULL \
                         AND s.osm_station_id IS DISTINCT FROM a.current_osm_id \
@@ -813,65 +840,64 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
         // 4. Score Calculation & Partitioned Cycle
         let mut station_countries = HashMap::new();
+        let mut london_stations = Vec::new();
+        let mut rest_of_uk_stations = Vec::new();
         let mut target_country_stations = Vec::new();
         let mut other_stations = Vec::new();
 
         for s in &parent_stations {
             let check_point = geo::Point::new(s.point.x, s.point.y);
             let mut matched_country = None;
-            let lat_delta = 0.01;
-            let lon_delta = 0.01;
-            let search_box = rstar::AABB::from_corners(
-                [s.point.x - lon_delta, s.point.y - lat_delta],
-                [s.point.x + lon_delta, s.point.y + lat_delta],
-            );
-            for area in country_rtree.locate_in_envelope(&search_box) {
+            let search_box = AABB::from_point([s.point.x, s.point.y]);
+            for area in country_rtree.locate_in_envelope_intersecting(&search_box) {
                 if area.contains_point(&check_point) {
                     matched_country = Some(area.cntr_id().to_string());
                     break;
                 }
             }
-            if let Some(country) = matched_country {
+            let region = greater_london.ranking_region(&check_point, matched_country.as_deref());
+            if region == RankingRegion::GreaterLondon {
+                station_countries.insert(s.osm_id, "UK".to_string());
+            } else if let Some(country) = matched_country {
                 station_countries.insert(s.osm_id, country);
-                target_country_stations.push(s);
-            } else {
-                other_stations.push(s);
+            }
+            match region {
+                RankingRegion::GreaterLondon => london_stations.push(s),
+                RankingRegion::RestOfUk => rest_of_uk_stations.push(s),
+                RankingRegion::TargetCountries => target_country_stations.push(s),
+                RankingRegion::Other => other_stations.push(s),
             }
         }
 
         println!(
-            "Group partitioning: target_country_stations = {}, other_stations = {}",
+            "Group partitioning: greater_london = {}, rest_of_uk = {}, target_country_stations = {}, other_stations = {}",
+            london_stations.len(),
+            rest_of_uk_stations.len(),
             target_country_stations.len(),
             other_stations.len()
         );
 
-        let mut stations_with_tiers_target = score_and_tier_stations(
-            &target_country_stations,
-            &platform_counts,
-            &stops_counts,
-            &terminal_counts,
-            &route_span_logs,
-            &centralities,
-            &station_modes,
-            &station_countries,
-            &w,
-        );
-
-        let mut stations_with_tiers_other = score_and_tier_stations(
-            &other_stations,
-            &platform_counts,
-            &stops_counts,
-            &terminal_counts,
-            &route_span_logs,
-            &centralities,
-            &station_modes,
-            &station_countries,
-            &w,
-        );
-
+        // Standardise features and assign percentile tiers independently per cohort.
         let mut stations_with_tiers = Vec::new();
-        stations_with_tiers.append(&mut stations_with_tiers_target);
-        stations_with_tiers.append(&mut stations_with_tiers_other);
+        for (region, cohort) in [
+            (RankingRegion::GreaterLondon, &london_stations),
+            (RankingRegion::RestOfUk, &rest_of_uk_stations),
+            (RankingRegion::TargetCountries, &target_country_stations),
+            (RankingRegion::Other, &other_stations),
+        ] {
+            stations_with_tiers.extend(score_and_tier_stations(
+                region,
+                cohort,
+                &platform_counts,
+                &stops_counts,
+                &terminal_counts,
+                &route_span_logs,
+                &centralities,
+                &station_modes,
+                &station_countries,
+                &w,
+            ));
+        }
 
         stations_with_tiers.sort_by(|a, b| b.scored.score.total_cmp(&a.scored.score));
 
@@ -1097,7 +1123,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             // Update run as ended
             diesel::update(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.eq(run_id)))
                 .set((
-                    runs_dsl::time_end.eq(Utc::now()),
+                    runs_dsl::time_end.eq(catenary_time::utc_now()),
                     runs_dsl::allowed_spatial_query.eq(true),
                 ))
                 .execute(tx)
@@ -1124,10 +1150,54 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     })
     .await?;
 
-    let duration = Utc::now() - run_start_time;
+    let duration = catenary_time::utc_now() - run_start_time;
     println!(
         "Ranking run completed successfully in {}s.",
         duration.num_seconds()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tier_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn london_rail_mid_tiers_require_higher_percentiles() {
+        for (percentile, tier) in [
+            (1.0, 1),
+            (0.998, 2),
+            (0.995, 3),
+            (0.990, 4),
+            (0.985, 5),
+            (0.980, 6),
+            (0.970, 6),
+        ] {
+            assert_eq!(london_rail_tier(percentile), tier);
+        }
+    }
+
+    #[test]
+    fn london_non_rail_stations_appear_later_than_other_cohorts() {
+        for (percentile, london, default) in [
+            (1.0, 7, 7),
+            (0.95, 8, 7),
+            (0.90, 8, 8),
+            (0.75, 9, 8),
+            (0.60, 9, 8),
+            (0.50, 9, 9),
+        ] {
+            assert_eq!(
+                non_rail_tier(percentile, RankingRegion::GreaterLondon),
+                london
+            );
+            for region in [
+                RankingRegion::RestOfUk,
+                RankingRegion::TargetCountries,
+                RankingRegion::Other,
+            ] {
+                assert_eq!(non_rail_tier(percentile, region), default);
+            }
+        }
+    }
 }

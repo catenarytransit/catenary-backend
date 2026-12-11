@@ -54,7 +54,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
@@ -71,6 +71,11 @@ struct Args {
     /// Optional Elasticsearch URL (overrides ELASTICSEARCH_URL env var)
     #[arg(long)]
     elastic_url: Option<String>,
+
+    /// Do not index OSM stations in Elasticsearch or query Cypress for admin names.
+    /// Station import into PostgreSQL remains enabled.
+    #[arg(long, default_value_t = false)]
+    skip_elasticsearch: bool,
 
     /// Cypress API URL for reverse geocoding
     #[arg(long, default_value = "http://localhost:3000")]
@@ -92,7 +97,7 @@ fn compute_file_hash(path: &str) -> Result<String, Box<dyn Error + Send + Sync>>
         hasher.update(&buffer[..bytes_read]);
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 // Embed the exclusion polygons at compile time to avoid runtime paths issues.
@@ -970,9 +975,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     fn normalize_name_for_comparison(name: &str) -> String {
         name.to_lowercase()
-            .replace("-", " ")
-            .replace("'", " ")
-            .replace("'", " ")
+            .replace('-', " ")
+            .replace('\'', " ")
             .replace("gare ", "")
             .replace("station ", "")
             .split_whitespace()
@@ -1312,15 +1316,21 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     println!("Connecting to Elasticsearch at {:?}...", es_urls);
 
-    // Connect to Elasticsearch
-    let elasticclient = match catenary::elasticutils::elastic_connect(&es_urls) {
-        Ok(client) => Some(client),
-        Err(e) => {
-            println!(
-                "Warning: Could not connect to Elasticsearch: {}. ES indexing skipped.",
-                e
-            );
-            None
+    // Postgres-only imports do not need Elasticsearch or Cypress. Keep the
+    // default import behavior unchanged for production invocations.
+    let elasticclient = if args.skip_elasticsearch {
+        println!("Skipping Elasticsearch indexing and Cypress enrichment");
+        None
+    } else {
+        match catenary::elasticutils::elastic_connect(&es_urls) {
+            Ok(client) => Some(client),
+            Err(e) => {
+                println!(
+                    "Warning: Could not connect to Elasticsearch: {}. ES indexing skipped.",
+                    e
+                );
+                None
+            }
         }
     };
 
