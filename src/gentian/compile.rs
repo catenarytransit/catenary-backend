@@ -118,9 +118,17 @@ fn query_source(
     client: &mut Client,
     sql: &str,
     source_id: i32,
+    on_row: impl FnMut(Row) -> Result<()>,
+) -> Result<()> {
+    query_rows(client, sql, [&source_id], on_row)
+}
+
+fn query_rows<const N: usize>(
+    client: &mut Client,
+    sql: &str,
+    params: [&(dyn ToSql + Sync); N],
     mut on_row: impl FnMut(Row) -> Result<()>,
 ) -> Result<()> {
-    let params: [&(dyn ToSql + Sync); 1] = [&source_id];
     let mut rows = client.query_raw(sql, params)?;
     while let Some(row) = rows.next()? {
         on_row(row)?;
@@ -898,6 +906,11 @@ fn compile_source(
     transfer_rules: &mut super::transfer_rules::TransferRules,
     bus_coverage: Option<&mut super::bus_footpath_pruning::CoverageBuilder>,
 ) -> Result<()> {
+    let source_started = Instant::now();
+    eprintln!(
+        "Gentian source: chateau={} feed={} attempt={} source_id={} stage=stops",
+        source.chateau, source.onestop_feed_id, source.attempt_id, source_id
+    );
     let stops = load_stops(client, source_id)?;
     let lookup = add_locations(tt, source_idx, &stops)?;
     drop(stops); // The source-local lookup owns IDs; release the duplicate stop records now.
@@ -905,7 +918,13 @@ fn compile_source(
     // Only one ID per itinerary that actually emits a schedule, rather
     // than retaining directional metadata per expanded frequency trip.
     let mut active_bus_patterns = HashSet::<String>::new();
+    let stage_started = Instant::now();
     super::transfer_rules::load(client, source, source_id, &lookup, tt, transfer_rules)?;
+    eprintln!(
+        "Gentian source: source_id={} stage=calendars_and_metadata transfer_ms={}",
+        source_id, stage_started.elapsed().as_millis()
+    );
+    let stage_started = Instant::now();
     let calendars = load_calendars(client, source, source_id)?;
     let mut route_types = HashMap::new();
     query_source(
@@ -922,14 +941,16 @@ fn compile_source(
     )?;
     let mut patterns = HashMap::<String, Pattern>::new();
     let mut invalid_metadata_patterns = HashSet::<String>::new();
-    query_source(
+    // Use the existing chateau/itinerary and feed-attempt indexes directly.
+    // The chateau is a selector, not a replacement for source identity.
+    query_rows(
         client,
         "
         SELECT itinerary_pattern_id, route_id, timezone
-        FROM gtfs.source_itinerary_pattern_meta
-        WHERE source_id = $1
+        FROM gtfs.itinerary_pattern_meta
+        WHERE chateau = $1 AND onestop_feed_id = $2 AND attempt_id = $3
     ",
-        source_id,
+        [&source.chateau, &source.onestop_feed_id, &source.attempt_id],
         |r| {
             let itinerary: String = r.get(0);
             let route_id: String = r.get(1);
@@ -955,18 +976,50 @@ fn compile_source(
             Ok(())
         },
     )?;
+    eprintln!(
+        "Gentian source: source_id={} stage=itinerary_stops metadata_ms={} itineraries={}",
+        source_id, stage_started.elapsed().as_millis(), patterns.len()
+    );
+    let stage_started = Instant::now();
     let mut negative_patterns = HashSet::<String>::new();
-    query_source(
+    // Inline the two branches of itinerary_pattern_gentian so both are
+    // explicitly restricted before the large joins and V1 fallback anti-join.
+    // Maple v2 stores no chateau column on payloads: use their physical
+    // feed-attempt keys. V1 can additionally use the indexed chateau.
+    query_rows(
         client,
         "
         SELECT itinerary_pattern_id, stop_id,
             arrival_time_since_start, departure_time_since_start,
-            interpolated_time_since_start, gtfs_stop_sequence::bigint
-        FROM gtfs.source_itinerary_pattern_gentian
-        WHERE source_id = $1
+            interpolated_time_since_start, gtfs_stop_sequence
+        FROM (
+            SELECT t.itinerary_pattern_id, s.stop_index AS stop_sequence, s.stop_id,
+                CASE WHEN e.pos IS NULL THEN gtfs.maple_v2_primary(t.payload,t.byte_width,s.stop_index)
+                     ELSE t.exception_arrivals[e.pos] END AS arrival_time_since_start,
+                CASE WHEN e.pos IS NULL THEN gtfs.maple_v2_primary(t.payload,t.byte_width,s.stop_index)
+                     ELSE t.exception_departures[e.pos] END AS departure_time_since_start,
+                CASE WHEN e.pos IS NULL THEN NULL::integer
+                     ELSE t.exception_interpolated[e.pos] END AS interpolated_time_since_start,
+                s.gtfs_stop_sequence
+            FROM gtfs.maple_v2_trip_major t
+            JOIN gtfs.maple_v2_stop_unified s USING (onestop_feed_id, attempt_id, structure_id)
+            CROSS JOIN LATERAL (SELECT array_position(t.exception_indices,s.stop_index) AS pos) e
+            WHERE t.onestop_feed_id = $2 AND t.attempt_id = $3
+            UNION ALL
+            SELECT r.itinerary_pattern_id, r.stop_sequence, r.stop_id,
+                r.arrival_time_since_start, r.departure_time_since_start,
+                r.interpolated_time_since_start, r.gtfs_stop_sequence::bigint
+            FROM gtfs.itinerary_pattern r
+            WHERE r.chateau = $1 AND r.onestop_feed_id = $2 AND r.attempt_id = $3
+              AND NOT EXISTS (
+                  SELECT 1 FROM gtfs.maple_v2_trip_major t
+                  WHERE t.onestop_feed_id = $2 AND t.attempt_id = $3
+                    AND t.itinerary_pattern_id = r.itinerary_pattern_id
+              )
+        ) AS pattern_rows
         ORDER BY itinerary_pattern_id, stop_sequence
     ",
-        source_id,
+        [&source.chateau, &source.onestop_feed_id, &source.attempt_id],
         |r| {
             let id: String = r.get(0);
             if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
@@ -993,22 +1046,27 @@ fn compile_source(
         },
     )?;
     let invalid_patterns = invalid_itinerary_patterns(&patterns, &negative_patterns, &lookup);
+    eprintln!(
+        "Gentian source: source_id={} stage=trip_expansion itinerary_ms={} invalid_itineraries={}",
+        source_id, stage_started.elapsed().as_millis(), invalid_patterns.len()
+    );
+    let stage_started = Instant::now();
     let mut skipped_trips = 0usize;
     let mut skipped_invalid_trips = 0usize;
     let mut skipped_metadata_trips = 0usize;
     let mut skipped_bad_data_trips = 0usize;
     let mut invalid_trip_examples = Vec::new();
     let mut bad_data_examples = Vec::new();
-    query_source(
+    query_rows(
         client,
         "
         SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,
                has_frequencies, frequencies
         FROM gtfs.source_trips_compressed
-        WHERE source_id = $1
+        WHERE source_id = $1 AND chateau = $2
         ORDER BY itinerary_pattern_id, trip_id
     ",
-        source_id,
+        [&source_id, &source.chateau],
         |r| {
             let trip_id: String = r.get(0);
             let itinerary: String = r.get(1);
@@ -1087,11 +1145,19 @@ fn compile_source(
             Ok(())
         },
     )?;
+    eprintln!(
+        "Gentian source: source_id={} stage=directional_coverage trip_expansion_ms={} active_itineraries={}",
+        source_id, stage_started.elapsed().as_millis(), active_bus_patterns.len()
+    );
     // Release all decoded timing patterns before the structural SQL pass.
     drop(patterns);
     if let Some(coverage) = bus_coverage {
-        coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
+        coverage.load_source(client, source, tt, &lookup, &active_bus_patterns)?;
     }
+    eprintln!(
+        "Gentian source: source_id={} stage=complete elapsed_ms={}",
+        source_id, source_started.elapsed().as_millis()
+    );
     if skipped_bad_data_trips > 0 {
         eprintln!(
             "Gentian: skipped {} trips with invalid GTFS data in feed {} (attempt {}); examples: {}",
