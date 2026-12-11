@@ -43,7 +43,9 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 tokio = { version = "1.54", features = ["full", "tracing"] }
 futures = "0.3"
 gtfs-structures = "0.52.0"
-jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+# Match the published gtfs-structures 0.52 civil::Date ABI (Jiff 0.2).
+# Other dependencies may independently use Jiff 1.x.
+jiff = { version = "0.2.46", default-features = false, features = ["std"] }
 geofabrik-handler = { git = "https://github.com/catenarytransit/geofabrik-catenary-handler/" }
 tungstenite = "0.28.0"
 postgres = "0.19.7"
