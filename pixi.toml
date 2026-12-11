@@ -38,11 +38,16 @@ postgresql = "*"
 git = "*"
 jq = "*"
 curl = "*"
+tbb-devel = ">=2023.2.0,<2024"
+
+[activation]
+scripts = ["docs/dev/pixi-activate.sh"]
 
 # `pixi run <task>` or `pixi shell` then run the command directly.
 # These mirror the steps in .github/workflows/full-test-pipeline.yml.
 [tasks]
 build = "cargo build --release --bin maple --bin spruce --bin birch --bin alpenrose --bin aspen --bin aspenleader"
+check = "cargo check --release --bin maple --bin spruce --bin birch --bin alpenrose --bin aspen --bin aspenleader"
 
 # One-shot GTFS ingest. Requires the docker-compose services to be up and
 # catenaryconfig.toml to exist (see docs/dev/README.md).
