@@ -597,7 +597,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     downloads_started.insert("marta".to_string());
                     let marta_realtime = Arc::clone(&marta_realtime);
                     tokio::spawn(async move {
-                        let gtfs = gtfs_structures::GtfsReader::default()
+                        let gtfs = gtfs_structures_marta::GtfsReader::default()
                             .read_shapes(false)
                             .read_from_url_async(
                                 "https://itsmarta.com/google_transit_feed/google_transit.zip",
