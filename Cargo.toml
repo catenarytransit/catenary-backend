@@ -43,6 +43,9 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 tokio = { version = "1.54", features = ["full", "tracing"] }
 futures = "0.3"
 gtfs-structures = "0.46.1"
+# Keep static ingestion and the not-yet-migrated Amtrak converter on 0.46.
+# Updated Alpenrose converters must share the 0.52 Gtfs type.
+gtfs-structures-rt = { package = "gtfs-structures", version = "0.52.0" }
 geofabrik-handler = { git = "https://github.com/catenarytransit/geofabrik-catenary-handler/" }
 tungstenite = "0.28.0"
 postgres = "0.19.7"
@@ -90,8 +93,8 @@ dotenvy = "0.15.7"
 seahash = "4.1.0"
 dmfr = "0.2"
 chateau = { git = "https://github.com/catenarytransit/chateau" }
-unwire-gtfs-rt = { git = "https://github.com/catenarytransit/unwire-gtfs-rt" }
-rtc-quebec-gtfs-rt = "0.5.0"
+unwire-gtfs-rt = { git = "https://github.com/catenarytransit/unwire-gtfs-rt", rev = "668ac91545e2ed38c3adfe784daa89ca408d2f49" }
+rtc-quebec-gtfs-rt = "0.6.0"
 dmfr-dataset-reader = "0.2.5"
 uuid = { version = "1.15", features = ["v4", "fast-rng", "macro-diagnostics"] }
 zip = "9.4"
@@ -116,7 +119,7 @@ postgis_diesel = "3.0"
 diesel-async = { version = "0.7.3", features = ["postgres", "bb8"] }
 diesel-derive-newtype = "2.1.1"
 geo-repair-polygon = "0.1.2"
-gtfs-translations = "0.1.0"
+gtfs-translations = "0.1.1"
 geojson = { version = "0.24", features = ["geo-types"] }
 rstar = "0.12"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "macros", "json"] }
@@ -163,7 +166,7 @@ simple-server-timing-header = "0.1.1"
 osmpbfreader = { version = "0.19.1", features = ["serde"] }
 mime = "0.3.17"
 gtfs-realtime = "0.2.0"
-via-rail-gtfsrt = "0.3.0"
+via-rail-gtfsrt = { git = "https://github.com/catenarytransit/via-rail-gtfsrt", rev = "4984295f31c811d822b18b657f983b5e307e48bb", version = "0.4.0" }
 wyhash2 = "0.2.1"
 console-subscriber = "0.5.0"
 strumbra = "0.6.0"
@@ -197,7 +200,7 @@ redis = { version = "0.32.7" }
 hex = { version = "0.4.3", features = ["serde"] }
 sha2 = "0.11"
 blake3 = "1"
-nictd-gtfs-rt = "0.4.0"
+nictd-gtfs-rt = "0.4.2"
 geohash = "0.13"
 spade = "2.15.1"
 delaunator = "1.0.2"
@@ -209,7 +212,7 @@ i24 = { version = "2.3", features = [
     "num-cast",
     "std",
 ] }
-flixbus-gtfs-realtime = "0.1.3"
+flixbus-gtfs-realtime = "0.2.0"
 pointy = "0.7.0"
 # Disabled: cta-bus-gtfs-realtime = { git = "https://github.com/catenarytransit/cta-bus-gtfs-realtime", version = "0.1.0" }
 opentelemetry = "0.31.0"
@@ -225,7 +228,7 @@ tinypointers = "0.2.2"
 fast-float2 = "0.2.4"
 itoa = "1.0.18"
 parking_lot = "0.12.5"
-marta-gtfs-rt = { git = "https://github.com/catenarytransit/marta-gtfs-rt", version = "0.2.0" }
+marta-gtfs-rt = { git = "https://github.com/catenarytransit/marta-gtfs-rt", rev = "855a9cd21242ca2dd32b42a0078273fb8f6a4275", version = "0.2.0" }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = {version = "0.6", features = ["profiling"]}

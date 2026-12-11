@@ -107,12 +107,12 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
 
     let amtrak_gtfs: custom_rt_feeds::amtrak::AmtrakGtfsCache = Arc::new(RwLock::new(None));
     let mut amtrak_refresh_task: Option<tokio::task::JoinHandle<()>> = None;
-    let rtc_quebec_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
+    let rtc_quebec_gtfs: Arc<RwLock<Option<gtfs_structures_rt::Gtfs>>> = Arc::new(RwLock::new(None));
     // let chicago_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
     let marta_realtime: Arc<RwLock<Option<Arc<marta_gtfs_rt::MartaGtfsRt>>>> =
         Arc::new(RwLock::new(None));
     let bridgeport_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
-    let via_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
+    let via_gtfs: Arc<RwLock<Option<gtfs_structures_rt::Gtfs>>> = Arc::new(RwLock::new(None));
     // let cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
     let flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>> = Arc::new(RwLock::new(None));
     let flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>> = Arc::new(RwLock::new(None));
@@ -488,9 +488,9 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     let rtc_quebec_gtfs = rtc_quebec_gtfs.clone();
                     tokio::spawn(async move {
                         let res = tokio::task::spawn_blocking(|| {
-                            gtfs_structures::GtfsReader::default()
+                            gtfs_structures_rt::GtfsReader::default()
                                 .read_shapes(false)
-                                .read("rtcquebec.zip")
+                                .read_from_path("rtcquebec.zip")
                         })
                         .await;
 
@@ -597,7 +597,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     downloads_started.insert("marta".to_string());
                     let marta_realtime = Arc::clone(&marta_realtime);
                     tokio::spawn(async move {
-                        let gtfs = gtfs_structures::GtfsReader::default()
+                        let gtfs = gtfs_structures_rt::GtfsReader::default()
                             .read_shapes(false)
                             .read_from_url_async(
                                 "https://itsmarta.com/google_transit_feed/google_transit.zip",
@@ -625,7 +625,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     downloads_started.insert("viarail".to_string());
                     let via_gtfs = via_gtfs.clone();
                     tokio::spawn(async move {
-                        let gtfs = gtfs_structures::GtfsReader::default()
+                        let gtfs = gtfs_structures_rt::GtfsReader::default()
                             .read_shapes(false)
                             .read_from_url_async(
                                 "https://www.viarail.ca/sites/all/files/gtfs/viarail.zip",
@@ -687,7 +687,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                             Ok(resp) => match resp.bytes().await {
                                 Ok(bytes) => {
                                     let gtfs =
-                                        gtfs_structures::Gtfs::from_reader(io::Cursor::new(bytes));
+                                        gtfs_structures_rt::Gtfs::from_reader(io::Cursor::new(bytes));
                                     match gtfs {
                                         Ok(gtfs) => {
                                             println!("Flixbus US GTFS loaded.");
@@ -727,7 +727,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                             Ok(resp) => match resp.bytes().await {
                                 Ok(bytes) => {
                                     let gtfs =
-                                        gtfs_structures::Gtfs::from_reader(io::Cursor::new(bytes));
+                                        gtfs_structures_rt::Gtfs::from_reader(io::Cursor::new(bytes));
                                     match gtfs {
                                         Ok(gtfs) => {
                                             println!("Flixbus EU GTFS loaded.");

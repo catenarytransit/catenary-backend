@@ -9,7 +9,7 @@ pub async fn fetch_rtc_data(
         catenary::etcd_cache::EtcdCache<catenary::RealtimeFeedMetadataEtcd>,
     >,
     feed_id: &str,
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_structures_rt::Gtfs,
     client: &reqwest::Client,
 ) {
     let fetch_assigned_node_meta = realtime_feed_cache.get(feed_id);
