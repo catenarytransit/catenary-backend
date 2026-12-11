@@ -1,6 +1,6 @@
 ## Architecture
 
-Catenary Backend is a distributed system comprised of microservices operating in Kubernetes. The system is designed for fault tolerance, high-avaliability, and native execution speed in x86-64 using the Rust systems programming language.
+Catenary Backend is a distributed system comprised of microservices. The system is designed for fault tolerance, high-avaliability, and native execution speed in x86-64 using the Rust systems programming language.
 
 The code is heavily commented, go to each folder in src for more information.
 
@@ -32,9 +32,15 @@ This project is built off the work of researchers in Germany and many other plac
 
 - Round-Based Public Transit Routing, Karlsruhe Institute of Technology, Delling, Daniel; Pajor Thomas, Werneck Renato. https://www.microsoft.com/en-us/research/wp-content/uploads/2012/01/raptor_alenex.pdf
 - Motis Project https://github.com/motis-project Felix Gündling, innovation in in-memory data stores for graphs
-- Hannah Bast, PhD at Freiburg Universitat: Transfer Patterns and Scalable Transfer Patterns
-- Patrick Brosi: Pfaedle and Line optimised shapes
 
+- Early Pruning for Public Transport Routing - Andrii Rohovyi, Abdallah Abuaisha, Toby Walsh https://arxiv.org/abs/2603.12592
+
+Our compression algorithm was validated by the Motis project at https://github.com/motis-project/nigiri, we thank them heavily for their collaberation.
+- Open Street Router OSR: https://github.com/motis-project/osr Felix Gündling
+- Hannah Bast, PhD at Freiburg Universitat: Transfer Patterns and Scalable Transfer Patterns
+- Patrick Brosi: Pfaedle and Line optimised shapes, TRAVIC
+
+----------------------------------
 ### Submodules maintained 
 - **DMFR dataset reader**: reads data from transitland-atlas into raw structs https://docs.rs/dmfr-dataset-reader/latest/dmfr_dataset_reader/
 - **[Château](https://github.com/catenarytransit/chateau)**: Associates feeds with operators and vise versa using depth first search in knowledge graph
@@ -58,7 +64,7 @@ Good commit messages are required to contribute to this project.
 ```bash
 sudo apt install -y postgresql-common
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
-sudo apt install libprotoc-dev protobuf-compiler build-essential gcc pkg-config libssl-dev unzip wget cmake openssl libpq-dev
+sudo apt install libprotoc-dev protobuf-compiler build-essential gcc pkg-config libssl-dev unzip wget cmake openssl libtbb-dev libpq-dev
 ```
 
 #### install coin cbc integer linear programming solver.

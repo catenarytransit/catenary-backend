@@ -1,0 +1,142 @@
+name: Swiss Edelweiss metadata A/B
+
+on:
+  pull_request:
+    paths:
+      - 'src/edelweiss/**'
+      - 'tools/edelweiss-stream-check/**'
+      - 'migrations/**'
+      - 'tools/edelweiss-metadata-ab/**'
+      - 'tools/test_edelweiss_metadata.mjs'
+      - 'benchmarks/swiss_edelweiss_metadata_ab.py'
+      - '.github/workflows/swiss-edelweiss-metadata-ab.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swiss-edelweiss-metadata-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      ONLY_FEED_IDS: f-u0-switzerland
+      PYTHONUNBUFFERED: '1'
+      METADATA_AB_DIR: ${{ github.workspace }}/temp/metadata-ab-generated
+      METADATA_RESULTS: ${{ github.workspace }}/benchmark-results/metadata.jsonl
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - name: Checkout candidate and exact main baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git fetch --no-tags origin "refs/pull/${PR_NUMBER}/merge"
+          else
+            git fetch --no-tags origin "$GITHUB_REF"
+          fi
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ -z "$BASE_SHA" ]; then
+            git fetch --no-tags origin main
+            BASE_SHA="$(git rev-parse FETCH_HEAD)"
+          else
+            git fetch --no-tags origin "$BASE_SHA"
+          fi
+          test "$BASE_SHA" != "$GITHUB_SHA"
+          echo "BASELINE_REV=$BASE_SHA" >> "$GITHUB_ENV"
+          echo "CANDIDATE_REV=$GITHUB_SHA" >> "$GITHUB_ENV"
+          mkdir -p benchmark-results
+          lscpu > benchmark-results/cpu.txt
+          free -h > benchmark-results/memory.txt
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: transitland-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: swiss-edelweiss-metadata
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            tools/edelweiss-metadata-ab -> target
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq
+          if ! command -v diesel >/dev/null 2>&1; then
+            cargo install diesel_cli --no-default-features --features postgres --locked
+          fi
+          npm install --prefix /tmp/edelweiss-test @electric-sql/pglite@0.5.15
+      - name: Test production SQL and build production binaries
+        run: |
+          set -euo pipefail
+          PGLITE_MODULE=/tmp/edelweiss-test/node_modules/@electric-sql/pglite/dist/index.js node tools/test_edelweiss_metadata.mjs | tee benchmark-results/sql-regressions.log
+          cargo build --release --bin maple --bin edelweiss
+          cargo test --release --bin edelweiss provisional_snapshots_include_presentation_metadata_but_defer_timing_and_geometry
+          cargo test --release --bin edelweiss metadata_lookups_do_not_filter_on_compiled_attempts
+          cargo test --release --bin edelweiss snapshot_worker::tests
+          cargo test --release --manifest-path tools/edelweiss-stream-check/Cargo.toml
+      - name: Compile both exact metadata implementations in one harness
+        run: |
+          set -euo pipefail
+          python benchmarks/swiss_edelweiss_metadata_ab.py generate
+          cargo build --release --manifest-path tools/edelweiss-metadata-ab/Cargo.toml
+          cp tools/edelweiss-metadata-ab/Cargo.lock benchmark-results/harness-Cargo.lock
+      - name: Import the same Swiss GTFS snapshot once
+        run: |
+          set -euo pipefail
+          python benchmarks/swiss_edelweiss_metadata_ab.py prepare
+          python -m http.server 8765 --bind 127.0.0.1 --directory temp/swiss-metadata > benchmark-results/fixture-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do curl -fsI http://127.0.0.1:8765/switzerland.zip && break; sleep 1; done
+          curl -fsI http://127.0.0.1:8765/switzerland.zip
+          diesel migration run
+          ./target/release/maple 2>&1 | tee benchmark-results/maple.log
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'ANALYZE'
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT chateau,onestop_feed_id,attempt_id,count(*) FROM gtfs.trips_compressed GROUP BY 1,2,3" | tee benchmark-results/import-summary.txt
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname='gtfs' AND tablename IN ('trips_compressed','routes','agencies','itinerary_pattern_meta','direction_pattern_meta','maple_v2_trip_major','maple_v2_stop_unified','shapes','itinerary_pattern')" > benchmark-results/indexes.txt
+      - name: Measure first-snapshot and full metadata (1000 paired batches)
+        run: |
+          set -uo pipefail
+          tools/edelweiss-metadata-ab/target/release/edelweiss-metadata-ab 2>&1 | tee benchmark-results/benchmark.log
+          status=$?
+          python benchmarks/swiss_edelweiss_metadata_ab.py report
+          report_status=$?
+          test "$status" -eq 0 && test "$report_status" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swiss-edelweiss-metadata-ab
+          path: benchmark-results/
+          retention-days: 14
+          if-no-files-found: warn

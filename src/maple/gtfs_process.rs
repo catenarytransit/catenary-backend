@@ -18,11 +18,13 @@ use crate::gtfs_ingestion_sequence::calendar_into_postgres::calendar_into_postgr
 use crate::gtfs_ingestion_sequence::extra_stop_to_stop_shapes_into_postgres::insert_stop_to_stop_geometry;
 use crate::gtfs_ingestion_sequence::shapes_into_postgres::shapes_into_postgres;
 use crate::gtfs_ingestion_sequence::stops_into_postgres::stops_into_postgres_and_elastic;
+use crate::gtfs_ingestion_sequence::transfers_into_postgres::transfers_into_postgres;
 use crate::shapes_reader::*;
 use anyhow::Context;
 use catenary::enum_to_int::*;
 use catenary::gtfs_schedule_protobuf::frequencies_to_protobuf;
 use catenary::maple_syrup;
+use catenary::maple_syrup::pattern_id::encode_pattern_id;
 use catenary::models::{
     DirectionPatternMeta, DirectionPatternRow, ItineraryPatternMeta, ItineraryPatternRow,
     Route as RoutePgModel,
@@ -80,6 +82,26 @@ const METRA_MINI_IDS: &[&str] = &[
     "UW", "BN", "SW", "RI", "ME", "HC", "MW", "MN", "NC", "UNW", "UN",
 ];
 
+fn is_dft_uk_static_feed(feed_id: &str) -> bool {
+    feed_id
+        .strip_prefix("f-bus~dft~gov~uk~")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix != "rt")
+}
+
+// Keep the default Maple import unchanged. Benchmark environments can opt out
+// of *both* external pfaedle implementations without requiring their binaries
+// or OSM extracts; all other GTFS preprocessing and ingestion still runs.
+fn pfaedle_skip_enabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn skip_pfaedle() -> bool {
+    std::env::var("SKIP_PFAEDLE").is_ok_and(|value| pfaedle_skip_enabled(&value))
+}
+
 async fn execute_pfaedle_brosi(
     gtfs_path: &str,
     osm_path: &str,
@@ -87,6 +109,11 @@ async fn execute_pfaedle_brosi(
     drop_shapes: bool,
     write_colours: bool,
 ) -> Result<(), Box<dyn Error + Sync + Send>> {
+    if skip_pfaedle() {
+        println!("SKIP_PFAEDLE: skipping pfaedle for {gtfs_path}");
+        return Ok(());
+    }
+
     let mut command_pfaedle = Command::new("pfaedle");
 
     let mut run = command_pfaedle
@@ -131,6 +158,11 @@ async fn execute_pfaedle_rs(
     drop_shapes: bool,
     write_colours: bool,
 ) -> Result<(), Box<dyn Error + Sync + Send>> {
+    if skip_pfaedle() {
+        println!("SKIP_PFAEDLE: skipping pfaedle-rs for {gtfs_path}");
+        return Ok(());
+    }
+
     let mut command_pfaedle = Command::new("pfaedle-rs");
 
     let mut run = command_pfaedle
@@ -167,6 +199,205 @@ async fn execute_pfaedle_rs(
         return Err(format!("pfaedle-rs exited with status: {}", status).into());
     }
 
+    Ok(())
+}
+
+// Filter the extracted CSVs, not the parsed GTFS: Pfaedle reads these files directly.
+fn filter_dft_csv(
+    path: &Path,
+    mut keep: impl FnMut(
+        &csv::StringRecord,
+        &csv::StringRecord,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_path(path)?;
+    let headers = reader.headers()?.clone();
+    let temporary = path.with_extension("txt.dft-filter.tmp");
+    let mut writer = csv::WriterBuilder::new()
+        .flexible(true)
+        .from_path(&temporary)?;
+    writer.write_record(&headers)?;
+    for row in reader.records() {
+        let row = row?;
+        if keep(&headers, &row)? {
+            writer.write_record(&row)?;
+        }
+    }
+    writer.flush()?;
+    drop(writer);
+    drop(reader);
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn dft_csv_field<'a>(
+    headers: &csv::StringRecord,
+    row: &'a csv::StringRecord,
+    field: &str,
+) -> Result<&'a str, Box<dyn Error + Send + Sync>> {
+    headers
+        .iter()
+        .position(|h| h == field)
+        .and_then(|i| row.get(i))
+        .ok_or_else(|| format!("Missing GTFS field {field}").into())
+}
+
+fn is_flixbus_agency(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name == "flixbus" || name.starts_with("flixbus-") || name.starts_with("flixbus ")
+}
+
+fn is_dft_excluded_agency(feed_id: &str, name: &str) -> bool {
+    is_dft_uk_static_feed(feed_id)
+        && (is_flixbus_agency(name)
+            || (feed_id == "f-bus~dft~gov~uk~greater~london"
+                && name.trim().eq_ignore_ascii_case("National Express")))
+}
+
+fn remove_dft_excluded_agencies(
+    gtfs_path: &Path,
+    feed_id: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_path(gtfs_path.join("agency.txt"))?;
+    let headers = reader.headers()?.clone();
+    let mut agencies = HashSet::new();
+    for row in reader.records() {
+        let row = row?;
+        if is_dft_excluded_agency(feed_id, dft_csv_field(&headers, &row, "agency_name")?) {
+            agencies.insert(dft_csv_field(&headers, &row, "agency_id")?.to_owned());
+        }
+    }
+    drop(reader);
+    if agencies.is_empty() {
+        return Ok(());
+    }
+
+    let mut routes = HashSet::new();
+    filter_dft_csv(&gtfs_path.join("routes.txt"), |headers, row| {
+        if agencies.contains(dft_csv_field(headers, row, "agency_id")?) {
+            routes.insert(dft_csv_field(headers, row, "route_id")?.to_owned());
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    })?;
+    let mut trips = HashSet::new();
+    filter_dft_csv(&gtfs_path.join("trips.txt"), |headers, row| {
+        if routes.contains(dft_csv_field(headers, row, "route_id")?) {
+            trips.insert(dft_csv_field(headers, row, "trip_id")?.to_owned());
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    })?;
+    for file in ["stop_times.txt", "frequencies.txt"] {
+        let path = gtfs_path.join(file);
+        if file == "stop_times.txt" || path.exists() {
+            filter_dft_csv(&path, |headers, row| {
+                Ok(!trips.contains(dft_csv_field(headers, row, "trip_id")?))
+            })?;
+        }
+    }
+    // Optional route/trip-specific transfers must not reference removed services.
+    let transfers = gtfs_path.join("transfers.txt");
+    if transfers.exists() {
+        filter_dft_csv(&transfers, |headers, row| {
+            for (field, ids) in [
+                ("from_route_id", &routes),
+                ("to_route_id", &routes),
+                ("from_trip_id", &trips),
+                ("to_trip_id", &trips),
+            ] {
+                if let Some(i) = headers.iter().position(|h| h == field) {
+                    if row.get(i).is_some_and(|id| ids.contains(id)) {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+    }
+    filter_dft_csv(&gtfs_path.join("agency.txt"), |headers, row| {
+        Ok(!agencies.contains(dft_csv_field(headers, row, "agency_id")?))
+    })?;
+    println!(
+        "Removed excluded agencies from DfT feed {feed_id}: {} agencies, {} routes, {} trips",
+        agencies.len(),
+        routes.len(),
+        trips.len()
+    );
+    Ok(())
+}
+
+// Correct the raw route types before Pfaedle selects a transport network.
+fn normalize_bayern_bus_routes(gtfs_path: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut agencies = csv::Reader::from_path(Path::new(gtfs_path).join("agency.txt"))?;
+    let headers = agencies.headers()?.clone();
+    let name_index = headers
+        .iter()
+        .position(|h| h == "agency_name")
+        .ok_or("agency.txt missing agency_name")?;
+    let id_index = headers.iter().position(|h| h == "agency_id");
+    let mut agency_ids = HashSet::new();
+    let mut agency_count = 0;
+    for record in agencies.records() {
+        let record = record?;
+        agency_count += 1;
+        if matches!(
+            record.get(name_index),
+            Some("Bus Nürnberg" | "Weissenburg" | "Ansbach Bd 6_2" | "Ansbach Bd 6_1")
+        ) {
+            agency_ids.insert(
+                id_index
+                    .and_then(|i| record.get(i))
+                    .unwrap_or("")
+                    .to_owned(),
+            );
+        }
+    }
+    if agency_ids.is_empty() {
+        return Ok(());
+    }
+
+    let routes_path = Path::new(gtfs_path).join("routes.txt");
+    let temp_path = routes_path.with_extension("txt.tmp");
+    let mut routes = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_path(&routes_path)?;
+    let headers = routes.headers()?.clone();
+    let id_index = headers.iter().position(|h| h == "agency_id");
+    let type_index = headers
+        .iter()
+        .position(|h| h == "route_type")
+        .ok_or("routes.txt missing route_type")?;
+    let mut writer = csv::WriterBuilder::new()
+        .flexible(true)
+        .from_path(&temp_path)?;
+    writer.write_record(&headers)?;
+    for record in routes.records() {
+        let record = record?;
+        let id = id_index.and_then(|i| record.get(i)).unwrap_or("");
+        let matches_agency = if id.is_empty() {
+            agency_count == 1
+        } else {
+            agency_ids.contains(id)
+        };
+        if matches_agency {
+            let mut fields: Vec<&str> = record.iter().collect();
+            *fields
+                .get_mut(type_index)
+                .ok_or("route missing route_type")? = "3";
+            writer.write_record(&fields)?;
+        } else {
+            writer.write_record(&record)?;
+        }
+    }
+    writer.flush()?;
+    drop(writer);
+    drop(routes);
+    std::fs::rename(temp_path, routes_path)?;
     Ok(())
 }
 
@@ -320,9 +551,24 @@ pub async fn gtfs_process_feed(
 
     println!("Begin feed {} processing", feed_id);
     let start = Instant::now();
+    // Choose one timing storage format for the entire ingest attempt.
+    let use_maple_v2 = maple_syrup::v2::enabled_for(feed_id)?;
+    println!(
+        "Itinerary timing storage for {}: {}",
+        feed_id,
+        if use_maple_v2 { "v2 only" } else { "v1" }
+    );
 
     //read the GTFS zip file
     let path = format!("{}/{}", gtfs_unzipped_path, feed_id);
+
+    if feed_id == "f-gtfs~de~bayern" {
+        normalize_bayern_bus_routes(&path)?;
+    }
+
+    if is_dft_uk_static_feed(feed_id) {
+        remove_dft_excluded_agencies(Path::new(&path), feed_id)?;
+    }
 
     // Fix route colors before processing
     let _ = crate::gtfs_handlers::route_file_fixer::fix_gtfs_route_colors(&path);
@@ -480,6 +726,26 @@ pub async fn gtfs_process_feed(
             let _ = execute_pfaedle_rs(
                 path.as_str(),
                 "./railonly-north-america-latest.osm.pbf",
+                None,
+                true,
+                false,
+            )
+            .await?;
+        }
+        "f-dq-mtamaryland~subwaylink" => {
+            let _ = execute_pfaedle_rs(
+                path.as_str(),
+                "./railonly-north-america-latest.osm.pbf",
+                None,
+                true,
+                false,
+            )
+            .await?;
+        }
+        "f-china~railway" => {
+            let _ = execute_pfaedle_rs(
+                path.as_str(),
+                "./pfaedle-filtered-china-latest-rail-only.osm.pbf",
                 None,
                 true,
                 false,
@@ -740,6 +1006,16 @@ pub async fn gtfs_process_feed(
             )
             .await?;
         }
+        "f-chicago~ohare~ats" => {
+            let _ = execute_pfaedle_brosi(
+                path.as_str(),
+                "./railonly-north-america-latest.osm.pbf",
+                None,
+                false,
+                false,
+            )
+            .await?;
+        }
         "f-dpz-gotransit" => {
             let _ = execute_pfaedle_rs(
                 path.as_str(),
@@ -780,7 +1056,7 @@ pub async fn gtfs_process_feed(
             )
             .await?;
         }
-        "f-bus~dft~gov~uk~england" | "f-bus~dft~gov~uk~scotland" | "f-bus~dft~gov~uk~wales" => {
+        id if is_dft_uk_static_feed(id) => {
             let _ = execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-great-britain-latest.osm.pbf",
@@ -801,7 +1077,8 @@ pub async fn gtfs_process_feed(
         | "f-rhdf02sco~seau~scolaire~fr"
         | "f-gbqu-semitan"
         | "f-gbwc-mobibreizh"
-        | "f-hauts~de~france~loise~1" => {
+        | "f-hauts~de~france~loise~1"
+        | "f-sp9x-normandie" => {
             let _ = execute_pfaedle_rs(
                 path.as_str(),
                 "./pfaedle-filtered-france-latest.osm.pbf",
@@ -1043,7 +1320,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         "f-czptt" => {
-            let _ = execute_pfaedle_rs(
+            let _ = execute_pfaedle_brosi(
                 path.as_str(),
                 "./railonly-europe-latest.osm.pbf",
                 None,
@@ -1153,11 +1430,29 @@ pub async fn gtfs_process_feed(
 
     println!("starting GTFS read for feed {}", feed_id);
 
-    let gtfs = gtfs_structures::GtfsReader::default()
+    let mut gtfs = gtfs_structures::GtfsReader::default()
         .read_shapes(false)
         .read_stop_times(false)
         .read(path.as_str())
         .context("Failed to read GTFS via gtfs_structures")?;
+
+    // Normalize invalid geometry before StopTime clones share the stop Arcs.
+    // Keep stop IDs and schedule references intact; a valid parent station can
+    // still supply coordinates when the stop is written to the database.
+    let mut invalid_stop_coordinates = 0;
+    for stop in gtfs.stops.values_mut() {
+        if stop.longitude.zip(stop.latitude).is_some_and(|(lon, lat)| {
+            !catenary::is_valid_gtfs_coordinate(lon, lat)
+        }) {
+            let stop = std::sync::Arc::make_mut(stop);
+            stop.longitude = None;
+            stop.latitude = None;
+            invalid_stop_coordinates += 1;
+        }
+    }
+    if invalid_stop_coordinates != 0 {
+        println!("Removed {invalid_stop_coordinates} invalid stop coordinate pairs for {feed_id}");
+    }
 
     println!("injecting stop times for feed {}", feed_id);
 
@@ -1170,6 +1465,42 @@ pub async fn gtfs_process_feed(
     )?;
 
     let gtfs: Gtfs = match feed_id {
+        "f-gtfs~de~nordrhein~westfalen" => {
+            let mut gtfs = gtfs;
+            let bogestra_agency_ids: HashSet<&str> = gtfs
+                .agencies
+                .iter()
+                .filter(|agency| agency.name == "BOGESTRA Bus")
+                .filter_map(|agency| agency.id.as_deref())
+                .collect();
+            let only_bogestra_agency =
+                gtfs.agencies.len() == 1 && gtfs.agencies[0].name == "BOGESTRA Bus";
+            let mut buses = 0usize;
+            let mut trams = 0usize;
+
+            for route in gtfs.routes.values_mut() {
+                if !is_bogestra_bus_agency(
+                    route.agency_id.as_deref(),
+                    &bogestra_agency_ids,
+                    only_bogestra_agency,
+                ) {
+                    continue;
+                }
+                let target = bogestra_route_type(route.short_name.as_deref());
+                if target == gtfs_structures::RouteType::Tramway {
+                    trams += 1;
+                } else {
+                    buses += 1;
+                }
+                route.route_type = target;
+            }
+
+            println!(
+                "Normalized BOGESTRA Bus route types for {}: {} trams, {} buses",
+                feed_id, trams, buses
+            );
+            gtfs
+        }
         "f-dr5-nj~transit~rail~no~realtime" => {
             let route_types = vec![gtfs_structures::RouteType::Tramway];
 
@@ -1510,6 +1841,14 @@ pub async fn gtfs_process_feed(
                     trip.trip_headsign = None;
                 }
             }
+
+            for route in gtfs.routes.values_mut() {
+                if route.id.starts_with("CM:") {
+                    //fix route type for commute.org, incorrectly marked as route type 2 (Metro)
+                    route.route_type = gtfs_structures::RouteType::Bus;
+                }
+            }
+
             gtfs
         }
         "f-dq-mtamaryland~marc" => {
@@ -1689,10 +2028,6 @@ pub async fn gtfs_process_feed(
         }
         //"f-gtfs~de" => crate::gtfs_handlers::gtfs_de_cleanup::gtfs_de_cleanup(gtfs),
         "f-u0-switzerland" => crate::gtfs_handlers::gtfs_de_cleanup::gtfs_ch_cleanup(gtfs),
-        "f-bus~dft~gov~uk~england" => crate::gtfs_handlers::remove_agencies::remove_agencies(
-            gtfs,
-            &Vec::from([String::from("FlixBus")]),
-        ),
         /*
             "f-nvbw" => crate::gtfs_handlers::remove_agencies::remove_agencies(
             gtfs,
@@ -1837,6 +2172,11 @@ pub async fn gtfs_process_feed(
     };
 
     let mut gtfs = gtfs;
+    let coach_policy = crate::gtfs_handlers::coach_route_overrides::CoachRouteOverrides::load()?;
+    let coach_routes = coach_policy.apply(feed_id, chateau_id, &mut gtfs);
+    if coach_routes != 0 {
+        println!("Coach GTFS normalization: {coach_routes} routes -> 200 for {feed_id}");
+    }
 
     if feed_id == "f-genentech" {
         let allowed_routes = [
@@ -1979,7 +2319,7 @@ pub async fn gtfs_process_feed(
         }
     }
 
-    let today = chrono::Utc::now().naive_utc().date();
+    let today = catenary_time::utc_now().naive_utc().date();
 
     let number_of_days = match feed_id {
         "f-gtfs~de" => 7,
@@ -2034,7 +2374,7 @@ pub async fn gtfs_process_feed(
     );
 
     let start_reduction_timer = Instant::now();
-    let reduction = maple_syrup::reduce(&gtfs);
+    let reduction = maple_syrup::reduce(&gtfs, feed_id)?;
     println!(
         "Reduced schedule for {} in {:?}",
         feed_id,
@@ -2139,6 +2479,11 @@ pub async fn gtfs_process_feed(
     }
 
     let conn_pool = arc_conn_pool.as_ref();
+    // Reserve before the first schedule write; ingested_static is only created on success.
+    let source_id = {
+        let mut conn = conn_pool.get().await?;
+        catenary::source_writers::reserve(&mut conn, feed_id, attempt_id).await?
+    };
 
     // insert agencies
     {
@@ -2202,17 +2547,13 @@ pub async fn gtfs_process_feed(
         conn.build_transaction()
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
-                    use catenary::schema::gtfs::agencies::dsl::agencies;
 
                     // Insert or refresh the referenced parent rows before writing agencies, so
                     // agencies.unified_agency_id never points at a missing unified agency.
                     upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
                     for agency_chunk in agency_rows.chunks(1_000) {
-                        diesel::insert_into(agencies)
-                            .values(agency_chunk)
-                            .execute(conn)
-                            .await?;
+                        catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
                     }
 
                     Ok(())
@@ -2237,6 +2578,7 @@ pub async fn gtfs_process_feed(
 
     println!("Inserting shapes for {}", feed_id);
 
+    let raw_shape_started = std::time::Instant::now();
     //shove raw geometry into postgresql
 
     shapes_into_postgres(
@@ -2252,7 +2594,26 @@ pub async fn gtfs_process_feed(
     )
     .await?;
 
-    println!("Shapes inserted for {}", feed_id);
+    println!(
+        "Raw shapes inserted for {feed_id} in {:.2}s; starting rail consolidation",
+        raw_shape_started.elapsed().as_secs_f64()
+    );
+    let rail_started = std::time::Instant::now();
+    crate::gtfs_ingestion_sequence::rail_map_corridors_into_postgres::write_rail_map_corridors(
+        &gtfs,
+        &route_to_direction_patterns,
+        gtfs_shapes_minimised.as_ref(),
+        Arc::clone(&arc_conn_pool),
+        feed_id,
+        attempt_id,
+        chateau_id,
+    )
+    .await?;
+
+    println!(
+        "Shapes inserted for {feed_id}; rail consolidation took {:.2}s",
+        rail_started.elapsed().as_secs_f64()
+    );
 
     //insert calendar
 
@@ -2292,11 +2653,26 @@ pub async fn gtfs_process_feed(
 
     println!("Stops inserted for {}", feed_id);
 
+    // Preserve GTFS stop-, route-, and trip-scoped interchange declarations
+    // before compiling the regional timetable.
+    transfers_into_postgres(
+        std::path::Path::new(&path),
+        feed_id,
+        attempt_id,
+        Arc::clone(&arc_conn_pool),
+    )
+    .await?;
+
     // insert trip and itineraries
 
     println!("Inserting directions for {}", feed_id);
 
-    for group in &reduction.direction_patterns.iter().chunks(5000) {
+    for group in &reduction
+        .direction_patterns
+        .iter()
+        .sorted_unstable_by_key(|(id, _)| **id)
+        .chunks(5000)
+    {
         let mut d_final: Vec<DirectionPatternMeta> = vec![];
 
         let mut d_rows: Vec<Vec<DirectionPatternRow>> = vec![];
@@ -2304,7 +2680,7 @@ pub async fn gtfs_process_feed(
         for (direction_pattern_id, direction_pattern) in group {
             let gtfs_shape_id = match &direction_pattern.gtfs_shape_id {
                 Some(gtfs_shape_id) => gtfs_shape_id.clone(),
-                None => direction_pattern_id.to_string(),
+                None => encode_pattern_id(*direction_pattern_id),
             };
 
             let first_itin_id = reduction
@@ -2312,7 +2688,7 @@ pub async fn gtfs_process_feed(
                 .get(direction_pattern_id)
                 .unwrap()
                 .iter()
-                .next()
+                .min()
                 .expect("Expected Itin for direction id");
 
             let itin_pattern = reduction
@@ -2367,7 +2743,7 @@ pub async fn gtfs_process_feed(
                             chateau_id,
                             route,
                             &gtfs,
-                            *direction_pattern_id,
+                            &gtfs_shape_id,
                             &linestring,
                             Arc::clone(&arc_conn_pool),
                         )
@@ -2378,7 +2754,7 @@ pub async fn gtfs_process_feed(
 
             let direction_pattern_meta = DirectionPatternMeta {
                 chateau: chateau_id.to_string(),
-                direction_pattern_id: direction_pattern_id.to_string(),
+                direction_pattern_id: encode_pattern_id(*direction_pattern_id),
                 headsign_or_destination: match chateau_id {
                     "santacruzmetro" => match &direction_pattern.stop_headsigns_unique_list {
                         Some(list) => list.join(","),
@@ -2408,12 +2784,9 @@ pub async fn gtfs_process_feed(
                 route_id: Some(itin_pattern.route_id.clone()),
                 route_type: Some(itin_pattern.route_type),
                 direction_id: itin_pattern.direction_id,
-                direction_pattern_id_parents: Some(
-                    direction_pattern
-                        .direction_pattern_id_with_parents
-                        .clone()
-                        .to_string(),
-                ),
+                direction_pattern_id_parents: Some(encode_pattern_id(
+                    direction_pattern.direction_pattern_id_with_parents,
+                )),
                 stop_headsigns_unique_list: itin_pattern.stop_headsigns_unique_list.as_ref().map(
                     |x| {
                         x.into_iter()
@@ -2435,7 +2808,7 @@ pub async fn gtfs_process_feed(
                 .map(|(stop_idx, stop_time)| DirectionPatternRow {
                     attempt_id: attempt_id.to_string(),
                     chateau: chateau_id.to_string(),
-                    direction_pattern_id: direction_pattern_id.to_string(),
+                    direction_pattern_id: encode_pattern_id(*direction_pattern_id),
                     stop_id: stop_time.stop_id.clone(),
                     stop_sequence: stop_idx as u32,
                     onestop_feed_id: feed_id.to_string(),
@@ -2468,20 +2841,10 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for dir_chunk in d_final.chunks(100) {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta,
-                        )
-                        .values(dir_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
                     }
                     for dir_chunk in d_rows {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern,
-                        )
-                        .values(dir_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
                     }
                     Ok(())
                 })
@@ -2491,7 +2854,12 @@ pub async fn gtfs_process_feed(
 
     println!("Directions inserted for {}", feed_id);
     println!("Inserting itineraries for {}", feed_id);
-    for group in &reduction.itineraries.iter().chunks(5000) {
+    for group in &reduction
+        .itineraries
+        .iter()
+        .sorted_unstable_by_key(|(id, _)| **id)
+        .chunks(5000)
+    {
         let mut t_final: Vec<catenary::models::ItineraryPatternMeta> = vec![];
         let mut t_rows: Vec<Vec<catenary::models::ItineraryPatternRow>> = vec![];
 
@@ -2522,7 +2890,7 @@ pub async fn gtfs_process_feed(
                         .map(|x| x.replace(" - Funded in part by/SB County Measure A", "")),
                 },
                 trip_headsign_translations: None,
-                itinerary_pattern_id: itinerary_id.to_string(),
+                itinerary_pattern_id: encode_pattern_id(*itinerary_id),
                 trip_ids: reduction
                     .itineraries_to_trips
                     .get(itinerary_id)
@@ -2533,11 +2901,16 @@ pub async fn gtfs_process_feed(
                     .collect::<Vec<Option<String>>>(),
                 shape_id: itinerary.shape_id.clone(),
                 route_id: itinerary.route_id.clone(),
-                direction_pattern_id: Some(itinerary.direction_pattern_id.to_string()),
+                direction_pattern_id: Some(encode_pattern_id(itinerary.direction_pattern_id)),
                 row_count: itinerary.stop_sequences.len() as i32,
             };
 
+            // Metadata is authoritative for both formats. V2 does not need
+            // the legacy per-stop rows or their temporary allocation.
             t_final.push(itinerary_pg_meta);
+            if use_maple_v2 {
+                continue;
+            }
 
             let itinerary_pg = itinerary
                 .stop_sequences
@@ -2547,7 +2920,7 @@ pub async fn gtfs_process_feed(
                     onestop_feed_id: feed_id.to_string(),
                     chateau: chateau_id.to_string(),
                     attempt_id: attempt_id.to_string(),
-                    itinerary_pattern_id: itinerary_id.to_string(),
+                    itinerary_pattern_id: encode_pattern_id(*itinerary_id),
                     stop_sequence: stop_index as i32,
                     stop_id: stop_sequence.stop_id.clone(),
                     gtfs_stop_sequence: stop_sequence.gtfs_stop_sequence as u32,
@@ -2555,6 +2928,8 @@ pub async fn gtfs_process_feed(
                     departure_time_since_start: stop_sequence.departure_time_since_start,
                     interpolated_time_since_start: stop_sequence.interpolated_time_since_start,
                     timepoint: stop_sequence.timepoint.into(),
+                    pickup_type: stop_sequence.pickup_type,
+                    drop_off_type: stop_sequence.drop_off_type,
                     stop_headsign_idx: match stop_sequence.stop_headsign {
                         Some(ref stop_headsign) => {
                             itinerary.stop_headsigns_unique_list.as_ref().and_then(|x| {
@@ -2576,21 +2951,11 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for itinerary_chunk in t_final.chunks(1000) {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta,
-                        )
-                        .values(itinerary_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
                     }
 
                     for itinerary_chunk in t_rows {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern,
-                        )
-                        .values(&itinerary_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
                     }
 
                     Ok(())
@@ -2601,11 +2966,36 @@ pub async fn gtfs_process_feed(
 
     println!("Itineraries inserted for {}", feed_id);
 
+    // V2 references the canonical itinerary metadata, not legacy timing
+    // rows. Commit both binary layouts before inserting trips.
+    if use_maple_v2 {
+        let start_v2_timer = Instant::now();
+        println!("Writing Maple Syrup v2 for {}", feed_id);
+        let mut conn = conn_pool.get().await?;
+        conn.build_transaction()
+            .run::<(), anyhow::Error, _>(|conn| {
+                Box::pin(async {
+                    maple_syrup::v2::persist(conn, source_id, &reduction).await
+                })
+            })
+            .await?;
+        println!(
+            "Maple Syrup v2 written for {} in {:?}",
+            feed_id,
+            start_v2_timer.elapsed()
+        );
+    }
+
     //insert trips
 
     println!("Inserting trips for {}", feed_id);
 
-    for group in &reduction.itineraries_to_trips.iter().chunks(5000) {
+    for group in &reduction
+        .itineraries_to_trips
+        .iter()
+        .sorted_unstable_by_key(|(id, _)| **id)
+        .chunks(5000)
+    {
         let mut t_final: Vec<Vec<catenary::models::CompressedTrip>> = vec![];
         for (itinerary_id, compressed_trip_list) in group {
             let trip_pg = compressed_trip_list
@@ -2614,7 +3004,7 @@ pub async fn gtfs_process_feed(
                     onestop_feed_id: feed_id.to_string(),
                     chateau: chateau_id.to_string(),
                     attempt_id: attempt_id.to_string(),
-                    itinerary_pattern_id: itinerary_id.to_string(),
+                    itinerary_pattern_id: encode_pattern_id(*itinerary_id),
                     trip_id: compressed_trip_raw.trip_id.to_string(),
                     service_id: compressed_trip_raw.service_id.clone(),
                     direction_id: reduction
@@ -2654,12 +3044,7 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for trip_chunk in t_final {
-                        diesel::insert_into(
-                            catenary::schema::gtfs::trips_compressed::dsl::trips_compressed,
-                        )
-                        .values(trip_chunk)
-                        .execute(conn)
-                        .await?;
+                        catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
                     }
 
                     Ok(())
@@ -2886,10 +3271,7 @@ pub async fn gtfs_process_feed(
             .run::<(), diesel::result::Error, _>(|conn| {
                 Box::pin(async move {
                     for route_chunk in routes_pg.chunks(50) {
-                        diesel::insert_into(catenary::schema::gtfs::routes::dsl::routes)
-                            .values(route_chunk)
-                            .execute(conn)
-                            .await?;
+                        catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
                     }
                     Ok(())
                 })
@@ -2930,8 +3312,6 @@ pub async fn gtfs_process_feed(
 
     // insert feed info
     if let Some(feed_info) = &feed_info {
-        use catenary::schema::gtfs::feed_info::dsl::feed_info as feed_table;
-
         let feed_info_pg = catenary::models::FeedInfo {
             onestop_feed_id: feed_id.to_string(),
             feed_publisher_name: feed_info.name.clone(),
@@ -2949,10 +3329,7 @@ pub async fn gtfs_process_feed(
 
         let mut conn = conn_pool.get().await?;
 
-        diesel::insert_into(feed_table)
-            .values(feed_info_pg)
-            .execute(&mut conn)
-            .await?;
+        catenary::source_writers::insert_feed_info(&mut conn, source_id, std::slice::from_ref(&feed_info_pg)).await?;
     }
     //submit hull
 
@@ -3245,4 +3622,150 @@ pub(crate) fn faster_stop_time_reader_injection(
     }
 
     Ok(gtfs)
+}
+
+// GTFS permits missing route agency_id only for a single-agency feed.
+// In a regional multi-agency feed, do not reassign ambiguous routes.
+fn is_bogestra_bus_agency(
+    route_agency_id: Option<&str>,
+    bogestra_agency_ids: &HashSet<&str>,
+    only_bogestra_agency: bool,
+) -> bool {
+    match route_agency_id {
+        Some(id) => bogestra_agency_ids.contains(id),
+        None => only_bogestra_agency,
+    }
+}
+
+// The BOGESTRA Bus agency also carries tram and Stadtbahn services.
+// Keep these GTFS route_type 0; normalize the other services to bus (3).
+fn bogestra_route_type(short_name: Option<&str>) -> gtfs_structures::RouteType {
+    const TRAMS: [&str; 11] = [
+        "107", "301", "302", "305", "306", "308", "309", "310", "316", "318", "U35",
+    ];
+    if short_name.is_some_and(|name| TRAMS.contains(&name.trim())) {
+        gtfs_structures::RouteType::Tramway
+    } else {
+        gtfs_structures::RouteType::Bus
+    }
+}
+
+#[cfg(test)]
+mod bogestra_route_type_tests {
+    use super::{bogestra_route_type, is_bogestra_bus_agency};
+    use gtfs_structures::RouteType;
+    use std::collections::HashSet;
+
+    #[test]
+    fn tram_and_stadtbahn_lines_are_exempt() {
+        for line in [
+            "107", "301", "302", "305", "306", "308", "309", "310", "316", "318", "U35",
+        ] {
+            assert_eq!(bogestra_route_type(Some(line)), RouteType::Tramway);
+        }
+        assert_eq!(bogestra_route_type(Some(" U35 ")), RouteType::Tramway);
+    }
+
+    #[test]
+    fn remaining_lines_are_buses() {
+        for line in [Some("300"), Some("303"), Some("SB33"), Some("NE1"), None] {
+            assert_eq!(bogestra_route_type(line), RouteType::Bus);
+        }
+    }
+
+    #[test]
+    fn matches_only_bogestra_agency() {
+        let ids = HashSet::from(["bogestra"]);
+        assert!(is_bogestra_bus_agency(Some("bogestra"), &ids, false));
+        assert!(!is_bogestra_bus_agency(Some("other"), &ids, false));
+        assert!(!is_bogestra_bus_agency(None, &ids, false));
+        assert!(is_bogestra_bus_agency(None, &ids, true));
+        assert!(!is_bogestra_bus_agency(Some("other"), &ids, true));
+    }
+}
+
+#[cfg(test)]
+mod skip_pfaedle_tests {
+    use super::pfaedle_skip_enabled;
+
+    #[test]
+    fn accepted_skip_pfaedle_environment_values() {
+        for enabled in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(
+                pfaedle_skip_enabled(enabled),
+                "{enabled} must enable the skip"
+            );
+        }
+        for disabled in ["", "0", "false", "FALSE", "no", "off", "unrelated"] {
+            assert!(
+                !pfaedle_skip_enabled(disabled),
+                "{disabled} must not enable the skip"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dft_uk_static_feed_tests {
+    use super::{is_dft_excluded_agency, is_dft_uk_static_feed, is_flixbus_agency};
+
+    #[test]
+    fn national_express_excluded_only_from_greater_london() {
+        let london = "f-bus~dft~gov~uk~greater~london";
+        let other = "f-bus~dft~gov~uk~hertfordshire";
+        for name in ["National Express", " national EXPRESS "] {
+            assert!(is_dft_excluded_agency(london, name));
+            assert!(!is_dft_excluded_agency(other, name));
+        }
+        for name in [
+            "National Express West Midlands",
+            "Arriva London",
+            "FlixTrain",
+        ] {
+            assert!(!is_dft_excluded_agency(london, name));
+        }
+        for feed in [london, other] {
+            assert!(is_dft_excluded_agency(feed, "FlixBus UK"));
+        }
+        assert!(!is_dft_excluded_agency("f-bus~dft~gov~uk~rt", "FlixBus"));
+    }
+
+    #[test]
+    fn matches_flixbus_agency_variants_only() {
+        for name in ["FlixBus", "flixbus", " FlixBus-de ", "FlixBus UK"] {
+            assert!(is_flixbus_agency(name));
+        }
+        for name in ["FlixTrain", "National Express", "Arriva London"] {
+            assert!(!is_flixbus_agency(name));
+        }
+    }
+
+    #[test]
+    fn matches_legacy_and_split_static_feeds() {
+        for feed_id in [
+            "f-bus~dft~gov~uk~england",
+            "f-bus~dft~gov~uk~scotland",
+            "f-bus~dft~gov~uk~wales",
+            "f-bus~dft~gov~uk~greater~london",
+            "f-bus~dft~gov~uk~greater~manchester",
+            "f-bus~dft~gov~uk~hertfordshire",
+            "f-bus~dft~gov~uk~other",
+            "f-bus~dft~gov~uk~future~county",
+        ] {
+            assert!(is_dft_uk_static_feed(feed_id), "{feed_id}");
+        }
+    }
+
+    #[test]
+    fn excludes_realtime_and_unrelated_feeds() {
+        for feed_id in [
+            "f-bus~dft~gov~uk~rt",
+            "f-bus~dft~gov~uk",
+            "f-bus~dft~gov~uk~",
+            "f-bus~dft~gov~ukraine~county",
+            "f-nationalrail~uk",
+        ] {
+            assert!(!is_dft_uk_static_feed(feed_id), "{feed_id}");
+        }
+    }
 }

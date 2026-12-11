@@ -27,7 +27,6 @@ use diesel::QueryDsl;
 use diesel::SelectableHelper;
 use diesel::dsl::sql;
 use diesel::sql_types::Bool;
-use diesel::sql_types::*;
 use diesel_async::RunQueryDsl;
 use ecow::EcoString;
 use futures::StreamExt;
@@ -44,6 +43,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::join;
+
+// Limit the number of simultaneous compressed-trip lookups across all chateaux
+// in one station-board request, rather than overloading the PostgreSQL pool.
+const TRIP_BATCH_SIZE: usize = 128;
+const TRIP_BATCHES_PER_CHATEAU: usize = 4;
+const MAX_CONCURRENT_TRIP_BATCHES: usize = 8;
 
 // Use shared types from departures_shared module
 use crate::departures_shared::{
@@ -88,34 +93,7 @@ struct StopInfoResponse {
     stop_name_translations: Option<HashMap<String, String>>,
 }
 
-#[derive(Serialize, Clone, Debug)]
-struct StopEvent {
-    scheduled_arrival: Option<u64>,
-    scheduled_departure: Option<u64>,
-    realtime_arrival: Option<u64>,
-    realtime_departure: Option<u64>,
-    trip_modified: bool,
-    stop_cancelled: bool,
-    trip_cancelled: bool,
-    trip_deleted: bool,
-    trip_id: String,
-    headsign: Option<String>,
-    route_id: String,
-    chateau: String,
-    stop_id: String,
-    uses_primary_stop: bool,
-    unscheduled_trip: bool,
-    moved_info: Option<MovedStopData>,
-    platform_string_realtime: Option<String>,
-    level_id: Option<String>,
-    platform_code: Option<String>,
-    vehicle_number: Option<String>,
-    trip_short_name: Option<CompactString>,
-    service_date: Option<NaiveDate>,
-    last_stop: bool,
-    scheduled_trip_shape_id: Option<CompactString>,
-    pub final_station_name: Option<String>,
-}
+use catenary::departure_realtime::StopEvent;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct DeparturesAtOsmStationDebug {
@@ -130,6 +108,7 @@ pub struct DeparturesAtOsmStationDebug {
 
 #[derive(Serialize, Clone, Debug)]
 struct DeparturesAtOsmStationResponse {
+    realtime_stops: BTreeMap<String, BTreeMap<String, catenary::aspen_dataset::AspenisedStop>>,
     osm_station: Option<OsmStationInfoForResponse>,
     stops: Vec<StopInfoResponse>,
     events: Vec<StopEvent>,
@@ -156,8 +135,8 @@ pub async fn departures_at_osm_station(
     let db_timer = Instant::now();
 
     let conn_pool = pool.as_ref();
-    let conn_pre = conn_pool.get().await;
-    let conn = &mut conn_pre.unwrap();
+    let mut initial_connection = conn_pool.get().await.unwrap();
+    let conn = &mut initial_connection;
 
     let db_connection_time = db_timer.elapsed();
     let initial_osm_query_timer = Instant::now();
@@ -245,30 +224,35 @@ pub async fn departures_at_osm_station(
                 .await
                 .unwrap_or_default();
 
-            let mut candidates = Vec::new();
-
-            for nearby_station in nearby_osm_stations {
-                if let (Some(name1), Some(name2)) = (&station_info.name, &nearby_station.name) {
-                    let similarity =
-                        strsim::jaro_winkler(&name1.to_lowercase(), &name2.to_lowercase());
-
-                    if similarity > 0.8 {
-                        let nearby_stops_count: i64 = catenary::schema::gtfs::stops::dsl::stops
-                            .filter(
-                                catenary::schema::gtfs::stops::osm_station_id
-                                    .eq(nearby_station.osm_id),
-                            )
-                            .filter(catenary::schema::gtfs::stops::allowed_spatial_query.eq(true))
-                            .count()
-                            .get_result(&mut *conn)
-                            .await
-                            .unwrap_or(0);
-
-                        if nearby_stops_count > 0 {
-                            candidates.push(nearby_station);
-                        }
+            // Compare names locally and check every candidate's stop linkage in
+            // one indexed query. Large station complexes can have dozens of nearby
+            // OSM features, so per-feature COUNT queries form a slow N+1 path.
+            let normalized_name = station_info.name.as_ref().map(|name| name.to_lowercase());
+            let mut candidates: Vec<_> = nearby_osm_stations
+                .into_iter()
+                .filter(|station| match (&normalized_name, &station.name) {
+                    (Some(name), Some(candidate_name)) => {
+                        strsim::jaro_winkler(name, &candidate_name.to_lowercase()) > 0.8
                     }
-                }
+                    _ => false,
+                })
+                .collect();
+
+            if !candidates.is_empty() {
+                let candidate_ids: Vec<i64> =
+                    candidates.iter().map(|station| station.osm_id).collect();
+                let linked_osm_ids: HashSet<i64> = catenary::schema::gtfs::stops::dsl::stops
+                    .filter(catenary::schema::gtfs::stops::osm_station_id.eq_any(&candidate_ids))
+                    .filter(catenary::schema::gtfs::stops::allowed_spatial_query.eq(true))
+                    .select(catenary::schema::gtfs::stops::osm_station_id)
+                    .distinct()
+                    .load::<Option<i64>>(&mut *conn)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                candidates.retain(|station| linked_osm_ids.contains(&station.osm_id));
             }
 
             if !candidates.is_empty() {
@@ -287,6 +271,7 @@ pub async fn departures_at_osm_station(
         }
 
         return HttpResponse::Ok().json(DeparturesAtOsmStationResponse {
+            realtime_stops: BTreeMap::new(),
             osm_station: osm_station_info,
             stops: vec![],
             events: vec![],
@@ -342,7 +327,8 @@ pub async fn departures_at_osm_station(
         }
     };
 
-    let stop_tz = chrono_tz::Tz::from_str_insensitive(&stop_tz_txt).unwrap_or(chrono_tz::UTC);
+    let stop_tz =
+        catenary_time::Tz::from_str_insensitive(&stop_tz_txt).unwrap_or(catenary_time::UTC);
 
     let gt_utc = chrono::DateTime::from_timestamp(greater_than_time as i64, 0).unwrap_or_default();
     let greater_than_date_time = gt_utc.with_timezone(&stop_tz);
@@ -379,12 +365,14 @@ pub async fn departures_at_osm_station(
 
     let stop_data_fetch_timer = Instant::now();
 
+    let trip_batch_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRIP_BATCHES));
     let stops_stream = futures::stream::iter(stops_to_search.iter())
         .map(|(chateau_id_to_search, stop_ids_to_search)| {
             let pool = pool.get_ref().clone();
             let chateau_id = chateau_id_to_search.clone();
             let stop_ids: Vec<String> = stop_ids_to_search.iter().cloned().collect();
             let include_shapes = include_shapes;
+            let trip_batch_limiter = trip_batch_limiter.clone();
 
             let lookback_days = match chateau_id.as_str() {
                 "sncb"
@@ -412,6 +400,7 @@ pub async fn departures_at_osm_station(
                     stop_ids,
                     include_shapes,
                     Some((check_start_date, check_end_date)),
+                    trip_batch_limiter,
                 )
                 .await
             }
@@ -458,19 +447,13 @@ pub async fn departures_at_osm_station(
         let filtered_itinerary_ids: Vec<String> = itin_meta.keys().cloned().collect();
         if !filtered_itinerary_ids.is_empty() {
             let itin_rows_all: Vec<catenary::models::ItineraryPatternRow> =
-                catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-                    .filter(
-                        catenary::schema::gtfs::itinerary_pattern::chateau
-                            .eq("île~de~france~mobilités".to_string()),
-                    )
-                    .filter(
-                        catenary::schema::gtfs::itinerary_pattern::itinerary_pattern_id
-                            .eq_any(&filtered_itinerary_ids),
-                    )
-                    .select(catenary::models::ItineraryPatternRow::as_select())
-                    .load::<catenary::models::ItineraryPatternRow>(&mut *conn)
-                    .await
-                    .unwrap_or_default();
+                catenary::maple_v2_reader::load_trip_rows(
+                    &mut *conn,
+                    "île~de~france~mobilités",
+                    &filtered_itinerary_ids,
+                )
+                .await
+                .unwrap_or_default();
 
             let mut itinerary_last_stop_id = HashMap::new();
             for row in &itin_rows_all {
@@ -523,6 +506,8 @@ pub async fn departures_at_osm_station(
 
     let stop_data_fetch_time = stop_data_fetch_timer.elapsed();
 
+    drop(initial_connection);
+
     let calendar_structure =
         make_calendar_structure_from_pg(calender_responses, calendar_dates_responses)
             .unwrap_or_default();
@@ -562,8 +547,6 @@ pub async fn departures_at_osm_station(
 
     let mut events: Vec<StopEvent> = vec![];
     let mut chateau_to_trips_aspenised: HashMap<String, TripsSelectionResponse> = HashMap::new();
-    let mut chateau_to_nonscheduled_trips_aspenised: HashMap<String, Vec<AspenisedTripUpdate>> =
-        HashMap::new();
     let mut alerts: BTreeMap<String, BTreeMap<String, catenary::aspen_dataset::AspenisedAlert>> =
         BTreeMap::new();
 
@@ -591,14 +574,12 @@ pub async fn departures_at_osm_station(
 
             let socket = chateau_metadata_for_c.socket.clone();
 
-            let stops_to_search_for_this_chateau = stops_to_search.get(chateau_id.as_str()).clone();
-
             aspen_futures.push(async move {
                 let client = match catenary::aspen::lib::spawn_aspen_client_from_ip(&socket).await {
                     Ok(client) => client,
                     Err(e) => {
                         eprintln!("Error creating aspen client for {}: {:?}", chateau_id, e);
-                        return (chateau_id, None, None, None);
+                        return (chateau_id, None, None);
                     }
                 };
 
@@ -610,21 +591,7 @@ pub async fn departures_at_osm_station(
                     trips_to_get,
                 );
 
-                let stops_to_search_for_this_chateau: Vec<String> =
-                    match stops_to_search_for_this_chateau {
-                        Some(stops_set) => stops_set.iter().cloned().collect(),
-                        None => vec![],
-                    };
-
-                let nonscheduled_trips_future = client
-                    .get_nonscheduled_trips_updates_from_stop_ids(
-                        tarpc::context::current(),
-                        chateau_id.clone(),
-                        stops_to_search_for_this_chateau,
-                    );
-
-                let (alerts_res, trips_res, nonscheduled_trips_res) =
-                    tokio::join!(alerts_future, trips_future, nonscheduled_trips_future);
+                let (alerts_res, trips_res) = tokio::join!(alerts_future, trips_future);
 
                 let alerts_data = match alerts_res {
                     Ok(Some(a)) => Some(a),
@@ -644,36 +611,19 @@ pub async fn departures_at_osm_station(
                     }
                 };
 
-                let nonscheduled_trips_data = match nonscheduled_trips_res {
-                    Ok(Some(t)) => Some(t),
-                    Ok(None) => None,
-                    Err(e) => {
-                        eprintln!(
-                            "Error getting nonscheduled trip updates for {}: {:?}",
-                            chateau_id, e
-                        );
-                        None
-                    }
-                };
-
-                (chateau_id, alerts_data, trips_data, nonscheduled_trips_data)
+                (chateau_id, alerts_data, trips_data)
             });
         }
     }
 
     let aspen_results = join_all(aspen_futures).await;
 
-    for (chateau_id, alerts_opt, trips_opt, nonscheduled_trips_data_opt) in aspen_results {
+    for (chateau_id, alerts_opt, trips_opt) in aspen_results {
         if let Some(all_alerts) = alerts_opt {
             alerts.insert(chateau_id.clone(), all_alerts.into_iter().collect());
         }
         if let Some(trips) = trips_opt {
             chateau_to_trips_aspenised.insert(chateau_id.clone(), trips);
-        }
-
-        if let Some(nonscheduled_trips_data) = nonscheduled_trips_data_opt {
-            chateau_to_nonscheduled_trips_aspenised
-                .insert(chateau_id.clone(), nonscheduled_trips_data);
         }
     }
 
@@ -768,6 +718,7 @@ pub async fn departures_at_osm_station(
     let alert_indices = std::sync::Arc::new(alert_indices);
     let chateau_to_trips_aspenised = std::sync::Arc::new(chateau_to_trips_aspenised);
     let itinerary_final_station_name = std::sync::Arc::new(itinerary_final_station_name);
+    let realtime_search_stops = stops_to_search.clone();
     let events_result = web::block(move || {
         trip_compressed_btreemap_by_chateau.par_iter().flat_map(|(chateau_id, trips_compressed_data)| {
             let active_services = active_services_by_chateau.get(chateau_id);
@@ -786,15 +737,15 @@ pub async fn departures_at_osm_station(
                 if let Some(metas) = itin_meta_btreemap_by_chateau.get(chateau_id) {
                     for (pattern_id, rows) in itins {
                         if rows.is_empty() { continue; }
-                        
+
                         // Get Meta
                         let meta = match metas.get(pattern_id) {
                             Some(m) => m,
                             None => continue,
                         };
-                        
+
                         // Parse Timezone
-                        let timezone = match chrono_tz::Tz::from_str(meta.timezone.as_str()) {
+                        let timezone = match catenary_time::Tz::from_str(meta.timezone.as_str()) {
                             Ok(tz) => tz,
                             Err(_) => continue,
                         };
@@ -802,7 +753,7 @@ pub async fn departures_at_osm_station(
                         // Get Direction Meta
                         let direction_meta = match direction_meta_btreemap_by_chateau
                             .get(chateau_id)
-                            .and_then(|m| meta.direction_pattern_id.as_ref().and_then(|id| m.get(id))) 
+                            .and_then(|m| meta.direction_pattern_id.as_ref().and_then(|id| m.get(id)))
                         {
                             Some(d) => d,
                             None => continue,
@@ -850,7 +801,7 @@ pub async fn departures_at_osm_station(
                     }
                 }
             }
-            
+
             let pattern_cache = std::sync::Arc::new(pattern_cache);
 
             trips_compressed_data.par_iter().flat_map(move |(trip_id, trip_compressed)| {
@@ -876,7 +827,7 @@ pub async fn departures_at_osm_station(
                     Some(x) => x,
                     None => return Vec::new(),
                 };
-                
+
                 let direction_pattern_id = match &itin_for_this_trip.direction_pattern_id {
                     Some(id) => id,
                     None => return Vec::new(),
@@ -1047,7 +998,7 @@ pub async fn departures_at_osm_station(
                                                         trip_update.stop_time_update.iter().find(|stu| {
                                                             stu.stop_sequence
                                                                 == Some(itin_option.gtfs_stop_sequence as u16)
-                                                                || stu.stop_id.as_ref().map(|sid| 
+                                                                || stu.stop_id.as_ref().map(|sid|
                                                                     crate::stop_matching::rt_stop_matches_scheduled_simple(sid, itin_option.stop_id.as_str())
                                                                 ).unwrap_or(false)
                                                         })
@@ -1068,9 +1019,9 @@ pub async fn departures_at_osm_station(
                                                         {
                                                             stop_cancelled = true;
                                                         }
-                                                        
+
                                                         // LOGIC UPDATE: Handle partial schedules and late arrivals
-                                                        let trip_base_time = valid_trip.reference_start_of_service_date.timestamp() as u64 
+                                                        let trip_base_time = valid_trip.reference_start_of_service_date.timestamp() as u64
                                                             + valid_trip.trip_start_time as u64;
 
                                                         let abs_scheduled_arrival = itin_option.arrival_time_since_start
@@ -1078,7 +1029,7 @@ pub async fn departures_at_osm_station(
                                                         let abs_scheduled_departure = itin_option.departure_time_since_start
                                                             .map(|t| trip_base_time + t as u64);
 
-                                                        // If the GTFS schedule is only listing either arrival or departure but not both (aka waiting at a station), 
+                                                        // If the GTFS schedule is only listing either arrival or departure but not both (aka waiting at a station),
                                                         // set the rt departure time to the rt arrival time.
                                                         if (abs_scheduled_arrival.is_some() ^ abs_scheduled_departure.is_some()) {
                                                             if let Some(rt_arr) = arrival_time_rt {
@@ -1129,6 +1080,8 @@ pub async fn departures_at_osm_station(
                                     }
 
                                     local_events.push(StopEvent {
+                                        stop_sequence: Some(itin_option.gtfs_stop_sequence),
+                                        trip_start_time: Some(valid_trip.trip_start_time),
                                         scheduled_arrival: scheduled_arrival_time,
                                         scheduled_departure: scheduled_departure_time,
                                         realtime_arrival: arrival_time_rt,
@@ -1176,35 +1129,36 @@ pub async fn departures_at_osm_station(
         }
     };
 
-    // Deduplicate events: keep only one trip per (scheduled_time, route, headsign), preferring realtime
-    let mut unique_events: HashMap<(Option<u64>, String, Option<String>), StopEvent> =
-        HashMap::new();
+    let realtime_stops = crate::departures_shared::apply_departure_realtime(
+        &mut events,
+        &realtime_search_stops,
+        pool.get_ref(),
+        aspen_chateau_cache.get_ref(),
+        &mut routes,
+        &mut agencies,
+        &mut shapes,
+        include_shapes,
+    )
+    .await;
 
-    for event in events {
-        let key = (
-            event.scheduled_departure,
-            event.route_id.clone(),
-            event.headsign.clone(),
-        );
-
-        match unique_events.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let existing = entry.get();
-                let existing_has_rt =
-                    existing.realtime_departure.is_some() || existing.realtime_arrival.is_some();
-                let new_has_rt =
-                    event.realtime_departure.is_some() || event.realtime_arrival.is_some();
-
-                if !existing_has_rt && new_has_rt {
-                    entry.insert(event);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(event);
-            }
-        }
-    }
-    let mut events: Vec<StopEvent> = unique_events.into_values().collect();
+    // Preserve distinct trips, chateaux, service days and repeated loop calls.
+    let mut seen_events = HashSet::new();
+    events.retain(|event| {
+        seen_events.insert((
+            event.chateau.clone(),
+            event.trip_id.clone(),
+            event.service_date,
+            event.trip_start_time,
+            event.stop_id.clone(),
+            event.stop_sequence,
+            event.stop_cancelled,
+            event
+                .scheduled_departure
+                .or(event.scheduled_arrival)
+                .or(event.realtime_departure)
+                .or(event.realtime_arrival),
+        ))
+    });
 
     // Filter and sort events
     let gt = greater_than_time;
@@ -1220,23 +1174,31 @@ pub async fn departures_at_osm_station(
 
     events.sort_by(|a, b| {
         let time_a = a
-            .scheduled_departure
-            .or(a.realtime_departure)
-            .or(a.scheduled_arrival)
+            .realtime_departure
             .or(a.realtime_arrival)
+            .or(a.scheduled_departure)
+            .or(a.scheduled_arrival)
             .unwrap_or(0);
         let time_b = b
-            .scheduled_departure
-            .or(b.realtime_departure)
-            .or(b.scheduled_arrival)
+            .realtime_departure
             .or(b.realtime_arrival)
+            .or(b.scheduled_departure)
+            .or(b.scheduled_arrival)
             .unwrap_or(0);
         time_a.cmp(&time_b)
     });
 
     let event_generation_time = event_generation_timer.elapsed();
 
+    if !catenary::observability::is_synthetics_request(req.headers()) {
+        catenary::observability::record_stop_board_chateaus(
+            "departures_at_osm_station",
+            catenary::observability::country_from_headers(req.headers()),
+            events.iter().map(|event| event.chateau.clone()),
+        );
+    }
     HttpResponse::Ok().json(DeparturesAtOsmStationResponse {
+        realtime_stops,
         osm_station: osm_station_info,
         stops: stop_info_responses,
         events,
@@ -1265,55 +1227,18 @@ async fn fetch_chateau_data_optimized(
     stop_ids: Vec<String>,
     include_shapes: bool,
     date_filter: Option<(NaiveDate, NaiveDate)>,
+    trip_batch_limiter: Arc<tokio::sync::Semaphore>,
 ) -> crate::departures_shared::StopDataResult {
-    let mut conn = pool.get().await.unwrap();
+    let (selected_rows, itin_meta_list) =
+        catenary::departures_shared::load_stop_itineraries(&pool, &chateau_id, &stop_ids, None)
+            .await;
 
-    // 1. Fetch Direction Pattern IDs containing these stops
-    let direction_rows: Vec<catenary::models::DirectionPatternRow> =
-        catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-            .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id.clone()))
-            .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stop_ids))
-            .select(catenary::models::DirectionPatternRow::as_select())
-            .load(&mut conn)
-            .await
-            .unwrap_or_default();
-
-    if direction_rows.is_empty() {
-        return (
-            chateau_id,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            vec![],
-            vec![],
-        );
-    }
-
-    let direction_pattern_ids: Vec<String> = direction_rows
+    let direction_pattern_ids: Vec<String> = itin_meta_list
         .iter()
-        .map(|r| r.direction_pattern_id.clone())
+        .filter_map(|meta| meta.direction_pattern_id.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-
-    // 2. Fetch Meta based on Direction Patterns
-    let mut conn_meta = pool.get().await.unwrap();
-    let itin_meta_list: Vec<catenary::models::ItineraryPatternMeta> =
-        catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta
-            .filter(catenary::schema::gtfs::itinerary_pattern_meta::chateau.eq(chateau_id.clone()))
-            .filter(
-                catenary::schema::gtfs::itinerary_pattern_meta::direction_pattern_id
-                    .eq_any(&direction_pattern_ids),
-            )
-            .select(catenary::models::ItineraryPatternMeta::as_select())
-            .load(&mut conn_meta)
-            .await
-            .unwrap_or_default();
 
     let itinerary_ids: Vec<String> = itin_meta_list
         .iter()
@@ -1325,7 +1250,6 @@ async fn fetch_chateau_data_optimized(
     let route_ids: Vec<CompactString> = itin_meta_list.iter().map(|m| m.route_id.clone()).collect();
 
     let pool_clone = pool.clone();
-    let chateau_clone_itin = chateau_id.clone();
     let chateau_clone_dm = chateau_id.clone();
     let chateau_clone_routes = chateau_id.clone();
     let chateau_clone_agencies = chateau_id.clone();
@@ -1334,22 +1258,41 @@ async fn fetch_chateau_data_optimized(
 
     let direction_pattern_ids_clone = direction_pattern_ids.clone();
 
+    // Fetch the indexed compressed-trip batches while direction/route metadata
+    // loads. Keep both per-chateau and request-wide limits to bound DB pressure.
+    let trips_task = async {
+        futures::stream::iter(itinerary_ids.chunks(TRIP_BATCH_SIZE))
+            .map(|batch| {
+                let pool = pool.clone();
+                let chateau_id = chateau_id.clone();
+                let trip_batch_limiter = trip_batch_limiter.clone();
+                let batch = batch.to_vec();
+                async move {
+                    let _permit = trip_batch_limiter.acquire_owned().await.unwrap();
+                    let mut conn = pool.get().await.unwrap();
+                    catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+                        .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_id))
+                        .filter(
+                            catenary::schema::gtfs::trips_compressed::itinerary_pattern_id
+                                .eq_any(&batch),
+                        )
+                        .select(catenary::models::CompressedTrip::as_select())
+                        .load::<catenary::models::CompressedTrip>(&mut conn)
+                        .await
+                        .unwrap_or_default()
+                }
+            })
+            .buffer_unordered(TRIP_BATCHES_PER_CHATEAU)
+            .collect::<Vec<Vec<catenary::models::CompressedTrip>>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+
     // START PARALLEL FETCHES
-    let (itins_result, direction_meta_result, direction_rows_result, routes_result) = tokio::join!(
-        async {
-            let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-                .filter(catenary::schema::gtfs::itinerary_pattern::chateau.eq(chateau_clone_itin))
-                .filter(
-                    catenary::schema::gtfs::itinerary_pattern::itinerary_pattern_id
-                        .eq_any(&itinerary_ids),
-                )
-                .filter(catenary::schema::gtfs::itinerary_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::models::ItineraryPatternRow::as_select())
-                .load::<catenary::models::ItineraryPatternRow>(&mut conn)
-                .await
-                .unwrap_or_default()
-        },
+    let (itins_result, direction_meta_result, direction_rows_result, routes_result, trips_result) = tokio::join!(
+        async { selected_rows },
         async {
             let mut conn = pool_clone.get().await.unwrap();
             catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
@@ -1367,13 +1310,14 @@ async fn fetch_chateau_data_optimized(
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_clone_dr))
+            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr))
                 .filter(
-                    catenary::schema::gtfs::direction_pattern::direction_pattern_id
+                    catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_pattern_ids_clone),
                 )
-                .select(catenary::models::DirectionPatternRow::as_select())
+                .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
+                .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                 .load::<catenary::models::DirectionPatternRow>(&mut conn)
                 .await
                 .unwrap_or_default()
@@ -1387,7 +1331,8 @@ async fn fetch_chateau_data_optimized(
                 .load::<catenary::models::Route>(&mut conn)
                 .await
                 .unwrap_or_default()
-        }
+        },
+        trips_task
     );
 
     // Fetch Agencies
@@ -1441,25 +1386,6 @@ async fn fetch_chateau_data_optimized(
         }
     }
 
-    // Fetch Trips (Compressed)
-    let trips_result: Vec<catenary::models::CompressedTrip> = {
-        let mut conn = pool.get().await.unwrap();
-        let trips_raw: Vec<catenary::models::CompressedTrip> =
-            catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
-                .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_id.clone()))
-                .filter(catenary::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
-                .select(catenary::models::CompressedTrip::as_select())
-                .load(&mut conn)
-                .await
-                .unwrap_or_default();
-
-        let valid_itins: HashSet<&str> = itinerary_ids.iter().map(|s| s.as_str()).collect();
-        trips_raw
-            .into_iter()
-            .filter(|t| valid_itins.contains(t.itinerary_pattern_id.as_str()))
-            .collect()
-    };
-
     // Fetch Calendar
     let service_ids: Vec<CompactString> = trips_result
         .iter()
@@ -1476,8 +1402,8 @@ async fn fetch_chateau_data_optimized(
         let s_ids_1 = service_ids.clone();
         let s_ids_2 = service_ids.clone();
         let (start_date, end_date) = date_filter.unwrap_or((
-            chrono::Utc::now().date_naive() - chrono::Duration::days(1),
-            chrono::Utc::now().date_naive() + chrono::Duration::days(1),
+            catenary_time::utc_now().date_naive() - chrono::Duration::days(1),
+            catenary_time::utc_now().date_naive() + chrono::Duration::days(1),
         ));
 
         tokio::join!(
@@ -1515,6 +1441,10 @@ async fn fetch_chateau_data_optimized(
             .entry(i.itinerary_pattern_id.clone())
             .or_insert_with(Vec::new)
             .push(i);
+    }
+
+    for rows in itins_map.values_mut() {
+        rows.sort_by_key(|row| row.stop_sequence);
     }
 
     let mut itin_meta_map = BTreeMap::new();
@@ -1567,4 +1497,26 @@ async fn fetch_chateau_data_optimized(
         calendar,
         calendar_dates,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TRIP_BATCH_SIZE;
+
+    #[test]
+    fn compressed_trip_batches_cover_all_itinerary_ids() {
+        let itinerary_ids: Vec<String> = (0..(TRIP_BATCH_SIZE * 2 + 3))
+            .map(|id| id.to_string())
+            .collect();
+        let batches: Vec<_> = itinerary_ids.chunks(TRIP_BATCH_SIZE).collect();
+
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), TRIP_BATCH_SIZE);
+        assert_eq!(batches[1].len(), TRIP_BATCH_SIZE);
+        assert_eq!(batches[2].len(), 3);
+        assert_eq!(
+            batches.into_iter().flatten().cloned().collect::<Vec<_>>(),
+            itinerary_ids
+        );
+    }
 }

@@ -5,7 +5,6 @@
 use catenary::enum_to_int::*;
 use catenary::name_shortening_hash_insert_elastic;
 use catenary::postgres_tools::CatenaryPostgresPool;
-use catenary::schema::gtfs::stops::dsl::stops as stops_table;
 use crossbeam;
 use diesel_async::RunQueryDsl;
 use elasticsearch::http::request::JsonBody;
@@ -57,6 +56,7 @@ pub async fn stops_into_postgres_and_elastic(
     let conn_pool = arc_conn_pool.as_ref();
     let conn_pre = conn_pool.get().await;
     let conn = &mut conn_pre?;
+    let source_id = catenary::source_writers::require(conn, feed_id, attempt_id).await?;
 
     let mut stops_finished_chunks_array = Vec::new();
 
@@ -96,46 +96,16 @@ pub async fn stops_into_postgres_and_elastic(
                     .replace(" Light Rail", "")
             });
 
-            let point = match stop.latitude.is_some() && stop.longitude.is_some() {
-                true => Some(postgis_diesel::types::Point::new(
-                    stop.longitude.unwrap(),
-                    stop.latitude.unwrap(),
-                    Some(4326),
-                )),
-                false => match stop.parent_station.is_some() {
-                    true => {
-                        let parent_station = gtfs.stops.get(stop.parent_station.as_ref().unwrap());
-                        match parent_station {
-                            Some(parent_station) => match parent_station.latitude.is_some()
-                                && parent_station.longitude.is_some()
-                            {
-                                true => Some(postgis_diesel::types::Point::new(
-                                    parent_station.longitude.unwrap(),
-                                    parent_station.latitude.unwrap(),
-                                    Some(4326),
-                                )),
-                                false => None,
-                            },
-                            None => None,
-                        }
-                    }
-                    false => None,
-                },
-            };
+            let point = stop.longitude.zip(stop.latitude)
+                .filter(|&(lon, lat)| catenary::is_valid_gtfs_coordinate(lon, lat))
+                .or_else(|| {
+                    let parent = gtfs.stops.get(stop.parent_station.as_ref()?)?;
+                    parent.longitude.zip(parent.latitude)
+                        .filter(|&(lon, lat)| catenary::is_valid_gtfs_coordinate(lon, lat))
+                })
+                .map(|(lon, lat)| postgis_diesel::types::Point::new(lon, lat, Some(4326)));
 
             if point.is_none() {
-                continue;
-            }
-
-            if !(point.as_ref().unwrap().x >= -180.0
-                && point.as_ref().unwrap().x <= 180.0
-                && point.as_ref().unwrap().y >= -90.0
-                && point.as_ref().unwrap().y <= 90.0)
-            {
-                println!(
-                    "Deleted feed id {} stop id {} for being out of bounds",
-                    &feed_id, &stop_id
-                );
                 continue;
             }
 
@@ -407,10 +377,7 @@ pub async fn stops_into_postgres_and_elastic(
         .run::<(), diesel::result::Error, _>(|conn| {
             Box::pin(async move {
                 for insertable_stops in stops_finished_chunks_array {
-                    diesel::insert_into(stops_table)
-                        .values(insertable_stops)
-                        .execute(conn)
-                        .await?;
+                    catenary::source_writers::insert_stops(conn, source_id, &insertable_stops).await?;
                 }
 
                 Ok(())

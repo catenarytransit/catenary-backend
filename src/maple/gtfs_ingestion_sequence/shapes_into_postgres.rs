@@ -2,7 +2,6 @@
 // Catenary Transit Initiatives
 // Attribution cannot be removed
 
-use diesel_async::RunQueryDsl;
 use rgb::RGB;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -32,6 +31,7 @@ pub async fn shapes_into_postgres(
     let conn_pool = arc_conn_pool.as_ref();
     let conn_pre = conn_pool.get().await;
     let conn = &mut conn_pre?;
+    let source_id = catenary::source_writers::require(conn, feed_id, attempt_id).await?;
 
     if let Some(gtfs_shapes_minimised) = gtfs_shapes_minimised.as_ref() {
         for group in &gtfs_shapes_minimised.shape_ids().chunks(100) {
@@ -133,9 +133,6 @@ pub async fn shapes_into_postgres(
                             srid: Some(4326),
                             points: preshape
                                 .into_iter()
-                                .filter(|point| {
-                                    point.geometry.y() != 0.0 && point.geometry.x() != 0.0
-                                })
                                 .map(|point| postgis_diesel::types::Point {
                                     x: point.geometry.x(),
                                     y: point.geometry.y(),
@@ -199,6 +196,7 @@ pub async fn shapes_into_postgres(
                             text_color: Some(text_color),
                             allowed_spatial_query: false,
                             stop_to_stop_generated: Some(false),
+                            rail_segmented: false,
                         };
 
                         batch_of_shapes.push(shape_value);
@@ -207,14 +205,8 @@ pub async fn shapes_into_postgres(
             }
 
             {
-                use catenary::schema::gtfs::shapes::dsl::*;
-
                 if !batch_of_shapes.is_empty() {
-                    diesel::insert_into(shapes)
-                        .values(batch_of_shapes)
-                        .on_conflict_do_nothing() // Automatically ignores duplicates on the primary key constraint
-                        .execute(conn)
-                        .await?;
+                    catenary::source_writers::insert_shapes_ignore_duplicates(conn, source_id, &batch_of_shapes).await?;
                 }
             }
         }

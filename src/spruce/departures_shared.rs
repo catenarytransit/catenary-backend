@@ -64,10 +64,10 @@ pub async fn fetch_stop_data_for_chateau(
         // Case B: Infer directions from stops (V2 Logic)
         // We fetch direction_pattern for these stops to see what directions serve them.
         let distinct_directions: Vec<String> =
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id.clone()))
-                .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::schema::gtfs::direction_pattern::direction_pattern_id)
+            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
+                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id.clone()))
+                .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
+                .select(catenary::schema::gtfs::source_direction_pattern::direction_pattern_id)
                 .distinct()
                 .load::<String>(&mut conn)
                 .await
@@ -126,16 +126,14 @@ pub async fn fetch_stop_data_for_chateau(
     // 2. Fetch Itinerary Pattern Rows (filtered by both ID and Stop)
     // CRITICAL: We filter by stop_id_any(&stop_ids) to only fetch the rows for the stops we care about.
     // This dramatically reduces the amount of data fetched compared to fetching the whole itinerary.
-    let itins = catenary::schema::gtfs::itinerary_pattern::dsl::itinerary_pattern
-        .filter(catenary::schema::gtfs::itinerary_pattern::chateau.eq(chateau_id.clone()))
-        .filter(
-            catenary::schema::gtfs::itinerary_pattern::itinerary_pattern_id.eq_any(&itinerary_list),
-        )
-        .filter(catenary::schema::gtfs::itinerary_pattern::stop_id.eq_any(&stop_ids))
-        .select(catenary::models::ItineraryPatternRow::as_select())
-        .load::<catenary::models::ItineraryPatternRow>(&mut conn)
-        .await
-        .unwrap_or_default();
+    let itins = catenary::maple_v2_reader::load_stop_rows(
+        &mut conn,
+        &chateau_id,
+        &itinerary_list,
+        &stop_ids,
+    )
+    .await
+    .unwrap_or_default();
 
     println!(
         "PERF: itinerary_pattern fetch took {}ms. Count: {}",
@@ -214,15 +212,15 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
+            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
                 .filter(
-                    catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id_clone_rows),
+                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id_clone_rows),
                 )
                 .filter(
-                    catenary::schema::gtfs::direction_pattern::direction_pattern_id
+                    catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_ids_clone2),
                 )
-                .select(catenary::models::DirectionPatternRow::as_select())
+                .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                 .load::<catenary::models::DirectionPatternRow>(&mut conn)
                 .await
                 .unwrap_or_default()
@@ -620,11 +618,11 @@ pub struct ValidTripSet {
     pub frequencies: Option<Vec<gtfs_structures::Frequency>>,
     pub trip_service_date: NaiveDate,
     pub itinerary_options: Arc<Vec<ItinOption>>,
-    pub reference_start_of_service_date: chrono::DateTime<chrono_tz::Tz>,
+    pub reference_start_of_service_date: chrono::DateTime<catenary_time::Tz>,
     pub itinerary_pattern_id: String,
     pub direction_pattern_id: String,
     pub route_id: CompactString,
-    pub timezone: Option<chrono_tz::Tz>,
+    pub timezone: Option<catenary_time::Tz>,
     pub trip_start_time: u32,
     pub trip_short_name: Option<CompactString>,
     pub service_id: CompactString,

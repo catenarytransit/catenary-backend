@@ -9,6 +9,10 @@ static CATENARY_CONFIG: OnceLock<CatenaryConfig> = OnceLock::new();
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CatenaryConfig {
     #[serde(default)]
+    pub edelweiss: EdelweissConfig,
+    #[serde(default)]
+    pub journey_notifier: JourneyNotifierConfig,
+    #[serde(default)]
     pub maple: MapleConfig,
     #[serde(default)]
     pub aspen: AspenConfig,
@@ -26,6 +30,58 @@ pub struct CatenaryConfig {
     pub postgres: PostgresConfig,
     #[serde(default)]
     pub elasticsearch: ElasticsearchConfig,
+}
+
+/// Configuration for the standalone journey-notifier binary.
+/// Firebase credentials are read from the file named here, never from a mobile client.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JourneyNotifierConfig {
+    pub listen: Option<String>,
+    pub poll_interval_seconds: Option<u64>,
+    pub retention_hours: Option<i64>,
+    pub max_monitor_days: Option<i64>,
+    #[serde(default)]
+    pub firebase: JourneyNotifierFirebaseConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JourneyNotifierFirebaseConfig {
+    pub project_id: Option<String>,
+    pub service_account_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EdelweissConfig {
+    #[serde(default)]
+    pub startup_mmap_advice: crate::routing_common::mmap_residency::StartupMmapAdvice,
+}
+
+#[cfg(test)]
+mod edelweiss_tests {
+    use super::*;
+    use crate::routing_common::mmap_residency::StartupMmapAdvice;
+
+    #[test]
+    fn startup_advice_is_opt_in_and_validated() {
+        let omitted: CatenaryConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            omitted.edelweiss.startup_mmap_advice,
+            StartupMmapAdvice::None
+        );
+        for (name, expected) in [
+            ("none", StartupMmapAdvice::None),
+            ("cold", StartupMmapAdvice::Cold),
+            ("pageout", StartupMmapAdvice::Pageout),
+        ] {
+            let config: CatenaryConfig = toml::from_str(&format!(
+                "[edelweiss]\nstartup_mmap_advice = '{name}'\n[osr_worker.region_load_modes]\n'europe' = 'mmap'\n'north-america/us' = 'mmap'\n"
+            )).unwrap();
+            assert_eq!(config.edelweiss.startup_mmap_advice, expected);
+        }
+        assert!(
+            toml::from_str::<CatenaryConfig>("[edelweiss]\nstartup_mmap_advice = 'typo'").is_err()
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -55,6 +111,7 @@ pub struct TransitlandDownloadConfig {
     pub grand_lyon_password: Option<String>,
     pub de_username: Option<String>,
     pub de_password: Option<String>,
+    pub nsw_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -83,6 +140,52 @@ pub struct AlpenroseConfig {
     pub etcd_username: Option<String>,
     pub etcd_password: Option<String>,
     pub only_feed_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub platform_endpoints: PlatformEndpointsConfig,
+    /// Base URL for Darwin formation data; DARWIN_RT_URL still takes precedence.
+    pub darwin_rt_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PlatformEndpointsConfig {
+    /// Complete URL of the Île-de-France platform JSON endpoint.
+    pub ile_de_france: Option<String>,
+    /// Complete URL of the Denmark platform JSON endpoint.
+    pub danmark: Option<String>,
+    /// Complete URL of the Darwin/National Rail platforms-v2 JSON endpoint.
+    pub darwin: Option<String>,
+}
+
+impl PlatformEndpointsConfig {
+    pub fn ile_de_france_url(&self) -> &str {
+        self.ile_de_france
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or("http://localhost:46299/platforms")
+    }
+
+    pub fn danmark_url(&self) -> &str {
+        self.danmark
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or("http://localhost:46372/platforms")
+    }
+
+    pub fn darwin_url(&self) -> &str {
+        self.darwin
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or("http://localhost:26993/platforms-v2")
+    }
+}
+
+impl AlpenroseConfig {
+    pub fn darwin_rt_base_url(&self) -> &str {
+        self.darwin_rt_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or("http://localhost:3000")
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -168,6 +271,7 @@ fn parse_comma_separated(value: &str) -> Vec<String> {
 
 impl CatenaryConfig {
     fn apply_env_overrides(&mut self) {
+        self.journey_notifier.apply_env_overrides();
         self.maple.apply_env_overrides();
         self.aspen.apply_env_overrides();
         self.aspenleader.apply_env_overrides();
@@ -177,6 +281,20 @@ impl CatenaryConfig {
         self.ramonda.apply_env_overrides();
         self.postgres.apply_env_overrides();
         self.elasticsearch.apply_env_overrides();
+    }
+}
+
+impl JourneyNotifierConfig {
+    fn apply_env_overrides(&mut self) {
+        if let Ok(project_id) = std::env::var("JOURNEY_NOTIFIER_FIREBASE_PROJECT_ID") {
+            self.firebase.project_id = Some(project_id);
+        }
+        if let Ok(path) = std::env::var("JOURNEY_NOTIFIER_FIREBASE_SERVICE_ACCOUNT_PATH") {
+            self.firebase.service_account_path = Some(path);
+        }
+        if let Ok(listen) = std::env::var("JOURNEY_NOTIFIER_LISTEN") {
+            self.listen = Some(listen);
+        }
     }
 }
 
@@ -432,5 +550,112 @@ impl ElasticsearchConfig {
         } else if let Ok(value) = std::env::var("ELASTICSEARCH_URL") {
             self.urls = Some(parse_comma_separated(&value));
         }
+    }
+}
+
+#[cfg(test)]
+mod platform_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn platform_endpoint_defaults_are_backwards_compatible() {
+        let config: CatenaryConfig = toml::from_str("").unwrap();
+        let endpoints = &config.alpenrose.platform_endpoints;
+        assert_eq!(
+            endpoints.ile_de_france_url(),
+            "http://localhost:46299/platforms"
+        );
+        assert_eq!(endpoints.danmark_url(), "http://localhost:46372/platforms");
+        assert_eq!(
+            endpoints.darwin_url(),
+            "http://localhost:26993/platforms-v2"
+        );
+        assert_eq!(
+            config.alpenrose.darwin_rt_base_url(),
+            "http://localhost:3000"
+        );
+    }
+
+    #[test]
+    fn platform_endpoints_and_darwin_rt_url_parse_from_toml() {
+        let config: CatenaryConfig = toml::from_str(
+            r#"
+[alpenrose]
+darwin_rt_url = "http://darwin.local:3000/"
+
+[alpenrose.platform_endpoints]
+ile_de_france = "http://idf.local/platforms"
+danmark = "http://dk.local/platforms"
+darwin = "http://darwin.local/platforms-v2"
+"#,
+        )
+        .unwrap();
+        let endpoints = &config.alpenrose.platform_endpoints;
+        assert_eq!(endpoints.ile_de_france_url(), "http://idf.local/platforms");
+        assert_eq!(endpoints.danmark_url(), "http://dk.local/platforms");
+        assert_eq!(endpoints.darwin_url(), "http://darwin.local/platforms-v2");
+        assert_eq!(
+            config.alpenrose.darwin_rt_base_url(),
+            "http://darwin.local:3000/"
+        );
+    }
+
+    #[test]
+    fn empty_platform_urls_fall_back_to_existing_defaults() {
+        let config: CatenaryConfig = toml::from_str(
+            r#"
+[alpenrose]
+darwin_rt_url = "  "
+
+[alpenrose.platform_endpoints]
+ile_de_france = ""
+danmark = "  "
+darwin = ""
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.alpenrose.platform_endpoints.ile_de_france_url(),
+            "http://localhost:46299/platforms"
+        );
+        assert_eq!(
+            config.alpenrose.platform_endpoints.danmark_url(),
+            "http://localhost:46372/platforms"
+        );
+        assert_eq!(
+            config.alpenrose.platform_endpoints.darwin_url(),
+            "http://localhost:26993/platforms-v2"
+        );
+        assert_eq!(
+            config.alpenrose.darwin_rt_base_url(),
+            "http://localhost:3000"
+        );
+    }
+}
+
+#[cfg(test)]
+mod journey_notifier_tests {
+    use super::*;
+
+    #[test]
+    fn firebase_config_is_opt_in_and_round_trips() {
+        let missing: CatenaryConfig = toml::from_str("").unwrap();
+        assert!(missing.journey_notifier.firebase.project_id.is_none());
+        let parsed: CatenaryConfig = toml::from_str(
+            "[journey_notifier]\npoll_interval_seconds = 30\nretention_hours = 6\n[journey_notifier.firebase]\nproject_id = 'test-project'\nservice_account_path = '/run/secrets/fcm.json'\n",
+        ).unwrap();
+        assert_eq!(parsed.journey_notifier.poll_interval_seconds, Some(30));
+        assert_eq!(
+            parsed.journey_notifier.firebase.project_id.as_deref(),
+            Some("test-project")
+        );
+        assert_eq!(
+            parsed
+                .journey_notifier
+                .firebase
+                .service_account_path
+                .as_deref(),
+            Some("/run/secrets/fcm.json")
+        );
     }
 }

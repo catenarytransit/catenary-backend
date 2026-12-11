@@ -148,7 +148,9 @@ impl MmapShapeReader {
     }
 
     pub fn shape_ids(&self) -> impl Iterator<Item = &str> {
-        self.index.keys().map(|shape_id| shape_id.as_ref())
+        let mut entries: Vec<_> = self.index.iter().collect();
+        entries.sort_unstable_by_key(|(_, range)| range.start);
+        entries.into_iter().map(|(shape_id, _)| shape_id.as_ref())
     }
 
     pub fn get_shape(&self, shape_id: &str) -> Option<Vec<ShapePoint>> {
@@ -175,6 +177,12 @@ impl MmapShapeReader {
                 .ok()?
                 .parse()
                 .ok()?;
+            // Drop placeholders before any consumer checks shape length, jumps,
+            // station matching or bounding boxes.
+            if !catenary::is_valid_gtfs_coordinate(lon, lat) {
+                continue;
+            }
+
             let seq: usize = std::str::from_utf8(record.get(self.col_idx_seq)?)
                 .ok()?
                 .parse()
@@ -225,4 +233,46 @@ fn read_at_portable(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usiz
 #[cfg(windows)]
 fn read_at_portable(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     file.seek_read(buf, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_placeholder_vertices_before_returning_shapes() {
+        let path = std::env::temp_dir().join(format!(
+            "catenary-shape-placeholders-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            concat!(
+                "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n",
+                "mixed,51.48,0,1,0\n",
+                "mixed,-1.0000975,-0.9996776,2,1\n",
+                "mixed,0,0,3,2\n",
+                "mixed,51.49,0.01,4,3\n",
+                "invalid,-1,-1,1,0\n",
+                "invalid,0,0,2,1\n",
+            ),
+        )
+        .unwrap();
+        let reader = MmapShapeReader::new(path.clone()).unwrap();
+        let mixed = reader.get_shape("mixed").unwrap();
+        let invalid = reader.get_shape("invalid").unwrap();
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].sequence, 1);
+        assert_eq!(mixed[0].geometry.x(), 0.0);
+        assert_eq!(mixed[1].sequence, 4);
+        assert_eq!(mixed[1].dist_traveled, Some(3.0));
+        assert!(invalid.is_empty());
+    }
 }

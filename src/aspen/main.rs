@@ -75,7 +75,7 @@ use std::error::Error;
 mod async_threads_alpenrose;
 mod metrolink_california_additions;
 use crate::id_cleanup::gtfs_rt_correct_route_id_string;
-use catenary::compact_formats::CompactFeedMessage;
+use catenary::compact_rt_v2::CompactFeedMessageV2;
 use catenary::parse_gtfs_rt_message;
 use rand::Rng;
 use std::collections::{HashMap, HashSet};
@@ -125,11 +125,12 @@ pub struct AspenServer {
     //pub addr: SocketAddr,
     pub worker_id: Arc<String>, // Worker Id for this instance of Aspen
     pub authoritative_data_store:
-        Arc<SccHashMap<String, Arc<catenary::aspen_dataset::AspenisedData>>>,
+        Arc<SccHashMap<String, Arc<catenary::compressed_aspen_dataset::CompressedAspenisedData>>>,
     pub authoritative_trajectory_data_store:
         Arc<SccHashMap<String, Arc<catenary::aspen_dataset::AspenTrajectoryStore>>>,
     // Backed up in redis as well, program can be shut down and restarted without data loss
-    pub authoritative_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessage>>>,
+    pub authoritative_gtfs_rt_store:
+        Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessageV2>>>,
     pub conn_pool: Arc<CatenaryPostgresPool>,
     pub authoritative_trip_updates_by_gtfs_feed_history:
         Arc<SccHashMap<CompactString, AHashMap<RtKey, RtCacheEntry>>>,
@@ -138,8 +139,9 @@ pub struct AspenServer {
         Arc<parking_lot::Mutex<HashMap<String, ChateauWorkState>>>,
     pub rough_hash_of_gtfs_rt: Arc<SccHashMap<(String, GtfsRtType), u64>>,
     pub hash_of_raw_gtfs_rt_protobuf: Arc<SccHashMap<String, GtfsRealtimeHashStore>>,
-    pub backup_data_store: Arc<SccHashMap<String, Arc<catenary::aspen_dataset::AspenisedData>>>,
-    pub backup_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessage>>>,
+    pub backup_data_store:
+        Arc<SccHashMap<String, Arc<catenary::compressed_aspen_dataset::CompressedAspenisedData>>>,
+    pub backup_gtfs_rt_store: Arc<SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessageV2>>>,
     pub backup_trip_updates_by_gtfs_feed_history:
         Arc<SccHashMap<CompactString, AHashMap<RtKey, RtCacheEntry>>>,
     pub etcd_addresses: Arc<Vec<String>>,
@@ -199,7 +201,11 @@ impl AspenRpc for AspenServer {
         let mut stops: AHashMap<String, AspenisedStop> = AHashMap::new();
 
         for stop_id in stop_ids_set {
-            if let Some(stop) = aspenised_data.stop_id_to_stop.get(stop_id.as_str()) {
+            if let Some(stop) = aspenised_data
+                .metadata()
+                .stop_id_to_stop
+                .get(stop_id.as_str())
+            {
                 stops.insert(stop_id, stop.clone());
             } else {
                 println!("Stop not found for stop id {}", stop_id);
@@ -216,12 +222,35 @@ impl AspenRpc for AspenServer {
         operation_date: Option<String>,
         agency_name: String,
     ) -> Option<catenary::sbb_formation_types::SbbFormationData> {
-        let date =
-            operation_date.unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        let date = operation_date
+            .unwrap_or_else(|| catenary_time::utc_now().format("%Y-%m-%d").to_string());
         let evu = sbb_downloads::evu_for_agency_name(&agency_name)?;
         let key = sbb_downloads::formation_cache_key(&date, evu, train_number);
         let guard = self.sbb_formation_cache.read().await;
         guard.get(&key).cloned().flatten()
+    }
+
+    async fn get_routing_source_page(
+        self,
+        _context: context::Context,
+        request: catenary::routing_common::realtime_source::RoutingSourcePageRequest,
+    ) -> Option<catenary::routing_common::realtime_source::RoutingSourcePage> {
+        let snapshot = {
+            let guard = self
+                .authoritative_data_store
+                .get_async(&request.chateau_id)
+                .await?;
+            Arc::clone(guard.get())
+        };
+        // The authoritative snapshot is already compressed. Only the selected
+        // page is projected into routing-related fields, never the full feed.
+        tokio::task::spawn_blocking(move || {
+            catenary::routing_common::realtime_source::project_routing_source_page(
+                &snapshot, &request,
+            )
+        })
+        .await
+        .ok()
     }
 
     async fn full_trip_updates_dataset_dump(
@@ -233,7 +262,14 @@ impl AspenRpc for AspenServer {
             let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
             Arc::clone(guard.get())
         };
-        Some(aspenised_data.trip_updates.clone())
+        match tokio::task::spawn_blocking(move || aspenised_data.trip_updates().to_expanded()).await
+        {
+            Ok(trips) => Some(trips),
+            Err(error) => {
+                eprintln!("Failed to expand Aspen trips for {chateau_id}: {error}");
+                None
+            }
+        }
     }
 
     async fn get_shape(
@@ -246,7 +282,10 @@ impl AspenRpc for AspenServer {
             let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
             Arc::clone(guard.get())
         };
-        let shape = aspenised_data.shape_id_to_shape.get(shape_id.as_str());
+        let shape = aspenised_data
+            .metadata()
+            .shape_id_to_shape
+            .get(shape_id.as_str());
 
         match shape {
             Some(shape) => shape.clone(),
@@ -269,6 +308,7 @@ impl AspenRpc for AspenServer {
             Arc::clone(guard.get())
         };
         let trip_modification_ids = aspenised_data
+            .metadata()
             .trip_id_to_trip_modification_ids
             .get(trip_id.as_str());
 
@@ -277,6 +317,7 @@ impl AspenRpc for AspenServer {
         if let Some(trip_modification_ids) = trip_modification_ids {
             for trip_modification_id in trip_modification_ids {
                 if let Some(trip_modification) = aspenised_data
+                    .metadata()
                     .trip_modifications
                     .get(trip_modification_id.as_str())
                 {
@@ -303,6 +344,22 @@ impl AspenRpc for AspenServer {
         }
     }
 
+    async fn get_departure_realtime(
+        self,
+        _: context::Context,
+        chateau_id: String,
+        trip_ids: Vec<String>,
+        stop_ids: Vec<String>,
+    ) -> Option<catenary::departure_realtime::DepartureRealtime> {
+        let data = {
+            let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
+            Arc::clone(guard.get())
+        };
+        Some(catenary::departure_realtime::select_departure_realtime(
+            &data, trip_ids, stop_ids,
+        ))
+    }
+
     async fn get_trip_modification(
         self,
         _: context::Context,
@@ -314,6 +371,7 @@ impl AspenRpc for AspenServer {
             Arc::clone(guard.get())
         };
         let trip_modification = aspenised_data
+            .metadata()
             .trip_modifications
             .get(modification_id.as_str());
 
@@ -343,6 +401,7 @@ impl AspenRpc for AspenServer {
 
         for stop_id in &stop_ids {
             if let Some(trip_update_ids) = aspenised_data
+                .metadata()
                 .stop_id_to_non_scheduled_trip_ids
                 .get(stop_id.as_str())
             {
@@ -355,8 +414,8 @@ impl AspenRpc for AspenServer {
         let mut trip_data_to_send: Vec<AspenisedTripUpdate> = vec![];
 
         for trip_update_id in trip_update_ids_to_get.iter() {
-            if let Some(trip_update) = aspenised_data.trip_updates.get(trip_update_id.as_str()) {
-                trip_data_to_send.push(trip_update.clone())
+            if let Some(trip_update) = aspenised_data.trip_updates().get(trip_update_id.as_str()) {
+                trip_data_to_send.push(trip_update.to_owned())
             }
         }
 
@@ -377,6 +436,7 @@ impl AspenRpc for AspenServer {
 
         for modification_id in &modification_ids {
             if let Some(trip_modification) = aspenised_data
+                .metadata()
                 .trip_modifications
                 .get(modification_id.as_str())
             {
@@ -419,6 +479,7 @@ impl AspenRpc for AspenServer {
 
         for trip_id in trip_id_list {
             if let Some(trip_update_id_list) = authoritative_data
+                .metadata()
                 .trip_updates_lookup_by_trip_id_to_trip_update_ids
                 .get(trip_id.as_str())
             {
@@ -431,10 +492,11 @@ impl AspenRpc for AspenServer {
                 );
 
                 for trip_update_id in trip_update_id_list {
-                    if let Some(trip_update) =
-                        authoritative_data.trip_updates.get(trip_update_id.as_str())
+                    if let Some(trip_update) = authoritative_data
+                        .trip_updates()
+                        .get(trip_update_id.as_str())
                     {
-                        trip_updates.insert(trip_update_id.to_string(), trip_update.clone());
+                        trip_updates.insert(trip_update_id.to_string(), trip_update.to_owned());
                     }
                 }
             }
@@ -453,6 +515,7 @@ impl AspenRpc for AspenServer {
             .iter()
             .filter_map(|stop_id| {
                 authoritative_data
+                    .metadata()
                     .stop_id_to_parent_id
                     .get(*stop_id)
                     .map(|parent| (stop_id.to_string(), parent.to_string()))
@@ -491,18 +554,20 @@ impl AspenRpc for AspenServer {
 
         for route_id in route_id_list {
             if let Some(trip_update_id_list) = authoritative_data
+                .metadata()
                 .trip_updates_lookup_by_route_id_to_trip_update_ids
                 .get(route_id.as_str())
             {
                 for trip_update_id in trip_update_id_list {
-                    if let Some(trip_update) =
-                        authoritative_data.trip_updates.get(trip_update_id.as_str())
+                    if let Some(trip_update) = authoritative_data
+                        .trip_updates()
+                        .get(trip_update_id.as_str())
                     {
-                        trip_updates.insert(trip_update_id.to_string(), trip_update.clone());
+                        trip_updates.insert(trip_update_id.to_string(), trip_update.to_owned());
 
-                        if let Some(trip_id) = &trip_update.trip.trip_id {
+                        if let Some(trip_id) = trip_update.trip().trip_id {
                             trip_id_to_trip_update_ids
-                                .entry(trip_id.clone())
+                                .entry(trip_id.to_string())
                                 .or_default()
                                 .push(trip_update_id.to_string());
                         }
@@ -524,6 +589,7 @@ impl AspenRpc for AspenServer {
             .iter()
             .filter_map(|stop_id| {
                 authoritative_data
+                    .metadata()
                     .stop_id_to_parent_id
                     .get(*stop_id)
                     .map(|parent| (stop_id.to_string(), parent.to_string()))
@@ -557,13 +623,25 @@ impl AspenRpc for AspenServer {
 
         match pair {
             Some(pair) => {
-                let message: &CompactFeedMessage = pair.get().as_ref();
+                let message: &CompactFeedMessageV2 = pair.get().as_ref();
                 let message = message.to_feed_message();
 
                 Some(message.encode_to_vec())
             }
             None => None,
         }
+    }
+
+    async fn get_gtfs_rt_timestamps(
+        self,
+        _: context::Context,
+        realtime_feed_id: String,
+    ) -> GtfsRtTimestamps {
+        feed_timestamps::get_gtfs_rt_timestamps(
+            &self.authoritative_gtfs_rt_store,
+            &realtime_feed_id,
+        )
+        .await
     }
 
     async fn get_gtfs_rt_compressed(
@@ -579,7 +657,7 @@ impl AspenRpc for AspenServer {
 
         match pair {
             Some(pair) => {
-                let message: &CompactFeedMessage = pair.get().as_ref();
+                let message: &CompactFeedMessageV2 = pair.get().as_ref();
                 let message = message.to_feed_message();
 
                 let mut d = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
@@ -692,11 +770,15 @@ impl AspenRpc for AspenServer {
                 _ => None,
             };
 
-            let mut vehicles_gtfs_rt =
-                vehicles_gtfs_rt.map(|gtfs_rt_feed| match realtime_feed_id.as_str() {
-                    "f-amtrak~rt" => amtrak_gtfs_rt::filter_capital_corridor(gtfs_rt_feed),
-                    _ => gtfs_rt_feed,
-                });
+            let mut vehicles_gtfs_rt = vehicles_gtfs_rt.map(|gtfs_rt_feed| match realtime_feed_id
+                .as_str()
+            {
+                "f-amtrak~rt" => amtrak_gtfs_rt::filter_capital_corridor(gtfs_rt_feed),
+                "f-metrolinktrains~rt" => {
+                    metrolink_california_additions::filter_gtfs_rt_vehicle_positions(gtfs_rt_feed)
+                }
+                _ => gtfs_rt_feed,
+            });
 
             if realtime_feed_id == "f-metro~losangeles~bus~rt"
                 || realtime_feed_id == "f-r7h-translink~rt"
@@ -1115,6 +1197,11 @@ impl AspenRpc for AspenServer {
             let vehicles_gtfs_rt =
                 vehicles_gtfs_rt.map(|gtfs_rt_feed| match realtime_feed_id.as_str() {
                     "f-amtrak~rt" => amtrak_gtfs_rt::filter_capital_corridor(gtfs_rt_feed),
+                    "f-metrolinktrains~rt" => {
+                        metrolink_california_additions::filter_gtfs_rt_vehicle_positions(
+                            gtfs_rt_feed,
+                        )
+                    }
                     _ => gtfs_rt_feed,
                 });
 
@@ -1226,7 +1313,7 @@ impl AspenRpc for AspenServer {
 
             if new_data || chateau_id == "uc~irvine~anteater~express" {
                 if let Some(vehicles_gtfs_rt) = vehicles_gtfs_rt {
-                    let compact = Arc::new(CompactFeedMessage::from_feed_message(
+                    let compact = Arc::new(CompactFeedMessageV2::from_feed_message(
                         vehicles_gtfs_rt.clone(),
                     ));
                     self.authoritative_gtfs_rt_store
@@ -1239,8 +1326,9 @@ impl AspenRpc for AspenServer {
                 }
 
                 if let Some(trip_gtfs_rt) = trips_gtfs_rt {
-                    let compact =
-                        Arc::new(CompactFeedMessage::from_feed_message(trip_gtfs_rt.clone()));
+                    let compact = Arc::new(CompactFeedMessageV2::from_feed_message(
+                        trip_gtfs_rt.clone(),
+                    ));
                     self.authoritative_gtfs_rt_store
                         .entry_async((realtime_feed_id.clone(), GtfsRtType::TripUpdates))
                         .await
@@ -1251,7 +1339,7 @@ impl AspenRpc for AspenServer {
                 }
 
                 if let Some(alerts_gtfs_rt) = alerts_gtfs_rt {
-                    let compact = Arc::new(CompactFeedMessage::from_feed_message(
+                    let compact = Arc::new(CompactFeedMessageV2::from_feed_message(
                         alerts_gtfs_rt.clone(),
                     ));
                     self.authoritative_gtfs_rt_store
@@ -1305,7 +1393,7 @@ impl AspenRpc for AspenServer {
             let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
             Arc::clone(guard.get())
         };
-        let fast_hash_of_routes = aspenised_data.vehicle_routes_cache_hash;
+        let fast_hash_of_routes = aspenised_data.metadata().vehicle_routes_cache_hash;
 
         Some(GetVehicleLocationsResponse {
             vehicle_route_cache: {
@@ -1322,6 +1410,7 @@ impl AspenRpc for AspenServer {
                     match &route_types_filter {
                         Some(route_types_filter) => {
                             let filtered_vehicle_routes_cache = aspenised_data
+                                .metadata()
                                 .vehicle_routes_cache
                                 .iter()
                                 .filter(|(_route_id, route_info)| {
@@ -1332,13 +1421,14 @@ impl AspenRpc for AspenServer {
 
                             Some(filtered_vehicle_routes_cache)
                         }
-                        None => Some(aspenised_data.vehicle_routes_cache.clone()),
+                        None => Some(aspenised_data.metadata().vehicle_routes_cache.clone()),
                     }
                 }
             },
             vehicle_positions: match &route_types_filter {
                 Some(route_types_filter) => {
                     let filtered_vehicle_positions = aspenised_data
+                        .metadata()
                         .vehicle_positions
                         .iter()
                         .filter(
@@ -1351,10 +1441,10 @@ impl AspenRpc for AspenServer {
 
                     filtered_vehicle_positions
                 }
-                None => aspenised_data.vehicle_positions.clone(),
+                None => aspenised_data.metadata().vehicle_positions.clone(),
             },
             hash_of_routes: fast_hash_of_routes,
-            last_updated_time_ms: aspenised_data.last_updated_time_ms,
+            last_updated_time_ms: aspenised_data.metadata().last_updated_time_ms,
         })
     }
 
@@ -1369,9 +1459,10 @@ impl AspenRpc for AspenServer {
             let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
             Arc::clone(guard.get())
         };
-        let fast_hash_of_routes = aspenised_data.vehicle_routes_cache_hash;
+        let fast_hash_of_routes = aspenised_data.metadata().vehicle_routes_cache_hash;
 
         let vehicle_pos_new = aspenised_data
+            .metadata()
             .vehicle_positions
             .iter()
             .filter(|(_key, value)| match &route_ids {
@@ -1392,14 +1483,14 @@ impl AspenRpc for AspenServer {
                 Some(existing_fasthash_of_routes) => {
                     match existing_fasthash_of_routes == fast_hash_of_routes {
                         true => None,
-                        false => Some(aspenised_data.vehicle_routes_cache.clone()),
+                        false => Some(aspenised_data.metadata().vehicle_routes_cache.clone()),
                     }
                 }
-                None => Some(aspenised_data.vehicle_routes_cache.clone()),
+                None => Some(aspenised_data.metadata().vehicle_routes_cache.clone()),
             },
             vehicle_positions: vehicle_pos_new,
             hash_of_routes: fast_hash_of_routes,
-            last_updated_time_ms: aspenised_data.last_updated_time_ms,
+            last_updated_time_ms: aspenised_data.metadata().last_updated_time_ms,
         })
     }
 
@@ -1420,11 +1511,13 @@ impl AspenRpc for AspenServer {
         let search_envelope = rstar::AABB::from_corners([min_lon, min_lat], [max_lon, max_lat]);
 
         for rtree in aspenised_data
+            .metadata()
             .vehicle_positions_rtree_by_route_type
             .values()
         {
             for vehicle_bbox in rtree.locate_in_envelope_intersecting(&search_envelope) {
                 if let Some(vehicle_pos) = aspenised_data
+                    .metadata()
                     .vehicle_positions
                     .get(&vehicle_bbox.vehicle_id)
                 {
@@ -1449,7 +1542,7 @@ impl AspenRpc for AspenServer {
             let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
             Arc::clone(guard.get())
         };
-        let vehicle_position = aspenised_data.vehicle_positions.get(&gtfs_id);
+        let vehicle_position = aspenised_data.metadata().vehicle_positions.get(&gtfs_id);
 
         match vehicle_position {
             Some(vehicle_position) => Some(vehicle_position.clone()),
@@ -1470,11 +1563,14 @@ impl AspenRpc for AspenServer {
             let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
             Arc::clone(guard.get())
         };
-        let gtfs_id = aspenised_data.vehicle_label_to_gtfs_id.get(&vehicle_id);
+        let gtfs_id = aspenised_data
+            .metadata()
+            .vehicle_label_to_gtfs_id
+            .get(&vehicle_id);
 
         match gtfs_id {
             Some(gtfs_id) => {
-                let vehicle_position = aspenised_data.vehicle_positions.get(gtfs_id);
+                let vehicle_position = aspenised_data.metadata().vehicle_positions.get(gtfs_id);
 
                 match vehicle_position {
                     Some(vehicle_position) => Some(vehicle_position.clone()),
@@ -1502,15 +1598,16 @@ impl AspenRpc for AspenServer {
 
         for route_id in &route_ids {
             let trip_updates_id_list = aspenised_data
+                .metadata()
                 .trip_updates_lookup_by_route_id_to_trip_update_ids
                 .get(route_id.as_str());
 
             if let Some(trip_update_ids) = trip_updates_id_list {
                 for trip_update_id in trip_update_ids.iter() {
-                    let trip_update = aspenised_data.trip_updates.get(trip_update_id.as_str());
+                    let trip_update = aspenised_data.trip_updates().get(trip_update_id.as_str());
 
                     if let Some(trip_update) = trip_update {
-                        data_out.push(trip_update.clone());
+                        data_out.push(trip_update.to_owned());
                     }
                 }
             }
@@ -1530,6 +1627,7 @@ impl AspenRpc for AspenServer {
             Arc::clone(guard.get())
         };
         let trip_updates_id_list = aspenised_data
+            .metadata()
             .trip_updates_lookup_by_trip_id_to_trip_update_ids
             .get(trip_id.as_str());
 
@@ -1538,11 +1636,11 @@ impl AspenRpc for AspenServer {
                 let mut trip_updates = Vec::new();
 
                 for trip_update_id in trip_updates_id_list {
-                    let trip_update = aspenised_data.trip_updates.get(trip_update_id.as_str());
+                    let trip_update = aspenised_data.trip_updates().get(trip_update_id.as_str());
 
                     match trip_update {
                         Some(trip_update) => {
-                            trip_updates.push(trip_update.clone());
+                            trip_updates.push(trip_update.to_owned());
                         }
                         None => {
                             println!(
@@ -1578,6 +1676,7 @@ impl AspenRpc for AspenServer {
 
         Some(
             aspenised_data
+                .metadata()
                 .aspenised_alerts
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
@@ -1600,7 +1699,13 @@ impl AspenRpc for AspenServer {
             Arc::clone(guard.get())
         }; // SCC guard dropped here
 
-        Some((*snapshot).clone())
+        match tokio::task::spawn_blocking(move || snapshot.to_expanded()).await {
+            Ok(data) => Some(data),
+            Err(error) => {
+                eprintln!("Failed to expand authoritative Aspen data for {chateau_id}: {error}");
+                None
+            }
+        }
     }
 
     async fn full_aspen_dataset_backup(
@@ -1608,9 +1713,16 @@ impl AspenRpc for AspenServer {
         _context: tarpc::context::Context,
         chateau_id: String,
     ) -> Option<AspenisedData> {
-        match self.backup_data_store.get_async(&chateau_id).await {
-            Some(aspenised_data) => Some((**aspenised_data.get()).clone()),
-            None => None,
+        let snapshot = {
+            let guard = self.backup_data_store.get_async(&chateau_id).await?;
+            Arc::clone(guard.get())
+        }; // Drop the SCC guard before expanding the compatibility response.
+        match tokio::task::spawn_blocking(move || snapshot.to_expanded()).await {
+            Ok(data) => Some(data),
+            Err(error) => {
+                eprintln!("Failed to expand Aspen backup for {chateau_id}: {error}");
+                None
+            }
         }
     }
 
@@ -1620,6 +1732,13 @@ impl AspenRpc for AspenServer {
         chateau_id: String,
         data: AspenisedData,
     ) -> () {
+        let data = match tokio::task::spawn_blocking(move || data.into_compressed()).await {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("Failed to compress Aspen backup for {chateau_id}: {error}");
+                return;
+            }
+        };
         let _ = self
             .backup_data_store
             .insert_async(chateau_id, Arc::new(data))
@@ -1642,7 +1761,7 @@ impl AspenRpc for AspenServer {
             Arc::clone(guard.get())
         };
 
-        Some(aspenised_data.last_updated_time_ms)
+        Some(aspenised_data.metadata().last_updated_time_ms)
     }
 
     async fn get_trajectories(
@@ -1732,7 +1851,7 @@ impl AspenRpc for AspenServer {
             }
         }
 
-        let now = chrono::Utc::now();
+        let now = catenary_time::utc_now();
         let t_start_str = (now - chrono::Duration::minutes(15))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let t_end_str = (now + chrono::Duration::minutes(25))
@@ -1747,8 +1866,8 @@ impl AspenRpc for AspenServer {
                 ));
             }
         };
-        let stop_id_to_stop = &aspenised_data.stop_id_to_stop;
-        let vehicle_routes_cache = &aspenised_data.vehicle_routes_cache;
+        let stop_id_to_stop = &aspenised_data.metadata().stop_id_to_stop;
+        let vehicle_routes_cache = &aspenised_data.metadata().vehicle_routes_cache;
 
         for pattern_id in pattern_ids {
             if let Some(trip_indices) = store.pattern_to_trajectories.get(pattern_id as usize) {
@@ -1992,7 +2111,7 @@ impl AspenRpc for AspenServer {
                     .await
                 {
                     let compact_feed_msg = guard.get();
-                    for entity in &compact_feed_msg.entity {
+                    for entity in compact_feed_msg.entities().iter() {
                         if entity.trip_update.is_some() {
                             trip_update_count += 1;
                         }
@@ -2040,91 +2159,109 @@ impl AspenRpc for AspenServer {
         let mut counts = HashMap::new();
         counts.insert(
             "vehicle_positions".to_string(),
-            aspenised_data.vehicle_positions.len() as u64,
+            aspenised_data.metadata().vehicle_positions.len() as u64,
         );
         counts.insert(
             "vehicle_routes_cache".to_string(),
-            aspenised_data.vehicle_routes_cache.len() as u64,
+            aspenised_data.metadata().vehicle_routes_cache.len() as u64,
         );
         counts.insert(
             "vehicle_label_to_gtfs_id".to_string(),
-            aspenised_data.vehicle_label_to_gtfs_id.len() as u64,
+            aspenised_data.metadata().vehicle_label_to_gtfs_id.len() as u64,
         );
         counts.insert(
             "trip_updates".to_string(),
-            aspenised_data.trip_updates.len() as u64,
+            aspenised_data.trip_updates().len() as u64,
         );
         counts.insert(
             "trip_updates_lookup_by_trip_id_to_trip_update_ids".to_string(),
             aspenised_data
+                .metadata()
                 .trip_updates_lookup_by_trip_id_to_trip_update_ids
                 .len() as u64,
         );
         counts.insert(
             "trip_updates_lookup_by_route_id_to_trip_update_ids".to_string(),
             aspenised_data
+                .metadata()
                 .trip_updates_lookup_by_route_id_to_trip_update_ids
                 .len() as u64,
         );
         counts.insert(
             "vehicle_positions_rtree_by_route_type".to_string(),
-            aspenised_data.vehicle_positions_rtree_by_route_type.len() as u64,
+            aspenised_data
+                .metadata()
+                .vehicle_positions_rtree_by_route_type
+                .len() as u64,
         );
         counts.insert(
             "aspenised_alerts".to_string(),
-            aspenised_data.aspenised_alerts.len() as u64,
+            aspenised_data.metadata().aspenised_alerts.len() as u64,
         );
         counts.insert(
             "impacted_routes_alerts".to_string(),
-            aspenised_data.impacted_routes_alerts.len() as u64,
+            aspenised_data.metadata().impacted_routes_alerts.len() as u64,
         );
         counts.insert(
             "impacted_stops_alerts".to_string(),
-            aspenised_data.impacted_stops_alerts.len() as u64,
+            aspenised_data.metadata().impacted_stops_alerts.len() as u64,
         );
         counts.insert(
             "impacted_trips_alerts".to_string(),
-            aspenised_data.impacted_trips_alerts.len() as u64,
+            aspenised_data.metadata().impacted_trips_alerts.len() as u64,
         );
         counts.insert(
             "trip_id_to_vehicle_gtfs_rt_id".to_string(),
-            aspenised_data.trip_id_to_vehicle_gtfs_rt_id.len() as u64,
+            aspenised_data
+                .metadata()
+                .trip_id_to_vehicle_gtfs_rt_id
+                .len() as u64,
         );
         counts.insert(
             "stop_id_to_stop".to_string(),
-            aspenised_data.stop_id_to_stop.len() as u64,
+            aspenised_data.metadata().stop_id_to_stop.len() as u64,
         );
         counts.insert(
             "shape_id_to_shape".to_string(),
-            aspenised_data.shape_id_to_shape.len() as u64,
+            aspenised_data.metadata().shape_id_to_shape.len() as u64,
         );
         counts.insert(
             "trip_modifications".to_string(),
-            aspenised_data.trip_modifications.len() as u64,
+            aspenised_data.metadata().trip_modifications.len() as u64,
         );
         counts.insert(
             "trip_id_to_trip_modification_ids".to_string(),
-            aspenised_data.trip_id_to_trip_modification_ids.len() as u64,
+            aspenised_data
+                .metadata()
+                .trip_id_to_trip_modification_ids
+                .len() as u64,
         );
         counts.insert(
             "stop_id_to_trip_modification_ids".to_string(),
-            aspenised_data.stop_id_to_trip_modification_ids.len() as u64,
+            aspenised_data
+                .metadata()
+                .stop_id_to_trip_modification_ids
+                .len() as u64,
         );
         counts.insert(
             "stop_id_to_non_scheduled_trip_ids".to_string(),
-            aspenised_data.stop_id_to_non_scheduled_trip_ids.len() as u64,
+            aspenised_data
+                .metadata()
+                .stop_id_to_non_scheduled_trip_ids
+                .len() as u64,
         );
         counts.insert(
             "stop_id_to_parent_id".to_string(),
-            aspenised_data.stop_id_to_parent_id.len() as u64,
+            aspenised_data.metadata().stop_id_to_parent_id.len() as u64,
         );
         counts.insert(
             "parent_id_to_children_ids".to_string(),
-            aspenised_data.parent_id_to_children_ids.len() as u64,
+            aspenised_data.metadata().parent_id_to_children_ids.len() as u64,
         );
         counts.insert(
             "itinerary_patterns".to_string(),
             aspenised_data
+                .metadata()
                 .itinerary_pattern_internal_cache
                 .itinerary_patterns
                 .len() as u64,
@@ -2132,6 +2269,7 @@ impl AspenRpc for AspenServer {
         counts.insert(
             "compressed_trips".to_string(),
             aspenised_data
+                .metadata()
                 .compressed_trip_internal_cache
                 .compressed_trips
                 .len() as u64,
@@ -2339,10 +2477,14 @@ async fn main() -> anyhow::Result<()> {
                                     println!("Loading data for chateau: {}", chateau_id);
                                     match persistence::load_chateau_data(chateau_id) {
                                         Ok(Some(data)) => {
+                                            let data = tokio::task::spawn_blocking(move || {
+                                                Arc::new(data.into_compressed())
+                                            })
+                                            .await?;
                                             authoritative_data_store
                                                 .entry_async(chateau_id.to_string())
                                                 .await
-                                                .or_insert(Arc::new(data));
+                                                .or_insert(data);
                                             //println!("Successfully loaded data for {}", chateau_id);
 
                                             match persistence::load_trajectory_data(chateau_id) {
@@ -2706,12 +2848,12 @@ fn contains_new_data(
 }
 
 async fn upsert_compact_feed(
-    store: &SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessage>>,
+    store: &SccHashMap<(String, GtfsRtType), Arc<CompactFeedMessageV2>>,
     realtime_feed_id: &str,
     feed_type: GtfsRtType,
     feed: FeedMessage,
 ) {
-    let compact = Arc::new(CompactFeedMessage::from_feed_message(feed));
+    let compact = Arc::new(CompactFeedMessageV2::from_feed_message(feed));
 
     store
         .entry_async((realtime_feed_id.to_string(), feed_type))

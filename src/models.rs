@@ -28,6 +28,8 @@ pub struct ItineraryPatternRow {
     pub gtfs_stop_sequence: u32,
     pub timepoint: Option<bool>,
     pub stop_headsign_idx: Option<i16>,
+    pub pickup_type: i16,
+    pub drop_off_type: i16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, QueryableByName)]
@@ -104,6 +106,36 @@ pub struct CompressedTrip {
 }
 
 #[derive(Queryable, Selectable, Insertable, Clone)]
+#[diesel(table_name = crate::schema::gtfs::rail_map_corridors)]
+pub struct RailMapCorridor {
+    pub onestop_feed_id: String,
+    pub attempt_id: String,
+    pub chateau: String,
+    pub scope: String,
+    pub group_id: String,
+    pub segment_id: String,
+    pub route_id: Option<String>,
+    pub agency_id: Option<String>,
+    pub route_type: i16,
+    pub routes: Vec<Option<String>>,
+    pub route_members: serde_json::Value,
+    pub source_shape_ids: Vec<Option<String>>,
+    pub route_label: Option<String>,
+    pub color: Option<String>,
+    pub text_color: Option<String>,
+    pub from_station_id: Option<String>,
+    pub to_station_id: Option<String>,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub source_shape_id: Option<String>,
+    pub length_m: f64,
+    pub linestring: postgis_diesel::types::LineString<postgis_diesel::types::Point>,
+    pub stop_to_stop_generated: bool,
+    pub allowed_spatial_query: bool,
+    pub use_for_map: bool,
+}
+
+#[derive(Queryable, Selectable, Insertable, Clone)]
 #[diesel(table_name = crate::schema::gtfs::shapes)]
 pub struct Shape {
     pub onestop_feed_id: String,
@@ -120,6 +152,7 @@ pub struct Shape {
     //insert with false, then enable after when mark for production
     pub allowed_spatial_query: bool,
     pub stop_to_stop_generated: Option<bool>,
+    pub rail_segmented: bool,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone, Serialize, Deserialize)]
@@ -636,4 +669,111 @@ pub struct OsmStationsRankingRunInsert {
     pub time_start: chrono::DateTime<chrono::Utc>,
     pub time_end: Option<chrono::DateTime<chrono::Utc>>,
     pub allowed_spatial_query: bool,
+}
+
+// Native Maple Syrup v2 physical storage. Packed bytes remain opaque here;
+// the codec and merging policy live in maple_v2_reader.
+#[derive(Queryable, Selectable, Insertable, QueryableByName, Debug, Clone)]
+#[diesel(table_name = crate::schema::gtfs::maple_v2_structure)]
+#[diesel(check_for_backend(Pg))]
+pub struct MapleV2Structure {
+    pub onestop_feed_id: String,
+    pub attempt_id: String,
+    pub structure_id: String,
+    pub stop_count: i32,
+    pub timing_count: i32,
+    pub encoding_version: i16,
+}
+
+// Named projection of the stable v2 reader view; independent of retired tables.
+#[derive(QueryableByName, Debug, Clone)]
+pub struct MapleV2Stop {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub onestop_feed_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub attempt_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub structure_id: String,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    pub stop_index: i32,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub stop_id: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    pub gtfs_stop_sequence: i64,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    pub metadata: Value,
+}
+
+#[derive(Queryable, Selectable, Insertable, QueryableByName, Debug, Clone)]
+#[diesel(table_name = crate::schema::gtfs::maple_v2_trip_major)]
+#[diesel(check_for_backend(Pg))]
+pub struct MapleV2TripMajor {
+    pub onestop_feed_id: String,
+    pub attempt_id: String,
+    pub structure_id: String,
+    pub timing_index: i32,
+    pub itinerary_pattern_id: String,
+    pub byte_width: i32,
+    pub payload: Vec<u8>,
+    // PostgreSQL integer[] can contain NULL elements even when the array is NOT NULL.
+    pub exception_indices: Vec<Option<i32>>,
+    pub exception_arrivals: Vec<Option<i32>>,
+    pub exception_departures: Vec<Option<i32>>,
+    pub exception_interpolated: Vec<Option<i32>>,
+}
+
+// Named projection of the stable v2 reader view; independent of retired tables.
+#[derive(QueryableByName, Debug, Clone)]
+pub struct MapleV2StopMajor {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub onestop_feed_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub attempt_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub structure_id: String,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    pub stop_index: i32,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    pub base: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    pub unit: i64,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    pub bit_width: i32,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
+    pub payload: Vec<u8>,
+    // PostgreSQL integer[] can contain NULL elements even when the array is NOT NULL.
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>)]
+    pub exception_indices: Vec<Option<i32>>,
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>)]
+    pub exception_arrivals: Vec<Option<i32>>,
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>)]
+    pub exception_departures: Vec<Option<i32>>,
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>)]
+    pub exception_interpolated: Vec<Option<i32>>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub min_departure_offset: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub max_departure_offset: Option<i32>,
+}
+
+/// A selected structural stop and its compressed timing column, fetched once.
+#[derive(QueryableByName)]
+pub struct MapleV2StopColumn {
+    #[diesel(embed)]
+    pub stop: MapleV2Stop,
+    #[diesel(embed)]
+    pub timing: MapleV2StopMajor,
+}
+
+/// The stop-major decoder needs only the index-to-pattern mapping, not a
+/// trip-major payload. Explicitly select these fields on the hot path.
+#[derive(Queryable, Selectable, QueryableByName, Debug, Clone)]
+#[diesel(table_name = crate::schema::gtfs::maple_v2_trip_major)]
+#[diesel(check_for_backend(Pg))]
+pub struct MapleV2TimingKey {
+    pub onestop_feed_id: String,
+    pub attempt_id: String,
+    pub structure_id: String,
+    pub timing_index: i32,
+    pub itinerary_pattern_id: String,
 }

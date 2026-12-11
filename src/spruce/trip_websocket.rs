@@ -18,6 +18,7 @@ use crate::{ClientMessage, ServerMessage, nearby_departures};
 use futures::StreamExt;
 
 pub struct TripWebSocket {
+    pub country: String,
     pub pool: Arc<CatenaryPostgresPool>,
     pub aspen_chateau_cache: Arc<catenary::aspen::lib::AspenChateauCache>,
     pub aspen_client_manager: Arc<AspenClientManager>,
@@ -40,8 +41,10 @@ impl TripWebSocket {
         etcd_connection_ips: Arc<EtcdConnectionIps>,
         etcd_connection_options: Arc<Option<etcd_client::ConnectOptions>>,
         etcd_reuser: Arc<tokio::sync::RwLock<Option<etcd_client::Client>>>,
+        country: String,
     ) -> Self {
         Self {
+            country,
             pool,
             aspen_chateau_cache,
             aspen_client_manager,
@@ -182,6 +185,7 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for TripWebSocket {
             }
             Ok(ws::Message::Text(text)) => {
                 let msg: Result<ClientMessage, _> = serde_json::from_str(&text);
+                crate::record_ws_message("trip", &self.country, &msg);
                 match msg {
                     Ok(ClientMessage::UnsubscribeTrip { chateau, params }) => {
                         self.subscriptions.remove(&(chateau, params));
@@ -190,6 +194,14 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for TripWebSocket {
                         self.subscriptions.clear();
                     }
                     Ok(ClientMessage::SubscribeTrip { chateau, params }) => {
+                        catenary::observability::count(
+                            "spruce.chateau_requests",
+                            &[("chateau", &chateau), ("country", &self.country)],
+                        );
+                        catenary::observability::count(
+                            "trip.views",
+                            &[("chateau", &chateau), ("country", &self.country)],
+                        );
                         self.subscriptions
                             .insert((chateau.clone(), params.clone()), None);
 
@@ -229,14 +241,21 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for TripWebSocket {
                         };
 
                         let request_id_clone = request_id.clone();
+                        let country = self.country.clone();
 
                         let fut = async move {
                             let stream =
                                 nearby_departures::get_nearby_departures_stream(context, params)
                                     .await;
-                            stream
+                            let mut chateaus = std::collections::HashSet::new();
+                            let responses = stream.collect::<Vec<_>>().await;
+                            let messages = responses
+                                .into_iter()
                                 .enumerate()
-                                .map(move |(idx, (response, is_hydration))| {
+                                .map(|(idx, (response, is_hydration))| {
+                                    chateaus.extend(nearby_departures::spruce_nearby_chateaus(
+                                        &response,
+                                    ));
                                     let msg = ServerMessage::NearbyDeparturesChunk {
                                         request_id: request_id_clone.clone(),
                                         chunk_index: idx,
@@ -244,14 +263,11 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for TripWebSocket {
                                         is_hydration,
                                         data: response,
                                     };
-                                    if let Ok(text) = serde_json::to_string(&msg) {
-                                        text
-                                    } else {
-                                        "".to_string()
-                                    }
+                                    serde_json::to_string(&msg).unwrap_or_default()
                                 })
-                                .collect::<Vec<String>>()
-                                .await
+                                .collect::<Vec<String>>();
+                            catenary::observability::record_spruce_chateaus(&country, chateaus);
+                            messages
                         };
 
                         let fut = actix::fut::wrap_future(fut).map(

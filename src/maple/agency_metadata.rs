@@ -986,15 +986,13 @@ pub async fn refresh_unified_agency_ids(
                     for (static_onestop_id, attempt_id, agency_id, unified_agency_id) in
                         pending_updates
                     {
-                        updated_in_chunk += diesel::update(
-                            dsl::agencies
-                                .filter(dsl::static_onestop_id.eq(static_onestop_id))
-                                .filter(dsl::attempt_id.eq(attempt_id))
-                                .filter(dsl::agency_id.eq(agency_id)),
-                        )
-                        .set(dsl::unified_agency_id.eq(Some(unified_agency_id)))
-                        .execute(conn)
-                        .await?;
+                        let source_id = catenary::source_writers::require(conn, &static_onestop_id, &attempt_id).await?;
+                        updated_in_chunk += diesel::sql_query("SELECT gtfs.source_set_agency_unified($1,$2,$3) AS affected")
+                            .bind::<diesel::sql_types::Integer,_>(source_id)
+                            .bind::<Text,_>(agency_id)
+                            .bind::<Text,_>(unified_agency_id)
+                            .get_result::<catenary::source_writers::Affected>(conn)
+                            .await?.count();
                     }
 
                     Ok(updated_in_chunk)
@@ -1170,6 +1168,7 @@ async fn process_feed_agency_spatial_metadata(
         }
     }
 
+    let source_id = catenary::source_writers::require(&mut conn, &static_onestop_id, &attempt_id).await?;
     let mut updated = 0usize;
     for (agency_index, agency_id) in agency_ids.into_iter().enumerate() {
         let metadata = &aggregate.spatial_by_agency[agency_index];
@@ -1180,19 +1179,14 @@ async fn process_feed_agency_spatial_metadata(
         let bbox = metadata.bbox.map(CoordinateBounds::to_polygon);
         let bbox_summary = metadata.bbox.map(CoordinateBounds::as_array);
 
-        updated += diesel::update(
-            agencies::agencies
-                .filter(agencies::static_onestop_id.eq(&static_onestop_id))
-                .filter(agencies::attempt_id.eq(&attempt_id))
-                .filter(agencies::agency_id.eq(&agency_id)),
-        )
-        .set((
-            agencies::level_0s.eq(Some(level_0s)),
-            agencies::level_1s.eq(Some(level_1s)),
-            agencies::bbox.eq(bbox),
-        ))
-        .execute(&mut conn)
-        .await?;
+        updated += diesel::sql_query("SELECT gtfs.source_set_agency_spatial($1,$2,$3,$4,$5) AS affected")
+            .bind::<diesel::sql_types::Integer,_>(source_id)
+            .bind::<Text,_>(&agency_id)
+            .bind::<Array<Nullable<Text>>,_>(level_0s)
+            .bind::<Array<Nullable<Text>>,_>(level_1s)
+            .bind::<Nullable<postgis_diesel::sql_types::Geometry>,_>(bbox)
+            .get_result::<catenary::source_writers::Affected>(&mut conn)
+            .await?.count();
 
         println!(
             "[agency-spatial-metadata] finished agency static_onestop_id={} attempt_id={} agency_id={} routes={} stops={} countries={:?} level_1s={:?} bbox={:?} elapsed_ms={}",
