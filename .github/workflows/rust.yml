@@ -27,6 +27,8 @@ jobs:
         cache-workspace-crates: true
     - name: Build
       run: cargo build --verbose
+    - name: Test UP Express platform and service-day regressions
+      run: cargo test --bin aspen track_number::metrolinx_platforms::tests -- --nocapture
     - name: Test response size middleware
       run: cargo test --lib response_size::tests -- --nocapture
     - name: Test OSM station ranking regions

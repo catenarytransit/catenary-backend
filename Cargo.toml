@@ -225,7 +225,9 @@ tinypointers = "0.2.2"
 fast-float2 = "0.2.4"
 itoa = "1.0.18"
 parking_lot = "0.12.5"
-marta-gtfs-rt = { git = "https://github.com/catenarytransit/marta-gtfs-rt", version = "0.1.0" }
+# MARTA 0.2 uses a newer static GTFS type than the other converters.
+marta-gtfs-rt = { git = "https://github.com/catenarytransit/marta-gtfs-rt", rev = "855a9cd21242ca2dd32b42a0078273fb8f6a4275", version = "0.2.0" }
+gtfs-structures-marta = { package = "gtfs-structures", version = "0.52.0" }
 zotgtfs = "0.5.4"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
