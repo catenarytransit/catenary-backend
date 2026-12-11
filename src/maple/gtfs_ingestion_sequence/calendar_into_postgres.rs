@@ -29,8 +29,8 @@ pub async fn calendar_into_postgres(
             friday: calendar.friday,
             saturday: calendar.saturday,
             sunday: calendar.sunday,
-            gtfs_start_date: calendar.start_date,
-            gtfs_end_date: calendar.end_date,
+            gtfs_start_date: catenary::gtfs_date_to_chrono(calendar.start_date),
+            gtfs_end_date: catenary::gtfs_date_to_chrono(calendar.end_date),
             chateau: chateau_id.to_string(),
             attempt_id: attempt_id.to_string(),
         };
@@ -53,7 +53,7 @@ pub async fn calendar_into_postgres(
             let calendar_date_pg = catenary::models::CalendarDate {
                 onestop_feed_id: feed_id.to_string(),
                 service_id: date.service_id.to_string(),
-                gtfs_date: date.date,
+                gtfs_date: catenary::gtfs_date_to_chrono(date.date),
                 chateau: chateau_id.to_string(),
                 exception_type: match date.exception_type {
                     gtfs_structures::Exception::Added => 1,

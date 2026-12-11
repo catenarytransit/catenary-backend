@@ -15,7 +15,7 @@ pub fn include_only_route_types(
     let route_ids_to_keep: BTreeSet<String> = gtfs
         .routes
         .iter()
-        .filter(|(route_id, route)| route_types.contains(&route.route_type))
+        .filter(|(route_id, route)| route_types.iter().any(|ty| crate::enum_to_int::route_type_to_int(ty) == crate::enum_to_int::route_type_to_int(&route.route_type)))
         .map(|(route_id, route)| route_id)
         .cloned()
         .collect();
@@ -110,11 +110,12 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
         let mut is_active = false;
 
         if let Some(cal) = calendar {
-            if cal.end_date >= naive_date {
-                let start_date = std::cmp::max(cal.start_date, naive_date);
+            let cal_end_date = crate::gtfs_date_to_chrono(cal.end_date);
+            if cal_end_date >= naive_date {
+                let start_date = std::cmp::max(crate::gtfs_date_to_chrono(cal.start_date), naive_date);
                 let mut current_date = start_date;
 
-                while current_date <= cal.end_date {
+                while current_date <= cal_end_date {
                     let weekday = current_date.weekday();
                     let scheduled = match weekday {
                         chrono::Weekday::Mon => cal.monday,
@@ -130,7 +131,7 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
                         let removed = calendar_dates
                             .map(|dates| {
                                 dates.iter().any(|d| {
-                                    d.date == current_date && d.exception_type == Exception::Deleted
+                                    crate::gtfs_date_to_chrono(d.date) == current_date && d.exception_type == Exception::Deleted
                                 })
                             })
                             .unwrap_or(false);
@@ -147,7 +148,7 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
             if let Some(dates) = calendar_dates {
                 if dates
                     .iter()
-                    .any(|d| d.exception_type == Exception::Added && d.date >= naive_date)
+                    .any(|d| d.exception_type == Exception::Added && crate::gtfs_date_to_chrono(d.date) >= naive_date)
                 {
                     is_active = true;
                 }
@@ -155,7 +156,7 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
         } else if let Some(dates) = calendar_dates {
             if dates
                 .iter()
-                .any(|d| d.exception_type == Exception::Added && d.date >= naive_date)
+                .any(|d| d.exception_type == Exception::Added && crate::gtfs_date_to_chrono(d.date) >= naive_date)
             {
                 is_active = true;
             }
