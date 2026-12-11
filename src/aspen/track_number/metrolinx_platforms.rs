@@ -1,6 +1,5 @@
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use serde::{Deserialize, Serialize};
-use ahash::AHashSet;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use catenary::aspen_dataset::{
     AspenRawTripInfo, AspenisedStopTimeScheduleRelationship, AspenisedStopTimeUpdate,
@@ -93,6 +92,8 @@ fn board_departure_time(observed: NaiveDateTime, depart_at: &str) -> Option<Naiv
     // A recently passed departure is still on today's board, not tomorrow's train.
     if departure.signed_duration_since(observed) < chrono::Duration::hours(-12) {
         departure = departure.checked_add_signed(chrono::Duration::days(1))?;
+    } else if departure.signed_duration_since(observed) > chrono::Duration::hours(12) {
+        departure = departure.checked_sub_signed(chrono::Duration::days(1))?;
     }
     let age = departure.signed_duration_since(observed);
     (age >= chrono::Duration::minutes(-15) && age <= chrono::Duration::hours(12))
@@ -512,6 +513,251 @@ pub async fn resolve_upexpress_departures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    const SAMPLE_BOARD: &str = r#"{
+        "metadata": {"timeStamp": "2026-12-11T00:34:43.0632314"},
+        "departures": [
+            {"platform": "1", "departAt": "00:45", "tripNumber": "4341",
+             "arrivalAt": "Pearson Airport Terminal 1"},
+            {"platform": "1", "departAt": "01:00", "tripNumber": "4043",
+             "arrivalAt": "Pearson Airport Terminal 1"}
+        ]
+    }"#;
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    fn fixture_trip(id: &str, start_time: u32, pattern: &str) -> CompressedTrip {
+        CompressedTrip {
+            onestop_feed_id: "fixture-feed".into(),
+            trip_id: id.into(),
+            attempt_id: "fixture-attempt".into(),
+            service_id: "fixture-service".into(),
+            trip_short_name: None,
+            direction_id: Some(false),
+            block_id: None,
+            wheelchair_accessible: 0,
+            bikes_allowed: 0,
+            chateau: UP_CHATEAU.into(),
+            frequencies: None,
+            has_frequencies: false,
+            itinerary_pattern_id: pattern.into(),
+            route_id: "UP".into(),
+            start_time,
+        }
+    }
+
+    fn fixture_row(pattern: &str, stop: &str, sequence: u32, offset: i32) -> ItineraryPatternRow {
+        ItineraryPatternRow {
+            onestop_feed_id: "fixture-feed".into(),
+            attempt_id: "fixture-attempt".into(),
+            itinerary_pattern_id: pattern.into(),
+            stop_sequence: 0,
+            arrival_time_since_start: Some(offset),
+            departure_time_since_start: Some(offset),
+            interpolated_time_since_start: None,
+            stop_id: stop.into(),
+            chateau: UP_CHATEAU.into(),
+            gtfs_stop_sequence: sequence,
+            timepoint: Some(true),
+            stop_headsign_idx: None,
+            pickup_type: 0,
+            drop_off_type: 0,
+        }
+    }
+
+    fn fixture_calendar() -> Calendar {
+        Calendar {
+            onestop_feed_id: "fixture-feed".into(),
+            attempt_id: "fixture-attempt".into(),
+            service_id: "fixture-service".into(),
+            monday: true,
+            tuesday: true,
+            wednesday: true,
+            thursday: true,
+            friday: true,
+            saturday: true,
+            sunday: true,
+            gtfs_start_date: date(1),
+            gtfs_end_date: date(31),
+            chateau: UP_CHATEAU.into(),
+        }
+    }
+
+    fn fixture_exception(kind: i16) -> CalendarDate {
+        CalendarDate {
+            onestop_feed_id: "fixture-feed".into(),
+            attempt_id: "fixture-attempt".into(),
+            service_id: "fixture-service".into(),
+            gtfs_date: date(10),
+            exception_type: kind,
+            chateau: UP_CHATEAU.into(),
+        }
+    }
+
+    fn sample_boards() -> Vec<UpExpressBoardDeparture> {
+        parse_up_board("UN", serde_json::from_str(SAMPLE_BOARD).unwrap())
+    }
+
+    #[test]
+    fn upexpress_after_midnight_uses_previous_service_day_and_original_sequence() {
+        let boards = sample_boards();
+        assert_eq!(boards.len(), 2);
+        assert_eq!(boards[0].departure, date(11).and_hms_opt(0, 45, 0).unwrap());
+        assert_eq!(boards[1].departure, date(11).and_hms_opt(1, 0, 0).unwrap());
+        assert!(candidate_trip_ids(&boards[0]).any(|id| id == "20261210-4341"));
+
+        // Both date-qualified train numbers exist on multiple days. The
+        // overnight service offsets, not the polling date, select the correct IDs.
+        let trips = [
+            fixture_trip("20261210-4341", 24 * 3600 + 40 * 60, "p1"),
+            fixture_trip("20261211-4341", 24 * 3600 + 40 * 60, "p1"),
+            fixture_trip("20261210-4043", 25 * 3600, "p2"),
+            fixture_trip("20261211-4043", 25 * 3600, "p2"),
+        ];
+        let rows = [fixture_row("p1", "UN", 10, 300), fixture_row("p2", "UN", 20, 0)];
+        let calendars = [fixture_calendar()];
+        for (i, expected_id) in ["20261210-4341", "20261210-4043"].into_iter().enumerate() {
+            let (trip, service_date, row) =
+                resolve_board(&boards[i], &trips, &rows, &calendars, &[]).unwrap();
+            assert_eq!(trip.trip_id, expected_id);
+            assert_eq!(service_date, date(10));
+            let mut update = synthetic_update(trip, service_date, 123);
+            merge_platform_stop(&mut update.stop_time_update, &platform_stop(row, &boards[i].platform));
+            assert_eq!(update.trip.start_date, Some(date(10)));
+            assert_eq!(update.trip.start_time.as_deref(), Some(if i == 0 { "24:40:00" } else { "25:00:00" }));
+            assert_eq!(update.trip.schedule_relationship, Some(AspenisedTripScheduleRelationship::Scheduled));
+            assert_eq!(update.stop_time_update[0].stop_sequence, Some(if i == 0 { 10 } else { 20 }));
+            assert_eq!(update.stop_time_update[0].platform_string.as_deref(), Some("1"));
+            assert!(update.found_schedule_trip_id);
+            assert!(update.delay.is_none() && update.vehicle.is_none());
+
+            // Verify that the actual departure overlay accepts the synthetic update,
+            // retains the schedule and does not manufacture a realtime prediction.
+            let mut event = catenary::departure_realtime::empty_event(UP_CHATEAU, expected_id, "UP", "UN");
+            event.service_date = Some(service_date);
+            event.trip_start_time = Some(trip.start_time);
+            event.stop_sequence = Some(row.gtfs_stop_sequence);
+            event.scheduled_departure = Some(1000);
+            let mut events = vec![event];
+            let stations = std::collections::HashSet::from(["UN".to_owned()]);
+            catenary::departure_realtime::overlay_updates(&mut events, UP_CHATEAU, &stations, &[update]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].platform_string_realtime.as_deref(), Some("1"));
+            assert_eq!(events[0].scheduled_departure, Some(1000));
+            assert_eq!(events[0].realtime_departure, None);
+            assert!(!events[0].unscheduled_trip);
+        }
+    }
+
+    #[test]
+    fn upexpress_calendar_and_exception_only_services() {
+        let boards = sample_boards();
+        let trips = [fixture_trip("20261210-4341", 24 * 3600 + 45 * 60, "p")];
+        let rows = [fixture_row("p", "UN", 10, 0)];
+        let mut calendar = fixture_calendar();
+        calendar.thursday = false;
+        assert!(resolve_board(&boards[0], &trips, &rows, &[calendar.clone()], &[]).is_none());
+        assert!(resolve_board(&boards[0], &trips, &rows, &[], &[fixture_exception(1)]).is_some());
+        assert!(resolve_board(&boards[0], &trips, &rows, &[calendar], &[fixture_exception(1)]).is_some());
+        assert!(resolve_board(&boards[0], &trips, &rows, &[fixture_calendar()], &[fixture_exception(2)]).is_none());
+
+        let mut unrelated = fixture_exception(1);
+        unrelated.attempt_id = "another-import".into();
+        assert!(resolve_board(&boards[0], &trips, &rows, &[], &[unrelated]).is_none());
+    }
+
+    #[test]
+    fn upexpress_departure_date_crosses_midnight_in_both_directions() {
+        assert_eq!(
+            board_departure_time(date(10).and_hms_opt(23, 55, 0).unwrap(), "00:05"),
+            Some(date(11).and_hms_opt(0, 5, 0).unwrap()),
+        );
+        assert_eq!(
+            board_departure_time(date(11).and_hms_opt(0, 5, 0).unwrap(), "23:59"),
+            Some(date(10).and_hms_opt(23, 59, 0).unwrap()),
+        );
+        assert!(board_departure_time(date(11).and_hms_opt(12, 0, 0).unwrap(), "11:30").is_none());
+    }
+
+    #[test]
+    fn upexpress_same_day_and_ambiguous_schedule_matches() {
+        let boards = sample_boards();
+        let trips = [
+            fixture_trip("20261210-4341", 45 * 60, "p"),
+            fixture_trip("20261211-4341", 45 * 60, "p"),
+        ];
+        let rows = [fixture_row("p", "UN", 10, 0)];
+        let calendar = fixture_calendar();
+        let (trip, service_date, _) =
+            resolve_board(&boards[0], &trips, &rows, &[calendar.clone()], &[]).unwrap();
+        assert_eq!(trip.trip_id, "20261211-4341");
+        assert_eq!(service_date, date(11));
+
+        let ambiguous = [
+            fixture_trip("20261210-4341", 24 * 3600 + 45 * 60, "p"),
+            fixture_trip("20261211-4341", 45 * 60, "p"),
+        ];
+        assert!(resolve_board(&boards[0], &ambiguous, &rows, &[calendar], &[]).is_none());
+        let wrong_station = [fixture_row("p", "WE", 10, 0)];
+        assert!(resolve_board(&boards[0], &trips, &wrong_station, &[fixture_calendar()], &[]).is_none());
+    }
+
+    #[test]
+    fn upexpress_merge_preserves_actual_realtime_and_cancellations() {
+        let trip = fixture_trip("20261210-4341", 24 * 3600 + 45 * 60, "p");
+        let mut board = synthetic_update(&trip, date(10), 100);
+        let union = platform_stop(&fixture_row("p", "UN", 10, 0), "1");
+        let weston = platform_stop(&fixture_row("p", "WE", 20, 600), "2");
+        merge_platform_stop(&mut board.stop_time_update, &weston);
+        merge_platform_stop(&mut board.stop_time_update, &union);
+        merge_platform_stop(&mut board.stop_time_update, &union);
+        assert_eq!(board.stop_time_update.len(), 2);
+
+        let mut actual = synthetic_update(&trip, date(10), 200);
+        actual.trip.start_date = None;
+        actual.trip.start_time = None;
+        actual.delay = Some(120);
+        let mut actual_union = union.clone();
+        actual_union.departure = Some(catenary::aspen_dataset::AspenStopTimeEvent {
+            time: Some(2000), delay: Some(120), uncertainty: None,
+        });
+        actual_union.platform_string = None;
+        actual.stop_time_update.push(actual_union);
+        assert!(merge_upexpress_update(&mut actual, &board));
+        assert_eq!(actual.trip.start_date, Some(date(10)));
+        assert_eq!(actual.trip.start_time.as_deref(), Some("24:45:00"));
+        assert_eq!(actual.timestamp, Some(200));
+        assert_eq!(actual.delay, Some(120));
+        assert_eq!(actual.stop_time_update.len(), 2);
+        assert_eq!(actual.stop_time_update[0].departure.as_ref().unwrap().time, Some(2000));
+        assert_eq!(actual.stop_time_update[0].platform_string.as_deref(), Some("1"));
+
+        let mut cancelled = synthetic_update(&trip, date(10), 300);
+        cancelled.trip.schedule_relationship = Some(AspenisedTripScheduleRelationship::Cancelled);
+        assert!(merge_upexpress_update(&mut cancelled, &board));
+        assert!(cancelled.stop_time_update.is_empty());
+        assert_eq!(cancelled.trip.schedule_relationship, Some(AspenisedTripScheduleRelationship::Cancelled));
+
+        actual.trip.start_date = Some(date(11));
+        assert!(!merge_upexpress_update(&mut actual, &board));
+    }
+
+    #[test]
+    fn upexpress_invalid_platform_or_missing_clock_is_not_synthesized() {
+        let json = r#"{
+            "metadata": {"timeStamp": "2026-12-11T00:34:43.0632314"},
+            "departures": [
+                {"tripNumber": "4341", "platform": "-", "departAt": "00:45"},
+                {"tripNumber": "4341", "platform": "  ", "departAt": "00:45"},
+                {"tripNumber": "4341", "platform": "1", "departAt": "invalid"},
+                {"tripNumber": "4043", "platform": "1"}
+            ]
+        }"#;
+        assert!(parse_up_board("UN", serde_json::from_str(json).unwrap()).is_empty());
+    }
 
     #[test]
     fn test_parse_metrolinx_json() {
