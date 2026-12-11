@@ -2,7 +2,7 @@ name: Swiss RAPTOR kernel A/B
 
 on:
   push:
-    branches: [perf/swiss-raptor-kernel]
+    branches: [perf/swiss-raptor-kernel, perf/swiss-raptor-boarding-calendar]
   workflow_dispatch:
 
 permissions:
@@ -17,8 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      # Both builds include the merged realtime/PONG refinement in #341.
-      BASELINE_REV: 88c4bf34bc2c342fea20be904b415b19dbb49256
+      # Freeze the actual production main immediately before this experiment.
+      BASELINE_REV: 2b8f9d72aea5373c669f8da1ba3658f0df897927
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
@@ -76,7 +76,7 @@ jobs:
           manifest=tools/raptor-check/Cargo.toml
           # Shared lockfile, harness, compiler, and target directory.
           cargo generate-lockfile --manifest-path "$manifest"
-          files=(src/routing_common/nigiri_raptor.rs src/routing_common/transport_index.rs src/routing_common/routing_index.rs src/routing_common/dial.rs)
+          files=(src/routing_common/nigiri_raptor.rs src/routing_common/transport_index.rs)
           # Fail rather than accidentally benchmark a hybrid baseline if
           # new production files change without updating the A/B restore list.
           git diff --name-only "$BASELINE_REV" HEAD -- src Cargo.toml Cargo.lock > benchmark-results/kernel-source-diff.txt
