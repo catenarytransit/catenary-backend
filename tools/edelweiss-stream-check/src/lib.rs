@@ -228,4 +228,162 @@ mod transport_tests {
         .unwrap();
         handle.stop(true).await;
     }
+
+    #[actix_web::test]
+    async fn negotiated_multiplex_overlaps_pages_and_replaces_rapid_edits() {
+        use std::sync::Mutex;
+        let released = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let worker_release = released.clone();
+        let worker_calls = calls.clone();
+        let worker_running = running.clone();
+        let worker_peak = peak.clone();
+        let runner: Arc<websocket::Runner> = Arc::new(move |_, id, cancelled, observer| {
+            worker_calls.lock().unwrap().push(id.clone());
+            let n = worker_running.fetch_add(1, Ordering::SeqCst) + 1;
+            worker_peak.fetch_max(n, Ordering::SeqCst);
+            let result = (|| {
+                observer(json!({"itineraries":[{"id":id}]}))?;
+                let end = Instant::now() + Duration::from_secs(5);
+                // Deliberately hold cancelled workers until the test releases
+                // them, modelling a non-interruptible OSR/point-search phase.
+                while !worker_release.lock().unwrap().contains(&id)
+                    && !(id.starts_with("disconnect") && cancelled.load(Ordering::Relaxed))
+                {
+                    anyhow::ensure!(Instant::now() < end, "test worker timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(json!({"id":id,"cancelled":cancelled.load(Ordering::Relaxed)}))
+            })();
+            worker_running.fetch_sub(1, Ordering::SeqCst);
+            result
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = HttpServer::new(move || {
+            App::new().app_data(web::Data::new(runner.clone())).route(
+                "/ws",
+                web::get().to(
+                    |request, payload, runner: web::Data<Arc<websocket::Runner>>| async move {
+                        websocket::start(request, payload, runner.get_ref().clone())
+                    },
+                ),
+            )
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        let (response, mut socket) = awc::Client::new()
+            .ws(format!("http://{address}/ws"))
+            .protocols(["edelweiss.multiplex.v1"])
+            .connect()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get("sec-websocket-protocol").unwrap().to_str().unwrap(),
+            "edelweiss.multiplex.v1"
+        );
+
+        macro_rules! send {
+            ($value:expr) => {{
+                socket.send(ws::Message::Text($value.to_string().into())).await.unwrap();
+            }};
+        }
+        for id in ["initial", "before", "after"] {
+            send!(json!({"type":"route","requestId":id,"query":{"page":id}}));
+            let accepted = receive!(socket);
+            assert_eq!(accepted["type"], "accepted");
+            assert_eq!(accepted["requestId"], id);
+            let snapshot = receive!(socket);
+            assert_eq!(snapshot["requestId"], id);
+            assert_eq!(snapshot["sequence"], 1);
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 3);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+
+        // A duplicate must not spawn a fourth worker or cancel the others.
+        send!(json!({"type":"route","requestId":"before","query":{"page":"before"}}));
+        assert_eq!(receive!(socket)["duplicate"], true);
+        send!(json!({"type":"cancel","requestId":"before"}));
+        assert_eq!(receive!(socket)["type"], "cancelling");
+        released.lock().unwrap().insert("after".into());
+        let completed = receive!(socket);
+        assert_eq!(completed["requestId"], "after");
+        assert_eq!(completed["type"], "complete");
+        assert_eq!(completed["response"]["cancelled"], false);
+        send!(json!({"type":"route","requestId":"after2","query":{}}));
+        assert_eq!(receive!(socket)["type"], "accepted");
+        assert_eq!(receive!(socket)["requestId"], "after2");
+
+        // Fill the bounded queue while all three slots are occupied.
+        for id in ["queued1", "queued2", "queued3"] {
+            send!(json!({"type":"route","requestId":id,"query":{}}));
+            assert_eq!(receive!(socket)["type"], "queued");
+        }
+        send!(json!({"type":"route","requestId":"queued1","query":{}}));
+        assert_eq!(receive!(socket)["duplicate"], true);
+        send!(json!({"type":"route","requestId":"queued1","query":{"changed":true}}));
+        assert_eq!(receive!(socket)["type"], "error");
+        send!(json!({"type":"route","requestId":"overflow","query":{}}));
+        assert_eq!(receive!(socket)["type"], "error");
+
+        // New destination discards queued pages, and subsequent destination
+        // edits replace the queued search without rejecting the newest one.
+        send!(json!({"type":"route","requestId":"edit1","replaceAll":true,"query":{"to":"B"}}));
+        for id in ["queued1", "queued2", "queued3"] {
+            let event = receive!(socket);
+            assert_eq!(event["type"], "cancelled");
+            assert_eq!(event["requestId"], id);
+        }
+        assert_eq!(receive!(socket)["requestId"], "edit1");
+        send!(json!({"type":"route","requestId":"edit2","replaceAll":true,"query":{"to":"C"}}));
+        let cancelled = receive!(socket);
+        assert_eq!(cancelled["type"], "cancelled");
+        assert_eq!(cancelled["requestId"], "edit1");
+        let queued = receive!(socket);
+        assert_eq!(queued["type"], "queued");
+        assert_eq!(queued["requestId"], "edit2");
+
+        released.lock().unwrap().insert("before".into());
+        let cancelled = receive!(socket);
+        assert_eq!(cancelled["type"], "cancelled");
+        assert_eq!(cancelled["requestId"], "before");
+        let accepted = receive!(socket);
+        assert_eq!(accepted["type"], "accepted");
+        assert_eq!(accepted["requestId"], "edit2");
+        assert_eq!(receive!(socket)["requestId"], "edit2");
+        assert!(!calls.lock().unwrap().iter().any(|id| id == "edit1" || id.starts_with("queued")));
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+
+        released.lock().unwrap().insert("edit2".into());
+        let complete = receive!(socket);
+        assert_eq!(complete["requestId"], "edit2");
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(complete["response"]["cancelled"], false);
+        for id in ["initial", "after2"] {
+            released.lock().unwrap().insert(id.into());
+            let event = receive!(socket);
+            assert_eq!(event["requestId"], id);
+            assert_eq!(event["type"], "cancelled");
+        }
+
+        // Disconnect propagates cancellation to every worker on the socket.
+        for id in ["disconnect1", "disconnect2", "disconnect3"] {
+            send!(json!({"type":"route","requestId":id,"query":{}}));
+            assert_eq!(receive!(socket)["type"], "accepted");
+            assert_eq!(receive!(socket)["requestId"], id);
+        }
+        drop(socket);
+        actix_web::rt::time::timeout(Duration::from_secs(3), async {
+            while running.load(Ordering::SeqCst) != 0 {
+                actix_web::rt::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.unwrap();
+        handle.stop(true).await;
+    }
 }
