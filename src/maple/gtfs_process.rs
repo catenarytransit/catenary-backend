@@ -534,6 +534,30 @@ fn remove_invalid_pathways_rows(gtfs_path: &str) -> Result<usize, Box<dyn Error 
 }
 
 // take a feed id and throw it into postgres
+/// Run `cta-gtfs-fixer` over an unzipped CTA GTFS directory, in place.
+/// alpenrose runs the same deterministic fix to remap the official realtime feed.
+async fn apply_cta_gtfs_fixer(path: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let dir = std::path::PathBuf::from(path);
+    tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+        // The fixer streams stop_times.txt from its source, so write to a sibling then swap.
+        let out = dir.with_extension("cta-fixed");
+        let _ = std::fs::remove_dir_all(&out);
+        let mut fixed = cta_gtfs_fixer::fix_gtfs(
+            cta_gtfs_fixer::Feed::open(&dir)?,
+            &cta_gtfs_fixer::Config::embedded(),
+        )?;
+        for w in &fixed.report.warnings {
+            eprintln!("cta-gtfs-fixer warning: {w}");
+        }
+        println!("cta-gtfs-fixer applied: {:?}", fixed.report.applied);
+        fixed.feed.write_dir(&out)?;
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::rename(&out, &dir)?;
+        Ok(())
+    })
+    .await?
+}
+
 pub async fn gtfs_process_feed(
     gtfs_unzipped_path: &str,
     feed_id: &str,
@@ -568,6 +592,10 @@ pub async fn gtfs_process_feed(
 
     if is_dft_uk_static_feed(feed_id) {
         remove_dft_excluded_agencies(Path::new(&path), feed_id)?;
+    }
+
+    if feed_id == "f-dp3-cta" {
+        apply_cta_gtfs_fixer(&path).await?;
     }
 
     // Fix route colors before processing

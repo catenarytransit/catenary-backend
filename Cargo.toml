@@ -198,6 +198,7 @@ hex = { version = "0.4.3", features = ["serde"] }
 sha2 = "0.11"
 blake3 = "1"
 nictd-gtfs-rt = "0.4.0"
+cta-gtfs-fixer = { git = "https://github.com/ethanc8/cta-gtfs-fixer", version = "0.1.0", default-features = false }
 geohash = "0.13"
 spade = "2.15.1"
 delaunator = "1.0.2"
