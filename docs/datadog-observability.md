@@ -45,8 +45,9 @@ is missing too, troubleshoot exporter enablement before chateau extraction.
 
 Stop-board and routing chateau counters exclude Datadog Synthetics requests using
 the same header detection as nearby departures. Edelweiss also excludes these
-requests from `catenary.routing.queries` and `catenary.routing.phase_ms` on
-both HTTP and WebSocket routes. CLI routing queries are unaffected.
+requests from `catenary.routing.queries`, `catenary.routing.phase_ms`, and
+`catenary.routing.first_result_ms` on both HTTP and WebSocket routes. CLI
+routing queries are unaffected.
 Sample Datadog queries:
 
 ```text
@@ -60,6 +61,29 @@ Distributions: `catenary.http.duration_ms` and
 `catenary.routing.phase_ms` (selection, access, egress, direct_walk,
 osr_parallel_wall, raptor, metadata, response_build, query_total).
 Use `avg:` or `p95:` Datadog distribution queries for latency dashboards.
+
+`catenary.routing.first_result_ms` is a separate distribution with
+`service:edelweiss`, `region`, `country`, `transport:http|websocket`, and
+`phase:raptor|query_total` tags. Each phase is recorded at most once per
+logical query, only when a nonempty result exists:
+
+- `raptor`: from the start of the routing phase to the first validated,
+  reconstructed result available to the response pipeline. For point RAPTOR
+  and direct-only results this is measured at the search return.
+- `query_total`: from query-engine entry (including selection and OSR) to
+  the first successfully handed-off nonempty WebSocket snapshot, or final
+  rendered nonempty response if there is no such snapshot. HTTP measures
+  final rendering. This is server-side latency, not client receipt or
+  HTTP serialization, and does not include worker queue time.
+
+Empty results produce no sample; a first snapshot followed by cancellation
+still contributes its already-recorded latency. Existing completion metrics
+remain unchanged.
+
+```text
+p95:catenary.routing.first_result_ms{service:edelweiss,phase:raptor} by {region,transport}
+p95:catenary.routing.first_result_ms{service:edelweiss,phase:query_total} by {region,transport}
+```
 
 HTTP metrics use the matched Actix route template, never an unbounded URL;
 WebSocket logical requests are counted inside their respective message handlers.

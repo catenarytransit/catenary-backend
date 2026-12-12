@@ -165,7 +165,9 @@ pub struct PongControl<'a> {
     /// or the timetable/lookahead boundary is reached.
     pub continue_until_budget: bool,
     pub emit_updates: bool,
-    /// Count-based HTTP pages must not count unreconstructed side products.
+    /// Observe only the first validated snapshot for non-streaming latency metrics.
+    pub emit_first_result: bool,
+    /// Count-based pages must not count unreconstructed side products.
     pub require_reconstructed_count: bool,
     /// Pin one completed region revision throughout PING, PONG and deferred
     /// journey reconstruction. None retains the unmodified static behavior.
@@ -316,6 +318,7 @@ pub(crate) fn route_pong_observed(
     let mut backward_searches = 0;
     let mut known_result_hits = 0;
     let mut seeded_destination_bounds = 0;
+    let mut first_result_observed = false;
 
     loop {
         let result_count = |include_too_slow: bool| {
@@ -337,7 +340,14 @@ pub(crate) fn route_pong_observed(
                 .iter()
                 .filter(|j| {
                     !j.rejected
-                        && j.journey.is_some()
+                        && j.journey.as_ref().is_some_and(|journey| {
+                            journey.boardings != 0
+                                && if arrive_by {
+                                    journey.arrival_unix_seconds <= reference
+                                } else {
+                                    journey.departure_unix_seconds >= reference
+                                }
+                        })
                         && better(j.dest_time, cursor, arrive_by)
                         && better(j.dest_time, lookahead_end, arrive_by)
                         && j.travel_time() < fastest_direct
@@ -520,7 +530,7 @@ pub(crate) fn route_pong_observed(
         );
         cursor = next;
         ensure!(!control.is_cancelled(), "routing request cancelled");
-        if control.emit_updates {
+        if control.emit_updates || (control.emit_first_result && !first_result_observed) {
             let snapshot = validated_journeys(
                 &results,
                 cursor,
@@ -548,6 +558,7 @@ pub(crate) fn route_pong_observed(
                 });
                 progress.pong_interval_to = Some(if arrive_by { interval_to } else { searched });
                 observer(&snapshot, &progress)?;
+                first_result_observed = true;
             }
         }
     }
@@ -2100,6 +2111,61 @@ mod tests {
             assert_eq!(snapshots.first(), Some(&1));
             assert_eq!(snapshots.last(), Some(&streamed.len()));
             assert!(stats.pong_iterations > 1);
+
+            // Production count-based streaming must stop at the same
+            // validated cursor boundary as a count-based HTTP page.
+            for minimum in [1, 3] {
+                let page_options = ProfileOptions {
+                    min_itineraries: minimum,
+                    ..options
+                };
+                let mut page_snapshots = Vec::new();
+                let (page, page_stats) = route_pong_observed(
+                    &tt,
+                    &q,
+                    page_options,
+                    reverse,
+                    None,
+                    &PongControl {
+                        emit_updates: true,
+                        require_reconstructed_count: true,
+                        ..Default::default()
+                    },
+                    &mut |journeys, _| {
+                        assert!(journeys.iter().all(|j| valid_journey(&tt, &q, j)));
+                        page_snapshots.push(journeys.len());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(page.len(), minimum);
+                assert_eq!(page_snapshots.first(), Some(&1));
+                assert_eq!(page_snapshots.last(), Some(&minimum));
+                assert!(page_stats.pong_iterations < stats.pong_iterations);
+                assert!(!page_stats.profile_budget_exhausted);
+                let mut first_only = Vec::new();
+                let (http_page, http_stats) = route_pong_observed(
+                    &tt,
+                    &q,
+                    page_options,
+                    reverse,
+                    None,
+                    &PongControl {
+                        emit_first_result: true,
+                        require_reconstructed_count: true,
+                        ..Default::default()
+                    },
+                    &mut |journeys, _| {
+                        first_only.push(journeys.len());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(http_page.len(), page.len());
+                assert_eq!(http_stats.pong_iterations, page_stats.pong_iterations);
+                assert_eq!(first_only, vec![1]);
+            }
+
             let cancelled = AtomicBool::new(false);
             let result = route_pong_observed(
                 &tt,

@@ -78,9 +78,12 @@ contain one or several connections. It is not guaranteed within a fixed number
 of milliseconds: the first sweep and presentation enrichment must finish first.
 Very short or heavily contended searches may send only the authoritative `complete`.
 
-Streaming keeps searching past the original minimum until the wall budget, an
-empty PING, the timetable edge, or Nigiri's six-day cursor cap. Page sizes bound
-the emitted result set while the search continues. The budget starts after OSR
+Count-based streaming and HTTP searches stop at the first completed PONG
+sweep that fulfills the requested transit page size (including all boundary
+ties), or earlier at the wall budget, an empty PING, the timetable edge, or
+Nigiri's six-day cursor cap. Unreconstructed, rejected and direct-only
+candidates do not fill transit page slots. Both directions retain independent
+counts; the first full side does not cancel the second. The budget starts after OSR
 access/egress preparation and includes the lightweight snapshot handoff, not
 presentation SQL, rendering, socket delivery or final enrichment. With both directions,
 the first side receives half the remaining time; the other receives the remainder.
