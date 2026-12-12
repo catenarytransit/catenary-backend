@@ -359,7 +359,7 @@ pub(crate) fn route_pong_observed(
             result_count(true) + result_count(false) >= 2 * options.min_itineraries
         };
         if (!control.continue_until_budget
-            && !better(cursor, end_time, arrive_by)
+            && (control.require_reconstructed_count || !better(cursor, end_time, arrive_by))
             && enough_results)
             || !better(cursor, lookahead_end, arrive_by)
             || cursor < timetable_from
