@@ -69,7 +69,9 @@ pub fn calculate_delay(
                                     .chain(relevant_stop_rows)
                                     .find(|itinerary_row| {
                                         stu.stop_sequence
-                                            == Some(itinerary_row.stop_sequence as u16)
+                                            == Some(itinerary_row.gtfs_stop_sequence as u16)
+                                            || stu.stop_sequence
+                                                == Some(itinerary_row.stop_sequence as u16)
                                     }),
                             },
                         };

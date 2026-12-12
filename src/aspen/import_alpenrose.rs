@@ -344,19 +344,27 @@ fn cpu_lap(accumulator: &mut Duration, started: &mut Duration) {
 /// O(S^2). Building these indexes once makes lookup expected O(1), so each trip is
 /// O(S + R) apart from genuinely unmatched realtime stops.
 struct ItineraryRowLookup {
+    /// Keyed by Catenary's internal 0-based position in the pattern.
     by_sequence: AHashMap<i32, usize>,
+    /// Keyed by the original GTFS `stop_times.stop_sequence`, which is what
+    /// GTFS-RT `StopTimeUpdate.stop_sequence` refers to.
+    by_gtfs_sequence: AHashMap<u32, usize>,
     first_by_stop_id: AHashMap<CompactString, usize>,
 }
 
 impl ItineraryRowLookup {
     fn new(rows: &[CompactItineraryPatternRow]) -> Self {
         let mut by_sequence = AHashMap::with_capacity(rows.len());
+        let mut by_gtfs_sequence = AHashMap::with_capacity(rows.len());
         let mut first_by_stop_id = AHashMap::with_capacity(rows.len());
 
         for (row_index, row) in rows.iter().enumerate() {
             // Preserve the old `.find()` semantics if malformed static data contains
             // duplicate sequences or the same stop more than once: keep the first row.
             by_sequence.entry(row.stop_sequence).or_insert(row_index);
+            by_gtfs_sequence
+                .entry(row.gtfs_stop_sequence)
+                .or_insert(row_index);
             first_by_stop_id
                 .entry(row.stop_id.clone())
                 .or_insert(row_index);
@@ -364,18 +372,41 @@ impl ItineraryRowLookup {
 
         Self {
             by_sequence,
+            by_gtfs_sequence,
             first_by_stop_id,
         }
+    }
+
+    /// Resolve a GTFS-RT `stop_sequence`. Per the spec it is the GTFS
+    /// `stop_times.stop_sequence`, so that is authoritative. Some feeds instead send
+    /// the 0-based position within the pattern (Catenary's internal
+    /// `stop_sequence`); accept that only when the update also names a `stop_id`
+    /// that equals the stop at that position, so a coincidental number can never
+    /// select an unrelated stop.
+    fn index_for_rt_sequence(
+        &self,
+        rows: &[CompactItineraryPatternRow],
+        sequence: u16,
+        stop_id: Option<&str>,
+    ) -> Option<usize> {
+        if let Some(index) = self.by_gtfs_sequence.get(&u32::from(sequence)) {
+            return Some(*index);
+        }
+        let stop_id = stop_id?;
+        let index = *self.by_sequence.get(&i32::from(sequence))?;
+        (rows.get(index)?.stop_id.as_str() == stop_id).then_some(index)
     }
 
     fn row_for_sequence<'a>(
         &self,
         rows: &'a [CompactItineraryPatternRow],
         sequence: i32,
+        stop_id: Option<&str>,
     ) -> Option<&'a CompactItineraryPatternRow> {
-        self.by_sequence
-            .get(&sequence)
-            .and_then(|row_index| rows.get(*row_index))
+        u16::try_from(sequence)
+            .ok()
+            .and_then(|sequence| self.index_for_rt_sequence(rows, sequence, stop_id))
+            .and_then(|row_index| rows.get(row_index))
     }
 
     fn first_row_for_stop_id<'a>(
@@ -410,7 +441,9 @@ fn merge_european_stop_time_updates(
     for stop_update in realtime {
         let row_index = stop_update
             .stop_sequence
-            .and_then(|sequence| lookup.by_sequence.get(&(sequence as i32)).copied())
+            .and_then(|sequence| {
+                lookup.index_for_rt_sequence(rows, sequence, stop_update.stop_id.as_deref())
+            })
             .or_else(|| {
                 stop_update
                     .stop_id
@@ -425,7 +458,7 @@ fn merge_european_stop_time_updates(
             // schedule-time lookup stays O(1) and does not lose scheduled timestamps.
             let mut stop_update = stop_update.clone();
             if stop_update.stop_sequence.is_none() {
-                stop_update.stop_sequence = Some(rows[row_index].stop_sequence as u16);
+                stop_update.stop_sequence = Some(rows[row_index].gtfs_stop_sequence as u16);
             }
             matched[row_index] = Some(stop_update);
         } else {
@@ -441,7 +474,7 @@ fn merge_european_stop_time_updates(
             scheduled.push(stop_update);
         } else {
             scheduled.push(CompactStopTimeUpdate {
-                stop_sequence: Some(row.stop_sequence as u16),
+                stop_sequence: Some(row.gtfs_stop_sequence as u16),
                 stop_id: Some(Arc::from(row.stop_id.as_str())),
                 arrival: None,
                 departure: None,
@@ -2776,7 +2809,64 @@ pub async fn new_rt_data(
 
                         let mut propagated_delay: Option<i32> = None;
 
-                        let base_midnight_ts = trip_descriptor.start_date.as_ref().and_then(|nd| {
+                        // Some feeds (e.g. NICTD) omit start_date and give only delays, so
+                        // infer the service date nearest to now from the static calendar.
+                        let inferred_start_date = if trip_descriptor.start_date.is_none() {
+                            match (compressed_trip, itinerary_rows, timezone.as_ref()) {
+                                (Some(ct), Some(rows), Some(tz)) => {
+                                    let first_offset = rows
+                                        .iter()
+                                        .next()
+                                        .and_then(|r| {
+                                            r.departure_time_since_start
+                                                .or(r.arrival_time_since_start)
+                                        })
+                                        .unwrap_or(0) as i64;
+                                    let now_ts = catenary_time::utc_now().timestamp();
+                                    let today = catenary_time::utc_now()
+                                        .with_timezone(tz)
+                                        .date_naive();
+                                    calendar_structure
+                                        .get(ct.service_id.as_str())
+                                        .and_then(|service| {
+                                            (-2i64..=1)
+                                                .filter_map(|d| {
+                                                    let day = if d < 0 {
+                                                        today - chrono::Days::new((-d) as u64)
+                                                    } else {
+                                                        today + chrono::Days::new(d as u64)
+                                                    };
+                                                    if !catenary::datetime_in_service(service, day)
+                                                    {
+                                                        return None;
+                                                    }
+                                                    let midnight = tz
+                                                        .from_local_datetime(
+                                                            &day.and_hms_opt(12, 0, 0)?,
+                                                        )
+                                                        .single()?
+                                                        .timestamp()
+                                                        - 12 * 3600;
+                                                    let sched = midnight
+                                                        + ct.start_time as i64
+                                                        + first_offset;
+                                                    Some(((now_ts - sched).abs(), day))
+                                                })
+                                                .min_by_key(|(diff, _)| *diff)
+                                                .map(|(_, day)| day)
+                                        })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let effective_start_date = trip_descriptor
+                            .start_date
+                            .as_ref()
+                            .copied()
+                            .or(inferred_start_date);
+                        let base_midnight_ts = effective_start_date.as_ref().and_then(|nd| {
                             timezone
                                 .as_ref()
                                 .and_then(|tz| {
@@ -2823,7 +2913,11 @@ pub async fn new_rt_data(
                                     (itinerary_rows, itinerary_row_lookup)
                                 {
                                     if let Some(matching_row) =
-                                        row_lookup.row_for_sequence(rows, seq as i32)
+                                        row_lookup.row_for_sequence(
+                                            rows,
+                                            seq as i32,
+                                            stu.stop_id.as_deref(),
+                                        )
                                     {
                                         if resolved_stop_id.is_none() {
                                             resolved_stop_id = Some(std::sync::Arc::from(
@@ -4641,6 +4735,39 @@ pub async fn new_rt_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_stop_sequence_resolves_via_gtfs_sequence_first() {
+        let rows: Vec<CompactItineraryPatternRow> = (0..4)
+            .map(|i| CompactItineraryPatternRow {
+                stop_sequence: i,
+                arrival_time_since_start: Some(i * 60),
+                departure_time_since_start: Some(i * 60),
+                interpolated_time_since_start: None,
+                stop_id: format!("stop{i}").into(),
+                gtfs_stop_sequence: (10 + i) as u32,
+                timepoint: None,
+                stop_headsign_idx: None,
+            })
+            .collect();
+        let lookup = ItineraryRowLookup::new(&rows);
+        // GTFS sequence 11 is the second stop (internal index 1).
+        assert_eq!(
+            lookup.row_for_sequence(&rows, 11, None).unwrap().stop_id,
+            "stop1"
+        );
+        // Internal-index sequences are only accepted when the stop_id agrees.
+        assert_eq!(
+            lookup
+                .row_for_sequence(&rows, 2, Some("stop2"))
+                .unwrap()
+                .stop_id,
+            "stop2"
+        );
+        assert!(lookup.row_for_sequence(&rows, 2, Some("stop3")).is_none());
+        assert!(lookup.row_for_sequence(&rows, 2, None).is_none());
+        assert!(lookup.row_for_sequence(&rows, 99, Some("stop0")).is_none());
+    }
 
     fn sample_trip_properties() -> AspenTripProperties {
         AspenTripProperties {
