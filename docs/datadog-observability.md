@@ -45,8 +45,9 @@ is missing too, troubleshoot exporter enablement before chateau extraction.
 
 Stop-board and routing chateau counters exclude Datadog Synthetics requests using
 the same header detection as nearby departures. Edelweiss also excludes these
-requests from `catenary.routing.queries` and `catenary.routing.phase_ms` on
-both HTTP and WebSocket routes. CLI routing queries are unaffected.
+requests from `catenary.routing.queries`, `catenary.routing.phase_ms`, and
+`catenary.routing.first_result_ms` on both HTTP and WebSocket routes. CLI
+routing queries are unaffected.
 Sample Datadog queries:
 
 ```text
@@ -60,6 +61,58 @@ Distributions: `catenary.http.duration_ms` and
 `catenary.routing.phase_ms` (selection, access, egress, direct_walk,
 osr_parallel_wall, raptor, metadata, response_build, query_total).
 Use `avg:` or `p95:` Datadog distribution queries for latency dashboards.
+
+`catenary.routing.first_result_ms` is a separate distribution with
+`service:edelweiss`, `region`, `country`, `transport:http|websocket`, and
+`phase:raptor|query_total` tags. Each phase is recorded at most once per
+logical query, only when a nonempty result exists:
+
+- `raptor`: from the start of the routing phase to the first validated,
+  reconstructed result available to the response pipeline. For point RAPTOR
+  and direct-only results this is measured at the search return.
+- `query_total`: from query-engine entry (including selection and OSR) to
+  the first successfully handed-off nonempty WebSocket snapshot, or final
+  rendered nonempty response if there is no such snapshot. HTTP measures
+  final rendering. This is server-side latency, not client receipt or
+  HTTP serialization, and does not include worker queue time.
+
+Empty results produce no sample; a first snapshot followed by cancellation
+still contributes its already-recorded latency. Existing completion metrics
+remain unchanged.
+
+```text
+p95:catenary.routing.first_result_ms{service:edelweiss,phase:raptor} by {region,transport}
+p95:catenary.routing.first_result_ms{service:edelweiss,phase:query_total} by {region,transport}
+```
+
+### Latency versus straight-line distance
+
+With `DATADOG_ENABLED=1`, Edelweiss also writes structured JSON
+`routing_latency` events to stdout. Configure the Datadog Agent to collect
+Edelweiss stdout/journal logs and parse JSON (the existing DogStatsD UDP
+export does not ingest logs). Each event carries both numeric measures:
+
+- `distance_km`: Haversine distance between the original request endpoints
+  using a 6371 km Earth radius, not route length or snapped-stop distance.
+- `latency_ms`: the matching first-result or completion latency.
+- `stage:first_result|complete`, `phase:raptor|query_total`,
+  `region`, `country`, `transport`, `arrive_by`, `has_result`.
+
+First-result events follow the same once-per-phase rules as the metrics,
+including early cancellation. Successful query completion emits two completion
+events, including for empty results (with `has_result:false`). Failed queries
+do not emit completion events. Synthetic traffic is excluded. No raw
+coordinates, request IDs or exact-distance metric tags are exported.
+
+For a per-query scatter plot in Datadog Dashboards, select **Scatter Plot**,
+data source **Logs**, mode **Unaggregated**. Use
+`service:edelweiss @event:routing_latency @stage:first_result @phase:raptor`
+as the filter, X measure `@distance_km` (km), and Y measure
+`@latency_ms` (ms). Create numeric log measures if necessary. Switch
+`@phase:query_total` for total latency, or `@stage:complete` for completion
+latency; optionally filter `@has_result:true` and color by region. A logarithmic
+axis can be useful for long-distance queries, but excludes zero values.
+See https://docs.datadoghq.com/dashboards/widgets/scatter_plot/.
 
 HTTP metrics use the matched Actix route template, never an unbounded URL;
 WebSocket logical requests are counted inside their respective message handlers.

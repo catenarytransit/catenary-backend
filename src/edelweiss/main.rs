@@ -196,8 +196,52 @@ struct QueryTimings {
     query_total_ms: f64,
 }
 
+/// Keep both numeric measures on the same event: independently aggregated
+/// DogStatsD distributions cannot recover the per-query distance/latency pair.
+#[derive(Serialize)]
+struct RoutingLatencySample<'a> {
+    event: &'static str,
+    service: &'static str,
+    region: &'a str,
+    country: &'a str,
+    transport: &'static str,
+    stage: &'static str,
+    phase: &'a str,
+    distance_km: f64,
+    latency_ms: f64,
+    arrive_by: bool,
+    has_result: bool,
+}
+
+impl RoutingLatencySample<'_> {
+    fn emit(&self) {
+        use std::io::Write;
+        // One JSON line for the existing Agent log collection. Telemetry I/O
+        // failures must not fail a routing request.
+        if let Ok(line) = serde_json::to_string(self) {
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
+        }
+    }
+}
+
 fn milliseconds(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Empty snapshots do not count, and subsequent replacement/final snapshots
+/// must not record the same logical query twice.
+fn first_result_latency(seen: &mut bool, has_result: bool, start: Instant) -> Option<f64> {
+    if *seen || !has_result {
+        return None;
+    }
+    *seen = true;
+    Some(milliseconds(start))
+}
+
+fn response_has_result(response: &serde_json::Value) -> bool {
+    ["itineraries", "direct"].iter().any(|field| {
+        response[*field].as_array().is_some_and(|items| !items.is_empty())
+    })
 }
 
 /// Include the same measurements emitted by --query-timings in the HTTP
@@ -494,6 +538,27 @@ fn run_query_observed(
     let phase = Instant::now();
     let selection = router.select(request.from, request.to)?;
     timings.selection_ms = milliseconds(phase);
+    // select() has already validated the original endpoints, not snapped stops.
+    let distance_km = origin.haversine_distance_meters(destination) / 1000.0;
+    let transport = if streaming { "websocket" } else { "http" };
+    let log_latency = |stage: &'static str, phase: &str, latency_ms: f64, has_result: bool| {
+        if emit_routing_metrics && catenary::observability::enabled() {
+            RoutingLatencySample {
+                event: "routing_latency",
+                service: "edelweiss",
+                region: &selection.transit_region,
+                country,
+                transport,
+                stage,
+                phase,
+                distance_km,
+                latency_ms,
+                arrive_by,
+                has_result,
+            }
+            .emit();
+        }
+    };
     if emit_routing_metrics {
         catenary::observability::count(
             "routing.queries",
@@ -771,11 +836,33 @@ fn run_query_observed(
         rendering_total += milliseconds(start);
         Ok(response)
     };
+    // Emit immediately, rather than waiting for query completion: clients may
+    // cancel after receiving their first useful snapshot.
+    let record_first = |seen: &mut bool, has_result: bool, start: Instant, phase: &str| {
+        if emit_routing_metrics {
+            if let Some(ms) = first_result_latency(seen, has_result, start) {
+                catenary::observability::distribution(
+                    "routing.first_result_ms",
+                    ms,
+                    &[
+                        ("region", &selection.transit_region),
+                        ("phase", phase),
+                        ("country", country),
+                        ("transport", transport),
+                    ],
+                );
+                log_latency("first_result", phase, ms, true);
+            }
+        }
+    };
+    let mut first_response_seen = false;
     let search = |submit: &mut dyn FnMut((Vec<Journey>, RaptorStats))| -> Result<_> {
+        let mut first_raptor_seen = false;
         let mut completed = Vec::<Journey>::new();
         let mut side_stats = serde_json::Map::new();
         let mut last_snapshot = Vec::<String>::new();
         let mut publish = |journeys: &[Journey], stats: &RaptorStats| -> Result<()> {
+            record_first(&mut first_raptor_seen, !journeys.is_empty(), route_started, "raptor");
             if !streaming {
                 return Ok(());
             }
@@ -835,8 +922,11 @@ fn run_query_observed(
                 let control = PongControl {
                     deadline: Some(Instant::now() + remaining / (total_sides - i) as u32),
                     cancelled: Some(cancelled),
-                    continue_until_budget: streaming,
+                    // A streaming page has the same count contract as HTTP.
+                    // Do not keep scanning just because the wall budget remains.
+                    continue_until_budget: false,
                     emit_updates: streaming,
+                    emit_first_result: emit_routing_metrics,
                     require_reconstructed_count: paged,
                     realtime: realtime_snapshot.clone(),
                 };
@@ -928,6 +1018,7 @@ fn run_query_observed(
             };
             completed = routing.journeys;
             final_stats = routing.raptor_stats;
+            publish(&completed, &final_stats)?;
         }
         drop(publish);
         Ok((completed, final_stats, side_stats, milliseconds(route_started)))
@@ -943,7 +1034,11 @@ fn run_query_observed(
                 let response = render(&journeys, &stats, ResponsePhase::Provisional)?;
                 // Replacement/cancellation can occur during blocking SQL.
                 if !cancelled.load(Ordering::Relaxed) {
+                    let has_result = response_has_result(&response);
                     observer(response)?;
+                    if !cancelled.load(Ordering::Relaxed) {
+                        record_first(&mut first_response_seen, has_result, query_start, "query_total");
+                    }
                 }
                 Ok(())
             },
@@ -956,6 +1051,14 @@ fn run_query_observed(
     // Complete the deferred timing and requested geometry for the final page.
     let mut response = render(&completed, &final_stats, ResponsePhase::Final)?;
     drop(render);
+    if !cancelled.load(Ordering::Relaxed) {
+        record_first(
+            &mut first_response_seen,
+            response_has_result(&response),
+            query_start,
+            "query_total",
+        );
+    }
     response["debugOutput"]["pages"] = serde_json::Value::Object(side_stats);
     response["debugOutput"]["snapshotCoalesced"] = serde_json::json!(snapshot_stats.coalesced);
     response["debugOutput"]["snapshotDiscardedAtFinish"] =
@@ -968,6 +1071,9 @@ fn run_query_observed(
     timings.query_total_ms = milliseconds(query_start);
     attach_query_timings(&mut response, &timings);
     if emit_routing_metrics {
+        let has_result = response_has_result(&response);
+        log_latency("complete", "raptor", timings.raptor_ms, has_result);
+        log_latency("complete", "query_total", timings.query_total_ms, has_result);
         for (phase, ms) in [
             ("selection", timings.selection_ms),
             ("access", timings.access_ms),
@@ -1543,6 +1649,46 @@ mod tests {
         assert_eq!(ResponsePhase::Final.database_url(None), None);
         assert!(ResponsePhase::Final.detailed(true));
         assert!(!ResponsePhase::Final.detailed(false));
+    }
+
+    #[test]
+    fn routing_latency_sample_keeps_numeric_distance_and_latency_together() {
+        let sample = RoutingLatencySample {
+            event: "routing_latency",
+            service: "edelweiss",
+            region: "europe",
+            country: "CH",
+            transport: "websocket",
+            stage: "first_result",
+            phase: "raptor",
+            distance_km: 12.5,
+            latency_ms: 45.75,
+            arrive_by: false,
+            has_result: true,
+        };
+        let json = serde_json::to_value(sample).unwrap();
+        assert_eq!(json["distance_km"].as_f64(), Some(12.5));
+        assert_eq!(json["latency_ms"].as_f64(), Some(45.75));
+        assert_eq!(json["stage"], "first_result");
+        assert_eq!(json["phase"], "raptor");
+        assert_eq!(json["has_result"], true);
+        for field in ["from", "to", "lat", "lon", "request_id", "requestId"] {
+            assert!(json.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn first_result_metrics_ignore_empty_and_record_once_including_direct() {
+        let start = Instant::now();
+        let mut seen = false;
+        let empty = serde_json::json!({"itineraries": [], "direct": []});
+        let direct = serde_json::json!({"itineraries": [], "direct": [{}]});
+        let transit = serde_json::json!({"itineraries": [{}], "direct": []});
+        assert!(first_result_latency(&mut seen, response_has_result(&empty), start).is_none());
+        assert!(first_result_latency(&mut seen, response_has_result(&direct), start).is_some());
+        assert!(first_result_latency(&mut seen, response_has_result(&transit), start).is_none());
+        let mut another_query = false;
+        assert!(first_result_latency(&mut another_query, response_has_result(&transit), start).is_some());
     }
 
     #[test]

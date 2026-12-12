@@ -26,6 +26,13 @@ pub struct Coordinates {
     pub lon: f64,
 }
 
+impl Coordinates {
+    /// Great-circle distance between valid geographic coordinates, in meters.
+    pub fn haversine_distance_meters(self, other: Self) -> f64 {
+        haversine_meters(self.lat, self.lon, other.lat, other.lon)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RouterSettings {
     pub data_dir: PathBuf,
@@ -903,6 +910,22 @@ mod tests {
 
     fn rectangle(west: f64, south: f64, east: f64, north: f64) -> geo::Geometry<f64> {
         geo::Geometry::Polygon(geo::Rect::new((west, south), (east, north)).to_polygon())
+    }
+
+    #[test]
+    fn haversine_distance_handles_coincident_antimeridian_and_antipodal_points() {
+        let origin = Coordinates { lat: 0.0, lon: 0.0 };
+        let one_degree = Coordinates { lat: 0.0, lon: 1.0 };
+        assert_eq!(origin.haversine_distance_meters(origin), 0.0);
+        let distance = origin.haversine_distance_meters(one_degree);
+        assert!((distance - 111_194.9266).abs() < 0.01);
+        assert!((distance - one_degree.haversine_distance_meters(origin)).abs() < 0.01);
+        let west = Coordinates { lat: 0.0, lon: -179.5 };
+        let east = Coordinates { lat: 0.0, lon: 179.5 };
+        assert!((west.haversine_distance_meters(east) - distance).abs() < 0.01);
+        let antipode = Coordinates { lat: 0.0, lon: 180.0 };
+        assert!((origin.haversine_distance_meters(antipode)
+            - std::f64::consts::PI * 6_371_000.0).abs() < 0.01);
     }
 
     #[test]
