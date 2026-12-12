@@ -1891,6 +1891,60 @@ pub async fn gtfs_process_feed(
 
             gtfs
         }
+        "f-ontario~northland~ca" => {
+            let mut gtfs = gtfs;
+
+            for route in gtfs.routes.values_mut() {
+                let mut is_rail = false;
+                if let Some(long_name) = route.long_name.as_deref() {
+                    match long_name {
+                        "Northlander Northbound" => {
+                            route.short_name = Some("Northlander".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        "Northlander Southbound" => {
+                            route.short_name = Some("Northlander".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        "Moosonee - Cochrane" => {
+                            route.short_name = Some("Polar Bear Express".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        "Cochrane - Moosonee" => {
+                            route.short_name = Some("Polar Bear Express".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !is_rail {
+                    route.short_name = Some(format!("ONTC {}", route.id));
+                    route.route_type = gtfs_structures::RouteType::Coach;
+                }
+            }
+
+            for trip in gtfs.trips.values_mut() {
+                // Trip ID uses "[timetable]:[trip number]:[internal data]" format
+                // Example: 604:1634:31542
+                let trip_id_split: Vec<&str> = trip.id.split(':').collect();
+
+                let trip_short_name = trip_id_split[1];
+                let trip_short_name = if trip_short_name.len() == 6 {
+                    format!("{}-{}", &trip_short_name[..3], &trip_short_name[3..])
+                } else {
+                    trip_short_name.to_string()
+                };
+
+                trip.trip_short_name = Some(trip_short_name);
+            }
+
+            gtfs
+        }
         "f-hongkong~justusewheels" => {
             let route_types = vec![gtfs_structures::RouteType::Subway];
 
