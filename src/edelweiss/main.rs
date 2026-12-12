@@ -196,6 +196,34 @@ struct QueryTimings {
     query_total_ms: f64,
 }
 
+/// Keep both numeric measures on the same event: independently aggregated
+/// DogStatsD distributions cannot recover the per-query distance/latency pair.
+#[derive(Serialize)]
+struct RoutingLatencySample<'a> {
+    event: &'static str,
+    service: &'static str,
+    region: &'a str,
+    country: &'a str,
+    transport: &'static str,
+    stage: &'static str,
+    phase: &'a str,
+    distance_km: f64,
+    latency_ms: f64,
+    arrive_by: bool,
+    has_result: bool,
+}
+
+impl RoutingLatencySample<'_> {
+    fn emit(&self) {
+        use std::io::Write;
+        // One JSON line for the existing Agent log collection. Telemetry I/O
+        // failures must not fail a routing request.
+        if let Ok(line) = serde_json::to_string(self) {
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
+        }
+    }
+}
+
 fn milliseconds(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
@@ -510,6 +538,27 @@ fn run_query_observed(
     let phase = Instant::now();
     let selection = router.select(request.from, request.to)?;
     timings.selection_ms = milliseconds(phase);
+    // select() has already validated the original endpoints, not snapped stops.
+    let distance_km = origin.haversine_distance_meters(destination) / 1000.0;
+    let transport = if streaming { "websocket" } else { "http" };
+    let log_latency = |stage: &'static str, phase: &str, latency_ms: f64, has_result: bool| {
+        if emit_routing_metrics && catenary::observability::enabled() {
+            RoutingLatencySample {
+                event: "routing_latency",
+                service: "edelweiss",
+                region: &selection.transit_region,
+                country,
+                transport,
+                stage,
+                phase,
+                distance_km,
+                latency_ms,
+                arrive_by,
+                has_result,
+            }
+            .emit();
+        }
+    };
     if emit_routing_metrics {
         catenary::observability::count(
             "routing.queries",
@@ -799,9 +848,10 @@ fn run_query_observed(
                         ("region", &selection.transit_region),
                         ("phase", phase),
                         ("country", country),
-                        ("transport", if streaming { "websocket" } else { "http" }),
+                        ("transport", transport),
                     ],
                 );
+                log_latency("first_result", phase, ms, true);
             }
         }
     };
@@ -1021,6 +1071,9 @@ fn run_query_observed(
     timings.query_total_ms = milliseconds(query_start);
     attach_query_timings(&mut response, &timings);
     if emit_routing_metrics {
+        let has_result = response_has_result(&response);
+        log_latency("complete", "raptor", timings.raptor_ms, has_result);
+        log_latency("complete", "query_total", timings.query_total_ms, has_result);
         for (phase, ms) in [
             ("selection", timings.selection_ms),
             ("access", timings.access_ms),
@@ -1596,6 +1649,32 @@ mod tests {
         assert_eq!(ResponsePhase::Final.database_url(None), None);
         assert!(ResponsePhase::Final.detailed(true));
         assert!(!ResponsePhase::Final.detailed(false));
+    }
+
+    #[test]
+    fn routing_latency_sample_keeps_numeric_distance_and_latency_together() {
+        let sample = RoutingLatencySample {
+            event: "routing_latency",
+            service: "edelweiss",
+            region: "europe",
+            country: "CH",
+            transport: "websocket",
+            stage: "first_result",
+            phase: "raptor",
+            distance_km: 12.5,
+            latency_ms: 45.75,
+            arrive_by: false,
+            has_result: true,
+        };
+        let json = serde_json::to_value(sample).unwrap();
+        assert_eq!(json["distance_km"].as_f64(), Some(12.5));
+        assert_eq!(json["latency_ms"].as_f64(), Some(45.75));
+        assert_eq!(json["stage"], "first_result");
+        assert_eq!(json["phase"], "raptor");
+        assert_eq!(json["has_result"], true);
+        for field in ["from", "to", "lat", "lon", "request_id", "requestId"] {
+            assert!(json.get(field).is_none());
+        }
     }
 
     #[test]

@@ -85,6 +85,35 @@ p95:catenary.routing.first_result_ms{service:edelweiss,phase:raptor} by {region,
 p95:catenary.routing.first_result_ms{service:edelweiss,phase:query_total} by {region,transport}
 ```
 
+### Latency versus straight-line distance
+
+With `DATADOG_ENABLED=1`, Edelweiss also writes structured JSON
+`routing_latency` events to stdout. Configure the Datadog Agent to collect
+Edelweiss stdout/journal logs and parse JSON (the existing DogStatsD UDP
+export does not ingest logs). Each event carries both numeric measures:
+
+- `distance_km`: Haversine distance between the original request endpoints
+  using a 6371 km Earth radius, not route length or snapped-stop distance.
+- `latency_ms`: the matching first-result or completion latency.
+- `stage:first_result|complete`, `phase:raptor|query_total`,
+  `region`, `country`, `transport`, `arrive_by`, `has_result`.
+
+First-result events follow the same once-per-phase rules as the metrics,
+including early cancellation. Successful query completion emits two completion
+events, including for empty results (with `has_result:false`). Failed queries
+do not emit completion events. Synthetic traffic is excluded. No raw
+coordinates, request IDs or exact-distance metric tags are exported.
+
+For a per-query scatter plot in Datadog Dashboards, select **Scatter Plot**,
+data source **Logs**, mode **Unaggregated**. Use
+`service:edelweiss @event:routing_latency @stage:first_result @phase:raptor`
+as the filter, X measure `@distance_km` (km), and Y measure
+`@latency_ms` (ms). Create numeric log measures if necessary. Switch
+`@phase:query_total` for total latency, or `@stage:complete` for completion
+latency; optionally filter `@has_result:true` and color by region. A logarithmic
+axis can be useful for long-distance queries, but excludes zero values.
+See https://docs.datadoghq.com/dashboards/widgets/scatter_plot/.
+
 HTTP metrics use the matched Actix route template, never an unbounded URL;
 WebSocket logical requests are counted inside their respective message handlers.
 `CF-IPCountry` is accepted as a country tag only when the infrastructure ensures
