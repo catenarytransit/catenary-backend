@@ -112,6 +112,7 @@ pub async fn single_fetch_time(
     bridgeport_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     via_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
+    cta_fixer: custom_rt_feeds::cta_fixer::CtaFixerCache,
     flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>>,
     flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>>,
     etcd_urls: Arc<Vec<String>>,
@@ -468,7 +469,7 @@ pub async fn single_fetch_time(
                                             _ => None,
                                         };
 
-                                        let mut alerts_cleanup = match alerts_data {
+                                        let alerts_cleanup = match alerts_data {
                                             Some(Ok(response)) => {
                                                 cleanup_response(
                                                     response,
@@ -480,6 +481,20 @@ pub async fn single_fetch_time(
                                             }
                                             _ => None,
                                         };
+
+                                        let (vehicle_positions_cleanup, trip_updates_cleanup, mut alerts_cleanup) =
+                                            if feed_id == custom_rt_feeds::cta_fixer::RT_FEED_ID {
+                                                let (vp, tu, al) = custom_rt_feeds::cta_fixer::fix_poll(
+                                                    &cta_fixer,
+                                                    vehicle_positions_cleanup,
+                                                    trip_updates_cleanup,
+                                                    alerts_cleanup,
+                                                )
+                                                .await;
+                                                (vp, tu, al)
+                                            } else {
+                                                (vehicle_positions_cleanup, trip_updates_cleanup, alerts_cleanup)
+                                            };
 
                                         let mut alert_dupe_trips = false;
 

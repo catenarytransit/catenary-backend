@@ -117,6 +117,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
     let flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>> = Arc::new(RwLock::new(None));
     let flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>> = Arc::new(RwLock::new(None));
     let chicago_trips_str: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let cta_fixer: custom_rt_feeds::cta_fixer::CtaFixerCache = Arc::new(tokio::sync::Mutex::new(None));
 
     let mut downloads_started: HashSet<String> = HashSet::new();
 
@@ -618,6 +619,18 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     });
                 }
 
+                // Official CTA RT: needs the fixed schedule to remap trips.
+                if assigned_feeds.contains(custom_rt_feeds::cta_fixer::RT_FEED_ID)
+                    && !downloads_started.contains("cta_fixer")
+                {
+                    println!("Spawning CTA fixer schedule task...");
+                    downloads_started.insert("cta_fixer".to_string());
+                    tokio::spawn(custom_rt_feeds::cta_fixer::refresh_loop(
+                        client.clone(),
+                        Arc::clone(&cta_fixer),
+                    ));
+                }
+
                 // VIA Rail
                 if assigned_feeds.contains("f-viarail~rt") && !downloads_started.contains("viarail")
                 {
@@ -761,6 +774,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                 Arc::clone(&bridgeport_gtfs),
                 Arc::clone(&via_gtfs),
                 Arc::clone(&cta_bus_gtfs),
+                Arc::clone(&cta_fixer),
                 Arc::clone(&flixbus_us_aggregator),
                 Arc::clone(&flixbus_eu_aggregator),
                 etcd_urls.clone(),
