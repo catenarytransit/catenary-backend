@@ -15,7 +15,7 @@ use compact_str::CompactString;
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::RunQueryDsl;
 use scc::HashMap as SccHashMap;
-use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -322,14 +322,6 @@ fn trajectory_trip_context<'a>(
     })
 }
 
-fn trajectory_stop_count(trip_update: &catenary::aspen_dataset::AspenisedTripUpdate) -> usize {
-    trip_update
-        .stop_time_update
-        .iter()
-        .filter(|stop_time_update| trajectory_stop_times(stop_time_update).is_some())
-        .count()
-}
-
 fn collect_missing_patterns<'a>(
     chateau_id: &str,
     aspenised_data: &'a AspenisedData,
@@ -355,18 +347,19 @@ fn collect_missing_patterns<'a>(
             continue;
         };
 
-        let pattern_id = pattern_id_for_trip(
-            aspenised_data,
-            trip_update,
-            context.trip_id,
-            context.route_id,
-        );
-        if pattern_map.contains_key(pattern_id.as_ref()) {
+        let trajectory_stops = collect_trajectory_stops(trip_update);
+        let stop_count = trajectory_stops.len();
+        if stop_count < 2 {
             continue;
         }
 
-        let stop_count = trajectory_stop_count(trip_update);
-        if stop_count < 2 {
+        let pattern_id = pattern_id_for_trip(
+            aspenised_data,
+            context.trip_id,
+            context.route_id,
+            &trajectory_stops,
+        );
+        if pattern_map.contains_key(pattern_id.as_str()) {
             continue;
         }
 
@@ -377,7 +370,7 @@ fn collect_missing_patterns<'a>(
             continue;
         };
 
-        let pattern_id = CompactString::new(pattern_id.as_ref());
+        let pattern_id = CompactString::new(pattern_id.as_str());
         let candidate = MissingPatternBuild {
             pattern_id: pattern_id.clone(),
             trip_update,
@@ -391,9 +384,8 @@ fn collect_missing_patterns<'a>(
         };
 
         if let Some(&existing_idx) = missing_pattern_index.get(pattern_id.as_str()) {
-            // Realtime feeds can provide partial stop updates. Geometry is static, so
-            // choose the most complete representative for each new itinerary pattern
-            // instead of whichever AHashMap entry happens to be visited first.
+            // The key includes the exact ordered stop list, so representatives
+            // with the same key have identical segment indexing.
             if stop_count > missing_patterns[existing_idx].trajectory_stop_count {
                 missing_patterns[existing_idx] = candidate;
             }
@@ -636,11 +628,11 @@ fn process_trip_updates(
 
         let pattern_id = pattern_id_for_trip(
             aspenised_data,
-            trip_update,
             context.trip_id,
             context.route_id,
+            &trajectory_stops,
         );
-        let Some(&pattern_idx) = pattern_map.get(pattern_id.as_ref()) else {
+        let Some(&pattern_idx) = pattern_map.get(pattern_id.as_str()) else {
             // A shape-backed missing pattern stays missing if its DB fetch failed.
             // This prevents a transient database failure from permanently caching a
             // straight line under the canonical itinerary-pattern ID.
@@ -680,18 +672,18 @@ fn process_trip_updates(
 }
 
 fn trajectory_stop_times(stop_time_update: &AspenisedStopTimeUpdate) -> Option<(i64, i64)> {
-    let arrival_time = stop_time_update
+    let arrival = stop_time_update
         .arrival
         .as_ref()
-        .and_then(|arrival| arrival.time)
-        .unwrap_or(0);
-    let departure_time = stop_time_update
+        .and_then(|event| event.time)
+        .filter(|time| *time != 0);
+    let departure = stop_time_update
         .departure
         .as_ref()
-        .and_then(|departure| departure.time)
-        .unwrap_or(arrival_time);
+        .and_then(|event| event.time)
+        .filter(|time| *time != 0);
 
-    (arrival_time != 0 || departure_time != 0).then_some((arrival_time, departure_time))
+    Some((arrival.or(departure)?, departure.or(arrival)?))
 }
 
 fn collect_trajectory_stops(
@@ -847,24 +839,60 @@ fn trip_short_name(
         })
 }
 
-fn pattern_id_for_trip<'a>(
-    aspenised_data: &'a AspenisedData,
-    trip_update: &catenary::aspen_dataset::AspenisedTripUpdate,
+// Version the key so old persisted geometry cannot match a new trajectory.
+// Geometry segment indices are local to the *filtered* stop list, not to the
+// itinerary. Two trips sharing an itinerary may report different suffixes,
+// omit intermediate stops, or have different stop order.
+pub(crate) const TRAJECTORY_PATTERN_KEY_PREFIX: &str = "stop-list-v2:";
+
+fn trajectory_pattern_key<'a>(
+    route_id: &str,
+    itinerary_id: Option<&str>,
+    trip_id: &str,
+    stops: impl IntoIterator<Item = (Option<u16>, Option<&'a str>)>,
+) -> String {
+    let mut key = String::from(TRAJECTORY_PATTERN_KEY_PREFIX);
+    // Length prefixes make the encoding unambiguous even if a GTFS ID
+    // contains separators. Trips without a known itinerary must not share
+    // geometry merely because they have the same route and direction.
+    let (kind, base) = match itinerary_id {
+        Some(id) => ('i', id),
+        None => ('t', trip_id),
+    };
+    write!(&mut key, "{}:{}{}{}:{}", route_id.len(), route_id, kind, base.len(), base)
+        .expect("writing to String cannot fail");
+    for (sequence, stop_id) in stops {
+        match sequence {
+            Some(sequence) => write!(&mut key, ";s{sequence}").expect("writing to String cannot fail"),
+            None => key.push_str(";n"),
+        }
+        match stop_id {
+            Some(id) => write!(&mut key, ":{}:{}", id.len(), id).expect("writing to String cannot fail"),
+            None => key.push_str(":-"),
+        }
+    }
+    key
+}
+
+fn pattern_id_for_trip(
+    aspenised_data: &AspenisedData,
     trip_id: &str,
     route_id: &str,
-) -> Cow<'a, str> {
-    aspenised_data
+    trajectory_stops: &[(&AspenisedStopTimeUpdate, i64, i64)],
+) -> String {
+    let itinerary_id = aspenised_data
         .compressed_trip_internal_cache
         .compressed_trips
         .get(trip_id)
-        .map(|trip| Cow::Borrowed(trip.itinerary_pattern_id.as_str()))
-        .unwrap_or_else(|| {
-            Cow::Owned(format!(
-                "{}_dir_{}",
-                route_id,
-                trip_update.trip.direction_id.unwrap_or(0)
-            ))
-        })
+        .map(|trip| trip.itinerary_pattern_id.as_str());
+    trajectory_pattern_key(
+        route_id,
+        itinerary_id,
+        trip_id,
+        trajectory_stops
+            .iter()
+            .map(|(stop, _, _)| (stop.stop_sequence, stop.stop_id.as_deref())),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1182,4 +1210,63 @@ fn parse_start_time(time_str: &str) -> Option<i32> {
     let mins: i32 = parts.next()?.parse().ok()?;
     let secs: i32 = parts.next()?.parse().ok()?;
     Some(hrs * 3600 + mins * 60 + secs)
+}
+
+#[cfg(test)]
+mod stop_list_geometry_tests {
+    use super::trajectory_pattern_key;
+
+    #[test]
+    fn bart_suffix_cannot_reuse_origin_geometry() {
+        let full = [
+            (Some(1), Some("Daly City")),
+            (Some(2), Some("Balboa Park")),
+            (Some(16), Some("Fremont")),
+            (Some(17), Some("Warm Springs")),
+            (Some(18), Some("Milpitas")),
+            (Some(19), Some("Berryessa")),
+        ];
+        let suffix = &full[2..];
+        let key = |trip, stops: &[(Option<u16>, Option<&str>)]| {
+            trajectory_pattern_key("BA:Green-N", Some("green-pattern"), trip, stops.iter().copied())
+        };
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(key("13:40", &full), ("Daly City", "Balboa Park"));
+        assert!(cache.get(&key("14:00", suffix)).is_none());
+        cache.insert(key("14:00", suffix), ("Fremont", "Warm Springs"));
+        assert_eq!(cache.get(&key("14:20", suffix)), Some(&("Fremont", "Warm Springs")));
+        assert_eq!(cache.get(&key("14:20", &full)), Some(&("Daly City", "Balboa Park")));
+    }
+
+    #[test]
+    fn equal_length_different_stops_and_repeated_stops_are_distinct() {
+        let key = |stops: &[(Option<u16>, Option<&str>)]| {
+            trajectory_pattern_key("route", Some("itinerary"), "trip", stops.iter().copied())
+        };
+        let origin = [(Some(1), Some("A")), (Some(2), Some("B"))];
+        let suffix = [(Some(3), Some("C")), (Some(4), Some("D"))];
+        let repeated = [(Some(3), Some("A")), (Some(4), Some("B"))];
+        let reversed = [origin[1], origin[0]];
+        assert_ne!(key(&origin), key(&suffix));
+        assert_ne!(key(&origin), key(&repeated));
+        assert_ne!(key(&origin), key(&reversed));
+        assert_ne!(key(&origin), key(&[(Some(1), Some("A")), (Some(3), Some("B"))]));
+    }
+
+    #[test]
+    fn unknown_itineraries_are_isolated_by_trip_and_ids_are_unambiguous() {
+        let stops = [(None, Some("A")), (None, Some("B"))];
+        assert_ne!(
+            trajectory_pattern_key("route", None, "trip-a", stops),
+            trajectory_pattern_key("route", None, "trip-b", stops)
+        );
+        assert_ne!(
+            trajectory_pattern_key("route", Some("pattern"), "trip", [(None, Some("A;n:1:B"))]),
+            trajectory_pattern_key("route", Some("pattern"), "trip", stops)
+        );
+        assert_ne!(
+            trajectory_pattern_key("route", Some("pattern"), "trip", [(None, None)]),
+            trajectory_pattern_key("route", Some("pattern"), "trip", [(None, Some(""))])
+        );
+    }
 }
