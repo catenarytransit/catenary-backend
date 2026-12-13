@@ -1,4 +1,4 @@
-use catenary_time::US::Pacific;
+use catenary::time_compat::US::Pacific;
 use chrono::{TimeZone, Utc};
 use futures::stream::{self, StreamExt};
 use gtfs_realtime::FeedEntity;

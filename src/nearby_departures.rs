@@ -2259,8 +2259,8 @@ async fn fetch_chateau_data(
                     let is_last_stop = row.stop_sequence == itinerary_meta.row_count - 1;
 
                     for date in &valid_service_dates {
-                        let tz = catenary_time::Tz::from_str_insensitive(&itinerary_meta.timezone)
-                            .unwrap_or(catenary_time::UTC);
+                        let tz = catenary::time_compat::Tz::from_str_insensitive(&itinerary_meta.timezone)
+                            .unwrap_or(catenary::time_compat::UTC);
                         let midnight_ts = tz
                             .from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
                             .single()
@@ -2341,7 +2341,7 @@ async fn fetch_chateau_data(
                                                         .or(static_stop.interpolated_time_since_start)
                                                         .unwrap_or(0);
 
-                                                     let tz = catenary_time::Tz::from_str_insensitive(&itinerary_meta.timezone).unwrap_or(catenary_time::UTC);
+                                                     let tz = catenary::time_compat::Tz::from_str_insensitive(&itinerary_meta.timezone).unwrap_or(catenary::time_compat::UTC);
 
                                                      let implied_start_timestamp = (u_time as i64) - (trip.start_time as i64 + offset as i64);
                                                      // Allow for up to 20 hours of delay/early carrying over days, though matching exact date is usually enough
@@ -2533,8 +2533,8 @@ async fn fetch_chateau_data(
             let timezone = stop_full_info_map
                 .get(anchor)
                 .and_then(|stop| stop.timezone.as_deref())
-                .and_then(|tz| catenary_time::Tz::from_str_insensitive(tz).ok())
-                .unwrap_or(catenary_time::UTC);
+                .and_then(|tz| catenary::time_compat::Tz::from_str_insensitive(tz).ok())
+                .unwrap_or(catenary::time_compat::UTC);
             datetime.with_timezone(&timezone).date_naive()
         });
         let agency_name = route

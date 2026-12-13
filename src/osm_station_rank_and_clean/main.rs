@@ -8,7 +8,6 @@ use ranking_region::{GreaterLondon, RankingRegion};
 
 use catenary::models::*;
 use catenary::postgres_tools::make_async_pool;
-use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use futures::StreamExt;
@@ -440,7 +439,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .unwrap_or(0)
         + 1;
 
-    let run_start_time = catenary_time::utc_now();
+    let run_start_time = jiff::Timestamp::now();
     let new_run = OsmStationsRankingRunInsert {
         run_id,
         time_start: run_start_time,
@@ -1118,42 +1117,40 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         run_id
     );
     use diesel_async::AsyncConnection;
-    conn.transaction::<_, Box<dyn Error + Send + Sync>, _>(|tx| {
-        Box::pin(async move {
-            // Update run as ended
-            diesel::update(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.eq(run_id)))
-                .set((
-                    runs_dsl::time_end.eq(catenary_time::utc_now()),
-                    runs_dsl::allowed_spatial_query.eq(true),
-                ))
-                .execute(tx)
-                .await?;
+    conn.transaction::<_, Box<dyn Error + Send + Sync>, _>(async move |tx| {
+        // Update run as ended
+        diesel::update(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.eq(run_id)))
+            .set((
+                runs_dsl::time_end.eq(jiff::Timestamp::now()),
+                runs_dsl::allowed_spatial_query.eq(true),
+            ))
+            .execute(tx)
+            .await?;
 
-            // Set allowed_spatial_query = true for the current run's rows
-            diesel::update(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.eq(run_id)))
-                .set(ranked_dsl::allowed_spatial_query.eq(true))
-                .execute(tx)
-                .await?;
+        // Set allowed_spatial_query = true for the current run's rows
+        diesel::update(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.eq(run_id)))
+            .set(ranked_dsl::allowed_spatial_query.eq(true))
+            .execute(tx)
+            .await?;
 
-            // Delete old runs' rows from gtfs.osm_stations_ranked
-            diesel::delete(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.ne(run_id)))
-                .execute(tx)
-                .await?;
+        // Delete old runs' rows from gtfs.osm_stations_ranked
+        diesel::delete(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.ne(run_id)))
+            .execute(tx)
+            .await?;
 
-            // Delete old runs from gtfs.osm_stations_ranking_runs
-            diesel::delete(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.ne(run_id)))
-                .execute(tx)
-                .await?;
+        // Delete old runs from gtfs.osm_stations_ranking_runs
+        diesel::delete(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.ne(run_id)))
+            .execute(tx)
+            .await?;
 
-            Ok(())
-        })
+        Ok(())
     })
     .await?;
 
-    let duration = catenary_time::utc_now() - run_start_time;
+    let duration = jiff::Timestamp::now().duration_since(run_start_time);
     println!(
         "Ranking run completed successfully in {}s.",
-        duration.num_seconds()
+        duration.as_secs()
     );
     Ok(())
 }

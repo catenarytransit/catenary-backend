@@ -118,8 +118,8 @@ struct WriteCalendar<'a> {
     friday: &'a bool,
     saturday: &'a bool,
     sunday: &'a bool,
-    gtfs_start_date: &'a chrono::NaiveDate,
-    gtfs_end_date: &'a chrono::NaiveDate,
+    gtfs_start_date: &'a jiff::civil::Date,
+    gtfs_end_date: &'a jiff::civil::Date,
     chateau: &'a String,
 }
 
@@ -151,7 +151,7 @@ pub async fn insert_calendar(conn: &mut AsyncPgConnection, source_id: i32, rows:
 struct WriteCalendarDate<'a> {
     source_id: i32,
     service_id: &'a String,
-    gtfs_date: &'a chrono::NaiveDate,
+    gtfs_date: &'a jiff::civil::Date,
     exception_type: &'a i16,
     chateau: &'a String,
 }
@@ -657,8 +657,8 @@ struct WriteFeedInfo<'a> {
     feed_publisher_name: &'a String,
     feed_publisher_url: &'a String,
     feed_lang: &'a String,
-    feed_start_date: Option<&'a chrono::NaiveDate>,
-    feed_end_date: Option<&'a chrono::NaiveDate>,
+    feed_start_date: Option<&'a jiff::civil::Date>,
+    feed_end_date: Option<&'a jiff::civil::Date>,
     feed_version: Option<&'a String>,
     chateau: &'a String,
     default_lang: Option<&'a String>,

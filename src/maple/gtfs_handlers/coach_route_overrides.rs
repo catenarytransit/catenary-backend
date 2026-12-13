@@ -1,6 +1,6 @@
 //! Declarative Maple GTFS coach classification. Loaded per ingest, not compiled in.
 use anyhow::{Context, Result};
-use gtfs_structures::{Gtfs, RouteType};
+use gtfs_structures::{ExtendedRouteType, Gtfs, RouteType};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -39,8 +39,7 @@ impl CoachRouteOverrides {
 
     /// Preserve trains (including FlixTrain), metro, ferries and other non-road routes.
     fn is_bus(route_type: &RouteType) -> bool {
-        matches!(route_type, RouteType::Bus | RouteType::Coach)
-            || matches!(route_type, RouteType::Other(n) if (200..=209).contains(n) || (700..=716).contains(n) || *n == 800)
+        matches!(catenary::enum_to_int::route_type_to_int(route_type), 3 | 200)
     }
 
     pub fn apply(&self, feed_id: &str, chateau: &str, gtfs: &mut Gtfs) -> usize {
@@ -90,8 +89,8 @@ impl CoachRouteOverrides {
                 .is_some_and(|id| agency_ids.contains(id))
                 || (route.agency_id.is_none() && single_agency);
             if whole_feed || chateau_buses || matching_agency {
-                if route.route_type != RouteType::Coach {
-                    route.route_type = RouteType::Coach;
+                if route.route_type != RouteType::Extended(ExtendedRouteType::Coach) {
+                    route.route_type = RouteType::Extended(ExtendedRouteType::Coach);
                     changed += 1;
                 }
             }
@@ -107,6 +106,8 @@ mod tests {
     fn preserves_non_bus_modes() {
         assert!(CoachRouteOverrides::is_bus(&RouteType::Bus));
         assert!(CoachRouteOverrides::is_bus(&RouteType::Other(701)));
+        assert!(CoachRouteOverrides::is_bus(&RouteType::Extended(ExtendedRouteType::RegionalBus)));
+        assert!(!CoachRouteOverrides::is_bus(&RouteType::Extended(ExtendedRouteType::HighSpeedRail)));
         assert!(!CoachRouteOverrides::is_bus(&RouteType::Rail));
         assert!(!CoachRouteOverrides::is_bus(&RouteType::Other(100)));
         assert!(!CoachRouteOverrides::is_bus(&RouteType::Ferry));
