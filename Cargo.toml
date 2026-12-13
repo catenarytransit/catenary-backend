@@ -93,7 +93,7 @@ seahash = "4.1.0"
 dmfr = "0.2"
 chateau = { git = "https://github.com/catenarytransit/chateau" }
 unwire-gtfs-rt = { git = "https://github.com/catenarytransit/unwire-gtfs-rt", rev = "668ac91545e2ed38c3adfe784daa89ca408d2f49" }
-rtc-quebec-gtfs-rt = "0.6.0"
+rtc-quebec-gtfs-rt = { git = "https://github.com/catenarytransit/rtc_quebec_gtfs_rt", rev = "6b0f57c23f85dd8103ccfcec3a27f268b50d0116", version = "0.6.0" }
 dmfr-dataset-reader = "0.2.5"
 uuid = { version = "1.15", features = ["v4", "fast-rng", "macro-diagnostics"] }
 zip = "9.4"
@@ -165,7 +165,7 @@ simple-server-timing-header = "0.1.1"
 osmpbfreader = { version = "0.19.1", features = ["serde"] }
 mime = "0.3.17"
 gtfs-realtime = "0.2.0"
-via-rail-gtfsrt = { git = "https://github.com/catenarytransit/via-rail-gtfsrt", rev = "4984295f31c811d822b18b657f983b5e307e48bb", version = "0.4.0" }
+via-rail-gtfsrt = { git = "https://github.com/catenarytransit/via-rail-gtfsrt", rev = "010b79f5b24adc467aed1c5c8bf071c04e5667f6", version = "0.4.0" }
 wyhash2 = "0.2.1"
 console-subscriber = "0.5.0"
 strumbra = "0.6.0"
@@ -199,7 +199,7 @@ redis = { version = "0.32.7" }
 hex = { version = "0.4.3", features = ["serde"] }
 sha2 = "0.11"
 blake3 = "1"
-nictd-gtfs-rt = "0.4.2"
+nictd-gtfs-rt = { git = "https://github.com/catenarytransit/nictd-gtfs-rt", rev = "aaaa49101fdedef55fb2adc70ff0486ec74c033c", version = "0.4.2" }
 geohash = "0.13"
 spade = "2.15.1"
 delaunator = "1.0.2"
