@@ -978,25 +978,23 @@ pub async fn refresh_unified_agency_ids(
 
         updated += conn
             .build_transaction()
-            .run::<usize, diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    upsert_unified_agencies(conn, &unified_agency_rows).await?;
+            .run::<usize, diesel::result::Error, _>(async move |conn| {
+                upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
-                    let mut updated_in_chunk = 0usize;
-                    for (static_onestop_id, attempt_id, agency_id, unified_agency_id) in
-                        pending_updates
-                    {
-                        let source_id = catenary::source_writers::require(conn, &static_onestop_id, &attempt_id).await?;
-                        updated_in_chunk += diesel::sql_query("SELECT gtfs.source_set_agency_unified($1,$2,$3) AS affected")
-                            .bind::<diesel::sql_types::Integer,_>(source_id)
-                            .bind::<Text,_>(agency_id)
-                            .bind::<Text,_>(unified_agency_id)
-                            .get_result::<catenary::source_writers::Affected>(conn)
-                            .await?.count();
-                    }
+                let mut updated_in_chunk = 0usize;
+                for (static_onestop_id, attempt_id, agency_id, unified_agency_id) in
+                    pending_updates
+                {
+                    let source_id = catenary::source_writers::require(conn, &static_onestop_id, &attempt_id).await?;
+                    updated_in_chunk += diesel::sql_query("SELECT gtfs.source_set_agency_unified($1,$2,$3) AS affected")
+                        .bind::<diesel::sql_types::Integer,_>(source_id)
+                        .bind::<Text,_>(agency_id)
+                        .bind::<Text,_>(unified_agency_id)
+                        .get_result::<catenary::source_writers::Affected>(conn)
+                        .await?.count();
+                }
 
-                    Ok(updated_in_chunk)
-                })
+                Ok(updated_in_chunk)
             })
             .await?;
 

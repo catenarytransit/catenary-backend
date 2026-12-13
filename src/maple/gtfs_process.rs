@@ -2590,19 +2590,17 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
+            .run::<(), diesel::result::Error, _>(async move |conn| {
 
-                    // Insert or refresh the referenced parent rows before writing agencies, so
-                    // agencies.unified_agency_id never points at a missing unified agency.
-                    upsert_unified_agencies(conn, &unified_agency_rows).await?;
+                // Insert or refresh the referenced parent rows before writing agencies, so
+                // agencies.unified_agency_id never points at a missing unified agency.
+                upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
-                    for agency_chunk in agency_rows.chunks(1_000) {
-                        catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
-                    }
+                for agency_chunk in agency_rows.chunks(1_000) {
+                    catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
 
@@ -2883,16 +2881,14 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for dir_chunk in d_final.chunks(100) {
-                        catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
-                    }
-                    for dir_chunk in d_rows {
-                        catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
-                    }
-                    Ok(())
-                })
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for dir_chunk in d_final.chunks(100) {
+                    catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
+                }
+                for dir_chunk in d_rows {
+                    catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
+                }
+                Ok(())
             })
             .await?;
     }
@@ -2993,18 +2989,16 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for itinerary_chunk in t_final.chunks(1000) {
-                        catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
-                    }
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for itinerary_chunk in t_final.chunks(1000) {
+                    catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
+                }
 
-                    for itinerary_chunk in t_rows {
-                        catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
-                    }
+                for itinerary_chunk in t_rows {
+                    catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
     }
@@ -3018,10 +3012,8 @@ pub async fn gtfs_process_feed(
         println!("Writing Maple Syrup v2 for {}", feed_id);
         let mut conn = conn_pool.get().await?;
         conn.build_transaction()
-            .run::<(), anyhow::Error, _>(|conn| {
-                Box::pin(async {
-                    maple_syrup::v2::persist(conn, source_id, &reduction).await
-                })
+            .run::<(), anyhow::Error, _>(async |conn| {
+                maple_syrup::v2::persist(conn, source_id, &reduction).await
             })
             .await?;
         println!(
@@ -3086,14 +3078,12 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for trip_chunk in t_final {
-                        catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
-                    }
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for trip_chunk in t_final {
+                    catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
     }
@@ -3313,13 +3303,11 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for route_chunk in routes_pg.chunks(50) {
-                        catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
-                    }
-                    Ok(())
-                })
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for route_chunk in routes_pg.chunks(50) {
+                    catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
+                }
+                Ok(())
             })
             .await?;
     }
