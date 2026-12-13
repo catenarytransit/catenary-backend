@@ -15,7 +15,7 @@ pub async fn telecharger_gtfs(
     client: reqwest::Client,
 ) -> Result<Vec<u8>, Box<dyn Error + Sync + Send>> {
     // --- 1. Génération du Hash ---
-    let now = catenary_time::utc_now();
+    let now = catenary::time_compat::utc_now();
     let date_iso8601 = now.format("%Y%m%dT%H%MZ").to_string();
     let salted_secret = format!("{}{}", secret, date_iso8601);
     let mut hasher = Sha256::new();

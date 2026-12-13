@@ -3,7 +3,7 @@ use catenary::CalendarUnified;
 use catenary::aspen_dataset::AspenisedStopTimeUpdate;
 use catenary::compact_formats::CompactItineraryPatternRow;
 use catenary::models::{CompressedTrip, ItineraryPatternMeta};
-use catenary_time::Tz;
+use catenary::time_compat::Tz;
 use chrono::{Datelike, TimeZone, Utc};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -69,7 +69,9 @@ pub fn calculate_delay(
                                     .chain(relevant_stop_rows)
                                     .find(|itinerary_row| {
                                         stu.stop_sequence
-                                            == Some(itinerary_row.stop_sequence as u16)
+                                            == Some(itinerary_row.gtfs_stop_sequence as u16)
+                                            || stu.stop_sequence
+                                                == Some(itinerary_row.stop_sequence as u16)
                                     }),
                             },
                         };
@@ -94,7 +96,7 @@ pub fn calculate_delay(
                                                 Some(timescheduled) => {
                                                     let mut guesses_date_times = vec![];
 
-                                                    let now = catenary_time::utc_now();
+                                                    let now = catenary::time_compat::utc_now();
 
                                                     let now_in_tz =
                                                         now.with_timezone(&timezone.unwrap());
