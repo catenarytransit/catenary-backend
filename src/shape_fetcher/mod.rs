@@ -180,7 +180,7 @@ pub async fn insert_tile(
     z: u8,
     category: Category,
     mvt_data: Vec<u8>,
-    added_time: chrono::DateTime<chrono::Utc>,
+    added_time: jiff::Timestamp,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tile_category = tile_category_to_number(&category);
 
