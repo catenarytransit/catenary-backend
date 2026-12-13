@@ -37,7 +37,7 @@ pub async fn insert_tile(
             x: x,
             y: y,
             mvt_data: data,
-            added_time: catenary::time_compat::utc_now(),
+            added_time: jiff::Timestamp::now(),
         })
         .execute(conn)
         .await?;

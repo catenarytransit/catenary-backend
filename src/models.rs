@@ -2,7 +2,6 @@
 // Catenary Transit Initiatives
 // Attribution cannot be removed
 
-use chrono::Utc;
 use compact_str::CompactString;
 use diesel::pg::Pg;
 use diesel::prelude::*;
@@ -534,7 +533,7 @@ pub struct TileStorage {
     pub x: i32,
     pub y: i32,
     pub mvt_data: Vec<u8>,
-    pub added_time: chrono::DateTime<chrono::Utc>,
+    pub added_time: jiff::Timestamp,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone, Serialize, Deserialize)]
@@ -581,7 +580,7 @@ pub struct OsmStationImport {
     pub import_id: i32,
     pub file_name: String,
     pub file_hash: String,
-    pub imported_at: chrono::DateTime<chrono::Utc>,
+    pub imported_at: jiff::Timestamp,
     pub station_count: i32,
 }
 
@@ -666,8 +665,8 @@ pub struct OsmStationRankedInsert {
 #[diesel(table_name = crate::schema::gtfs::osm_stations_ranking_runs)]
 pub struct OsmStationsRankingRunInsert {
     pub run_id: i32,
-    pub time_start: chrono::DateTime<chrono::Utc>,
-    pub time_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub time_start: jiff::Timestamp,
+    pub time_end: Option<jiff::Timestamp>,
     pub allowed_spatial_query: bool,
 }
 
