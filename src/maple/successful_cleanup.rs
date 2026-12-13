@@ -86,7 +86,7 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
         .select(IngestedStatic::as_select())
         .load::<IngestedStatic>(&mut conn)
         .await?;
-    let today = catenary::time_compat::utc_now().naive_utc().date();
+    let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
     let Some(plan) = assign_production_tables::successful_cleanup_plan(feed_id, &attempts, today)
     else {
         println!("Skipping {feed_id}: no completed production schedule or assignment pending");

@@ -626,8 +626,8 @@ pub fn make_calendar_structure_from_pg_single_chateau(
                 id: calendar.service_id.clone(),
                 general_calendar: Some(GeneralCalendar {
                     days: make_weekdays(&calendar),
-                    start_date: calendar.gtfs_start_date,
-                    end_date: calendar.gtfs_end_date,
+                    start_date: gtfs_date_to_chrono(calendar.gtfs_start_date),
+                    end_date: gtfs_date_to_chrono(calendar.gtfs_end_date),
                 }),
                 exceptions: None,
             },
@@ -646,10 +646,10 @@ pub fn make_calendar_structure_from_pg_single_chateau(
                 let mut calendar_unified = oe.get_mut();
 
                 if let Some(entry) = &mut calendar_unified.exceptions {
-                    entry.insert(calendar_date.gtfs_date, exception_number);
+                    entry.insert(gtfs_date_to_chrono(calendar_date.gtfs_date), exception_number);
                 } else {
                     calendar_unified.exceptions = Some(BTreeMap::from_iter([(
-                        calendar_date.gtfs_date,
+                        gtfs_date_to_chrono(calendar_date.gtfs_date),
                         exception_number,
                     )]));
                 }
@@ -671,7 +671,7 @@ impl CalendarUnified {
             id: x.service_id.clone(),
             general_calendar: None,
             exceptions: Some(std::collections::BTreeMap::from_iter([(
-                x.gtfs_date,
+                gtfs_date_to_chrono(x.gtfs_date),
                 match x.exception_type {
                     1 => gtfs_structures::Exception::Added,
                     2 => gtfs_structures::Exception::Deleted,
@@ -978,8 +978,8 @@ pub fn make_calendar_structure_from_pg(
                     id: calendar.service_id.clone(),
                     general_calendar: Some(crate::GeneralCalendar {
                         days: make_weekdays(&calendar),
-                        start_date: calendar.gtfs_start_date,
-                        end_date: calendar.gtfs_end_date,
+                        start_date: gtfs_date_to_chrono(calendar.gtfs_start_date),
+                        end_date: gtfs_date_to_chrono(calendar.gtfs_end_date),
                     }),
                     exceptions: None,
                 },
@@ -1016,10 +1016,10 @@ pub fn make_calendar_structure_from_pg(
                         let mut calendar_unified = oe.get_mut();
 
                         if let Some(entry) = &mut calendar_unified.exceptions {
-                            entry.insert(calendar_date.gtfs_date, exception_number);
+                            entry.insert(gtfs_date_to_chrono(calendar_date.gtfs_date), exception_number);
                         } else {
                             calendar_unified.exceptions = Some(BTreeMap::from_iter([(
-                                calendar_date.gtfs_date,
+                                gtfs_date_to_chrono(calendar_date.gtfs_date),
                                 exception_number,
                             )]));
                         }
@@ -1127,7 +1127,7 @@ pub async fn invalidate_etcd_client(
     *lock = None;
 }
 
-/// GTFS civil dates use Jiff; PostgreSQL and public schedule models retain Chrono.
+/// Compatibility conversion for remaining legacy schedule and wire date types.
 pub fn gtfs_date_to_chrono(date: jiff::civil::Date) -> chrono::NaiveDate {
     chrono::NaiveDate::from_ymd_opt(date.year() as i32, date.month() as u32, date.day() as u32)
         .expect("Jiff civil dates are representable by Chrono")
