@@ -4,7 +4,7 @@ use actix_web::{HttpResponse, Responder, web};
 use catenary::aspen_dataset::AspenisedVehiclePosition;
 use catenary::models::{BasicVehicleHistory, Route};
 use catenary::postgres_tools::CatenaryPostgresPool;
-use chrono::{Duration, LocalResult, NaiveDate, TimeZone};
+use jiff::{civil::Date, SignedDuration, tz::AmbiguousOffset};
 use compact_str::CompactString;
 use diesel::SelectableHelper;
 use diesel::prelude::*;
@@ -34,7 +34,7 @@ pub struct VehicleHistoryOfRouteQuery {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RouteHistoryRow {
-    operation_date: NaiveDate,
+    operation_date: Date,
     unix_start_time: Option<u64>,
     trip_id: String,
     route_id: String,
@@ -45,7 +45,7 @@ pub struct RouteHistoryRow {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct VehicleHistoryOfRouteRow {
-    operation_date: NaiveDate,
+    operation_date: Date,
     vehicle_label: String,
     trip_id: String,
     trip_short_name: Option<String>,
@@ -87,7 +87,7 @@ struct TripMetadata {
 
 #[derive(Clone, Debug)]
 struct EnrichedHistoryRow {
-    operation_date: NaiveDate,
+    operation_date: Date,
     start_time: Option<u32>,
     vehicle_label: String,
     trip_id: String,
@@ -191,14 +191,14 @@ fn required_parameter<'a>(
 fn parse_optional_date(
     value: Option<&str>,
     field_name: &str,
-) -> Result<Option<NaiveDate>, LookupError> {
+) -> Result<Option<Date>, LookupError> {
     let Some(value) = value else {
         return Ok(None);
     };
     let value = value.trim();
 
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(value, "%Y%m%d"))
+    Date::strptime("%Y-%m-%d", value)
+        .or_else(|_| Date::strptime("%Y%m%d", value))
         .map(Some)
         .map_err(|_| {
             LookupError::BadRequest(format!("{field_name} must use YYYY-MM-DD or YYYYMMDD"))
@@ -208,7 +208,7 @@ fn parse_optional_date(
 fn parse_date_range(
     start_date: Option<&str>,
     end_date: Option<&str>,
-) -> Result<(Option<NaiveDate>, Option<NaiveDate>), LookupError> {
+) -> Result<(Option<Date>, Option<Date>), LookupError> {
     let start_date = parse_optional_date(start_date, "start_date")?;
     let end_date = parse_optional_date(end_date, "end_date")?;
 
@@ -225,35 +225,27 @@ fn parse_date_range(
 }
 
 fn gtfs_start_time_to_unix_start_time(
-    operation_date: NaiveDate,
+    operation_date: Date,
     gtfs_start_time: u32,
-    timezone: &catenary_time::Tz,
+    timezone: &catenary::time_compat::Tz,
 ) -> Result<u64, LookupError> {
-    let local_noon = operation_date.and_hms_opt(12, 0, 0).ok_or_else(|| {
-        LookupError::Internal("Invalid vehicle history operation date".to_string())
-    })?;
-    let local_noon = match timezone.from_local_datetime(&local_noon) {
-        LocalResult::Single(noon) => noon,
-        LocalResult::Ambiguous(first, _) => first,
-        LocalResult::None => {
-            return Err(LookupError::Internal(
-                "Could not resolve local noon for the agency timezone".to_string(),
-            ));
-        }
+    let zone = timezone.jiff();
+    let ambiguous = zone.to_ambiguous_timestamp(operation_date.at(12, 0, 0, 0));
+    let noon = match ambiguous.offset() {
+        AmbiguousOffset::Gap { .. } => return Err(LookupError::Internal(
+            "Could not resolve local noon for the agency timezone".to_string(),
+        )),
+        _ => ambiguous.earlier().map_err(|_| LookupError::Internal(
+            "Could not resolve local noon for the agency timezone".to_string(),
+        ))?,
     };
-
-    // Resolve local noon first, then use the instant exactly 12 hours earlier as
-    // the service-day reference midnight. GTFS start_time remains elapsed seconds
-    // from that reference, including values greater than 24:00:00.
-    let reference_midnight = local_noon
-        .checked_sub_signed(Duration::hours(12))
-        .ok_or_else(|| {
-            LookupError::Internal("Vehicle history reference time overflowed".to_string())
-        })?;
+    // Preserve GTFS elapsed seconds from local noon minus twelve hours.
+    let reference_midnight = noon.checked_sub(SignedDuration::from_secs(12 * 3600))
+        .map_err(|_| LookupError::Internal("Vehicle history reference time overflowed".to_string()))?;
     let unix_start_time = reference_midnight
-        .checked_add_signed(Duration::seconds(i64::from(gtfs_start_time)))
-        .ok_or_else(|| LookupError::Internal("Vehicle history start time overflowed".to_string()))?
-        .timestamp();
+        .checked_add(SignedDuration::from_secs(i64::from(gtfs_start_time)))
+        .map_err(|_| LookupError::Internal("Vehicle history start time overflowed".to_string()))?
+        .as_second();
 
     u64::try_from(unix_start_time).map_err(|_| {
         LookupError::Internal("Vehicle history start time is before the Unix epoch".to_string())
@@ -796,8 +788,8 @@ enum HistoryLookup<'a> {
 async fn load_history(
     conn: &mut diesel_async::AsyncPgConnection,
     lookup: HistoryLookup<'_>,
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
+    start_date: Option<Date>,
+    end_date: Option<Date>,
 ) -> Result<Vec<BasicVehicleHistory>, LookupError> {
     use catenary::schema::gtfs::basic_vehicle_history;
 
@@ -1006,7 +998,7 @@ pub async fn vehicle_history_lookup(
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
-    let agency_timezone = match resolved_agency.timezone.parse::<catenary_time::Tz>() {
+    let agency_timezone = match resolved_agency.timezone.parse::<catenary::time_compat::Tz>() {
         Ok(timezone) => timezone,
         Err(_) => {
             return LookupError::Internal(format!(

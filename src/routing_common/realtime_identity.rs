@@ -12,7 +12,7 @@ use crate::routing_common::realtime_source::RoutingTripUpdate;
 use crate::routing_common::timetable::{
     DayIdx, LocationIdx, SourceIdx, TransportIdx, TripIdx, ZeroCopyTimetable,
 };
-use catenary_time::Tz;
+use catenary::time_compat::Tz;
 use chrono::{NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

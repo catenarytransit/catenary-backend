@@ -374,14 +374,12 @@ pub async fn stops_into_postgres_and_elastic(
     }
 
     conn.build_transaction()
-        .run::<(), diesel::result::Error, _>(|conn| {
-            Box::pin(async move {
-                for insertable_stops in stops_finished_chunks_array {
-                    catenary::source_writers::insert_stops(conn, source_id, &insertable_stops).await?;
-                }
+        .run::<(), diesel::result::Error, _>(async move |conn| {
+            for insertable_stops in stops_finished_chunks_array {
+                catenary::source_writers::insert_stops(conn, source_id, &insertable_stops).await?;
+            }
 
-                Ok(())
-            })
+            Ok(())
         })
         .await?;
 

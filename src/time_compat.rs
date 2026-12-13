@@ -1,4 +1,4 @@
-//! Jiff timezone rules with a Chrono bridge for existing DB/GTFS/wire types.
+//! Jiff 1.x compatibility conversions for existing Chrono DB/wire types.
 //! All rules come explicitly from jiff-tzdb, never host-dependent zoneinfo.
 use chrono::{Datelike, Offset, Timelike};
 use jiff::{

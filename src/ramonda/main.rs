@@ -498,7 +498,7 @@ async fn index(
 async fn index_root() -> HttpResponse {
     HttpResponse::Ok().body(format!(
         "Hello World from Catenary Ramonda! {}",
-        catenary_time::utc_now().to_rfc3339()
+        catenary::time_compat::utc_now().to_rfc3339()
     ))
 }
 
