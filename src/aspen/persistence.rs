@@ -286,6 +286,11 @@ pub fn load_trajectory_data(
             let mut decoder = flate2::read::ZlibDecoder::new(reader);
             let data: catenary::aspen_dataset::AspenTrajectoryStore =
                 decode_from_reader(&mut decoder)?;
+            if data.patterns.iter().any(|pattern| {
+                !pattern.pattern_id_str.as_str().starts_with(crate::trajectory::TRAJECTORY_PATTERN_KEY_PREFIX)
+            }) {
+                return Ok(None);
+            }
             let (data, static_changed) = compact_trajectory_store(data);
             if static_changed {
                 if let Err(error) = save_trajectory_data(chateau_id, &data, true) {
@@ -332,6 +337,13 @@ pub fn load_trajectory_data(
         pattern_to_trajectories: rt_data.pattern_to_trajectories,
         rtree_by_route_type: static_data.rtree_by_route_type,
     };
+    // Geometry from before stop-list versioning cannot be safely paired
+    // with the persisted realtime stop arrays. Rebuild on the next update.
+    if store.patterns.iter().any(|pattern| {
+        !pattern.pattern_id_str.as_str().starts_with(crate::trajectory::TRAJECTORY_PATTERN_KEY_PREFIX)
+    }) {
+        return Ok(None);
+    }
     let (store, static_changed) = compact_trajectory_store(store);
 
     if static_changed {
