@@ -5,6 +5,8 @@ on:
     paths:
       - 'src/aspen/**'
       - 'src/aspen_dataset.rs'
+      - 'src/time_compat.rs'
+      - 'crates/jiff-tzdb/**'
       - 'src/compact_formats.rs'
       - 'src/departure_realtime.rs'
       - 'src/departure_realtime_loader.rs'
@@ -18,6 +20,8 @@ on:
     paths:
       - 'src/aspen/**'
       - 'src/aspen_dataset.rs'
+      - 'src/time_compat.rs'
+      - 'crates/jiff-tzdb/**'
       - 'src/compact_formats.rs'
       - 'src/departure_realtime.rs'
       - 'src/departure_realtime_loader.rs'

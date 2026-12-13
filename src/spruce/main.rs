@@ -214,7 +214,7 @@ async fn index_live(
 async fn index_root() -> HttpResponse {
     HttpResponse::Ok().body(format!(
         "Hello World from Catenary Spruce! {}",
-        catenary_time::utc_now().to_rfc3339()
+        catenary::time_compat::utc_now().to_rfc3339()
     ))
 }
 
