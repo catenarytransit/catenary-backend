@@ -18,7 +18,14 @@ pub const ALLOWED_CHATEAUX: &[&str] = &[
     "busÉireann",
     "nederland",
     "danmark",
+    "san-francisco-bay-area",
 ];
+
+fn trajectory_route_allowed(chateau_id: &str, route_id: Option<&str>) -> bool {
+    ALLOWED_CHATEAUX.contains(&chateau_id)
+        && (chateau_id != "san-francisco-bay-area"
+            || route_id.is_some_and(|id| id.starts_with("BA:")))
+}
 
 pub use catenary::pasque::lib::TrajectorySubscriptionParams;
 pub use catenary::pasque::lib::TrajectoryWrapper;
@@ -241,6 +248,12 @@ pub async fn get_single_chateau_trajectories(
                             let mut filtered: Vec<_> = trajectories
                                 .into_par_iter()
                                 .filter_map(|mut traj| {
+                                    if !trajectory_route_allowed(
+                                        &chateau_clone,
+                                        traj.route_id.as_deref(),
+                                    ) {
+                                        return None;
+                                    }
                                     let mut keep = false;
                                     if traj.segments.is_empty() {
                                         for stop in &traj.stops {
@@ -543,6 +556,12 @@ pub async fn get_trajectories(
                                     let mut filtered: Vec<_> = trajectories
                                         .into_par_iter()
                                         .filter_map(|mut traj| {
+                                            if !trajectory_route_allowed(
+                                                &ch_clone2,
+                                                traj.route_id.as_deref(),
+                                            ) {
+                                                return None;
+                                            }
                                             let mut keep = false;
                                             if traj.segments.is_empty() {
                                                 for stop in &traj.stops {
@@ -757,4 +776,21 @@ pub async fn get_trajectories(
     }
 
     Ok(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bay_area_trajectories_are_bart_only() {
+        let chateau = "san-francisco-bay-area";
+        assert!(trajectory_route_allowed(chateau, Some("BA:1")));
+        assert!(!trajectory_route_allowed(chateau, Some("BA1")));
+        assert!(!trajectory_route_allowed(chateau, Some("SF:1")));
+        assert!(!trajectory_route_allowed(chateau, None));
+        assert!(trajectory_route_allowed("schweiz", Some("1")));
+        assert!(trajectory_route_allowed("schweiz", None));
+        assert!(!trajectory_route_allowed("other", Some("BA:1")));
+    }
 }
