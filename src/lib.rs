@@ -37,7 +37,6 @@ extern crate self as catenary;
 #[macro_use]
 extern crate diesel_derive_newtype;
 
-pub mod time_compat;
 pub mod departure_realtime;
 pub mod departure_realtime_loader;
 pub mod departures_shared;
@@ -45,6 +44,7 @@ pub mod formation_v1;
 pub mod nearby_departures;
 pub mod observability;
 pub mod sbb_formation_types;
+pub mod time_compat;
 #[macro_use]
 extern crate serde;
 
@@ -60,7 +60,6 @@ pub mod ip_to_location;
 pub mod map_layer_category;
 pub mod maple_syrup;
 pub mod maple_v2_reader;
-pub mod source_writers;
 pub mod models;
 pub mod mta_gtfs_rt;
 pub mod pasque;
@@ -69,6 +68,7 @@ pub mod postgres_tools;
 pub mod response_size;
 pub mod santa_cruz;
 pub mod schema;
+pub mod source_writers;
 pub mod validate_gtfs_rt;
 pub use crate::aspen::lib::RealtimeFeedMetadataEtcd;
 pub mod custom_alerts;
@@ -646,7 +646,10 @@ pub fn make_calendar_structure_from_pg_single_chateau(
                 let mut calendar_unified = oe.get_mut();
 
                 if let Some(entry) = &mut calendar_unified.exceptions {
-                    entry.insert(gtfs_date_to_chrono(calendar_date.gtfs_date), exception_number);
+                    entry.insert(
+                        gtfs_date_to_chrono(calendar_date.gtfs_date),
+                        exception_number,
+                    );
                 } else {
                     calendar_unified.exceptions = Some(BTreeMap::from_iter([(
                         gtfs_date_to_chrono(calendar_date.gtfs_date),
@@ -698,7 +701,10 @@ pub fn find_service_ranges(
     input_time: chrono::DateTime<chrono::Utc>,
     back_duration: chrono::Duration,
     forward_duration: chrono::Duration,
-) -> Vec<(chrono::NaiveDate, chrono::DateTime<catenary::time_compat::Tz>)> {
+) -> Vec<(
+    chrono::NaiveDate,
+    chrono::DateTime<catenary::time_compat::Tz>,
+)> {
     let start_chrono = input_time - back_duration;
 
     let additional_lookback = match &trip_instance.frequency {
@@ -754,7 +760,10 @@ pub fn find_service_ranges(
 
             (*nd, starting_time)
         })
-        .collect::<Vec<(chrono::NaiveDate, chrono::DateTime<catenary::time_compat::Tz>)>>();
+        .collect::<Vec<(
+            chrono::NaiveDate,
+            chrono::DateTime<catenary::time_compat::Tz>,
+        )>>();
 
     results
 }
@@ -1016,7 +1025,10 @@ pub fn make_calendar_structure_from_pg(
                         let mut calendar_unified = oe.get_mut();
 
                         if let Some(entry) = &mut calendar_unified.exceptions {
-                            entry.insert(gtfs_date_to_chrono(calendar_date.gtfs_date), exception_number);
+                            entry.insert(
+                                gtfs_date_to_chrono(calendar_date.gtfs_date),
+                                exception_number,
+                            );
                         } else {
                             calendar_unified.exceptions = Some(BTreeMap::from_iter([(
                                 gtfs_date_to_chrono(calendar_date.gtfs_date),
@@ -1157,15 +1169,22 @@ mod gtfs_date_migration_tests {
             exception_type: gtfs_structures::Exception::Added,
         };
         assert_eq!(gtfs_date_to_chrono(exception.date), day);
-        gtfs.calendar_dates.insert("added".to_string(), vec![exception]);
-        assert!(gtfs.trip_days("added", chrono_to_gtfs_date(day)).contains(&0));
+        gtfs.calendar_dates
+            .insert("added".to_string(), vec![exception]);
+        assert!(
+            gtfs.trip_days("added", chrono_to_gtfs_date(day))
+                .contains(&0)
+        );
     }
 
     #[test]
     fn civil_dates_round_trip_without_timezone_or_day_shift() {
         for (year, month, day) in [(2024, 2, 29), (2026, 1, 1), (2026, 12, 31)] {
             let chrono_date = chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
-            assert_eq!(gtfs_date_to_chrono(chrono_to_gtfs_date(chrono_date)), chrono_date);
+            assert_eq!(
+                gtfs_date_to_chrono(chrono_to_gtfs_date(chrono_date)),
+                chrono_date
+            );
         }
     }
 }

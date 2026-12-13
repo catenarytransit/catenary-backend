@@ -225,7 +225,9 @@ pub(crate) struct RouteMetadataLookup {
 }
 
 fn vehicle_route_ids(response: &GetVehicleLocationsResponse) -> BTreeSet<String> {
-    response.vehicle_positions.values()
+    response
+        .vehicle_positions
+        .values()
         .filter_map(|v| v.trip.as_ref()?.route_id.as_ref())
         .filter(|id| !id.is_empty())
         .cloned()
@@ -278,14 +280,28 @@ async fn load_route_metadata(
         // The wire identity is (chateau, route_id). In the rare case of
         // duplicate static rows, choose deterministically rather than
         // oscillating across query executions.
-        .order((r::route_id.asc(), r::onestop_feed_id.asc(), r::attempt_id.desc()))
+        .order((
+            r::route_id.asc(),
+            r::onestop_feed_id.asc(),
+            r::attempt_id.desc(),
+        ))
         .select((
-            r::route_id, r::short_name, r::long_name, r::color,
-            r::text_color, r::route_type, r::agency_id,
+            r::route_id,
+            r::short_name,
+            r::long_name,
+            r::color,
+            r::text_color,
+            r::route_type,
+            r::agency_id,
         ))
         .load::<(
-            String, Option<String>, Option<String>, Option<String>,
-            Option<String>, i16, Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i16,
+            Option<String>,
         )>(&mut *conn)
         .await?;
     let mut result = AHashMap::with_capacity(requested_ids.len());
@@ -317,7 +333,9 @@ async fn hydrate_chateau_map(
         match tokio::time::timeout(
             ROUTE_METADATA_TIMEOUT,
             load_route_metadata(pool, chateau_id, &ids),
-        ).await {
+        )
+        .await
+        {
             Ok(Ok(routes)) => RouteMetadataLookup::successful(ids, routes),
             Ok(Err(err)) => {
                 log::warn!("Spruce route metadata lookup failed for {chateau_id}: {err}");
@@ -612,8 +630,13 @@ impl BulkFetchCoordinator {
             // A stationary vehicle must still receive newly available or
             // changed colours. Bypass the timestamp shortcut when metadata
             // needs a refresh or retry.
-            let cached_last_updated_time_ms = previous.as_ref()
-                .filter(|data| data.route_lookup.as_ref().is_some_and(|lookup| now < lookup.refresh_after))
+            let cached_last_updated_time_ms = previous
+                .as_ref()
+                .filter(|data| {
+                    data.route_lookup
+                        .as_ref()
+                        .is_some_and(|lookup| now < lookup.refresh_after)
+                })
                 .map(|data| data.last_updated_time_ms);
             chateaus_to_fetch.push((chateau_id.clone(), cached_last_updated_time_ms, previous));
         }
@@ -800,7 +823,13 @@ impl BulkFetchCoordinator {
 
                             match response {
                                 Ok(Ok(Some(data))) => {
-                                    let hydrated = hydrate_chateau_map(&postgres_pool, &chateau_id, &data, previous.as_deref()).await;
+                                    let hydrated = hydrate_chateau_map(
+                                        &postgres_pool,
+                                        &chateau_id,
+                                        &data,
+                                        previous.as_deref(),
+                                    )
+                                    .await;
                                     return FetchResultMsg(chateau_id, Some(hydrated));
                                 }
                                 Ok(Ok(None)) => {
@@ -845,7 +874,13 @@ impl BulkFetchCoordinator {
 
                                 if let Ok(Ok(Some(data))) = response_retry {
                                     println!("DEBUG: Retry success for {}", chateau_id);
-                                    let hydrated = hydrate_chateau_map(&postgres_pool, &chateau_id, &data, previous.as_deref()).await;
+                                    let hydrated = hydrate_chateau_map(
+                                        &postgres_pool,
+                                        &chateau_id,
+                                        &data,
+                                        previous.as_deref(),
+                                    )
+                                    .await;
                                     return FetchResultMsg(chateau_id, Some(hydrated));
                                 } else {
                                     println!("DEBUG: Retry failed for {}", chateau_id);
@@ -1051,7 +1086,8 @@ impl Handler<FetchChateauNow> for BulkFetchCoordinator {
 
                 match response {
                     Ok(Ok(Some(data))) => {
-                        let hydrated = hydrate_chateau_map(&postgres_pool, &chateau_id, &data, None).await;
+                        let hydrated =
+                            hydrate_chateau_map(&postgres_pool, &chateau_id, &data, None).await;
                         return FetchResultMsg(chateau_id, Some(hydrated));
                     }
                     Ok(Ok(None)) => {
@@ -1088,7 +1124,8 @@ impl Handler<FetchChateauNow> for BulkFetchCoordinator {
                     .await;
 
                     if let Ok(Ok(Some(data))) = response_retry {
-                        let hydrated = hydrate_chateau_map(&postgres_pool, &chateau_id, &data, None).await;
+                        let hydrated =
+                            hydrate_chateau_map(&postgres_pool, &chateau_id, &data, None).await;
                         return FetchResultMsg(chateau_id, Some(hydrated));
                     } else {
                         if let Ok(mut cache_write) = aspen_endpoint_cache.write() {
@@ -1108,7 +1145,6 @@ impl Handler<FetchChateauNow> for BulkFetchCoordinator {
     }
 }
 
-
 #[cfg(test)]
 pub(crate) mod route_metadata_lookup_tests {
     use super::*;
@@ -1118,7 +1154,8 @@ pub(crate) mod route_metadata_lookup_tests {
             "trip": {"trip_id": "t", "route_id": "canonical"},
             "position": {"latitude": 34.0, "longitude": -118.0},
             "route_type": 3
-        })).unwrap();
+        }))
+        .unwrap();
         GetVehicleLocationsResponse {
             vehicle_positions: AHashMap::from([("v".to_owned(), vehicle)]),
             vehicle_route_cache: None,
@@ -1127,18 +1164,24 @@ pub(crate) mod route_metadata_lookup_tests {
         }
     }
 
-    pub(crate) fn lookup(response: &GetVehicleLocationsResponse, color: Option<&str>) -> RouteMetadataLookup {
+    pub(crate) fn lookup(
+        response: &GetVehicleLocationsResponse,
+        color: Option<&str>,
+    ) -> RouteMetadataLookup {
         let mut routes = AHashMap::new();
         if let Some(color) = color {
-            routes.insert("canonical".to_owned(), AspenisedVehicleRouteCache {
-                route_short_name: Some("42".into()),
-                route_long_name: Some("Downtown".into()),
-                route_colour: Some(color.into()),
-                route_text_colour: Some("ffffff".into()),
-                route_type: 3,
-                route_desc: None,
-                agency_id: Some("agency".into()),
-            });
+            routes.insert(
+                "canonical".to_owned(),
+                AspenisedVehicleRouteCache {
+                    route_short_name: Some("42".into()),
+                    route_long_name: Some("Downtown".into()),
+                    route_colour: Some(color.into()),
+                    route_text_colour: Some("ffffff".into()),
+                    route_type: 3,
+                    route_desc: None,
+                    agency_id: Some("agency".into()),
+                },
+            );
         }
         RouteMetadataLookup::successful(vehicle_route_ids(response), routes)
     }
@@ -1147,7 +1190,10 @@ pub(crate) mod route_metadata_lookup_tests {
     fn postgres_metadata_works_without_aspen_route_cache() {
         let response = response();
         assert!(response.vehicle_route_cache.is_none());
-        assert_eq!(vehicle_route_ids(&response), BTreeSet::from(["canonical".to_owned()]));
+        assert_eq!(
+            vehicle_route_ids(&response),
+            BTreeSet::from(["canonical".to_owned()])
+        );
         let map = precompute_chateau_map(&response, lookup(&response, Some("ff6600")));
         let style = &map.route_metadata.as_ref().unwrap()["canonical"];
         assert_eq!(style.color.as_deref(), Some("ff6600"));
@@ -1173,7 +1219,10 @@ pub(crate) mod route_metadata_lookup_tests {
         let old = lookup(&response, Some("ff6600"));
         let failed = RouteMetadataLookup::failed(vehicle_route_ids(&response), Some(&old));
         assert_eq!(failed.revision, old.revision);
-        assert!(Arc::ptr_eq(failed.routes.as_ref().unwrap(), old.routes.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            failed.routes.as_ref().unwrap(),
+            old.routes.as_ref().unwrap()
+        ));
         assert!(failed.refresh_after < old.refresh_after);
         let cold_failure = RouteMetadataLookup::failed(vehicle_route_ids(&response), None);
         assert!(cold_failure.routes.is_none());

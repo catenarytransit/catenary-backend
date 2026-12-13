@@ -255,7 +255,8 @@ impl LiveLocationsWebSocket {
         // A returning chateau starts with a fresh snapshot. This also bounds
         // per-connection tracking and prevents stale deltas after unsubscribe.
         self.sent_state.retain(|id, _| new_chateaus.contains(id));
-        self.pending_map_updates.retain(|id, _| new_chateaus.contains(id));
+        self.pending_map_updates
+            .retain(|id, _| new_chateaus.contains(id));
         self.subscribed_chateaus = new_chateaus;
 
         if chateaus_changed && self.trajectory_subscription.is_some() {
@@ -301,13 +302,15 @@ impl LiveLocationsWebSocket {
         let categories_sent: HashSet<String> = params.categories.iter().cloned().collect();
 
         let is_new_feed = response.last_updated_time_ms != last_sent_time;
-        let previous_metadata = sent_state_entry.as_ref()
+        let previous_metadata = sent_state_entry
+            .as_ref()
             .and_then(|state| state.route_metadata.as_ref());
         let metadata_refresh = params.include_route_metadata
             && (is_new_feed
                 || last_sent_bounds != Some(&params.bounds_input)
                 || last_sent_categories != Some(&categories_sent)
-                || previous_metadata.is_none_or(|sent| sent.revision != response.route_metadata_revision));
+                || previous_metadata
+                    .is_none_or(|sent| sent.revision != response.route_metadata_revision));
         let mut visible_routes = HashSet::<&str>::new();
         let mut has_any_updates = false;
 
@@ -382,18 +385,26 @@ impl LiveLocationsWebSocket {
             // so metadata-only changes reach stationary vehicles. Copy only
             // position tiles that the existing incremental protocol requires.
             if bounds.min_x <= bounds.max_x && bounds.min_y <= bounds.max_y {
-                for (&x, y_map) in precomputed_category.tiles.range(bounds.min_x..=bounds.max_x) {
+                for (&x, y_map) in precomputed_category
+                    .tiles
+                    .range(bounds.min_x..=bounds.max_x)
+                {
                     for (&y, vehicles) in y_map.range(bounds.min_y..=bounds.max_y) {
                         if metadata_refresh && response.route_metadata.is_some() {
-                            visible_routes.extend(vehicles.values().filter_map(|v| {
-                                v.trip.as_ref()?.route_id.as_deref()
-                            }));
+                            visible_routes.extend(
+                                vehicles
+                                    .values()
+                                    .filter_map(|v| v.trip.as_ref()?.route_id.as_deref()),
+                            );
                         }
                         let in_prev_bounds = prev_bounds_for_level.is_some_and(|pb| {
                             x >= pb.min_x && x <= pb.max_x && y >= pb.min_y && y <= pb.max_y
                         });
                         if emit_positions && (replace_all || !in_prev_bounds) {
-                            vehicles_by_tile.entry(x).or_default().insert(y, vehicles.clone());
+                            vehicles_by_tile
+                                .entry(x)
+                                .or_default()
+                                .insert(y, vehicles.clone());
                         }
                     }
                 }
@@ -449,7 +460,9 @@ impl LiveLocationsWebSocket {
                 Arc::new(next)
             } else {
                 // An unavailable source is not evidence that routes were deleted.
-                previous_metadata.map(|sent| Arc::clone(&sent.routes)).unwrap_or_default()
+                previous_metadata
+                    .map(|sent| Arc::clone(&sent.routes))
+                    .unwrap_or_default()
             };
             Some(SentRouteMetadata {
                 revision: response.route_metadata_revision,
@@ -459,15 +472,17 @@ impl LiveLocationsWebSocket {
             previous_metadata.cloned()
         };
 
-        if !has_any_updates && !metadata_refresh
-            && last_sent_categories == Some(&categories_sent) {
+        if !has_any_updates && !metadata_refresh && last_sent_categories == Some(&categories_sent) {
             return None;
         }
         // Offscreen-only changes advance state without an empty wire frame.
         let text = if has_any_updates {
             if each_chateau_response.categories.as_ref().is_some_and(|c| {
-                c.bus.is_none() && c.coach.is_none() && c.metro.is_none()
-                    && c.rail.is_none() && c.other.is_none()
+                c.bus.is_none()
+                    && c.coach.is_none()
+                    && c.metro.is_none()
+                    && c.rail.is_none()
+                    && c.other.is_none()
             }) {
                 each_chateau_response.categories = None;
             }
@@ -701,8 +716,12 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for LiveLocationsWebS
                         let new_chateaus: HashSet<String> =
                             params.chateaus.iter().cloned().collect();
                         self.map_update_generation = self.map_update_generation.wrapping_add(1);
-                        if self.client_viewport.as_ref().map(|p| p.include_route_metadata)
-                            != Some(params.include_route_metadata) {
+                        if self
+                            .client_viewport
+                            .as_ref()
+                            .map(|p| p.include_route_metadata)
+                            != Some(params.include_route_metadata)
+                        {
                             self.sent_state.clear();
                         }
                         self.client_viewport_v2 = None;
@@ -747,8 +766,12 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for LiveLocationsWebS
                             "spruce.map_requests",
                             &[("mode", "v2"), ("country", &self.country)],
                         );
-                        if self.client_viewport_v2.as_ref().map(|p| p.include_route_metadata)
-                            != Some(params.include_route_metadata) {
+                        if self
+                            .client_viewport_v2
+                            .as_ref()
+                            .map(|p| p.include_route_metadata)
+                            != Some(params.include_route_metadata)
+                        {
                             self.sent_state.clear();
                         }
                         self.client_viewport = None;
@@ -882,12 +905,16 @@ impl Handler<MapBuildEvent> for LiveLocationsWebSocket {
                 generation,
             } => {
                 if generation != self.map_update_generation
-                    || !self.subscribed_chateaus.contains(&chateau_id) {
+                    || !self.subscribed_chateaus.contains(&chateau_id)
+                {
                     return;
                 }
 
-                if self.sent_state.get(&chateau_id)
-                    .is_some_and(|current| current.timestamp > new_state.timestamp) {
+                if self
+                    .sent_state
+                    .get(&chateau_id)
+                    .is_some_and(|current| current.timestamp > new_state.timestamp)
+                {
                     return;
                 }
 
@@ -933,7 +960,10 @@ mod route_metadata_tests {
         source.insert("b".into(), style("#00ff00"));
         let (sent, first) = route_metadata_delta(HashSet::from(["a"]), &source, None);
         assert_eq!(first.len(), 1);
-        assert_eq!(first["a"].as_ref().unwrap().color.as_deref(), Some("#ff0000"));
+        assert_eq!(
+            first["a"].as_ref().unwrap().color.as_deref(),
+            Some("#ff0000")
+        );
         let (sent, unchanged) = route_metadata_delta(HashSet::from(["a"]), &source, Some(&sent));
         assert!(unchanged.is_empty());
         source.insert("a".into(), style("#0000ff"));
@@ -990,36 +1020,71 @@ mod route_metadata_tests {
     #[test]
     fn android_first_frame_has_postgres_route_metadata_without_aspen_cache() {
         let (_, text, sent) = LiveLocationsWebSocket::build_map_update_message_v2(
-            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(true), None,
-        ).unwrap();
+            "test".into(),
+            v2_snapshot(Some("ff6600")),
+            android_subscription(true),
+            None,
+        )
+        .unwrap();
         let frame: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
         assert_eq!(frame["type"], "map_update");
         let chateau = &frame["chateaus"]["test"];
-        let xs = chateau["categories"]["bus"]["vehicle_positions"].as_object().unwrap();
-        let vehicles = xs.values().next().unwrap().as_object().unwrap().values().next().unwrap();
+        let xs = chateau["categories"]["bus"]["vehicle_positions"]
+            .as_object()
+            .unwrap();
+        let vehicles = xs
+            .values()
+            .next()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
         let route_id = vehicles["v"]["trip"]["route_id"].as_str().unwrap();
         assert_eq!(route_id, "canonical");
         assert_eq!(chateau["route_metadata"][route_id]["color"], "ff6600");
         assert_eq!(chateau["route_metadata"][route_id]["text_color"], "ffffff");
-        assert!(LiveLocationsWebSocket::build_map_update_message_v2(
-            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(true), Some(sent),
-        ).is_none());
+        assert!(
+            LiveLocationsWebSocket::build_map_update_message_v2(
+                "test".into(),
+                v2_snapshot(Some("ff6600")),
+                android_subscription(true),
+                Some(sent),
+            )
+            .is_none()
+        );
         let (_, text, _) = LiveLocationsWebSocket::build_map_update_message_v2(
-            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(false), None,
-        ).unwrap();
+            "test".into(),
+            v2_snapshot(Some("ff6600")),
+            android_subscription(false),
+            None,
+        )
+        .unwrap();
         let frame: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
         assert!(frame["chateaus"]["test"].get("route_metadata").is_none());
-        assert_eq!(frame["chateaus"]["test"]["categories"]["bus"]["list_of_agency_ids"][0], "agency");
+        assert_eq!(
+            frame["chateaus"]["test"]["categories"]["bus"]["list_of_agency_ids"][0],
+            "agency"
+        );
     }
 
     #[test]
     fn late_postgres_colors_reach_stationary_vehicles_without_position_resend() {
         let (_, _, sent) = LiveLocationsWebSocket::build_map_update_message_v2(
-            "test".into(), v2_snapshot(None), android_subscription(true), None,
-        ).unwrap();
+            "test".into(),
+            v2_snapshot(None),
+            android_subscription(true),
+            None,
+        )
+        .unwrap();
         let (_, text, _) = LiveLocationsWebSocket::build_map_update_message_v2(
-            "test".into(), v2_snapshot(Some("ff6600")), android_subscription(true), Some(sent),
-        ).unwrap();
+            "test".into(),
+            v2_snapshot(Some("ff6600")),
+            android_subscription(true),
+            Some(sent),
+        )
+        .unwrap();
         let frame: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
         let chateau = &frame["chateaus"]["test"];
         assert!(chateau["categories"].is_null());

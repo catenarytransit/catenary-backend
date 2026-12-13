@@ -34,7 +34,6 @@ use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::route_id_transform;
 use catenary::schedule_filtering::include_only_route_types;
 use catenary::schedule_filtering::minimum_day_filter;
-use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use compact_str::CompactString;
 use diesel::ExpressionMethods;
 use diesel::QueryDsl;
@@ -46,6 +45,7 @@ use gtfs_structures::Gtfs;
 use gtfs_translations::TranslationResult;
 use gtfs_translations::translation_csv_text_to_translations;
 use itertools::Itertools;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use language_tags::LanguageTag;
 use prost::Message;
 use regex::Regex;
@@ -1439,9 +1439,11 @@ pub async fn gtfs_process_feed(
     // still supply coordinates when the stop is written to the database.
     let mut invalid_stop_coordinates = 0;
     for stop in gtfs.stops.values_mut() {
-        if stop.longitude.zip(stop.latitude).is_some_and(|(lon, lat)| {
-            !catenary::is_valid_gtfs_coordinate(lon, lat)
-        }) {
+        if stop
+            .longitude
+            .zip(stop.latitude)
+            .is_some_and(|(lon, lat)| !catenary::is_valid_gtfs_coordinate(lon, lat))
+        {
             let stop = std::sync::Arc::make_mut(stop);
             stop.longitude = None;
             stop.latitude = None;
@@ -1915,7 +1917,9 @@ pub async fn gtfs_process_feed(
 
                 if !is_rail {
                     route.short_name = Some(format!("ONTC {}", route.id));
-                    route.route_type = gtfs_structures::RouteType::Extended(gtfs_structures::ExtendedRouteType::Coach);
+                    route.route_type = gtfs_structures::RouteType::Extended(
+                        gtfs_structures::ExtendedRouteType::Coach,
+                    );
                 }
             }
 
@@ -2371,7 +2375,12 @@ pub async fn gtfs_process_feed(
         _ => 20,
     };
 
-    let mut gtfs = minimum_day_filter(gtfs, today.checked_sub(Span::new().days(number_of_days)).expect("valid GTFS filter horizon"));
+    let mut gtfs = minimum_day_filter(
+        gtfs,
+        today
+            .checked_sub(Span::new().days(number_of_days))
+            .expect("valid GTFS filter horizon"),
+    );
 
     println!(
         "Finished reading GTFS for {}, took {:?}",
@@ -2591,13 +2600,13 @@ pub async fn gtfs_process_feed(
 
         conn.build_transaction()
             .run::<(), diesel::result::Error, _>(async move |conn| {
-
                 // Insert or refresh the referenced parent rows before writing agencies, so
                 // agencies.unified_agency_id never points at a missing unified agency.
                 upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
                 for agency_chunk in agency_rows.chunks(1_000) {
-                    catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
+                    catenary::source_writers::insert_agencies(conn, source_id, agency_chunk)
+                        .await?;
                 }
 
                 Ok(())
@@ -2883,10 +2892,14 @@ pub async fn gtfs_process_feed(
         conn.build_transaction()
             .run::<(), diesel::result::Error, _>(async move |conn| {
                 for dir_chunk in d_final.chunks(100) {
-                    catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
+                    catenary::source_writers::insert_direction_pattern_meta(
+                        conn, source_id, dir_chunk,
+                    )
+                    .await?;
                 }
                 for dir_chunk in d_rows {
-                    catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
+                    catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk)
+                        .await?;
                 }
                 Ok(())
             })
@@ -2991,11 +3004,21 @@ pub async fn gtfs_process_feed(
         conn.build_transaction()
             .run::<(), diesel::result::Error, _>(async move |conn| {
                 for itinerary_chunk in t_final.chunks(1000) {
-                    catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
+                    catenary::source_writers::insert_itinerary_pattern_meta(
+                        conn,
+                        source_id,
+                        itinerary_chunk,
+                    )
+                    .await?;
                 }
 
                 for itinerary_chunk in t_rows {
-                    catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
+                    catenary::source_writers::insert_itinerary_pattern(
+                        conn,
+                        source_id,
+                        &itinerary_chunk,
+                    )
+                    .await?;
                 }
 
                 Ok(())
@@ -3080,7 +3103,8 @@ pub async fn gtfs_process_feed(
         conn.build_transaction()
             .run::<(), diesel::result::Error, _>(async move |conn| {
                 for trip_chunk in t_final {
-                    catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
+                    catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk)
+                        .await?;
                 }
 
                 Ok(())
@@ -3362,7 +3386,12 @@ pub async fn gtfs_process_feed(
 
         let mut conn = conn_pool.get().await?;
 
-        catenary::source_writers::insert_feed_info(&mut conn, source_id, std::slice::from_ref(&feed_info_pg)).await?;
+        catenary::source_writers::insert_feed_info(
+            &mut conn,
+            source_id,
+            std::slice::from_ref(&feed_info_pg),
+        )
+        .await?;
     }
     //submit hull
 

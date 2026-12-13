@@ -283,7 +283,8 @@ fn metadata(
                     metadata_for_chateau(url, chateau, keys, detailed, queued_at)
                 } else {
                     metadata_for_chateau_mode(url, chateau, keys, detailed, false, queued_at)
-                }).with_context(|| format!("loading metadata for chateau {chateau}"))
+                })
+                .with_context(|| format!("loading metadata for chateau {chateau}"))
             })
             .collect()
     });

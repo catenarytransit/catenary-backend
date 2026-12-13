@@ -18,6 +18,10 @@ fn compact_string_supports_diesel_text_expressions() {
 
 #[test]
 fn compact_string_supports_postgres_text_serialization() {
-    fn assert_sql<T: diesel::serialize::ToSql<Text, diesel::pg::Pg> + diesel::deserialize::FromSql<Text, diesel::pg::Pg>>() {}
+    fn assert_sql<
+        T: diesel::serialize::ToSql<Text, diesel::pg::Pg>
+            + diesel::deserialize::FromSql<Text, diesel::pg::Pg>,
+    >() {
+    }
     assert_sql::<CompactString>();
 }

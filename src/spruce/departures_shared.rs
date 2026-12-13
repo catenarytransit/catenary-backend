@@ -65,7 +65,10 @@ pub async fn fetch_stop_data_for_chateau(
         // We fetch direction_pattern for these stops to see what directions serve them.
         let distinct_directions: Vec<String> =
             catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id.clone()))
+                .filter(
+                    catenary::schema::gtfs::source_direction_pattern::chateau
+                        .eq(chateau_id.clone()),
+                )
                 .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
                 .select(catenary::schema::gtfs::source_direction_pattern::direction_pattern_id)
                 .distinct()
@@ -214,7 +217,8 @@ pub async fn fetch_stop_data_for_chateau(
             let mut conn = pool_for_join.get().await.unwrap();
             catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
                 .filter(
-                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id_clone_rows),
+                    catenary::schema::gtfs::source_direction_pattern::chateau
+                        .eq(chateau_id_clone_rows),
                 )
                 .filter(
                     catenary::schema::gtfs::source_direction_pattern::direction_pattern_id

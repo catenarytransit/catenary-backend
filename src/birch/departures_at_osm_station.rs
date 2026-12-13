@@ -327,8 +327,8 @@ pub async fn departures_at_osm_station(
         }
     };
 
-    let stop_tz =
-        catenary::time_compat::Tz::from_str_insensitive(&stop_tz_txt).unwrap_or(catenary::time_compat::UTC);
+    let stop_tz = catenary::time_compat::Tz::from_str_insensitive(&stop_tz_txt)
+        .unwrap_or(catenary::time_compat::UTC);
 
     let gt_utc = chrono::DateTime::from_timestamp(greater_than_time as i64, 0).unwrap_or_default();
     let greater_than_date_time = gt_utc.with_timezone(&stop_tz);
@@ -1311,7 +1311,9 @@ async fn fetch_chateau_data_optimized(
         async {
             let mut conn = pool_clone.get().await.unwrap();
             catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr))
+                .filter(
+                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr),
+                )
                 .filter(
                     catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_pattern_ids_clone),

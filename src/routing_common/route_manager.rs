@@ -920,12 +920,23 @@ mod tests {
         let distance = origin.haversine_distance_meters(one_degree);
         assert!((distance - 111_194.9266).abs() < 0.01);
         assert!((distance - one_degree.haversine_distance_meters(origin)).abs() < 0.01);
-        let west = Coordinates { lat: 0.0, lon: -179.5 };
-        let east = Coordinates { lat: 0.0, lon: 179.5 };
+        let west = Coordinates {
+            lat: 0.0,
+            lon: -179.5,
+        };
+        let east = Coordinates {
+            lat: 0.0,
+            lon: 179.5,
+        };
         assert!((west.haversine_distance_meters(east) - distance).abs() < 0.01);
-        let antipode = Coordinates { lat: 0.0, lon: 180.0 };
-        assert!((origin.haversine_distance_meters(antipode)
-            - std::f64::consts::PI * 6_371_000.0).abs() < 0.01);
+        let antipode = Coordinates {
+            lat: 0.0,
+            lon: 180.0,
+        };
+        assert!(
+            (origin.haversine_distance_meters(antipode) - std::f64::consts::PI * 6_371_000.0).abs()
+                < 0.01
+        );
     }
 
     #[test]

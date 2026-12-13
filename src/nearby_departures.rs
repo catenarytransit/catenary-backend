@@ -1548,17 +1548,17 @@ async fn fetch_chateau_data(
 
         if !stops_to_check.is_empty() {
             let direction_rows: Vec<NearbyDirectionRow> = timed_nearby_sql!(
-                    sql_timings,
-                    request_started,
-                    &chateau,
-                    "nearest_direction_rows",
-                    stops_to_check.len(),
-                    pool,
-                    sql_query(direction_storage.rows_sql())
-                        .bind::<Text, _>(&chateau)
-                        .bind::<Array<Text>, _>(&stops_to_check),
-                    NearbyDirectionRow
-                )
+                sql_timings,
+                request_started,
+                &chateau,
+                "nearest_direction_rows",
+                stops_to_check.len(),
+                pool,
+                sql_query(direction_storage.rows_sql())
+                    .bind::<Text, _>(&chateau)
+                    .bind::<Array<Text>, _>(&stops_to_check),
+                NearbyDirectionRow
+            )
             .unwrap_or_default();
 
             let mut best_stops: HashMap<(String, Option<i16>), (f64, String)> = HashMap::new();
@@ -2259,8 +2259,10 @@ async fn fetch_chateau_data(
                     let is_last_stop = row.stop_sequence == itinerary_meta.row_count - 1;
 
                     for date in &valid_service_dates {
-                        let tz = catenary::time_compat::Tz::from_str_insensitive(&itinerary_meta.timezone)
-                            .unwrap_or(catenary::time_compat::UTC);
+                        let tz = catenary::time_compat::Tz::from_str_insensitive(
+                            &itinerary_meta.timezone,
+                        )
+                        .unwrap_or(catenary::time_compat::UTC);
                         let midnight_ts = tz
                             .from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
                             .single()
@@ -3041,8 +3043,10 @@ impl PreparedNearby {
                         rows.into_iter()
                             .filter_map(|row| {
                                 let NearbyPriorityRouteRow {
-                                    stop_id: stop, route_id: route,
-                                    route_type: mode, agency_id,
+                                    stop_id: stop,
+                                    route_id: route,
+                                    route_type: mode,
+                                    agency_id,
                                 } = row;
                                 let (distance, key) = distances.get(stop.as_str())?;
                                 if !limits.allows(mode, *distance) {
@@ -3490,18 +3494,37 @@ mod nearby_metadata_projection_tests {
             (true, false, true, Ok(NearbyDirectionStorage::Uncompacted)),
             (false, true, true, Ok(NearbyDirectionStorage::Compact)),
         ] {
-            assert_eq!(NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
-                legacy_table, cutover_view, compact_table,
-            }), expected);
+            assert_eq!(
+                NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
+                    legacy_table,
+                    cutover_view,
+                    compact_table,
+                }),
+                expected
+            );
         }
-        assert!(NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
-            legacy_table: false, cutover_view: false, compact_table: true,
-        }).is_err());
-        assert!(NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
-            legacy_table: false, cutover_view: true, compact_table: false,
-        }).is_err());
+        assert!(
+            NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
+                legacy_table: false,
+                cutover_view: false,
+                compact_table: true,
+            })
+            .is_err()
+        );
+        assert!(
+            NearbyDirectionStorage::from_catalog(DirectionStorageCheck {
+                legacy_table: false,
+                cutover_view: true,
+                compact_table: false,
+            })
+            .is_err()
+        );
         let compact = NearbyDirectionStorage::Compact;
-        assert!(compact.rows_sql().contains("FROM gtfs.direction_pattern_compact"));
+        assert!(
+            compact
+                .rows_sql()
+                .contains("FROM gtfs.direction_pattern_compact")
+        );
         assert!(!compact.rows_sql().contains("source_registry"));
         let priority = compact.priority_sql();
         assert!(priority.contains("FROM gtfs.direction_pattern_compact"));

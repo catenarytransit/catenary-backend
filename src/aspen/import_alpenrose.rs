@@ -6,9 +6,8 @@
 
 extern crate catenary;
 use super::track_number::metrolinx_platforms::{
-    ALL_METROLINX_STATIONS, ALL_UPEXPRESS_STATIONS, fetch_metrolinx_platforms,
-    UP_SYNTHETIC_PREFIX, fetch_upexpress_departures, merge_upexpress_update,
-    resolve_upexpress_departures,
+    ALL_METROLINX_STATIONS, ALL_UPEXPRESS_STATIONS, UP_SYNTHETIC_PREFIX, fetch_metrolinx_platforms,
+    fetch_upexpress_departures, merge_upexpress_update, resolve_upexpress_departures,
 };
 use super::track_number::*;
 use crate::delay_calculation::calculate_delay;
@@ -727,8 +726,12 @@ pub async fn new_rt_data(
 
     let upexpress_boards = if chateau_id == "upexpress" {
         fetch_upexpress_departures(
-            ALL_UPEXPRESS_STATIONS.iter().map(|s| s.to_string()).collect(),
-        ).await
+            ALL_UPEXPRESS_STATIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        )
+        .await
     } else {
         Vec::new()
     };
@@ -1403,8 +1406,8 @@ pub async fn new_rt_data(
                         );
 
                     use std::str::FromStr;
-                    let tz =
-                        catenary::time_compat::Tz::from_str("Europe/Paris").unwrap_or(catenary::time_compat::UTC);
+                    let tz = catenary::time_compat::Tz::from_str("Europe/Paris")
+                        .unwrap_or(catenary::time_compat::UTC);
                     let today = catenary::time_compat::utc_now()
                         .with_timezone(&tz)
                         .naive_local()
@@ -2516,7 +2519,10 @@ pub async fn new_rt_data(
 
                         let timezone = itinerary_meta
                             .map(|itinerary_meta| {
-                                catenary::time_compat::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
+                                catenary::time_compat::Tz::from_str(
+                                    itinerary_meta.timezone.as_str(),
+                                )
+                                .ok()
                             })
                             .flatten();
 
@@ -2821,13 +2827,13 @@ pub async fn new_rt_data(
                                             r.departure_time_since_start
                                                 .or(r.arrival_time_since_start)
                                         })
-                                        .unwrap_or(0) as i64;
+                                        .unwrap_or(0)
+                                        as i64;
                                     let now = jiff::Timestamp::now();
                                     let zone = tz.jiff();
                                     let today = now.to_zoned_datetime(zone.clone()).date();
-                                    calendar_structure
-                                        .get(ct.service_id.as_str())
-                                        .and_then(|service| {
+                                    calendar_structure.get(ct.service_id.as_str()).and_then(
+                                        |service| {
                                             (-2i64..=1)
                                                 .filter_map(|d| {
                                                     let day = today
@@ -2851,11 +2857,15 @@ pub async fn new_rt_data(
                                                     let sched = midnight
                                                         + ct.start_time as i64
                                                         + first_offset;
-                                                    Some(((now.as_second() - sched).abs(), calendar_day))
+                                                    Some((
+                                                        (now.as_second() - sched).abs(),
+                                                        calendar_day,
+                                                    ))
                                                 })
                                                 .min_by_key(|(diff, _)| *diff)
                                                 .map(|(_, day)| day)
-                                        })
+                                        },
+                                    )
                                 }
                                 _ => None,
                             }
@@ -2916,13 +2926,11 @@ pub async fn new_rt_data(
                                 if let (Some(rows), Some(row_lookup)) =
                                     (itinerary_rows, itinerary_row_lookup)
                                 {
-                                    if let Some(matching_row) =
-                                        row_lookup.row_for_sequence(
-                                            rows,
-                                            seq as i32,
-                                            stu.stop_id.as_deref(),
-                                        )
-                                    {
+                                    if let Some(matching_row) = row_lookup.row_for_sequence(
+                                        rows,
+                                        seq as i32,
+                                        stu.stop_id.as_deref(),
+                                    ) {
                                         if resolved_stop_id.is_none() {
                                             resolved_stop_id = Some(std::sync::Arc::from(
                                                 matching_row.stop_id.as_str(),
@@ -3482,7 +3490,8 @@ pub async fn new_rt_data(
                                                     .iter()
                                                     .filter(|possible_match_trip_id| {
                                                         if chateau_id == "upexpress"
-                                                            && possible_match_trip_id.starts_with(UP_SYNTHETIC_PREFIX)
+                                                            && possible_match_trip_id
+                                                                .starts_with(UP_SYNTHETIC_PREFIX)
                                                         {
                                                             return false;
                                                         }
@@ -4358,7 +4367,8 @@ pub async fn new_rt_data(
                 for (trip_update_id, old_trip_update) in previous_data.trip_updates().iter() {
                     // Board-only updates are rebuilt from the current board; they must
                     // never survive the generic restart grace period.
-                    if chateau_id == "upexpress" && trip_update_id.starts_with(UP_SYNTHETIC_PREFIX) {
+                    if chateau_id == "upexpress" && trip_update_id.starts_with(UP_SYNTHETIC_PREFIX)
+                    {
                         continue;
                     }
                     if !trip_updates.contains_key(trip_update_id) {
@@ -4425,14 +4435,21 @@ pub async fn new_rt_data(
     // Do this once after all RT feeds (and the grace merge), not once per feed.
     // A missing TripUpdate must not hide an otherwise valid scheduled platform.
     if chateau_id == "upexpress" && !upexpress_boards.is_empty() {
-        set_stage(chateau_id, realtime_feed_id, "resolve_upexpress_boards", total_started);
+        set_stage(
+            chateau_id,
+            realtime_feed_id,
+            "resolve_upexpress_boards",
+            total_started,
+        );
         match resolve_upexpress_departures(conn, &upexpress_boards).await {
             Ok(resolved) => {
                 for (static_trip, board_update) in resolved {
                     let trip_id = static_trip.trip_id.as_str();
                     let route_id = static_trip.route_id.as_str();
                     let mut matched = false;
-                    if let Some(ids) = trip_updates_lookup_by_trip_id_to_trip_update_ids.get(trip_id) {
+                    if let Some(ids) =
+                        trip_updates_lookup_by_trip_id_to_trip_update_ids.get(trip_id)
+                    {
                         for id in ids {
                             if let Some(existing) = trip_updates.get_mut(id) {
                                 // Includes cancelled/deleted/modified trips: do not create a
@@ -4445,17 +4462,20 @@ pub async fn new_rt_data(
                         let entity_id = format!("{UP_SYNTHETIC_PREFIX}{trip_id}");
                         index_trip_update_id(
                             &mut trip_updates_lookup_by_trip_id_to_trip_update_ids,
-                            trip_id, &entity_id,
+                            trip_id,
+                            &entity_id,
                         );
                         index_trip_update_id(
                             &mut trip_updates_lookup_by_route_id_to_trip_update_ids,
-                            route_id, &entity_id,
+                            route_id,
+                            &entity_id,
                         );
                         trip_updates.insert(CompactString::new(&entity_id), board_update);
                     }
                     if let Some(route) = route_id_to_route.get(route_id) {
-                        vehicle_routes_cache.entry(static_trip.route_id.clone()).or_insert_with(|| {
-                            AspenisedVehicleRouteCache {
+                        vehicle_routes_cache
+                            .entry(static_trip.route_id.clone())
+                            .or_insert_with(|| AspenisedVehicleRouteCache {
                                 route_desc: route.gtfs_desc.clone(),
                                 route_short_name: route.short_name.clone(),
                                 route_long_name: route.long_name.clone(),
@@ -4463,12 +4483,11 @@ pub async fn new_rt_data(
                                 route_colour: route.color.clone(),
                                 route_text_colour: route.text_color.clone(),
                                 agency_id: route.agency_id.clone(),
-                            }
-                        });
+                            });
                     }
-                    compressed_trip_internal_cache.compressed_trips.insert(
-                        static_trip.trip_id.clone(), static_trip,
-                    );
+                    compressed_trip_internal_cache
+                        .compressed_trips
+                        .insert(static_trip.trip_id.clone(), static_trip);
                 }
             }
             Err(error) => {

@@ -85,15 +85,23 @@ impl TransportChain {
         let offsets: &[u32] = &self.offsets;
         let row = &offsets[slot * self.n_patterns..(slot + 1) * self.n_patterns];
         let event_offset = |col: usize| {
-            i64::from(first_departures[col]) +
-                i64::from(row[if self.n_patterns == 1 { 0 } else { patterns[col] }])
+            i64::from(first_departures[col])
+                + i64::from(
+                    row[if self.n_patterns == 1 {
+                        0
+                    } else {
+                        patterns[col]
+                    }],
+                )
         };
         let transports: &[TransportIdx] = &self.transports;
         let calendars: &[BitfieldIdx] = &self.calendars;
         let event_days: &[u64] = &self.event_days;
         let bitfields = tt.bitfields();
         let n = transports.len();
-        if n == 0 { return None; }
+        if n == 0 {
+            return None;
+        }
         let words = n.div_ceil(64);
         let day_count = tt.header().day_count as usize;
         let first_day = (ready - base).div_euclid(DAY);
@@ -120,7 +128,8 @@ impl TransportChain {
         } {
             stats.transport_days_tested += 1;
             let active = day >= 0
-                && event_days.get(day as usize / 64)
+                && event_days
+                    .get(day as usize / 64)
                     .is_some_and(|word| word & (1u64 << (day as usize % 64)) != 0);
             if active {
                 stats.active_transport_days += 1;
@@ -154,27 +163,38 @@ impl TransportChain {
                     let masks = self.active_columns.get_or_init(|| {
                         let mut masks = vec![0u64; words * day_count];
                         for (col, calendar) in calendars.iter().enumerate() {
-                            for (word, &value) in bitfields[calendar.idx()].words.iter().enumerate() {
+                            for (word, &value) in bitfields[calendar.idx()].words.iter().enumerate()
+                            {
                                 let mut bits = value;
                                 while bits != 0 {
                                     let d = word * 64 + bits.trailing_zeros() as usize;
                                     bits &= bits - 1;
-                                    if d < day_count { masks[d * words + col / 64] |= 1 << (col % 64); }
+                                    if d < day_count {
+                                        masks[d * words + col / 64] |= 1 << (col % 64);
+                                    }
                                 }
                             }
                         }
                         masks
                     });
                     Some(&masks[start_day as usize * words..(start_day as usize + 1) * words])
-                } else { None };
+                } else {
+                    None
+                };
                 let mut pos = first;
                 while pos < n {
                     let col = if let Some(mask) = mask {
-                        let Some(col) = next_active_column(mask, column(pos), reverse) else { break; };
-                        if col >= n { break; }
+                        let Some(col) = next_active_column(mask, column(pos), reverse) else {
+                            break;
+                        };
+                        if col >= n {
+                            break;
+                        }
                         pos = if reverse { n - col - 1 } else { col };
                         col
-                    } else { column(pos) };
+                    } else {
+                        column(pos)
+                    };
                     pos += 1;
                     stats.transport_lookup_probes += 1;
                     let offset = event_offset(col);
@@ -222,16 +242,24 @@ fn next_active_column(mask: &[u64], start: usize, reverse: bool) -> Option<usize
     let bit = start % 64;
     if reverse {
         let value = mask[word] & (u64::MAX >> (63 - bit));
-        if value != 0 { return Some(word * 64 + (63 - value.leading_zeros() as usize)); }
+        if value != 0 {
+            return Some(word * 64 + (63 - value.leading_zeros() as usize));
+        }
         for w in (0..word).rev() {
             let value = mask[w];
-            if value != 0 { return Some(w * 64 + (63 - value.leading_zeros() as usize)); }
+            if value != 0 {
+                return Some(w * 64 + (63 - value.leading_zeros() as usize));
+            }
         }
     } else {
         let value = mask[word] & (u64::MAX << bit);
-        if value != 0 { return Some(word * 64 + value.trailing_zeros() as usize); }
+        if value != 0 {
+            return Some(word * 64 + value.trailing_zeros() as usize);
+        }
         for (w, &value) in mask.iter().enumerate().skip(word + 1) {
-            if value != 0 { return Some(w * 64 + value.trailing_zeros() as usize); }
+            if value != 0 {
+                return Some(w * 64 + value.trailing_zeros() as usize);
+            }
         }
     }
     None
@@ -244,7 +272,10 @@ pub(crate) struct TransportIndex {
 }
 
 impl TransportIndex {
-    pub(crate) fn from_routes(tt: &ZeroCopyTimetable<'_>, routes: Vec<Vec<TransportChain>>) -> Self {
+    pub(crate) fn from_routes(
+        tt: &ZeroCopyTimetable<'_>,
+        routes: Vec<Vec<TransportChain>>,
+    ) -> Self {
         let n = tt.coordinates().len();
         let mut offsets = vec![0usize; n + 1];
         let visit = |f: &mut dyn FnMut(usize, RouteOccurrence)| {
@@ -252,27 +283,57 @@ impl TransportIndex {
                 let route = RouteIdx(r as u32);
                 let stops = tt.stops_on(route);
                 for (pos, stop) in stops.iter().enumerate() {
-                    let forward = if stop.outbound() && pos + 1 < stops.len() { pos as u32 } else { u32::MAX };
-                    let reverse = if stop.inbound() && pos > 0 { (stops.len() - pos - 1) as u32 } else { u32::MAX };
+                    let forward = if stop.outbound() && pos + 1 < stops.len() {
+                        pos as u32
+                    } else {
+                        u32::MAX
+                    };
+                    let reverse = if stop.inbound() && pos > 0 {
+                        (stops.len() - pos - 1) as u32
+                    } else {
+                        u32::MAX
+                    };
                     if forward != u32::MAX || reverse != u32::MAX {
-                        f(stop.location().idx(), RouteOccurrence { route, forward, reverse });
+                        f(
+                            stop.location().idx(),
+                            RouteOccurrence {
+                                route,
+                                forward,
+                                reverse,
+                            },
+                        );
                     }
                 }
             }
         };
         visit(&mut |loc, _| offsets[loc + 1] += 1);
-        for i in 1..offsets.len() { offsets[i] += offsets[i - 1]; }
-        let mut occurrences = vec![RouteOccurrence { route: RouteIdx(0), forward: u32::MAX, reverse: u32::MAX }; offsets[n]];
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut occurrences = vec![
+            RouteOccurrence {
+                route: RouteIdx(0),
+                forward: u32::MAX,
+                reverse: u32::MAX
+            };
+            offsets[n]
+        ];
         let mut cursor = offsets[..n].to_vec();
         visit(&mut |loc, occurrence| {
             occurrences[cursor[loc]] = occurrence;
             cursor[loc] += 1;
         });
-        Self { routes, occurrence_offsets: offsets, occurrences }
+        Self {
+            routes,
+            occurrence_offsets: offsets,
+            occurrences,
+        }
     }
 
     pub(crate) fn occurrences(&self, stop: usize) -> &[RouteOccurrence] {
-        if stop + 1 >= self.occurrence_offsets.len() { return &[]; }
+        if stop + 1 >= self.occurrence_offsets.len() {
+            return &[];
+        }
         &self.occurrences[self.occurrence_offsets[stop]..self.occurrence_offsets[stop + 1]]
     }
 

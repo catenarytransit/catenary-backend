@@ -291,7 +291,8 @@ pub fn load_store_from_disk() -> HashMap<String, Option<SbbFormationData>> {
         return HashMap::new();
     }
 
-    let cutoff = catenary::time_compat::utc_now().date_naive() - chrono::Duration::hours(EVICTION_HOURS);
+    let cutoff =
+        catenary::time_compat::utc_now().date_naive() - chrono::Duration::hours(EVICTION_HOURS);
     let deleted_directories = delete_expired_cache_directories(cutoff);
     if deleted_directories > 0 {
         tracing::info!(
@@ -1384,7 +1385,8 @@ pub async fn bg_fetch_sbb_formations(
 }
 
 async fn evict_old_entries(store: &SbbFormationStore) {
-    let cutoff = catenary::time_compat::utc_now().date_naive() - chrono::Duration::hours(EVICTION_HOURS);
+    let cutoff =
+        catenary::time_compat::utc_now().date_naive() - chrono::Duration::hours(EVICTION_HOURS);
 
     let evicted = {
         let mut write_guard = store.write().await;

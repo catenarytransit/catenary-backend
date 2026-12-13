@@ -800,8 +800,10 @@ fn build_shapes_query(
 ) -> String {
     // Preserve the legacy rail tile contract for corridor-only National Rail.
     // Other feeds keep their original shapes at every zoom.
-    let national_rail = if matches!(where_clause, "route_type = 2" | "route_type IN (0,1,5,7,12)")
-        && super::rail_mvt::intersects_great_britain(z, x, y)
+    let national_rail = if matches!(
+        where_clause,
+        "route_type = 2" | "route_type IN (0,1,5,7,12)"
+    ) && super::rail_mvt::intersects_great_britain(z, x, y)
     {
         let (geom, filter) = if z <= 11 {
             let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
@@ -812,7 +814,9 @@ fn build_shapes_query(
         } else {
             (
                 "ST_Transform(linestring,3857)".to_owned(),
-                format!("linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"),
+                format!(
+                    "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+                ),
             )
         };
         format!(
@@ -1084,7 +1088,9 @@ fn rail_segment_predicate(options: &RailSegmentOptions) -> Option<(&'static str,
     let scope = match options.scope.as_deref().unwrap_or("map") {
         "map" => "use_for_map",
         "route" => "scope = 'route'",
-        "operator" => "(scope = 'operator' OR (scope = 'operator_map' AND onestop_feed_id IN ('f-u-nl','f-sncb')))",
+        "operator" => {
+            "(scope = 'operator' OR (scope = 'operator_map' AND onestop_feed_id IN ('f-u-nl','f-sncb')))"
+        }
         _ => return None,
     };
     let mode = match options.mode.as_deref().unwrap_or("all") {
@@ -1104,9 +1110,17 @@ fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String
     let simplification = tile_width_degrees_from_z(z) * 0.001;
     let (geometry, filter) = if z <= 11 {
         let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
-        (geom.to_owned(), format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"))
+        (
+            geom.to_owned(),
+            format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
+        )
     } else {
-        (format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"), format!("linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"))
+        (
+            format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"),
+            format!(
+                "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+            ),
+        )
     };
     format!(
         r#"
@@ -1302,7 +1316,13 @@ mod rail_segment_api_tests {
             ] {
                 assert!(sql.contains(predicate));
             }
-            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_map_corridors", "rail_shape_segments"] {
+            for forbidden in [
+                "JOIN",
+                "NOT EXISTS",
+                "unnest",
+                "rail_map_corridors",
+                "rail_shape_segments",
+            ] {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }

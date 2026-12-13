@@ -664,8 +664,10 @@ pub async fn fetch_trip_information(
                                 timezone: stop
                                     .map(|x| {
                                         x.timezone.as_ref().map(|tz_str| {
-                                            catenary::time_compat::Tz::from_str_insensitive(tz_str.as_str())
-                                                .unwrap()
+                                            catenary::time_compat::Tz::from_str_insensitive(
+                                                tz_str.as_str(),
+                                            )
+                                            .unwrap()
                                         })
                                     })
                                     .flatten(),
@@ -1101,7 +1103,9 @@ pub async fn fetch_trip_information(
                 let mut service_active = false;
 
                 for calendar in &calendar_rows {
-                    if calendar.gtfs_start_date <= crate::chrono_to_gtfs_date(*date) && crate::chrono_to_gtfs_date(*date) <= calendar.gtfs_end_date {
+                    if calendar.gtfs_start_date <= crate::chrono_to_gtfs_date(*date)
+                        && crate::chrono_to_gtfs_date(*date) <= calendar.gtfs_end_date
+                    {
                         service_active = match day_of_week {
                             chrono::Weekday::Mon => calendar.monday,
                             chrono::Weekday::Tue => calendar.tuesday,
@@ -1114,9 +1118,9 @@ pub async fn fetch_trip_information(
                     }
                 }
 
-                let find_calendar_date = calendar_dates
-                    .iter()
-                    .find(|calendar_date| calendar_date.gtfs_date == crate::chrono_to_gtfs_date(*date));
+                let find_calendar_date = calendar_dates.iter().find(|calendar_date| {
+                    calendar_date.gtfs_date == crate::chrono_to_gtfs_date(*date)
+                });
 
                 if let Some(find_calendar_date) = find_calendar_date {
                     service_active = match find_calendar_date.exception_type {

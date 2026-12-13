@@ -537,55 +537,55 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
 
                 // if assigned_feeds.contains("f-dp3-cta~rt") && !downloads_started.contains("chicago")
                 // {
-                    // println!("Spawning Chicago download task...");
-                    // downloads_started.insert("chicago".to_string());
-                    // let chicago_gtfs = chicago_gtfs.clone();
-                    // let chicago_trips_str = chicago_trips_str.clone();
-                    // let client_dl = client_dl.clone();
-                    // tokio::spawn(async move {
-                        // let url = "https://github.com/catenarytransit/pfaedled-gtfs-actions/releases/download/latest/cta_gtfs_railonly.zip";
-                        // println!("Downloading Chicago GTFS...");
-                        // match client_dl
-                            // .get(url)
-                            // .timeout(Duration::from_secs(120))
-                            // .send()
-                            // .await
-                        // {
-                            // Ok(resp) => {
-                                // match resp.bytes().await {
-                                    // Ok(bytes) => {
-                                        // println!("Chicago GTFS downloaded, parsing...");
-                                        // // Parse GTFS
-                                        // let gtfs = gtfs_structures::Gtfs::from_reader(
-                                            // io::Cursor::new(bytes.clone()),
-                                        // );
-                                        // if let Ok(gtfs) = gtfs {
-                                            // *chicago_gtfs.write().await = Some(gtfs);
-                                        // } else {
-                                            // eprintln!("Failed to parse Chicago GTFS");
-                                        // }
+                // println!("Spawning Chicago download task...");
+                // downloads_started.insert("chicago".to_string());
+                // let chicago_gtfs = chicago_gtfs.clone();
+                // let chicago_trips_str = chicago_trips_str.clone();
+                // let client_dl = client_dl.clone();
+                // tokio::spawn(async move {
+                // let url = "https://github.com/catenarytransit/pfaedled-gtfs-actions/releases/download/latest/cta_gtfs_railonly.zip";
+                // println!("Downloading Chicago GTFS...");
+                // match client_dl
+                // .get(url)
+                // .timeout(Duration::from_secs(120))
+                // .send()
+                // .await
+                // {
+                // Ok(resp) => {
+                // match resp.bytes().await {
+                // Ok(bytes) => {
+                // println!("Chicago GTFS downloaded, parsing...");
+                // // Parse GTFS
+                // let gtfs = gtfs_structures::Gtfs::from_reader(
+                // io::Cursor::new(bytes.clone()),
+                // );
+                // if let Ok(gtfs) = gtfs {
+                // *chicago_gtfs.write().await = Some(gtfs);
+                // } else {
+                // eprintln!("Failed to parse Chicago GTFS");
+                // }
 
-                                        // // Parse trips.txt
-                                        // let mut archive = ZipArchive::new(io::Cursor::new(bytes));
-                                        // if let Ok(mut archive) = archive {
-                                            // if let Ok(mut trips_file) = archive.by_name("trips.txt")
-                                            // {
-                                                // let mut buffer = Vec::new();
-                                                // if io::copy(&mut trips_file, &mut buffer).is_ok() {
-                                                    // if let Ok(s) = String::from_utf8(buffer) {
-                                                        // *chicago_trips_str.write().await = Some(s);
-                                                        // println!("Chicago trips.txt loaded.");
-                                                    // }
-                                                // }
-                                            // }
-                                        // }
-                                    // }
-                                    // Err(e) => eprintln!("Failed to get bytes for Chicago: {}", e),
-                                // }
-                            // }
-                            // Err(e) => eprintln!("Failed to download Chicago: {}", e),
-                        // }
-                    // });
+                // // Parse trips.txt
+                // let mut archive = ZipArchive::new(io::Cursor::new(bytes));
+                // if let Ok(mut archive) = archive {
+                // if let Ok(mut trips_file) = archive.by_name("trips.txt")
+                // {
+                // let mut buffer = Vec::new();
+                // if io::copy(&mut trips_file, &mut buffer).is_ok() {
+                // if let Ok(s) = String::from_utf8(buffer) {
+                // *chicago_trips_str.write().await = Some(s);
+                // println!("Chicago trips.txt loaded.");
+                // }
+                // }
+                // }
+                // }
+                // }
+                // Err(e) => eprintln!("Failed to get bytes for Chicago: {}", e),
+                // }
+                // }
+                // Err(e) => eprintln!("Failed to download Chicago: {}", e),
+                // }
+                // });
                 // }
 
                 // MARTA rail. Build the static schedule index once and keep the stateful
@@ -644,27 +644,27 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
 
                 // // CTA Bus
                 // if assigned_feeds.contains("f-dp3-cta~bus~rt")
-                    // && !downloads_started.contains("cta_bus")
+                // && !downloads_started.contains("cta_bus")
                 // {
-                    // println!("Spawning CTA Bus download task...");
-                    // downloads_started.insert("cta_bus".to_string());
-                    // let cta_bus_gtfs = cta_bus_gtfs.clone();
-                    // tokio::spawn(async move {
-                        // let gtfs = gtfs_structures::GtfsReader::default()
-                            // .read_shapes(false)
-                            // .read_from_url_async(
-                                // "https://www.transitchicago.com/downloads/sch_data/google_transit.zip",
-                            // )
-                            // .await;
+                // println!("Spawning CTA Bus download task...");
+                // downloads_started.insert("cta_bus".to_string());
+                // let cta_bus_gtfs = cta_bus_gtfs.clone();
+                // tokio::spawn(async move {
+                // let gtfs = gtfs_structures::GtfsReader::default()
+                // .read_shapes(false)
+                // .read_from_url_async(
+                // "https://www.transitchicago.com/downloads/sch_data/google_transit.zip",
+                // )
+                // .await;
 
-                        // match gtfs {
-                            // Ok(gtfs) => {
-                                // println!("CTA Bus GTFS downloaded.");
-                                // *cta_bus_gtfs.write().await = Some(gtfs);
-                            // }
-                            // Err(e) => eprintln!("Failed to download CTA Bus GTFS: {}", e),
-                        // }
-                    // });
+                // match gtfs {
+                // Ok(gtfs) => {
+                // println!("CTA Bus GTFS downloaded.");
+                // *cta_bus_gtfs.write().await = Some(gtfs);
+                // }
+                // Err(e) => eprintln!("Failed to download CTA Bus GTFS: {}", e),
+                // }
+                // });
                 // }
 
                 // Flixbus US

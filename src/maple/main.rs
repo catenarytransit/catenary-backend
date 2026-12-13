@@ -1025,7 +1025,8 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                 ingest_start_unix_time_ms: start_time,
                                 ingest_end_unix_time_ms: catenary::time_compat::utc_now()
                                     .timestamp_millis(),
-                                ingest_duration_ms: (catenary::time_compat::utc_now().timestamp_millis()
+                                ingest_duration_ms: (catenary::time_compat::utc_now()
+                                    .timestamp_millis()
                                     - start_time)
                                     as i32,
                                 ingesting_in_progress: false,

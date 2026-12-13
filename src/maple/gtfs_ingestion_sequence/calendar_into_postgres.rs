@@ -67,7 +67,9 @@ pub async fn calendar_into_postgres(
     }
 
     for calendar_date_chunk in vec_of_calendar_dates.chunks(2000) {
-        let _ = catenary::source_writers::insert_calendar_dates(conn, source_id, calendar_date_chunk).await?;
+        let _ =
+            catenary::source_writers::insert_calendar_dates(conn, source_id, calendar_date_chunk)
+                .await?;
     }
 
     Ok(())

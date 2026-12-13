@@ -240,7 +240,9 @@ fn first_result_latency(seen: &mut bool, has_result: bool, start: Instant) -> Op
 
 fn response_has_result(response: &serde_json::Value) -> bool {
     ["itineraries", "direct"].iter().any(|field| {
-        response[*field].as_array().is_some_and(|items| !items.is_empty())
+        response[*field]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
     })
 }
 
@@ -862,7 +864,12 @@ fn run_query_observed(
         let mut side_stats = serde_json::Map::new();
         let mut last_snapshot = Vec::<String>::new();
         let mut publish = |journeys: &[Journey], stats: &RaptorStats| -> Result<()> {
-            record_first(&mut first_raptor_seen, !journeys.is_empty(), route_started, "raptor");
+            record_first(
+                &mut first_raptor_seen,
+                !journeys.is_empty(),
+                route_started,
+                "raptor",
+            );
             if !streaming {
                 return Ok(());
             }
@@ -984,7 +991,8 @@ fn run_query_observed(
                 )?;
                 let merged = merge(&routing.journeys)?;
                 completed = merged;
-                final_stats.profile_budget_exhausted |= routing.raptor_stats.profile_budget_exhausted;
+                final_stats.profile_budget_exhausted |=
+                    routing.raptor_stats.profile_budget_exhausted;
                 side_stats.insert(
                     if reverse { "before" } else { "after" }.into(),
                     serde_json::to_value(&routing.raptor_stats)?,
@@ -1021,7 +1029,12 @@ fn run_query_observed(
             publish(&completed, &final_stats)?;
         }
         drop(publish);
-        Ok((completed, final_stats, side_stats, milliseconds(route_started)))
+        Ok((
+            completed,
+            final_stats,
+            side_stats,
+            milliseconds(route_started),
+        ))
     };
     // The scope keeps borrowed timetable, OSR and realtime data alive, but
     // only joins once searching finishes. HTTP and CLI need no provisional work.
@@ -1037,7 +1050,12 @@ fn run_query_observed(
                     let has_result = response_has_result(&response);
                     observer(response)?;
                     if !cancelled.load(Ordering::Relaxed) {
-                        record_first(&mut first_response_seen, has_result, query_start, "query_total");
+                        record_first(
+                            &mut first_response_seen,
+                            has_result,
+                            query_start,
+                            "query_total",
+                        );
                     }
                 }
                 Ok(())
@@ -1073,7 +1091,12 @@ fn run_query_observed(
     if emit_routing_metrics {
         let has_result = response_has_result(&response);
         log_latency("complete", "raptor", timings.raptor_ms, has_result);
-        log_latency("complete", "query_total", timings.query_total_ms, has_result);
+        log_latency(
+            "complete",
+            "query_total",
+            timings.query_total_ms,
+            has_result,
+        );
         for (phase, ms) in [
             ("selection", timings.selection_ms),
             ("access", timings.access_ms),
@@ -1688,7 +1711,10 @@ mod tests {
         assert!(first_result_latency(&mut seen, response_has_result(&direct), start).is_some());
         assert!(first_result_latency(&mut seen, response_has_result(&transit), start).is_none());
         let mut another_query = false;
-        assert!(first_result_latency(&mut another_query, response_has_result(&transit), start).is_some());
+        assert!(
+            first_result_latency(&mut another_query, response_has_result(&transit), start)
+                .is_some()
+        );
     }
 
     #[test]

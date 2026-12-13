@@ -138,14 +138,17 @@ pub fn publish_with_external_sections(
         .into())
 }
 
-
 fn publication_parent(output: &Path) -> &Path {
-    output.parent().filter(|p| !p.as_os_str().is_empty())
+    output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
 fn generation_pointer(output: &Path) -> Result<std::path::PathBuf> {
-    let name = output.file_name().context("timetable output has no file name")?;
+    let name = output
+        .file_name()
+        .context("timetable output has no file name")?;
     let mut pointer = std::ffi::OsString::from(".");
     pointer.push(name);
     pointer.push(".current");
@@ -159,7 +162,11 @@ pub fn resolve_published(output: &Path) -> Result<std::path::PathBuf> {
     match std::fs::symlink_metadata(&pointer) {
         Ok(_) => Ok(std::fs::canonicalize(&pointer)
             .with_context(|| format!("resolving generation {}", pointer.display()))?
-            .join(output.file_name().context("timetable output has no file name")?)),
+            .join(
+                output
+                    .file_name()
+                    .context("timetable output has no file name")?,
+            )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(output.to_path_buf()),
         Err(e) => Err(e).with_context(|| format!("reading {}", pointer.display())),
     }
@@ -180,17 +187,24 @@ impl TimetableGeneration {
     pub fn new(output: &Path) -> Result<Self> {
         let parent = publication_parent(output);
         std::fs::create_dir_all(parent)?;
-        let name = output.file_name().context("timetable output has no file name")?;
+        let name = output
+            .file_name()
+            .context("timetable output has no file name")?;
         let mut directory_name = std::ffi::OsString::from(".");
         directory_name.push(name);
         directory_name.push(format!(".generation-{}", uuid::Uuid::new_v4()));
         let directory = parent.join(directory_name);
         std::fs::create_dir(&directory)?;
-        Ok(Self { directory, output: output.to_path_buf(), committed: false })
+        Ok(Self {
+            directory,
+            output: output.to_path_buf(),
+            committed: false,
+        })
     }
 
     pub fn timetable_path(&self) -> std::path::PathBuf {
-        self.directory.join(self.output.file_name().expect("validated output name"))
+        self.directory
+            .join(self.output.file_name().expect("validated output name"))
     }
 
     pub fn commit(mut self) -> Result<()> {
@@ -213,7 +227,12 @@ impl TimetableGeneration {
         let parent = publication_parent(&self.output);
         let pointer = generation_pointer(&self.output)?;
         let temporary = parent.join(format!(".gentian-current-{}", uuid::Uuid::new_v4()));
-        symlink(self.directory.file_name().context("generation directory name")?, &temporary)?;
+        symlink(
+            self.directory
+                .file_name()
+                .context("generation directory name")?,
+            &temporary,
+        )?;
         if let Err(error) = fs::rename(&temporary, &pointer) {
             let _ = fs::remove_file(&temporary);
             return Err(error).context("publishing timetable generation");
@@ -227,15 +246,23 @@ impl TimetableGeneration {
         for path in &paths {
             let name = path.file_name().context("generation member name")?;
             let alias = parent.join(name);
-            let target = Path::new(pointer.file_name().context("generation pointer name")?).join(name);
+            let target =
+                Path::new(pointer.file_name().context("generation pointer name")?).join(name);
             if let Err(error) = symlink(&target, &alias) {
                 if error.kind() != std::io::ErrorKind::AlreadyExists {
-                    eprintln!("Gentian warning: could not create compatibility alias {}: {}", alias.display(), error);
+                    eprintln!(
+                        "Gentian warning: could not create compatibility alias {}: {}",
+                        alias.display(),
+                        error
+                    );
                 }
             }
         }
         File::open(parent)?.sync_all()?;
-        eprintln!("Gentian: published complete timetable generation {}", self.directory.display());
+        eprintln!(
+            "Gentian: published complete timetable generation {}",
+            self.directory.display()
+        );
         Ok(())
     }
 }
@@ -255,15 +282,20 @@ mod generation_tests {
 
     fn fill(generation: &TimetableGeneration, bytes: &[u8]) {
         let path = generation.timetable_path();
-        for member in [path.clone(), path.with_extension("platforms.json"),
-            path.with_extension("routing-index.bin"), path.with_extension("rt-identities.bin")] {
+        for member in [
+            path.clone(),
+            path.with_extension("platforms.json"),
+            path.with_extension("routing-index.bin"),
+            path.with_extension("rt-identities.bin"),
+        ] {
             std::fs::write(member, bytes).unwrap();
         }
     }
 
     #[test]
     fn readers_pin_a_complete_generation_and_failed_build_keeps_previous() {
-        let root = std::env::temp_dir().join(format!("gentian-generation-test-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("gentian-generation-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let output = root.join("europe.bin");
         std::fs::write(&output, b"legacy").unwrap();
@@ -275,7 +307,10 @@ mod generation_tests {
         first.commit().unwrap();
         let pinned = resolve_published(&output).unwrap();
         assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy");
-        assert_eq!(std::fs::read(legacy.with_extension("platforms.json")).unwrap(), b"legacy-platforms");
+        assert_eq!(
+            std::fs::read(legacy.with_extension("platforms.json")).unwrap(),
+            b"legacy-platforms"
+        );
         assert_eq!(std::fs::read(&pinned).unwrap(), b"first");
         let incomplete = TimetableGeneration::new(&output).unwrap();
         std::fs::write(incomplete.timetable_path(), b"incomplete").unwrap();
@@ -288,8 +323,14 @@ mod generation_tests {
         let active = resolve_published(&output).unwrap();
         assert_ne!(active, pinned);
         for suffix in ["platforms.json", "routing-index.bin", "rt-identities.bin"] {
-            assert_eq!(std::fs::read(pinned.with_extension(suffix)).unwrap(), b"first");
-            assert_eq!(std::fs::read(active.with_extension(suffix)).unwrap(), b"next");
+            assert_eq!(
+                std::fs::read(pinned.with_extension(suffix)).unwrap(),
+                b"first"
+            );
+            assert_eq!(
+                std::fs::read(active.with_extension(suffix)).unwrap(),
+                b"next"
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }

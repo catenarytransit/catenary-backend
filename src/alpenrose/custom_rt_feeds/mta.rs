@@ -302,7 +302,13 @@ fn find_static_trip<'a>(gtfs: &'a Gtfs, train: &MtaTrain) -> Option<&'a Trip> {
         .trips
         .values()
         .filter(|trip| trip.trip_short_name.as_deref() == Some(train.train_num.as_str()))
-        .filter(|trip| gtfs.trip_days(&trip.service_id, catenary::chrono_to_gtfs_date(service_date)).contains(&0))
+        .filter(|trip| {
+            gtfs.trip_days(
+                &trip.service_id,
+                catenary::chrono_to_gtfs_date(service_date),
+            )
+            .contains(&0)
+        })
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| left.id.cmp(&right.id));
 

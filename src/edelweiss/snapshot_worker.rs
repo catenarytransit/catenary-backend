@@ -88,40 +88,48 @@ fn run_on_pool<T: Send, R>(
 
             // At most one drain task per request. Never hold the mailbox
             // lock while rendering, waiting on PostgreSQL, or publishing.
-            scope.spawn_fifo(move |_| loop {
-                let item = {
-                    let mut state = mailbox_ref.lock().expect("snapshot mailbox poisoned");
-                    match state.pending.take() {
-                        Some(item) => item,
-                        None => {
-                            state.scheduled = false;
-                            break;
+            scope.spawn_fifo(move |_| {
+                loop {
+                    let item = {
+                        let mut state = mailbox_ref.lock().expect("snapshot mailbox poisoned");
+                        match state.pending.take() {
+                            Some(item) => item,
+                            None => {
+                                state.scheduled = false;
+                                break;
+                            }
                         }
+                    };
+                    let result = {
+                        let mut render = renderer_ref.lock().expect("snapshot renderer poisoned");
+                        (*render)(item)
+                    };
+                    if let Err(error) = result {
+                        // Do not abort search on provisional metadata failure.
+                        // The authoritative final render retries independently.
+                        eprintln!("Edelweiss provisional snapshot failed: {error:#}");
+                        let mut state = mailbox_ref.lock().expect("snapshot mailbox poisoned");
+                        state.stats.failed = true;
+                        state.pending = None;
+                        state.scheduled = false;
+                        break;
                     }
-                };
-                let result = {
-                    let mut render = renderer_ref.lock().expect("snapshot renderer poisoned");
-                    (*render)(item)
-                };
-                if let Err(error) = result {
-                    // Do not abort search on provisional metadata failure.
-                    // The authoritative final render retries independently.
-                    eprintln!("Edelweiss provisional snapshot failed: {error:#}");
-                    let mut state = mailbox_ref.lock().expect("snapshot mailbox poisoned");
-                    state.stats.failed = true;
-                    state.pending = None;
-                    state.scheduled = false;
-                    break;
                 }
             });
         };
         let result = search(&mut submit);
         let finished_at = Instant::now();
-        mailbox_ref.lock().expect("snapshot mailbox poisoned").close();
+        mailbox_ref
+            .lock()
+            .expect("snapshot mailbox poisoned")
+            .close();
         (result, finished_at)
     });
 
-    let mut stats = mailbox.into_inner().expect("snapshot mailbox poisoned").stats;
+    let mut stats = mailbox
+        .into_inner()
+        .expect("snapshot mailbox poisoned")
+        .stats;
     stats.drain_ms = finished_at.elapsed().as_secs_f64() * 1000.0;
     Ok((result?, stats))
 }
@@ -135,7 +143,10 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn pool() -> rayon::ThreadPool {
-        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
     }
 
     #[test]
@@ -164,7 +175,8 @@ mod tests {
             release_tx.send(())?;
             assert_eq!(seen_rx.recv_timeout(TIMEOUT)?, 3);
             Ok(42)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(answer, 42);
         assert_eq!(stats.coalesced, 1);
         assert!(!stats.failed);
@@ -183,7 +195,8 @@ mod tests {
             submit(1);
             started_rx.recv_timeout(TIMEOUT)?;
             Ok("final")
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(answer, "final");
         assert!(stats.failed);
     }
