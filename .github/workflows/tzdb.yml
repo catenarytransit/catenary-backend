@@ -16,11 +16,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install GTFS-RT protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Resolve migration lockfile for inspection
-        if: github.head_ref == 'disable-legacy-cta-converters'
-        run: |
-          cargo metadata --manifest-path tools/aspen-compression-check/Cargo.toml --format-version 1 > /dev/null
-          cat tools/aspen-compression-check/Cargo.lock
       - run: cargo test --locked --manifest-path tools/aspen-compression-check/Cargo.toml time_compat::tests
       - name: Require current IANA data
         run: |

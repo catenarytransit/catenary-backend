@@ -43,10 +43,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tools/aspen-compression-check
-      - name: Resolve migration lockfile for inspection
-        if: github.head_ref == 'disable-legacy-cta-converters'
-        run: |
-          cargo metadata --manifest-path tools/aspen-compression-check/Cargo.toml --format-version 1 > /dev/null
-          cat tools/aspen-compression-check/Cargo.lock
       - name: Test production Aspen types and compression modules
         run: cargo test --locked --manifest-path tools/aspen-compression-check/Cargo.toml
