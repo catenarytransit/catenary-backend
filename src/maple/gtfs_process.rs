@@ -66,8 +66,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Command;
 
-use zotgtfs::redo_anteater_express_gtfs;
-
 #[derive(Debug)]
 pub struct GtfsSummary {
     pub feed_start_date: Option<NaiveDate>,
@@ -1550,13 +1548,6 @@ pub async fn gtfs_process_feed(
 
             println!("Filtered duplicated S-Bahn out of VVS");
             gtfs.print_stats();
-            gtfs
-        }
-        "f-uc~irvine~anteater~express" => {
-            let mut gtfs = gtfs;
-
-            gtfs = zotgtfs::redo_anteater_express_gtfs(gtfs);
-
             gtfs
         }
         "f-dpz-gotransit" | "f-dpz2-upexpress" => {
