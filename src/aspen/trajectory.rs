@@ -31,6 +31,7 @@ pub const ALLOWED_CHATEAUX: &[&str] = &[
     "danmark",
     "busÉireann",
     "nederland",
+    "san-francisco-bay-area",
 ];
 
 const LONG_BBOX_DISTANCE_METERS: f64 = 10_000.0;
@@ -310,7 +311,7 @@ fn trajectory_trip_context<'a>(
         .get(route_id)
         .ok_or(TrajectorySkipReason::NoRouteCache)?;
 
-    if is_special_chateau(chateau_id) && route.route_type != 2 {
+    if !trajectory_route_allowed(chateau_id, Some(route_id.as_str()), Some(route.route_type)) {
         return Err(TrajectorySkipReason::FilteredRouteType);
     }
 
@@ -1136,8 +1137,43 @@ fn route_type_name(route_type: i16) -> &'static str {
     }
 }
 
-fn is_special_chateau(chateau_id: &str) -> bool {
-    chateau_id == "busÉireann" || chateau_id == "nederland"
+pub(crate) fn trajectory_route_allowed(
+    chateau_id: &str,
+    route_id: Option<&str>,
+    route_type: Option<i16>,
+) -> bool {
+    match chateau_id {
+        "san-francisco-bay-area" => route_id.is_some_and(|id| id.starts_with("BA:")),
+        "busÉireann" | "nederland" => route_type == Some(2),
+        _ => ALLOWED_CHATEAUX.contains(&chateau_id),
+    }
+}
+
+#[cfg(test)]
+mod trajectory_route_tests {
+    use super::*;
+
+    #[test]
+    fn bay_area_trajectories_are_bart_only() {
+        let chateau = "san-francisco-bay-area";
+        assert!(ALLOWED_CHATEAUX.contains(&chateau));
+        assert!(trajectory_route_allowed(chateau, Some("BA:1"), Some(1)));
+        assert!(trajectory_route_allowed(chateau, Some("BA:2"), None));
+        assert!(!trajectory_route_allowed(chateau, Some("SF:1"), Some(1)));
+        assert!(!trajectory_route_allowed(chateau, Some("BA1"), Some(1)));
+        assert!(!trajectory_route_allowed(chateau, None, Some(1)));
+    }
+
+    #[test]
+    fn existing_chateau_route_policies_are_preserved() {
+        for chateau in ["busÉireann", "nederland"] {
+            assert!(trajectory_route_allowed(chateau, Some("1"), Some(2)));
+            assert!(!trajectory_route_allowed(chateau, Some("1"), Some(3)));
+            assert!(!trajectory_route_allowed(chateau, None, None));
+        }
+        assert!(trajectory_route_allowed("schweiz", Some("1"), Some(3)));
+        assert!(!trajectory_route_allowed("other", Some("BA:1"), Some(1)));
+    }
 }
 
 fn parse_start_time(time_str: &str) -> Option<i32> {
