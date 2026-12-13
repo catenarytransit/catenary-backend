@@ -965,7 +965,7 @@ fn transit_mode(route_type: Option<i16>, compiled_class: Option<u8>) -> &'static
 /// Recover the GTFS service date using its noon-minus-12-hours anchor.
 /// A UTC timetable day is the day of the first departure, not the service date.
 fn trip_instance(meta: &TripInfo, first_departure: i64) -> Option<(String, String)> {
-    let tz = catenary_time::Tz::from_str_insensitive(meta.timezone.as_deref()?).ok()?;
+    let tz = catenary::time_compat::Tz::from_str_insensitive(meta.timezone.as_deref()?).ok()?;
     let offset = i64::from(meta.first_departure_offset?);
     let starts: Box<dyn Iterator<Item = i64>> = if meta.has_frequencies {
         let data = catenary::gtfs_schedule_protobuf::GtfsFrequenciesProto::decode(

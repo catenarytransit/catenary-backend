@@ -204,7 +204,7 @@ pub async fn apply_departure_realtime_timed(
                             else {
                                 continue;
                             };
-                            let Ok(timezone) = timezone.parse::<catenary_time::Tz>() else {
+                            let Ok(timezone) = timezone.parse::<catenary::time_compat::Tz>() else {
                                 continue;
                             };
                             let trip_rows: Vec<_> = rows

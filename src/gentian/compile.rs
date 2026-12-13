@@ -7,8 +7,8 @@ use catenary::routing_common::timetable::{
     BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range, RouteIdx,
     TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
 };
-use catenary_time::Tz;
-use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
+use catenary::time_compat::Tz;
+use jiff::{Span, civil::Date};
 use fallible_iterator::FallibleIterator;
 use postgres::{Client, Row, types::ToSql};
 use prost::Message;
@@ -89,10 +89,10 @@ pub(super) struct Schedule {
 #[derive(Default)]
 struct Calendar {
     weekdays: [bool; 7],
-    range: Option<(NaiveDate, NaiveDate)>,
-    exceptions: BTreeMap<NaiveDate, bool>,
+    range: Option<(Date, Date)>,
+    exceptions: BTreeMap<Date, bool>,
     // Feed version ownership overrides even calendar_dates additions.
-    ownership: (Option<NaiveDate>, Option<NaiveDate>),
+    ownership: (Option<Date>, Option<Date>),
 }
 
 // The persisted database ID is deliberately separate from the timetable's
@@ -219,7 +219,7 @@ fn load_calendars(
         client,
         "
         SELECT service_id, monday, tuesday, wednesday, thursday, friday,
-               saturday, sunday, gtfs_start_date::text, gtfs_end_date::text
+               saturday, sunday, gtfs_start_date, gtfs_end_date
         FROM gtfs.source_calendar
         WHERE source_id = $1
     ",
@@ -238,8 +238,8 @@ fn load_calendars(
                         r.get(7),
                     ],
                     range: Some((
-                        NaiveDate::parse_from_str(&r.get::<_, String>(8), "%Y-%m-%d")?,
-                        NaiveDate::parse_from_str(&r.get::<_, String>(9), "%Y-%m-%d")?,
+                        r.try_get::<_, Date>(8)?,
+                        r.try_get::<_, Date>(9)?,
                     )),
                     ..Default::default()
                 },
@@ -250,13 +250,13 @@ fn load_calendars(
     query_source(
         client,
         "
-        SELECT service_id, gtfs_date::text, exception_type
+        SELECT service_id, gtfs_date, exception_type
         FROM gtfs.source_calendar_dates
         WHERE source_id = $1
     ",
         source_id,
         |r| {
-            let date = NaiveDate::parse_from_str(&r.get::<_, String>(1), "%Y-%m-%d")?;
+            let date = r.try_get::<_, Date>(1)?;
             let exception: i16 = r.get(2);
             ensure!(
                 exception == 1 || exception == 2,
@@ -277,7 +277,7 @@ fn load_calendars(
     Ok(calendars)
 }
 
-fn active(calendar: &Calendar, date: NaiveDate) -> bool {
+fn active(calendar: &Calendar, date: Date) -> bool {
     if calendar.ownership.0.is_some_and(|start| date < start)
         || calendar.ownership.1.is_some_and(|end| date > end)
     {
@@ -289,19 +289,16 @@ fn active(calendar: &Calendar, date: NaiveDate) -> bool {
     calendar
         .range
         .is_some_and(|(start, end)| start <= date && date <= end)
-        && calendar.weekdays[date.weekday().num_days_from_monday() as usize]
+        && calendar.weekdays[date.weekday().to_monday_zero_offset() as usize]
 }
 
-fn utc_anchor(date: NaiveDate, tz: Tz) -> Result<i64> {
-    let noon = date
-        .and_hms_opt(12, 0, 0)
-        .context("invalid GTFS service day")?;
-    let utc = tz
-        .from_local_datetime(&noon)
-        .single()
-        .context("timezone has ambiguous/nonexistent local noon")?
-        .with_timezone(&Utc);
-    Ok(utc.timestamp() - 12 * 3600)
+fn utc_anchor(date: Date, tz: Tz) -> Result<i64> {
+    let noon = date.at(12, 0, 0, 0);
+    let utc = tz.jiff()
+        .to_ambiguous_timestamp(noon)
+        .unambiguous()
+        .context("timezone has ambiguous/nonexistent local noon")?;
+    Ok(utc.as_second() - 12 * 3600)
 }
 
 /// GTFS times are elapsed seconds after the service day's "noon minus 12h".
@@ -317,7 +314,7 @@ fn service_utc_anchors(
     let mut anchors = Vec::new();
     for offset in -5_i64..i64::from(day_count) + 5 {
         let service_date = first_day
-            .checked_add_signed(Duration::days(offset))
+            .checked_add(Span::new().try_days(offset)?)
             .context("service date out of range")?;
         if active(calendar, service_date) {
             anchors.push(utc_anchor(service_date, tz)?);
@@ -383,10 +380,10 @@ fn expand_frequency_departures(
     emit_frequency_departures(trip_id, &data, emit)
 }
 
-fn start_date(first_utc_day: i32) -> Result<NaiveDate> {
-    NaiveDate::from_ymd_opt(1970, 1, 1)
+fn start_date(first_utc_day: i32) -> Result<Date> {
+    Date::new(1970, 1, 1)
         .context("invalid Unix epoch")?
-        .checked_add_signed(Duration::days(i64::from(first_utc_day)))
+        .checked_add(Span::new().try_days(i64::from(first_utc_day))?)
         .context("UTC timetable day out of range")
 }
 
@@ -1262,9 +1259,9 @@ pub fn build(
     }
     // Match service_utc_anchors' padding for overnight and UTC-offset trips.
     let first_service_date = start_date(first_utc_day)?
-        .checked_sub_signed(Duration::days(5)).context("service date out of range")?;
+        .checked_sub(Span::new().try_days(5)?).context("service date out of range")?;
     let last_service_date = start_date(first_utc_day)?
-        .checked_add_signed(Duration::days(i64::from(day_count) + 4))
+        .checked_add(Span::new().try_days(i64::from(day_count) + 4)?)
         .context("service date out of range")?;
     let mut eligible = Vec::new();
     for source in sources {
@@ -1704,7 +1701,7 @@ mod tests {
             ])
         );
 
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let schedules = make_schedules(
             "good-trip",
             0,
@@ -1724,7 +1721,7 @@ mod tests {
     fn malformed_trip_data_is_rejected_without_affecting_valid_trips() {
         use catenary::gtfs_schedule_protobuf::GtfsFrequencyProto;
 
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let patterns = HashMap::from([(
             "pattern".to_owned(),
             sample_frequency_pattern("America/Los_Angeles", 120),
@@ -1849,9 +1846,9 @@ mod tests {
 
     #[test]
     fn nonzero_gtfs_seconds_are_preserved_after_combining_offsets() {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let first_day = i32::try_from(date.signed_duration_since(epoch).num_days()).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
+        let epoch = Date::new(1970, 1, 1).unwrap();
+        let first_day = i32::try_from(date.duration_since(epoch).as_secs() / 86_400).unwrap();
         let pattern = Pattern {
             route_id: "test".into(),
             route_type: 3,
@@ -1892,15 +1889,15 @@ mod tests {
     #[test]
     fn spring_forward_uses_gtfs_noon_anchor() {
         let tz: Tz = "America/Los_Angeles".parse().unwrap();
-        let before = utc_anchor(NaiveDate::from_ymd_opt(2026, 3, 7).unwrap(), tz).unwrap();
-        let after = utc_anchor(NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(), tz).unwrap();
+        let before = utc_anchor(Date::new(2026, 3, 7).unwrap(), tz).unwrap();
+        let after = utc_anchor(Date::new(2026, 3, 8).unwrap(), tz).unwrap();
         assert_eq!(after - before, 23 * 3600);
     }
     #[test]
     fn fall_back_uses_gtfs_noon_anchor() {
         let tz: Tz = "America/Los_Angeles".parse().unwrap();
-        let before = utc_anchor(NaiveDate::from_ymd_opt(2026, 10, 31).unwrap(), tz).unwrap();
-        let after = utc_anchor(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), tz).unwrap();
+        let before = utc_anchor(Date::new(2026, 10, 31).unwrap(), tz).unwrap();
+        let after = utc_anchor(Date::new(2026, 11, 1).unwrap(), tz).unwrap();
         assert_eq!(after - before, 25 * 3600);
     }
     #[test]
@@ -2069,9 +2066,9 @@ mod tests {
 
     #[test]
     fn feed_version_ownership_clips_service_before_utc_conversion_and_exceptions() {
-        let change = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        let previous = change.pred_opt().unwrap();
-        let later = change.succ_opt().unwrap();
+        let change = Date::new(2026, 12, 13).unwrap();
+        let previous = change.yesterday().unwrap();
+        let later = change.tomorrow().unwrap();
         let mut old = Calendar {
             weekdays: [true; 7],
             range: Some((previous, later)),
@@ -2099,7 +2096,7 @@ mod tests {
         assert!(anchors[0] + 25 * 3600 > utc_anchor(change, tz).unwrap());
     }
 
-    fn single_date_calendar(date: NaiveDate) -> Calendar {
+    fn single_date_calendar(date: Date) -> Calendar {
         Calendar {
             weekdays: [true; 7],
             range: Some((date, date)),
@@ -2107,9 +2104,8 @@ mod tests {
         }
     }
 
-    fn unix_day(date: NaiveDate) -> i32 {
-        date.signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-            .num_days() as i32
+    fn unix_day(date: Date) -> i32 {
+        (date.duration_since(Date::new(1970, 1, 1).unwrap()).as_secs() / 86_400) as i32
     }
 
     #[test]
@@ -2237,7 +2233,7 @@ mod tests {
 
     #[test]
     fn frequency_first_departure_is_not_shifted_by_first_stop_dwell() {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let first_day = unix_day(date);
         let departures = make_schedules(
             "GIHB_IN",
@@ -2258,7 +2254,7 @@ mod tests {
 
     #[test]
     fn post_midnight_frequency_keeps_previous_service_day() {
-        let saturday = NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        let saturday = Date::new(2026, 10, 31).unwrap();
         let first_day = unix_day(saturday);
         let schedules = make_schedules(
             "late",
@@ -2282,7 +2278,7 @@ mod tests {
 
     #[test]
     fn frequency_departure_in_tokyo_can_fall_on_previous_utc_day() {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let first_day = unix_day(date) - 1;
         let schedules = make_schedules(
             "tokyo",
@@ -2303,8 +2299,8 @@ mod tests {
     #[test]
     fn frequency_uses_noon_offset_on_both_dst_transition_days() {
         for (date, expected_utc_hour) in [
-            (NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(), 8),
-            (NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), 9),
+            (Date::new(2026, 3, 8).unwrap(), 8),
+            (Date::new(2026, 11, 1).unwrap(), 9),
         ] {
             let schedules = make_schedules(
                 "dst",

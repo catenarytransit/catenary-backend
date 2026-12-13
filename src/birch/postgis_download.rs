@@ -332,7 +332,7 @@ pub async fn shapes_intercity_rail(
                         z,
                         category_clone,
                         mvt_bytes_clone,
-                        catenary_time::utc_now(),
+                        jiff::Timestamp::now(),
                     )
                     .await;
                     if let Err(err) = insert_tile {
