@@ -1117,35 +1117,33 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         run_id
     );
     use diesel_async::AsyncConnection;
-    conn.transaction::<_, Box<dyn Error + Send + Sync>, _>(|tx| {
-        Box::pin(async move {
-            // Update run as ended
-            diesel::update(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.eq(run_id)))
-                .set((
-                    runs_dsl::time_end.eq(jiff::Timestamp::now()),
-                    runs_dsl::allowed_spatial_query.eq(true),
-                ))
-                .execute(tx)
-                .await?;
+    conn.transaction::<_, Box<dyn Error + Send + Sync>, _>(async move |tx| {
+        // Update run as ended
+        diesel::update(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.eq(run_id)))
+            .set((
+                runs_dsl::time_end.eq(jiff::Timestamp::now()),
+                runs_dsl::allowed_spatial_query.eq(true),
+            ))
+            .execute(tx)
+            .await?;
 
-            // Set allowed_spatial_query = true for the current run's rows
-            diesel::update(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.eq(run_id)))
-                .set(ranked_dsl::allowed_spatial_query.eq(true))
-                .execute(tx)
-                .await?;
+        // Set allowed_spatial_query = true for the current run's rows
+        diesel::update(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.eq(run_id)))
+            .set(ranked_dsl::allowed_spatial_query.eq(true))
+            .execute(tx)
+            .await?;
 
-            // Delete old runs' rows from gtfs.osm_stations_ranked
-            diesel::delete(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.ne(run_id)))
-                .execute(tx)
-                .await?;
+        // Delete old runs' rows from gtfs.osm_stations_ranked
+        diesel::delete(ranked_dsl::osm_stations_ranked.filter(ranked_dsl::run_id.ne(run_id)))
+            .execute(tx)
+            .await?;
 
-            // Delete old runs from gtfs.osm_stations_ranking_runs
-            diesel::delete(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.ne(run_id)))
-                .execute(tx)
-                .await?;
+        // Delete old runs from gtfs.osm_stations_ranking_runs
+        diesel::delete(runs_dsl::osm_stations_ranking_runs.filter(runs_dsl::run_id.ne(run_id)))
+            .execute(tx)
+            .await?;
 
-            Ok(())
-        })
+        Ok(())
     })
     .await?;
 

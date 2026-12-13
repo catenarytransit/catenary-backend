@@ -825,15 +825,28 @@ pub async fn fetch_trip_information(
 
     let trip_compressed = trip_compressed[0].clone();
 
-    let (itin_meta, itin_rows, route, calendar_req, calendar_dates) = futures::join!(
-        itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_meta
-            .filter(itinerary_pattern_meta_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(
-                itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_id
-                    .eq(&trip_compressed.itinerary_pattern_id),
-            )
-            .select(crate::models::ItineraryPatternMeta::as_select())
-            .load(conn),
+    // Diesel 2.4's async query futures hold their connection borrow until
+    // completion. Keep the three existing connections concurrent, but run
+    // multiple queries on any single connection sequentially.
+    let ((itin_meta, calendar_req), itin_rows, (route, calendar_dates)) = futures::join!(
+        async {
+            let itin_meta = itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_meta
+                .filter(itinerary_pattern_meta_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(
+                    itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_id
+                        .eq(&trip_compressed.itinerary_pattern_id),
+                )
+                .select(crate::models::ItineraryPatternMeta::as_select())
+                .load(conn)
+                .await;
+            let calendar_req = calendar_pg_schema::dsl::calendar
+                .filter(calendar_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(calendar_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
+                .select(crate::models::Calendar::as_select())
+                .load(conn)
+                .await;
+            (itin_meta, calendar_req)
+        },
         crate::maple_v2_reader::load_trip_rows_scoped(
             conn2,
             &chateau,
@@ -841,21 +854,21 @@ pub async fn fetch_trip_information(
             Some(&trip_compressed.onestop_feed_id),
             Some(&trip_compressed.attempt_id),
         ),
-        routes_pg_schema::dsl::routes
-            .filter(routes_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(routes_pg_schema::dsl::route_id.eq(&trip_compressed.route_id))
-            .select(crate::models::Route::as_select())
-            .load(conn3),
-        calendar_pg_schema::dsl::calendar
-            .filter(calendar_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(calendar_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
-            .select(crate::models::Calendar::as_select())
-            .load(conn),
-        calendar_dates_pg_schema::dsl::calendar_dates
-            .filter(calendar_dates_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(calendar_dates_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
-            .select(crate::models::CalendarDate::as_select())
-            .load(conn),
+        async {
+            let route = routes_pg_schema::dsl::routes
+                .filter(routes_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(routes_pg_schema::dsl::route_id.eq(&trip_compressed.route_id))
+                .select(crate::models::Route::as_select())
+                .load(conn3)
+                .await;
+            let calendar_dates = calendar_dates_pg_schema::dsl::calendar_dates
+                .filter(calendar_dates_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(calendar_dates_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
+                .select(crate::models::CalendarDate::as_select())
+                .load(conn3)
+                .await;
+            (route, calendar_dates)
+        },
     );
 
     if let Some(t) = &mut timer {
@@ -963,7 +976,7 @@ pub async fn fetch_trip_information(
                         .filter(crate::schema::gtfs::shapes::dsl::shape_id.eq(shape_id_to_lookup))
                         .filter(crate::schema::gtfs::shapes::dsl::chateau.eq(&chateau))
                         .select(crate::models::Shape::as_select())
-                        .first(conn)
+                        .first(conn2)
                         .await;
 
                     match shape_query {

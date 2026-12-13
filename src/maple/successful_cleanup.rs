@@ -7,7 +7,6 @@ use catenary::schema::gtfs::{in_progress_static_ingests, ingested_static, shapes
 use diesel::dsl::exists;
 use diesel::prelude::*;
 use diesel::sql_types::Text;
-use diesel_async::scoped_futures::ScopedFutureExt;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::error::Error;
 
@@ -141,13 +140,10 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
             let obsolete = obsolete.as_str();
             // Recheck and lock both ingestion records, then delete atomically
             // on the same session holding the advisory lock.
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                async move {
-                    require_completed_production(conn, feed_id, current).await?;
-                    require_completed_production(conn, feed_id, obsolete).await?;
-                    cleanup::delete_attempt_objects_on_connection(conn, feed_id, obsolete).await
-                }
-                .scope_boxed()
+            conn.transaction::<_, diesel::result::Error, _>(async move |conn| {
+                require_completed_production(conn, feed_id, current).await?;
+                require_completed_production(conn, feed_id, obsolete).await?;
+                cleanup::delete_attempt_objects_on_connection(conn, feed_id, obsolete).await
             })
             .await?;
         }

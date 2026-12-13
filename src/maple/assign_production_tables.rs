@@ -9,7 +9,6 @@ use diesel::query_dsl::methods::FilterDsl;
 use diesel::query_dsl::methods::SelectDsl;
 use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::scoped_futures::ScopedFutureExt;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -315,81 +314,76 @@ pub async fn assign_production_tables(
     );
 
     //mark old feeds as not in production anymore and new feeds as in production
-    conn.transaction::<_, diesel::result::Error, _>(|conn| {
-        {
-            async move {
-                use catenary::schema::gtfs::ingested_static::dsl as ingested_static_columns;
-                use catenary::schema::gtfs::ingested_static::dsl::ingested_static;
+    conn.transaction::<_, diesel::result::Error, _>(async move |conn| {
+        use catenary::schema::gtfs::ingested_static::dsl as ingested_static_columns;
+        use catenary::schema::gtfs::ingested_static::dsl::ingested_static;
 
-                //determine which one is active for map queries. All retained
-                // attempts stay in production; only the attempt whose effective
-                // feed_info date range contains today is spatially queriable.
-                for production_list_id in production_list_ids {
-                    let source_id = catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
-                    let is_this_feed_spatial_queriable = current_feed_id
-                        .as_ref()
-                        .map(|current_feed_id| current_feed_id == &production_list_id)
-                        .unwrap_or(false);
+        //determine which one is active for map queries. All retained
+        // attempts stay in production; only the attempt whose effective
+        // feed_info date range contains today is spatially queriable.
+        for production_list_id in production_list_ids {
+            let source_id = catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
+            let is_this_feed_spatial_queriable = current_feed_id
+                .as_ref()
+                .map(|current_feed_id| current_feed_id == &production_list_id)
+                .unwrap_or(false);
 
-                    // National Rail is corridor-only at all map zooms. Its raw
-                    // shapes remain stored for exact shape/trip lookup, but never
-                    // enter the map's partial spatial indexes.
-                    let raw_shapes_queryable =
-                        raw_shapes_spatially_queryable(&feed_id, is_this_feed_spatial_queriable);
-                    for (table, allowed) in [
-                        ("shapes", raw_shapes_queryable),
-                        ("rail_map_corridors", is_this_feed_spatial_queriable),
-                        ("stops", is_this_feed_spatial_queriable),
-                    ] {
-                        diesel::sql_query("SELECT gtfs.source_set_spatial($1,$2,$3)")
-                            .bind::<diesel::sql_types::Text,_>(table)
-                            .bind::<diesel::sql_types::Integer,_>(source_id)
-                            .bind::<diesel::sql_types::Bool,_>(allowed)
-                            .execute(conn).await?;
-                    }
-                    if feed_id != "f-networkrail" {
-                        diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
-                            .bind::<diesel::sql_types::Integer,_>(source_id)
-                            .execute(conn).await?;
-                    }
+            // National Rail is corridor-only at all map zooms. Its raw
+            // shapes remain stored for exact shape/trip lookup, but never
+            // enter the map's partial spatial indexes.
+            let raw_shapes_queryable =
+                raw_shapes_spatially_queryable(&feed_id, is_this_feed_spatial_queriable);
+            for (table, allowed) in [
+                ("shapes", raw_shapes_queryable),
+                ("rail_map_corridors", is_this_feed_spatial_queriable),
+                ("stops", is_this_feed_spatial_queriable),
+            ] {
+                diesel::sql_query("SELECT gtfs.source_set_spatial($1,$2,$3)")
+                    .bind::<diesel::sql_types::Text,_>(table)
+                    .bind::<diesel::sql_types::Integer,_>(source_id)
+                    .bind::<diesel::sql_types::Bool,_>(allowed)
+                    .execute(conn).await?;
+            }
+            if feed_id != "f-networkrail" {
+                diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
+                    .bind::<diesel::sql_types::Integer,_>(source_id)
+                    .execute(conn).await?;
+            }
 
-                    let _ = diesel::update(
-                        ingested_static
-                            .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(ingested_static_columns::attempt_id.eq(&production_list_id)),
-                    )
-                    .set((
-                        ingested_static_columns::deleted.eq(false),
-                        ingested_static_columns::production.eq(true),
-                    ))
-                    .execute(conn)
-                    .await?;
-                }
+            let _ = diesel::update(
+                ingested_static
+                    .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
+                    .filter(ingested_static_columns::attempt_id.eq(&production_list_id)),
+            )
+            .set((
+                ingested_static_columns::deleted.eq(false),
+                ingested_static_columns::production.eq(true),
+            ))
+            .execute(conn)
+            .await?;
+        }
 
-                for drop_id in drop_attempt_list_transaction {
-                    let source_id = catenary::source_writers::require(conn, feed_id, &drop_id).await?;
-                    let _ = diesel::update(
-                        ingested_static
-                            .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(ingested_static_columns::attempt_id.eq(&drop_id)),
-                    )
-                    .set((
-                        ingested_static_columns::deleted.eq(true),
-                        ingested_static_columns::production.eq(false),
-                    ))
-                    .execute(conn)
-                    .await?;
+        for drop_id in drop_attempt_list_transaction {
+            let source_id = catenary::source_writers::require(conn, feed_id, &drop_id).await?;
+            let _ = diesel::update(
+                ingested_static
+                    .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
+                    .filter(ingested_static_columns::attempt_id.eq(&drop_id)),
+            )
+            .set((
+                ingested_static_columns::deleted.eq(true),
+                ingested_static_columns::production.eq(false),
+            ))
+            .execute(conn)
+            .await?;
 
-                    // Preserve existing spatial retirement order, scoped to exact source.
-                    for table in ["shapes", "rail_map_corridors", "stops"] {
-                        catenary::source_writers::delete_rows(conn, table, &[source_id]).await?;
-                    }
-                }
-
-                Ok(())
+            // Preserve existing spatial retirement order, scoped to exact source.
+            for table in ["shapes", "rail_map_corridors", "stops"] {
+                catenary::source_writers::delete_rows(conn, table, &[source_id]).await?;
             }
         }
-        .scope_boxed()
+
+        Ok(())
     })
     .await?;
 

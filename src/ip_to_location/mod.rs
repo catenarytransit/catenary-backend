@@ -7,7 +7,6 @@ use diesel::QueryDsl;
 use diesel::SelectableHelper;
 use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::scoped_futures::ScopedFutureExt;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde::Serialize;
@@ -187,23 +186,20 @@ pub async fn insert_ip_db_into_postgres(
     let conn_pre = conn_pool.get().await;
     let conn = &mut conn_pre?;
 
-    conn.transaction::<_, diesel::result::Error, _>(|conn| {
-        async move {
-            let _ = diesel::delete(crate::schema::gtfs::ip_addr_to_geo::dsl::ip_addr_to_geo)
-                .execute(conn)
-                .await?;
+    conn.transaction::<_, diesel::result::Error, _>(async move |conn| {
+        let _ = diesel::delete(crate::schema::gtfs::ip_addr_to_geo::dsl::ip_addr_to_geo)
+            .execute(conn)
+            .await?;
 
-            for chunk in joined_ip_to_geo_addr_vec_dedup.as_slice().chunks(100) {
-                let _ =
-                    diesel::insert_into(crate::schema::gtfs::ip_addr_to_geo::dsl::ip_addr_to_geo)
-                        .values(chunk)
-                        .execute(conn)
-                        .await?;
-            }
-
-            Ok(())
+        for chunk in joined_ip_to_geo_addr_vec_dedup.as_slice().chunks(100) {
+            let _ =
+                diesel::insert_into(crate::schema::gtfs::ip_addr_to_geo::dsl::ip_addr_to_geo)
+                    .values(chunk)
+                    .execute(conn)
+                    .await?;
         }
-        .scope_boxed()
+
+        Ok(())
     })
     .await?;
 
