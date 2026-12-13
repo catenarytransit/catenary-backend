@@ -78,9 +78,12 @@ contain one or several connections. It is not guaranteed within a fixed number
 of milliseconds: the first sweep and presentation enrichment must finish first.
 Very short or heavily contended searches may send only the authoritative `complete`.
 
-Streaming keeps searching past the original minimum until the wall budget, an
-empty PING, the timetable edge, or Nigiri's six-day cursor cap. Page sizes bound
-the emitted result set while the search continues. The budget starts after OSR
+Count-based streaming and HTTP searches stop at the first completed PONG
+sweep that fulfills the requested transit page size (including all boundary
+ties), or earlier at the wall budget, an empty PING, the timetable edge, or
+Nigiri's six-day cursor cap. Unreconstructed, rejected and direct-only
+candidates do not fill transit page slots. Both directions retain independent
+counts; the first full side does not cancel the second. The budget starts after OSR
 access/egress preparation and includes the lightweight snapshot handoff, not
 presentation SQL, rendering, socket delivery or final enrichment. With both directions,
 the first side receives half the remaining time; the other receives the remainder.
@@ -158,7 +161,7 @@ any page with the same query and cursor fields.
 
 ## Replacing and cancelling requests
 
-A different ID received while a request runs cancels that search and queues one
+Without negotiating a WebSocket subprotocol, a different ID received while a request runs cancels that search and queues one
 replacement. Events are `queued` for the new ID, `cancelled` for the old ID, then
 `accepted` and snapshots for the new one. A second queued replacement is rejected
 until the first starts or is cancelled. This bounds active RAPTOR state to one
@@ -178,6 +181,42 @@ Errors use `{"type":"error","requestId":"...","message":"..."}`. Malformed
 commands without a usable ID return a null ID. The server pings every 15 seconds
 and closes connections without heartbeat activity for 45 seconds. Reverse proxies
 must forward WebSocket upgrades to `/v1/route/ws`.
+
+## Opt-in concurrent requests (v1 and v2)
+
+Offer the WebSocket subprotocol `edelweiss.multiplex.v1` and check that the
+upgrade response actually selects it. Servers that do not select it retain
+the original replacement semantics. Do not send multiplex-only fields to
+an older server. Existing clients need no changes.
+
+On a negotiated connection, different request IDs run independently. Each
+has its own sequence, snapshots, completion and explicit cancellation. The
+connection admits at most three active workers (including workers draining
+after cancellation), with up to three queued requests. A queued request is
+accepted only when a slot becomes available. An active duplicate is
+acknowledged and does not restart work; queued IDs also reserve their
+fingerprint. Requests beyond the queue limit receive a request-specific error.
+Opted-in sockets share a process-wide admission semaphore (default eight,
+configurable with `EDELWEISS_WS_MULTIPLEX_WORKERS` in 1..1024; invalid
+values use eight). Admission waits asynchronously for at most ten seconds,
+then sends a retryable request error. Legacy WebSocket and HTTP admission
+limits are unchanged. A permit is held until the blocking worker exits.
+
+For a fresh origin/destination/time/options search, send the same route
+envelope with `"replaceAll":true`. This cancels all existing requests on
+that socket and discards all queued requests, retaining only the latest
+replacement if all three workers are still draining. The new search can
+start as soon as any slot is available. Page requests omit replaceAll so
+earlier and later searches can overlap with the initial search. Clients
+must stop issuing old-generation pages, discard stale request IDs and
+cancel obsolete local jobs when starting a new generation. Sending cancel
+for an individual ID does not interrupt other active requests. Closing the
+connection cancels every worker. No cancellation frees a slot until the
+worker has returned; an in-progress OSR or point search is cooperative.
+
+```json
+{"type":"route","requestId":"new-search","replaceAll":true,"query":{"from":{"lat":33.6405,"lon":-117.8443},"to":{"lat":34.0537,"lon":-118.2428},"departure_unix_seconds":1794250800,"number_of_results_after":8,"timetable_view":true}}
+```
 
 ## Verification
 

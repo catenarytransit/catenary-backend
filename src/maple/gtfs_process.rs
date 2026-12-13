@@ -34,7 +34,7 @@ use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::route_id_transform;
 use catenary::schedule_filtering::include_only_route_types;
 use catenary::schedule_filtering::minimum_day_filter;
-use chrono::NaiveDate;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use compact_str::CompactString;
 use diesel::ExpressionMethods;
 use diesel::QueryDsl;
@@ -66,12 +66,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Command;
 
-use zotgtfs::redo_anteater_express_gtfs;
-
 #[derive(Debug)]
 pub struct GtfsSummary {
-    pub feed_start_date: Option<NaiveDate>,
-    pub feed_end_date: Option<NaiveDate>,
+    pub feed_start_date: Option<Date>,
+    pub feed_end_date: Option<Date>,
     pub languages_avaliable: HashSet<String>,
     pub default_lang: Option<String>,
     pub general_timezone: String,
@@ -1552,13 +1550,6 @@ pub async fn gtfs_process_feed(
             gtfs.print_stats();
             gtfs
         }
-        "f-uc~irvine~anteater~express" => {
-            let mut gtfs = gtfs;
-
-            gtfs = zotgtfs::redo_anteater_express_gtfs(gtfs);
-
-            gtfs
-        }
         "f-dpz-gotransit" | "f-dpz2-upexpress" => {
             let mut gtfs = gtfs;
 
@@ -1924,7 +1915,7 @@ pub async fn gtfs_process_feed(
 
                 if !is_rail {
                     route.short_name = Some(format!("ONTC {}", route.id));
-                    route.route_type = gtfs_structures::RouteType::Coach;
+                    route.route_type = gtfs_structures::RouteType::Extended(gtfs_structures::ExtendedRouteType::Coach);
                 }
             }
 
@@ -2373,14 +2364,14 @@ pub async fn gtfs_process_feed(
         }
     }
 
-    let today = catenary_time::utc_now().naive_utc().date();
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
 
     let number_of_days = match feed_id {
         "f-gtfs~de" => 7,
         _ => 20,
     };
 
-    let mut gtfs = minimum_day_filter(gtfs, today - chrono::Duration::days(number_of_days));
+    let mut gtfs = minimum_day_filter(gtfs, today.checked_sub(Span::new().days(number_of_days)).expect("valid GTFS filter horizon"));
 
     println!(
         "Finished reading GTFS for {}, took {:?}",
@@ -2599,19 +2590,17 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
+            .run::<(), diesel::result::Error, _>(async move |conn| {
 
-                    // Insert or refresh the referenced parent rows before writing agencies, so
-                    // agencies.unified_agency_id never points at a missing unified agency.
-                    upsert_unified_agencies(conn, &unified_agency_rows).await?;
+                // Insert or refresh the referenced parent rows before writing agencies, so
+                // agencies.unified_agency_id never points at a missing unified agency.
+                upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
-                    for agency_chunk in agency_rows.chunks(1_000) {
-                        catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
-                    }
+                for agency_chunk in agency_rows.chunks(1_000) {
+                    catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
 
@@ -2892,16 +2881,14 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for dir_chunk in d_final.chunks(100) {
-                        catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
-                    }
-                    for dir_chunk in d_rows {
-                        catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
-                    }
-                    Ok(())
-                })
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for dir_chunk in d_final.chunks(100) {
+                    catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
+                }
+                for dir_chunk in d_rows {
+                    catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
+                }
+                Ok(())
             })
             .await?;
     }
@@ -3002,18 +2989,16 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for itinerary_chunk in t_final.chunks(1000) {
-                        catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
-                    }
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for itinerary_chunk in t_final.chunks(1000) {
+                    catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
+                }
 
-                    for itinerary_chunk in t_rows {
-                        catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
-                    }
+                for itinerary_chunk in t_rows {
+                    catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
     }
@@ -3027,10 +3012,8 @@ pub async fn gtfs_process_feed(
         println!("Writing Maple Syrup v2 for {}", feed_id);
         let mut conn = conn_pool.get().await?;
         conn.build_transaction()
-            .run::<(), anyhow::Error, _>(|conn| {
-                Box::pin(async {
-                    maple_syrup::v2::persist(conn, source_id, &reduction).await
-                })
+            .run::<(), anyhow::Error, _>(async |conn| {
+                maple_syrup::v2::persist(conn, source_id, &reduction).await
             })
             .await?;
         println!(
@@ -3095,14 +3078,12 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for trip_chunk in t_final {
-                        catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
-                    }
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for trip_chunk in t_final {
+                    catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
     }
@@ -3322,13 +3303,11 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for route_chunk in routes_pg.chunks(50) {
-                        catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
-                    }
-                    Ok(())
-                })
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for route_chunk in routes_pg.chunks(50) {
+                    catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
+                }
+                Ok(())
             })
             .await?;
     }
