@@ -3,6 +3,9 @@
 //! Only the unused internal SQL cache payload types are replaced with unit types.
 #[macro_use]
 extern crate serde;
+extern crate self as catenary;
+#[path = "../../../src/time_compat.rs"]
+pub mod time_compat;
 
 pub type RtCacheEntry = ();
 pub type RtKey = ();

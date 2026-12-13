@@ -11,6 +11,6 @@ updates:
       interval: "daily"
 
   - package-ecosystem: "cargo"
-    directory: "/crates/catenary-time"
+    directory: "/tools/aspen-compression-check"
     schedule:
       interval: "daily"

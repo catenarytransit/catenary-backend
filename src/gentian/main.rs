@@ -12,7 +12,7 @@ use catenary::routing_common::routing_regions::{
     RegionSelection, RoutingRegionsConfig, resolve_with_progress,
 };
 use catenary::routing_common::timetable::{MAX_DAYS, TimetableOwned};
-use chrono::Utc;
+use jiff::{Timestamp, tz::Offset};
 use clap::Parser;
 use postgres::{Client, NoTls};
 mod bus_footpath_pruning;
@@ -337,21 +337,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let utc_day_today = i32::try_from(catenary_time::utc_now().timestamp().div_euclid(86_400))
+    let utc_day_today = i32::try_from(Timestamp::now().as_second().div_euclid(86_400))
         .context("current UTC day exceeds i32 range")?;
     let (first_utc_day, day_count) =
         resolve_horizon(args.first_utc_day, args.day_count, utc_day_today)?;
-    let start = chrono::DateTime::<Utc>::from_timestamp(i64::from(first_utc_day) * 86_400, 0)
+    let start = Timestamp::from_second(i64::from(first_utc_day) * 86_400)
         .context("invalid start of timetable horizon")?;
-    let last = chrono::DateTime::<Utc>::from_timestamp(
-        (i64::from(first_utc_day) + i64::from(day_count) - 1) * 86_400,
-        0,
-    )
+    let last = Timestamp::from_second((i64::from(first_utc_day) + i64::from(day_count) - 1) * 86_400)
     .context("invalid end of timetable horizon")?;
     eprintln!(
         "Gentian timetable horizon: {} through {} ({} UTC days)",
-        start.date_naive(),
-        last.date_naive(),
+        Offset::UTC.to_datetime(start).date(),
+        Offset::UTC.to_datetime(last).date(),
         day_count
     );
 
