@@ -660,7 +660,7 @@ pub async fn upsert_basic_vehicle_history(
             vehicle_label: observation.vehicle_label.clone(),
             trip_id: observation.trip_id.clone(),
             block_id: block_id.clone(),
-            operation_date,
+            operation_date: catenary::chrono_to_gtfs_date(operation_date),
         });
 
         if let Some(unified_agency_id) = &agency_scope.unified_agency_id {

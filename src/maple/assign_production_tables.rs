@@ -3,7 +3,7 @@
 // Attribution cannot be removed
 
 use catenary::postgres_tools::CatenaryPostgresPool;
-use chrono::naive::NaiveDate;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use diesel::SelectableHelper;
 use diesel::query_dsl::methods::FilterDsl;
 use diesel::query_dsl::methods::SelectDsl;
@@ -11,17 +11,16 @@ use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::scoped_futures::ScopedFutureExt;
 use std::error::Error;
-use std::ops::Sub;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct FeedTimeRange {
     attempt_id: String,
-    start_date: Option<NaiveDate>,
-    expiration_date: Option<NaiveDate>,
+    start_date: Option<Date>,
+    expiration_date: Option<Date>,
 }
 
-fn date_is_within_feed_time_range(date: NaiveDate, feed_time_range: &FeedTimeRange) -> bool {
+fn date_is_within_feed_time_range(date: Date, feed_time_range: &FeedTimeRange) -> bool {
     let within_start_bounds = match feed_time_range.start_date {
         None => true,
         Some(start_date) => date >= start_date,
@@ -88,7 +87,7 @@ fn single_ingest_retention(
 // Share the date-range policy between production assignment and standalone cleanup.
 fn dated_ingest_retention(
     all_feeds: &[catenary::models::IngestedStatic],
-    now: NaiveDate,
+    now: Date,
 ) -> (Vec<FeedTimeRange>, Vec<String>) {
     let mut sorted_feeds = all_feeds
         .iter()
@@ -111,11 +110,11 @@ fn dated_ingest_retention(
                     continue;
                 }
                 Some(start) => {
-                    let end = start.sub(chrono::Days::new(1));
+                    let end = start.yesterday().unwrap_or(Date::MIN);
                     let end = attempt
                         .feed_expiration_date
                         .map_or(end, |date| date.min(end));
-                    if end < now.sub(chrono::Days::new(5)) {
+                    if end < now.checked_sub(Span::new().days(5)).unwrap_or(Date::MIN) {
                         obsolete.push(attempt.attempt_id.clone());
                         continue;
                     }
@@ -141,7 +140,7 @@ pub(crate) struct SuccessfulCleanupPlan {
 pub(crate) fn successful_cleanup_plan(
     feed_id: &str,
     all_feeds: &[catenary::models::IngestedStatic],
-    now: NaiveDate,
+    now: Date,
 ) -> Option<SuccessfulCleanupPlan> {
     // An unfinished production assignment must not be mistaken for retirement.
     if all_feeds.iter().any(|a| {
@@ -201,7 +200,7 @@ pub async fn assign_production_tables(
     }
     .flatten();
 
-    let now: NaiveDate = catenary::time_compat::utc_now().naive_utc().date();
+    let now: Date = Offset::UTC.to_datetime(Timestamp::now()).date();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -239,7 +238,7 @@ pub async fn assign_production_tables(
             feed_info_columns::feed_start_date,
             feed_info_columns::feed_end_date,
         ))
-        .load::<(Option<NaiveDate>, Option<NaiveDate>)>(conn)
+        .load::<(Option<Date>, Option<Date>)>(conn)
         .await?
         .into_iter()
         .next();
@@ -299,7 +298,7 @@ pub async fn assign_production_tables(
         .map(|feed_time_range| feed_time_range.attempt_id.clone())
         .collect();
 
-    let now: NaiveDate = catenary::time_compat::utc_now().naive_utc().date();
+    let now: Date = Offset::UTC.to_datetime(Timestamp::now()).date();
 
     // feed_time_ranges is ordered newest ingest -> oldest ingest. Pick the first
     // range that actually contains today. A future feed remains in production but
@@ -490,14 +489,14 @@ mod tests {
     #[test]
     fn single_ingest_keeps_only_latest_successful_ingest() {
         let mut older = attempt("older", 100, true, false, false);
-        older.feed_expiration_date = NaiveDate::from_ymd_opt(2026, 11, 30);
+        older.feed_expiration_date = Date::new(2026, 11, 30).ok();
         let mut newer = attempt("newer", 200, true, false, false);
-        newer.feed_start_date = NaiveDate::from_ymd_opt(2026, 12, 1);
+        newer.feed_start_date = Date::new(2026, 12, 1).ok();
 
         let (retained, removed) =
             single_ingest_retention(&[older, newer]).expect("one successful ingest");
         assert_eq!(retained.attempt_id, "newer");
-        assert_eq!(retained.start_date, NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!(retained.start_date, Date::new(2026, 12, 1).ok());
         assert_eq!(removed, vec!["older"]);
     }
 
@@ -536,11 +535,11 @@ mod tests {
     }
     fn england_attempts() -> Vec<catenary::models::IngestedStatic> {
         let mut october = attempt("october", 100, true, false, false);
-        october.feed_start_date = NaiveDate::from_ymd_opt(2026, 10, 5);
-        october.feed_expiration_date = NaiveDate::from_ymd_opt(2027, 12, 1);
+        october.feed_start_date = Date::new(2026, 10, 5).ok();
+        october.feed_expiration_date = Date::new(2027, 12, 1).ok();
         let mut november = attempt("november", 200, true, false, false);
-        november.feed_start_date = NaiveDate::from_ymd_opt(2026, 11, 16);
-        november.feed_expiration_date = NaiveDate::from_ymd_opt(2027, 12, 27);
+        november.feed_start_date = Date::new(2026, 11, 16).ok();
+        november.feed_expiration_date = Date::new(2027, 12, 27).ok();
         vec![october, november]
     }
 
@@ -552,7 +551,7 @@ mod tests {
             let plan = successful_cleanup_plan(
                 feed,
                 &attempts,
-                NaiveDate::from_ymd_opt(2026, 11, day).unwrap(),
+                Date::new(2026, 11, day).unwrap(),
             )
             .unwrap();
             assert!(plan.obsolete_attempts.is_empty());
@@ -564,7 +563,7 @@ mod tests {
         let plan = successful_cleanup_plan(
             feed,
             &attempts,
-            NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
+            Date::new(2026, 11, 26).unwrap(),
         )
         .unwrap();
         assert_eq!(plan.obsolete_attempts, vec!["october"]);
@@ -574,7 +573,7 @@ mod tests {
     #[test]
     fn standalone_cleanup_does_not_remove_failed_or_active_ingests() {
         let mut attempts = england_attempts();
-        let now = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let now = Date::new(2026, 11, 26).unwrap();
         let feed = "f-bus~dft~gov~uk~england";
         attempts.push(attempt("failed", 300, false, false, false));
         let plan = successful_cleanup_plan(feed, &attempts, now).unwrap();
@@ -591,7 +590,7 @@ mod tests {
     #[test]
     fn standalone_cleanup_never_removes_last_successful_attempt() {
         let attempts = england_attempts();
-        let now = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let now = Date::new(2026, 11, 26).unwrap();
         let plan =
             successful_cleanup_plan("f-bus~dft~gov~uk~england", &attempts[1..], now).unwrap();
         assert!(plan.obsolete_attempts.is_empty());
@@ -601,7 +600,7 @@ mod tests {
     #[test]
     fn standalone_cleanup_preserves_single_ingest_policy() {
         let attempts = england_attempts();
-        let now = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let now = Date::new(2026, 11, 16).unwrap();
         let plan = successful_cleanup_plan("f-networkrail", &attempts, now).unwrap();
         assert_eq!(plan.obsolete_attempts, vec!["october"]);
         assert_eq!(plan.current_attempt.as_deref(), Some("november"));

@@ -34,7 +34,7 @@ use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::route_id_transform;
 use catenary::schedule_filtering::include_only_route_types;
 use catenary::schedule_filtering::minimum_day_filter;
-use chrono::NaiveDate;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use compact_str::CompactString;
 use diesel::ExpressionMethods;
 use diesel::QueryDsl;
@@ -68,8 +68,8 @@ use tokio::process::Command;
 
 #[derive(Debug)]
 pub struct GtfsSummary {
-    pub feed_start_date: Option<NaiveDate>,
-    pub feed_end_date: Option<NaiveDate>,
+    pub feed_start_date: Option<Date>,
+    pub feed_end_date: Option<Date>,
     pub languages_avaliable: HashSet<String>,
     pub default_lang: Option<String>,
     pub general_timezone: String,
@@ -2364,14 +2364,14 @@ pub async fn gtfs_process_feed(
         }
     }
 
-    let today = catenary::time_compat::utc_now().naive_utc().date();
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
 
     let number_of_days = match feed_id {
         "f-gtfs~de" => 7,
         _ => 20,
     };
 
-    let mut gtfs = minimum_day_filter(gtfs, today - chrono::Duration::days(number_of_days));
+    let mut gtfs = minimum_day_filter(gtfs, today.checked_sub(Span::new().days(number_of_days)).expect("valid GTFS filter horizon"));
 
     println!(
         "Finished reading GTFS for {}, took {:?}",
@@ -2447,8 +2447,8 @@ pub async fn gtfs_process_feed(
     };
 
     if let Some(feed_info) = &feed_info {
-        gtfs_summary.feed_start_date = feed_info.start_date.map(catenary::gtfs_date_to_chrono);
-        gtfs_summary.feed_end_date = feed_info.end_date.map(catenary::gtfs_date_to_chrono);
+        gtfs_summary.feed_start_date = feed_info.start_date;
+        gtfs_summary.feed_end_date = feed_info.end_date;
 
         if let Some(default_lang) = &feed_info.default_lang {
             gtfs_summary.default_lang = Some(default_lang.clone());
@@ -3362,8 +3362,8 @@ pub async fn gtfs_process_feed(
             feed_publisher_name: feed_info.name.clone(),
             feed_publisher_url: feed_info.url.clone(),
             feed_lang: feed_info.lang.clone(),
-            feed_start_date: feed_info.start_date.map(catenary::gtfs_date_to_chrono),
-            feed_end_date: feed_info.end_date.map(catenary::gtfs_date_to_chrono),
+            feed_start_date: feed_info.start_date,
+            feed_end_date: feed_info.end_date,
             feed_version: feed_info.version.clone(),
             feed_contact_email: feed_info.contact_email.clone(),
             feed_contact_url: feed_info.contact_url.clone(),

@@ -258,8 +258,8 @@ pub async fn assign_trips_for_dresden(
     use catenary::schema::gtfs::calendar::dsl as cal_dsl;
     let calendars = cal_dsl::calendar
         .filter(cal_dsl::chateau.eq("deutschland"))
-        .filter(cal_dsl::gtfs_start_date.le(today))
-        .filter(cal_dsl::gtfs_end_date.ge(today))
+        .filter(cal_dsl::gtfs_start_date.le(catenary::chrono_to_gtfs_date(today)))
+        .filter(cal_dsl::gtfs_end_date.ge(catenary::chrono_to_gtfs_date(today)))
         .select(catenary::models::Calendar::as_select())
         .load::<catenary::models::Calendar>(conn)
         .await?;
@@ -267,7 +267,7 @@ pub async fn assign_trips_for_dresden(
     use catenary::schema::gtfs::calendar_dates::dsl as cal_date_dsl;
     let calendar_dates = cal_date_dsl::calendar_dates
         .filter(cal_date_dsl::chateau.eq("deutschland"))
-        .filter(cal_date_dsl::gtfs_date.eq(today))
+        .filter(cal_date_dsl::gtfs_date.eq(catenary::chrono_to_gtfs_date(today)))
         .select(catenary::models::CalendarDate::as_select())
         .load::<catenary::models::CalendarDate>(conn)
         .await?;

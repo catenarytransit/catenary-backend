@@ -251,8 +251,8 @@ pub struct IngestedStatic {
     pub ingestion_errored: bool,
     pub production: bool,
     pub deleted: bool,
-    pub feed_expiration_date: Option<chrono::NaiveDate>,
-    pub feed_start_date: Option<chrono::NaiveDate>,
+    pub feed_expiration_date: Option<jiff::civil::Date>,
+    pub feed_start_date: Option<jiff::civil::Date>,
     pub ingestion_version: i32,
     pub default_lang: Option<String>,
     pub languages_avaliable: Vec<Option<String>>,
@@ -280,7 +280,7 @@ pub struct BasicVehicleHistory {
     pub vehicle_label: String,
     pub trip_id: String,
     pub block_id: Option<String>,
-    pub operation_date: chrono::NaiveDate,
+    pub operation_date: jiff::civil::Date,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone, Serialize, Deserialize)]
@@ -402,8 +402,8 @@ pub struct Calendar {
     pub friday: bool,
     pub saturday: bool,
     pub sunday: bool,
-    pub gtfs_start_date: chrono::NaiveDate,
-    pub gtfs_end_date: chrono::NaiveDate,
+    pub gtfs_start_date: jiff::civil::Date,
+    pub gtfs_end_date: jiff::civil::Date,
     pub chateau: String,
 }
 
@@ -414,7 +414,7 @@ pub struct CalendarDate {
     pub onestop_feed_id: String,
     pub attempt_id: String,
     pub service_id: String,
-    pub gtfs_date: chrono::NaiveDate,
+    pub gtfs_date: jiff::civil::Date,
     /// 1 = added
     /// 2 = removed
     pub exception_type: i16,
@@ -428,8 +428,8 @@ pub struct FeedInfo {
     pub feed_publisher_name: String,
     pub feed_publisher_url: String,
     pub feed_lang: String,
-    pub feed_start_date: Option<chrono::NaiveDate>,
-    pub feed_end_date: Option<chrono::NaiveDate>,
+    pub feed_start_date: Option<jiff::civil::Date>,
+    pub feed_end_date: Option<jiff::civil::Date>,
     pub feed_version: Option<String>,
     pub chateau: String,
     pub default_lang: Option<String>,

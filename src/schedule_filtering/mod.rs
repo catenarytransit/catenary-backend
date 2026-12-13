@@ -1,5 +1,5 @@
 use ahash::AHashMap;
-use chrono::prelude::*;
+use jiff::civil::{Date, Weekday};
 use gtfs_structures::*;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -93,7 +93,7 @@ pub fn include_only_route_types(
     gtfs
 }
 
-pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
+pub fn minimum_day_filter(gtfs: Gtfs, naive_date: Date) -> Gtfs {
     let mut gtfs = gtfs;
     let mut throwout_calendar_list = BTreeSet::new();
 
@@ -110,28 +110,28 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
         let mut is_active = false;
 
         if let Some(cal) = calendar {
-            let cal_end_date = crate::gtfs_date_to_chrono(cal.end_date);
+            let cal_end_date = cal.end_date;
             if cal_end_date >= naive_date {
-                let start_date = std::cmp::max(crate::gtfs_date_to_chrono(cal.start_date), naive_date);
+                let start_date = std::cmp::max(cal.start_date, naive_date);
                 let mut current_date = start_date;
 
                 while current_date <= cal_end_date {
                     let weekday = current_date.weekday();
                     let scheduled = match weekday {
-                        chrono::Weekday::Mon => cal.monday,
-                        chrono::Weekday::Tue => cal.tuesday,
-                        chrono::Weekday::Wed => cal.wednesday,
-                        chrono::Weekday::Thu => cal.thursday,
-                        chrono::Weekday::Fri => cal.friday,
-                        chrono::Weekday::Sat => cal.saturday,
-                        chrono::Weekday::Sun => cal.sunday,
+                        Weekday::Monday => cal.monday,
+                        Weekday::Tuesday => cal.tuesday,
+                        Weekday::Wednesday => cal.wednesday,
+                        Weekday::Thursday => cal.thursday,
+                        Weekday::Friday => cal.friday,
+                        Weekday::Saturday => cal.saturday,
+                        Weekday::Sunday => cal.sunday,
                     };
 
                     if scheduled {
                         let removed = calendar_dates
                             .map(|dates| {
                                 dates.iter().any(|d| {
-                                    crate::gtfs_date_to_chrono(d.date) == current_date && d.exception_type == Exception::Deleted
+                                    d.date == current_date && d.exception_type == Exception::Deleted
                                 })
                             })
                             .unwrap_or(false);
@@ -141,14 +141,15 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
                             break;
                         }
                     }
-                    current_date = current_date.succ_opt().unwrap();
+                    if current_date == cal_end_date { break; }
+                    current_date = current_date.tomorrow().expect("next service day");
                 }
             }
 
             if let Some(dates) = calendar_dates {
                 if dates
                     .iter()
-                    .any(|d| d.exception_type == Exception::Added && crate::gtfs_date_to_chrono(d.date) >= naive_date)
+                    .any(|d| d.exception_type == Exception::Added && d.date >= naive_date)
                 {
                     is_active = true;
                 }
@@ -156,7 +157,7 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: chrono::NaiveDate) -> Gtfs {
         } else if let Some(dates) = calendar_dates {
             if dates
                 .iter()
-                .any(|d| d.exception_type == Exception::Added && crate::gtfs_date_to_chrono(d.date) >= naive_date)
+                .any(|d| d.exception_type == Exception::Added && d.date >= naive_date)
             {
                 is_active = true;
             }
@@ -245,9 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn filter_amtrak() {
-        let now = catenary::time_compat::utc_now();
-
-        let today = chrono::NaiveDate::from_ymd(now.year(), now.month(), now.day());
+        let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
 
         let gtfs = gtfs_structures::Gtfs::from_url_async(
             "https://content.amtrak.com/content/gtfs/GTFS.zip",
@@ -258,7 +257,7 @@ mod tests {
         println!("amtk starts with");
         gtfs.print_stats();
 
-        let gtfs = minimum_day_filter(gtfs, today - chrono::Duration::days(10));
+        let gtfs = minimum_day_filter(gtfs, today.checked_sub(jiff::Span::new().days(10)).unwrap());
 
         println!("amtk ends with");
         gtfs.print_stats();
