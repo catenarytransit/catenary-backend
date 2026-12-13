@@ -2824,7 +2824,7 @@ pub async fn new_rt_data(
                                         .unwrap_or(0) as i64;
                                     let now = jiff::Timestamp::now();
                                     let zone = tz.jiff();
-                                    let today = now.to_zoned(zone.clone()).date();
+                                    let today = now.to_zoned_datetime(zone.clone()).date();
                                     calendar_structure
                                         .get(ct.service_id.as_str())
                                         .and_then(|service| {
