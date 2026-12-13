@@ -7,7 +7,7 @@ use catenary::routing_common::timetable::{
     BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range, RouteIdx,
     TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
 };
-use catenary_time::Tz;
+use catenary::time_compat::Tz;
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use fallible_iterator::FallibleIterator;
 use postgres::{Client, Row, types::ToSql};

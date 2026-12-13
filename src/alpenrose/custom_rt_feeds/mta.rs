@@ -310,7 +310,7 @@ fn find_static_trip<'a>(gtfs: &'a Gtfs, train: &MtaTrain) -> Option<&'a Trip> {
         return candidates.first().copied();
     }
 
-    let midnight = catenary_time::America::New_York
+    let midnight = catenary::time_compat::America::New_York
         .from_local_datetime(&service_date.and_hms_opt(0, 0, 0)?)
         .earliest()?
         .timestamp();

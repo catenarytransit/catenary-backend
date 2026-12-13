@@ -32,9 +32,12 @@
 )]
 #![recursion_limit = "4096"]
 
+extern crate self as catenary;
+
 #[macro_use]
 extern crate diesel_derive_newtype;
 
+pub mod time_compat;
 pub mod departure_realtime;
 pub mod departure_realtime_loader;
 pub mod departures_shared;
@@ -682,7 +685,7 @@ impl CalendarUnified {
 pub struct TripToFindScheduleFor {
     pub trip_id: String,
     pub chateau: String,
-    pub timezone: catenary_time::Tz,
+    pub timezone: catenary::time_compat::Tz,
     pub time_since_start_of_service_date: chrono::Duration,
     pub frequency: Option<Vec<gtfs_structures::Frequency>>,
     pub itinerary_id: String,
@@ -695,7 +698,7 @@ pub fn find_service_ranges(
     input_time: chrono::DateTime<chrono::Utc>,
     back_duration: chrono::Duration,
     forward_duration: chrono::Duration,
-) -> Vec<(chrono::NaiveDate, chrono::DateTime<catenary_time::Tz>)> {
+) -> Vec<(chrono::NaiveDate, chrono::DateTime<catenary::time_compat::Tz>)> {
     let start_chrono = input_time - back_duration;
 
     let additional_lookback = match &trip_instance.frequency {
@@ -751,7 +754,7 @@ pub fn find_service_ranges(
 
             (*nd, starting_time)
         })
-        .collect::<Vec<(chrono::NaiveDate, chrono::DateTime<catenary_time::Tz>)>>();
+        .collect::<Vec<(chrono::NaiveDate, chrono::DateTime<catenary::time_compat::Tz>)>>();
 
     results
 }
@@ -809,7 +812,7 @@ mod test_calendar {
         let trip_instance = TripToFindScheduleFor {
             trip_id: "11499201".to_string(),
             chateau: "orangecountytransportationauthority".to_string(),
-            timezone: catenary_time::Tz::UTC,
+            timezone: catenary::time_compat::Tz::UTC,
             time_since_start_of_service_date: chrono::Duration::zero(),
             frequency: None,
             itinerary_id: "9936372064990961207".to_string(),

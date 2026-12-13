@@ -2364,7 +2364,7 @@ pub async fn gtfs_process_feed(
         }
     }
 
-    let today = catenary_time::utc_now().naive_utc().date();
+    let today = catenary::time_compat::utc_now().naive_utc().date();
 
     let number_of_days = match feed_id {
         "f-gtfs~de" => 7,
