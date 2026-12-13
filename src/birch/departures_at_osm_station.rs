@@ -155,20 +155,20 @@ pub async fn departures_at_osm_station(
         .max(min_lookahead)
         .min(max_lookahead);
 
-    // First, fetch the OSM station info
-    let osm_station_query = catenary::schema::gtfs::osm_stations::dsl::osm_stations
+    // Await each query before reusing the same mutable connection.
+    let osm_station_result = catenary::schema::gtfs::osm_stations::dsl::osm_stations
         .filter(catenary::schema::gtfs::osm_stations::osm_id.eq(query.osm_station_id))
         .select(catenary::models::OsmStation::as_select())
-        .load::<catenary::models::OsmStation>(conn);
+        .load::<catenary::models::OsmStation>(conn)
+        .await;
 
     // Find all GTFS stops linked to this OSM station
-    let stops_query = catenary::schema::gtfs::stops::dsl::stops
+    let stops_result = catenary::schema::gtfs::stops::dsl::stops
         .filter(catenary::schema::gtfs::stops::osm_station_id.eq(query.osm_station_id))
         .filter(catenary::schema::gtfs::stops::allowed_spatial_query.eq(true))
         .select(catenary::models::Stop::as_select())
-        .load::<catenary::models::Stop>(conn);
-
-    let (osm_station_result, stops_result) = tokio::join!(osm_station_query, stops_query);
+        .load::<catenary::models::Stop>(conn)
+        .await;
 
     let initial_osm_query_time = initial_osm_query_timer.elapsed();
 
