@@ -1,6 +1,6 @@
 use ahash::{AHashMap, AHashSet};
-use jiff::civil::{Date, Weekday};
 use gtfs_structures::{Calendar, CalendarDate, Exception, Gtfs};
+use jiff::civil::{Date, Weekday};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -175,10 +175,7 @@ fn get_all_service_ids(gtfs: &Gtfs) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-fn resolve_active_dates(
-    gtfs: &Gtfs,
-    service_id: &str,
-) -> (Date, Date, HashSet<Date>) {
+fn resolve_active_dates(gtfs: &Gtfs, service_id: &str) -> (Date, Date, HashSet<Date>) {
     let mut dates = HashSet::new();
 
     // Start with calendar
@@ -197,8 +194,10 @@ fn resolve_active_dates(
             if active {
                 dates.insert(curr);
             }
-            if curr == cal.end_date { break; }
-        curr = curr.tomorrow().expect("next service day");
+            if curr == cal.end_date {
+                break;
+            }
+            curr = curr.tomorrow().expect("next service day");
         }
     }
 
@@ -219,7 +218,9 @@ fn resolve_active_dates(
     if dates.is_empty() {
         // Return dummy? Or handles gracefully?
         // Use unix epoch or something safe
-        let now = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
+        let now = jiff::tz::Offset::UTC
+            .to_datetime(jiff::Timestamp::now())
+            .date();
         return (now, now, dates);
     }
 
@@ -343,7 +344,9 @@ fn calculate_exceptions(
             score += 1;
         }
 
-        if curr == cal.end_date { break; }
+        if curr == cal.end_date {
+            break;
+        }
         curr = curr.tomorrow().expect("next service day");
     }
 

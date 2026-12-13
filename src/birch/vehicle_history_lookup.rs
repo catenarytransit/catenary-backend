@@ -4,11 +4,11 @@ use actix_web::{HttpResponse, Responder, web};
 use catenary::aspen_dataset::AspenisedVehiclePosition;
 use catenary::models::{BasicVehicleHistory, Route};
 use catenary::postgres_tools::CatenaryPostgresPool;
-use jiff::{civil::Date, SignedDuration, tz::AmbiguousOffset};
 use compact_str::CompactString;
 use diesel::SelectableHelper;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
+use jiff::{SignedDuration, civil::Date, tz::AmbiguousOffset};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -188,10 +188,7 @@ fn required_parameter<'a>(
         .ok_or_else(|| LookupError::BadRequest(format!("{field_name} is required")))
 }
 
-fn parse_optional_date(
-    value: Option<&str>,
-    field_name: &str,
-) -> Result<Option<Date>, LookupError> {
+fn parse_optional_date(value: Option<&str>, field_name: &str) -> Result<Option<Date>, LookupError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -232,16 +229,23 @@ fn gtfs_start_time_to_unix_start_time(
     let zone = timezone.jiff();
     let ambiguous = zone.to_ambiguous_timestamp(operation_date.at(12, 0, 0, 0));
     let noon = match ambiguous.offset() {
-        AmbiguousOffset::Gap { .. } => return Err(LookupError::Internal(
-            "Could not resolve local noon for the agency timezone".to_string(),
-        )),
-        _ => ambiguous.earlier().map_err(|_| LookupError::Internal(
-            "Could not resolve local noon for the agency timezone".to_string(),
-        ))?,
+        AmbiguousOffset::Gap { .. } => {
+            return Err(LookupError::Internal(
+                "Could not resolve local noon for the agency timezone".to_string(),
+            ));
+        }
+        _ => ambiguous.earlier().map_err(|_| {
+            LookupError::Internal(
+                "Could not resolve local noon for the agency timezone".to_string(),
+            )
+        })?,
     };
     // Preserve GTFS elapsed seconds from local noon minus twelve hours.
-    let reference_midnight = noon.checked_sub(SignedDuration::from_secs(12 * 3600))
-        .map_err(|_| LookupError::Internal("Vehicle history reference time overflowed".to_string()))?;
+    let reference_midnight = noon
+        .checked_sub(SignedDuration::from_secs(12 * 3600))
+        .map_err(|_| {
+            LookupError::Internal("Vehicle history reference time overflowed".to_string())
+        })?;
     let unix_start_time = reference_midnight
         .checked_add(SignedDuration::from_secs(i64::from(gtfs_start_time)))
         .map_err(|_| LookupError::Internal("Vehicle history start time overflowed".to_string()))?
@@ -998,7 +1002,10 @@ pub async fn vehicle_history_lookup(
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
-    let agency_timezone = match resolved_agency.timezone.parse::<catenary::time_compat::Tz>() {
+    let agency_timezone = match resolved_agency
+        .timezone
+        .parse::<catenary::time_compat::Tz>()
+    {
         Ok(timezone) => timezone,
         Err(_) => {
             return LookupError::Internal(format!(

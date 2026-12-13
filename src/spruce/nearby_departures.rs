@@ -484,9 +484,13 @@ async fn fetch_chateau_intermediate(
             let mut conn = pool.get().await.unwrap();
             let direction_rows: Vec<catenary::models::DirectionPatternRow> =
                 catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                    .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
                     .filter(
-                        catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stops_to_check),
+                        catenary::schema::gtfs::source_direction_pattern::chateau
+                            .eq(chateau.clone()),
+                    )
+                    .filter(
+                        catenary::schema::gtfs::source_direction_pattern::stop_id
+                            .eq_any(&stops_to_check),
                     )
                     .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
                     .load(&mut conn)
@@ -520,7 +524,9 @@ async fn fetch_chateau_intermediate(
     let direction_rows_list: Vec<catenary::models::DirectionPatternRow> =
         catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
             .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau.clone()))
-            .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&final_stop_ids))
+            .filter(
+                catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&final_stop_ids),
+            )
             .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
             .load(&mut dir_conn)
             .await
@@ -827,7 +833,8 @@ async fn fetch_chateau_intermediate(
         let t_to_find_schedule_for = catenary::TripToFindScheduleFor {
             trip_id: trip.trip_id.clone(),
             chateau: chateau.clone(),
-            timezone: catenary::time_compat::Tz::from_str(timezone_str).unwrap_or(catenary::time_compat::UTC),
+            timezone: catenary::time_compat::Tz::from_str(timezone_str)
+                .unwrap_or(catenary::time_compat::UTC),
             time_since_start_of_service_date: chrono::TimeDelta::new(time_since_start.into(), 0)
                 .unwrap(),
             frequency: freq_converted.clone(),

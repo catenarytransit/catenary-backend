@@ -238,7 +238,10 @@ pub async fn fetch_stop_data_for_chateau(
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
             crate::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(crate::schema::gtfs::source_direction_pattern::chateau.eq(chateau_id_clone_rows))
+                .filter(
+                    crate::schema::gtfs::source_direction_pattern::chateau
+                        .eq(chateau_id_clone_rows),
+                )
                 .filter(
                     crate::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_ids_clone2),

@@ -85,7 +85,9 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
         .select(IngestedStatic::as_select())
         .load::<IngestedStatic>(&mut conn)
         .await?;
-    let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
+    let today = jiff::tz::Offset::UTC
+        .to_datetime(jiff::Timestamp::now())
+        .date();
     let Some(plan) = assign_production_tables::successful_cleanup_plan(feed_id, &attempts, today)
     else {
         println!("Skipping {feed_id}: no completed production schedule or assignment pending");
@@ -111,9 +113,7 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
             catenary::schema::gtfs::rail_map_corridors::table
                 .filter(catenary::schema::gtfs::rail_map_corridors::onestop_feed_id.eq(feed_id))
                 .filter(catenary::schema::gtfs::rail_map_corridors::attempt_id.eq(obsolete))
-                .filter(
-                    catenary::schema::gtfs::rail_map_corridors::allowed_spatial_query.eq(true),
-                ),
+                .filter(catenary::schema::gtfs::rail_map_corridors::allowed_spatial_query.eq(true)),
         ))
         .get_result::<bool>(&mut conn)
         .await?

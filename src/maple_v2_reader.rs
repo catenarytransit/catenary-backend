@@ -739,8 +739,14 @@ mod tests {
     use super::*;
     #[test]
     fn staged_queries_keep_composite_index_anchors() {
-        for sql in [STOP_SQL, TRIP_STOPS_SQL, TIMING_KEYS_SQL, METADATA_SQL,
-                    NEARBY_DIRECTION_METADATA_SQL, TRIP_SQL] {
+        for sql in [
+            STOP_SQL,
+            TRIP_STOPS_SQL,
+            TIMING_KEYS_SQL,
+            METADATA_SQL,
+            NEARBY_DIRECTION_METADATA_SQL,
+            TRIP_SQL,
+        ] {
             assert!(!sql.contains("gtfs.source_"));
             assert!(!sql.contains("_reader"));
         }

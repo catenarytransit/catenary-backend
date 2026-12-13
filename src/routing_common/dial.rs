@@ -13,7 +13,10 @@ pub(crate) struct Dial<T, F> {
 impl<T, F: Fn(&T) -> usize> Dial<T, F> {
     pub(crate) fn new(max_bucket: usize, get_bucket: F) -> Self {
         Self {
-            get_bucket, last: 0, size: 0, max_bucket,
+            get_bucket,
+            last: 0,
+            size: 0,
+            max_bucket,
             buckets: (0..=usize::BITS).map(|_| Vec::new()).collect(),
         }
     }
@@ -29,8 +32,10 @@ impl<T, F: Fn(&T) -> usize> Dial<T, F> {
         // the original queue contract for other users and tests.
         if key < self.last {
             self.last = key;
-            let old = std::mem::replace(&mut self.buckets,
-                (0..=usize::BITS).map(|_| Vec::new()).collect());
+            let old = std::mem::replace(
+                &mut self.buckets,
+                (0..=usize::BITS).map(|_| Vec::new()).collect(),
+            );
             for bucket in old {
                 for item in bucket {
                     let i = Self::bucket(self.last, (self.get_bucket)(&item));
@@ -44,9 +49,13 @@ impl<T, F: Fn(&T) -> usize> Dial<T, F> {
     }
 
     pub(crate) fn pop(&mut self) -> Option<T> {
-        if self.size == 0 { return None; }
+        if self.size == 0 {
+            return None;
+        }
         if self.buckets[0].is_empty() {
-            let i = (1..self.buckets.len()).find(|&i| !self.buckets[i].is_empty()).unwrap();
+            let i = (1..self.buckets.len())
+                .find(|&i| !self.buckets[i].is_empty())
+                .unwrap();
             self.last = self.buckets[i].iter().map(&self.get_bucket).min().unwrap();
             let items = std::mem::take(&mut self.buckets[i]);
             for item in items {
@@ -58,7 +67,9 @@ impl<T, F: Fn(&T) -> usize> Dial<T, F> {
         self.buckets[0].pop()
     }
 
-    pub(crate) fn n_buckets(&self) -> usize { self.max_bucket + 1 }
+    pub(crate) fn n_buckets(&self) -> usize {
+        self.max_bucket + 1
+    }
 }
 
 #[derive(Default)]
@@ -120,7 +131,9 @@ mod tests {
             expected.push(key);
         }
         expected.sort_unstable();
-        for key in expected { assert_eq!(q.pop(), Some(key)); }
+        for key in expected {
+            assert_eq!(q.pop(), Some(key));
+        }
         assert_eq!(q.pop(), None);
     }
 

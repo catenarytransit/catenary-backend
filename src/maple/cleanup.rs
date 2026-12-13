@@ -134,12 +134,34 @@ pub async fn delete_feed_elasticsearch(
 
 // The table list preserves the existing exact-attempt deletion order.
 // Deleting itinerary metadata retains the existing v2 FK cascades.
-const SOURCE_TABLES: &[&str] = &["trips_compressed", "trip_frequencies", "itinerary_pattern", "itinerary_pattern_meta", "direction_pattern", "direction_pattern_meta", "calendar_dates", "calendar", "stopsforroute", "transfers", "rail_map_corridors", "shapes", "stops", "routes", "agencies", "feed_info"];
+const SOURCE_TABLES: &[&str] = &[
+    "trips_compressed",
+    "trip_frequencies",
+    "itinerary_pattern",
+    "itinerary_pattern_meta",
+    "direction_pattern",
+    "direction_pattern_meta",
+    "calendar_dates",
+    "calendar",
+    "stopsforroute",
+    "transfers",
+    "rail_map_corridors",
+    "shapes",
+    "stops",
+    "routes",
+    "agencies",
+    "feed_info",
+];
 
-async fn delete_source_tables(conn: &mut diesel_async::AsyncPgConnection, sources: &[i32]) -> Result<(), diesel::result::Error> {
+async fn delete_source_tables(
+    conn: &mut diesel_async::AsyncPgConnection,
+    sources: &[i32],
+) -> Result<(), diesel::result::Error> {
     for &table in SOURCE_TABLES {
         let count = catenary::source_writers::delete_rows(conn, table, sources).await?;
-        if count != 0 { println!("Deleted {count} {table} rows"); }
+        if count != 0 {
+            println!("Deleted {count} {table} rows");
+        }
     }
     Ok(())
 }
@@ -150,7 +172,8 @@ pub async fn delete_stale_attempts_for_feed(
     pool: Arc<CatenaryPostgresPool>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut conn = pool.get().await?;
-    let sources = catenary::source_writers::sources_except(&mut conn, feed_id, valid_attempt_ids).await?;
+    let sources =
+        catenary::source_writers::sources_except(&mut conn, feed_id, valid_attempt_ids).await?;
     delete_source_tables(&mut conn, &sources).await?;
     Ok(())
 }
@@ -196,6 +219,8 @@ pub async fn wipe_whole_feed(
     // Lifecycle catalog retains textual feed/attempt identities by design.
     use catenary::schema::gtfs::ingested_static::dsl as ingest;
     diesel::update(ingest::ingested_static.filter(ingest::onestop_feed_id.eq(feed_id)))
-        .set(ingest::deleted.eq(true)).execute(&mut conn).await?;
+        .set(ingest::deleted.eq(true))
+        .execute(&mut conn)
+        .await?;
     Ok(())
 }

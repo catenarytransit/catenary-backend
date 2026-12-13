@@ -15,9 +15,7 @@ pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
     }
     let n = 2_f64.powi(i32::from(z));
     let tile_x = |lon: f64| (lon + 180.0) / 360.0 * n;
-    let tile_y = |lat: f64| {
-        (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) * n / 2.0
-    };
+    let tile_y = |lat: f64| (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) * n / 2.0;
     let margin = 64.0 / f64::from(EXTENT);
     let x = f64::from(x);
     let y = f64::from(y);
@@ -286,7 +284,8 @@ fn segment_sql(mode: Mode, z: u8) -> String {
     } else {
         (
             "ST_Transform(s.linestring,3857)".to_owned(),
-            "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)".to_owned(),
+            "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)"
+                .to_owned(),
         )
     };
     format!(
@@ -372,8 +371,8 @@ fn encode_row(
         Property::Text(if segment { "segment" } else { "original" }.into()),
     ));
     if segment {
-        if let Some(v) = row.try_get::<Option<String>,_>("route_members")? {
-            props.push(("route_members",Property::Text(v)));
+        if let Some(v) = row.try_get::<Option<String>, _>("route_members")? {
+            props.push(("route_members", Property::Text(v)));
         }
         for key in [
             "segment_id",

@@ -219,7 +219,7 @@ pub async fn recompute_for_unified_agencies(
     }
 
     let mut updated = 0usize;
-    let mut source_cache = AHashMap::<(String,String),i32>::new();
+    let mut source_cache = AHashMap::<(String, String), i32>::new();
     for chunk in assignments.chunks(UPDATE_CHUNK_SIZE) {
         let mut sources = Vec::with_capacity(chunk.len());
         for (feed, attempt, _, _) in chunk {
@@ -237,11 +237,12 @@ pub async fn recompute_for_unified_agencies(
         let route_ids = chunk.iter().map(|row| row.2.clone()).collect::<Vec<_>>();
         let slugs = chunk.iter().map(|row| row.3.clone()).collect::<Vec<_>>();
         updated += sql_query("SELECT gtfs.source_set_route_slugs($1,$2,$3) AS affected")
-            .bind::<Array<diesel::sql_types::Integer>,_>(sources)
-            .bind::<Array<Text>,_>(route_ids)
-            .bind::<Array<Text>,_>(slugs)
+            .bind::<Array<diesel::sql_types::Integer>, _>(sources)
+            .bind::<Array<Text>, _>(route_ids)
+            .bind::<Array<Text>, _>(slugs)
             .get_result::<catenary::source_writers::Affected>(&mut conn)
-            .await?.count();
+            .await?
+            .count();
     }
 
     Ok(updated)

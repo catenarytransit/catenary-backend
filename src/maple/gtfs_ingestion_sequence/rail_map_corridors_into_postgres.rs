@@ -222,11 +222,19 @@ impl Writer<'_> {
         operator_display: bool,
     ) -> Vec<RailMapCorridor> {
         let before = edges.len();
-        let edges = if route_id.is_none() && matches!(self.feed, "f-u-nl" | "f-sncb" | "f-sncf~fr") {
+        let edges = if route_id.is_none() && matches!(self.feed, "f-u-nl" | "f-sncb" | "f-sncf~fr")
+        {
             rail_graph::compact_corridors(edges, route_type, true)
-        } else { rail_graph::compact_map_corridors(edges, route_type) };
+        } else {
+            rail_graph::compact_map_corridors(edges, route_type)
+        };
         if edges.len() < before {
-            println!("Rail corridors {}: {} -> {} edges", self.feed, before, edges.len());
+            println!(
+                "Rail corridors {}: {} -> {} edges",
+                self.feed,
+                before,
+                edges.len()
+            );
         }
         let mut rows = Vec::new();
         for edge in edges {
@@ -350,10 +358,19 @@ pub async fn write_rail_map_corridors(
         let (bg, _) = colour_correction::corrected_route_colours(feed_id, gtfs, route);
         let group = if feed_id == "f-sncf~fr" {
             // Named services share a map graph only when both short name and colour agree.
-            route.short_name.as_ref().filter(|s| !s.trim().is_empty()).map(|name| Group {
-                agency: None, route_type: rt, colour: Some(colour_string(bg)), name: Some(name.clone()),
-            })
-        } else { corridor_group(feed_id, operator_id(gtfs, route), rt, colour_string(bg)) };
+            route
+                .short_name
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|name| Group {
+                    agency: None,
+                    route_type: rt,
+                    colour: Some(colour_string(bg)),
+                    name: Some(name.clone()),
+                })
+        } else {
+            corridor_group(feed_id, operator_id(gtfs, route), rt, colour_string(bg))
+        };
         if let Some(group) = group {
             grouped.entry(group).or_default().push(route);
         } else {
@@ -450,7 +467,13 @@ pub async fn write_rail_map_corridors(
                 operator_edges,
                 rail_graph::corridor_tolerance(group.route_type),
             );
-            let rows = writer.rows(edges, group.route_type, group.agency.as_deref(), None, false);
+            let rows = writer.rows(
+                edges,
+                group.route_type,
+                group.agency.as_deref(),
+                None,
+                false,
+            );
             count += rows.len();
             insert_rows(&mut conn, source_id, &rows).await?;
         }
@@ -460,11 +483,16 @@ pub async fn write_rail_map_corridors(
             let tolerance = rail_graph::corridor_tolerance(group.route_type);
             let display_edges = if feed_id == "f-sncb" {
                 // First merge equal nonempty short names, then merge the whole operator.
-                let mut named: BTreeMap<String,Vec<Edge>> = BTreeMap::new();
+                let mut named: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
                 let mut other = Vec::new();
                 for edge in display_edges {
-                    let names: BTreeSet<_> = edge.routes.iter().filter_map(|id| gtfs.routes.get(id))
-                        .filter_map(|r| r.short_name.as_ref()).filter(|s| !s.trim().is_empty()).collect();
+                    let names: BTreeSet<_> = edge
+                        .routes
+                        .iter()
+                        .filter_map(|id| gtfs.routes.get(id))
+                        .filter_map(|r| r.short_name.as_ref())
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
                     if names.len() == 1 {
                         // Use the iterator explicitly: Diesel's RunQueryDsl::first
                         // can otherwise shadow the ordered set lookup.
@@ -474,9 +502,13 @@ pub async fn write_rail_map_corridors(
                         other.push(edge);
                     }
                 }
-                for edges in named.into_values() { other.extend(rail_graph::consolidate_routes(edges,tolerance)); }
+                for edges in named.into_values() {
+                    other.extend(rail_graph::consolidate_routes(edges, tolerance));
+                }
                 other
-            } else { display_edges };
+            } else {
+                display_edges
+            };
             let edges = rail_graph::consolidate_routes(display_edges, tolerance);
             if feed_id == "f-trenitalia~netex" {
                 let rows = writer.rows(
@@ -499,10 +531,17 @@ pub async fn write_rail_map_corridors(
             for row in &mut rows {
                 if let Some(colour) = &group.colour {
                     row.scope = "colour_map".to_owned();
-                    row.group_id = if let Some(name) = &group.name { serde_json::json!([name,colour]).to_string() } else { colour.clone() };
+                    row.group_id = if let Some(name) = &group.name {
+                        serde_json::json!([name, colour]).to_string()
+                    } else {
+                        colour.clone()
+                    };
                     row.use_for_map = true;
-                    if let Some(name) = &group.name { row.route_label = Some(name.clone()); }
-                    else if row.routes.len() > 1 { row.route_label = Some(format!("{} routes", row.routes.len())); }
+                    if let Some(name) = &group.name {
+                        row.route_label = Some(name.clone());
+                    } else if row.routes.len() > 1 {
+                        row.route_label = Some(format!("{} routes", row.routes.len()));
+                    }
                     debug_assert_eq!(row.color.as_deref(), Some(colour.as_str()));
                 } else {
                     row.scope = "operator_map".to_owned();
@@ -519,9 +558,12 @@ pub async fn write_rail_map_corridors(
                 count += rows.len();
                 insert_rows(&mut conn, source_id, &rows).await?;
                 diesel::sql_query("SELECT gtfs.source_hide_corridor_routes($1,$2)")
-                    .bind::<diesel::sql_types::Integer,_>(source_id)
-                    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>,_>(&display_route_ids)
-                    .execute(&mut conn).await?;
+                    .bind::<diesel::sql_types::Integer, _>(source_id)
+                    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(
+                        &display_route_ids,
+                    )
+                    .execute(&mut conn)
+                    .await?;
             }
         }
     }
@@ -560,7 +602,10 @@ pub async fn write_rail_map_corridors(
 
 #[cfg(test)]
 mod tests {
-    use super::{combine_for_map, combine_national_rail_route, consolidate_by_colour, consolidate_operator, corridor_group};
+    use super::{
+        combine_for_map, combine_national_rail_route, consolidate_by_colour, consolidate_operator,
+        corridor_group,
+    };
 
     #[test]
     fn operator_graph_is_network_rail_and_trenitalia_only() {
@@ -579,8 +624,11 @@ mod tests {
     #[test]
     fn colour_groups_are_feed_wide_but_keep_exact_colour_and_mode() {
         for feed in [
-            "f-oebb~at", "f-eo0-zssk",
-            "f-mavcsoport", "f-u0-switzerland", "f-u-se",
+            "f-oebb~at",
+            "f-eo0-zssk",
+            "f-mavcsoport",
+            "f-u0-switzerland",
+            "f-u-se",
             "f-rejseplanen~dk~gtfs",
             "f-u4-ruter~flybussen~stfoldkollektivtrafikk~hedmarktrafikk~oppla",
             "f-ez-renfeoperadora",
@@ -598,7 +646,14 @@ mod tests {
             }
             assert!(combine_for_map(feed, &a, "any-route"));
         }
-        for feed in ["f-sncf~fr", "f-sncb", "f-u-nl", "f-sncb~rt", "f-networkrail", "f-trenitalia~netex"] {
+        for feed in [
+            "f-sncf~fr",
+            "f-sncb",
+            "f-u-nl",
+            "f-sncb~rt",
+            "f-networkrail",
+            "f-trenitalia~netex",
+        ] {
             assert!(!consolidate_by_colour(feed));
         }
     }
@@ -620,13 +675,15 @@ mod tests {
 
     #[test]
     fn dutch_and_belgian_map_groups_ignore_colour_but_keep_operator_and_mode() {
-        for feed in ["f-u-nl","f-sncb"] {
-            let group = |agency: &str, mode, colour: &str| corridor_group(feed,Some(agency.into()),mode,colour.into()).unwrap();
-            let a=group("a",2,"ffffff");
-            assert_eq!(a,group("a",2,"000000"));
-            assert_ne!(a,group("b",2,"ffffff"));
-            assert_ne!(a,group("a",1,"ffffff"));
-            assert!(combine_for_map(feed,&a,"route"));
+        for feed in ["f-u-nl", "f-sncb"] {
+            let group = |agency: &str, mode, colour: &str| {
+                corridor_group(feed, Some(agency.into()), mode, colour.into()).unwrap()
+            };
+            let a = group("a", 2, "ffffff");
+            assert_eq!(a, group("a", 2, "000000"));
+            assert_ne!(a, group("b", 2, "ffffff"));
+            assert_ne!(a, group("a", 1, "ffffff"));
+            assert!(combine_for_map(feed, &a, "route"));
         }
     }
 

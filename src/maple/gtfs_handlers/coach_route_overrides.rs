@@ -39,7 +39,10 @@ impl CoachRouteOverrides {
 
     /// Preserve trains (including FlixTrain), metro, ferries and other non-road routes.
     fn is_bus(route_type: &RouteType) -> bool {
-        matches!(catenary::enum_to_int::route_type_to_int(route_type), 3 | 200)
+        matches!(
+            catenary::enum_to_int::route_type_to_int(route_type),
+            3 | 200
+        )
     }
 
     pub fn apply(&self, feed_id: &str, chateau: &str, gtfs: &mut Gtfs) -> usize {
@@ -106,8 +109,12 @@ mod tests {
     fn preserves_non_bus_modes() {
         assert!(CoachRouteOverrides::is_bus(&RouteType::Bus));
         assert!(CoachRouteOverrides::is_bus(&RouteType::Other(701)));
-        assert!(CoachRouteOverrides::is_bus(&RouteType::Extended(ExtendedRouteType::RegionalBus)));
-        assert!(!CoachRouteOverrides::is_bus(&RouteType::Extended(ExtendedRouteType::HighSpeedRail)));
+        assert!(CoachRouteOverrides::is_bus(&RouteType::Extended(
+            ExtendedRouteType::RegionalBus
+        )));
+        assert!(!CoachRouteOverrides::is_bus(&RouteType::Extended(
+            ExtendedRouteType::HighSpeedRail
+        )));
         assert!(!CoachRouteOverrides::is_bus(&RouteType::Rail));
         assert!(!CoachRouteOverrides::is_bus(&RouteType::Other(100)));
         assert!(!CoachRouteOverrides::is_bus(&RouteType::Ferry));

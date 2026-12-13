@@ -8,8 +8,8 @@ use catenary::routing_common::timetable::{
     TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
 };
 use catenary::time_compat::Tz;
-use jiff::{Span, civil::Date};
 use fallible_iterator::FallibleIterator;
+use jiff::{Span, civil::Date};
 use postgres::{Client, Row, types::ToSql};
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -105,10 +105,12 @@ fn resolve_source_id(client: &mut Client, source: &ChateauSource) -> Result<i32>
             &[&source.onestop_feed_id, &source.attempt_id],
         )
         .context("resolving PostgreSQL source ID (apply source_ids migration first)")?
-        .with_context(|| format!(
-            "Missing source registry entry for {}/{}; refusing to compile incomplete timetable",
-            source.onestop_feed_id, source.attempt_id
-        ))?;
+        .with_context(|| {
+            format!(
+                "Missing source registry entry for {}/{}; refusing to compile incomplete timetable",
+                source.onestop_feed_id, source.attempt_id
+            )
+        })?;
     let id: i32 = row.get(0);
     ensure!(id > 0, "invalid PostgreSQL source ID");
     Ok(id)
@@ -237,10 +239,7 @@ fn load_calendars(
                         r.get(6),
                         r.get(7),
                     ],
-                    range: Some((
-                        r.try_get::<_, Date>(8)?,
-                        r.try_get::<_, Date>(9)?,
-                    )),
+                    range: Some((r.try_get::<_, Date>(8)?, r.try_get::<_, Date>(9)?)),
                     ..Default::default()
                 },
             );
@@ -294,7 +293,8 @@ fn active(calendar: &Calendar, date: Date) -> bool {
 
 fn utc_anchor(date: Date, tz: Tz) -> Result<i64> {
     let noon = date.at(12, 0, 0, 0);
-    let utc = tz.jiff()
+    let utc = tz
+        .jiff()
         .to_ambiguous_timestamp(noon)
         .unambiguous()
         .context("timezone has ambiguous/nonexistent local noon")?;
@@ -574,22 +574,26 @@ fn assemble_batch(
         let mut comparisons = 0u64;
         let mut chains = Vec::<Vec<Schedule>>::new();
         for schedule in schedules {
-            if let Some(chain) = chains
-                .iter_mut()
-                .find(|chain| {
-                    comparisons += 1;
-                    non_overtaking(chain.last().expect("nonempty chain"), &schedule)
-                })
-            {
+            if let Some(chain) = chains.iter_mut().find(|chain| {
+                comparisons += 1;
+                non_overtaking(chain.last().expect("nonempty chain"), &schedule)
+            }) {
                 chain.push(schedule);
             } else {
                 chains.push(vec![schedule]);
             }
         }
         if started.elapsed().as_millis() >= 250 {
-            eprintln!("Gentian assembly: slow FIFO batch source={} route={} schedules={} stops={} chains={} comparisons={} elapsed_ms={}",
-                source, route_id, batch_size, locations.len(), chains.len(), comparisons,
-                started.elapsed().as_millis());
+            eprintln!(
+                "Gentian assembly: slow FIFO batch source={} route={} schedules={} stops={} chains={} comparisons={} elapsed_ms={}",
+                source,
+                route_id,
+                batch_size,
+                locations.len(),
+                chains.len(),
+                comparisons,
+                started.elapsed().as_millis()
+            );
         }
         let public_route_id = if let Some(&idx) = route_id_index.get(&(source, route_id.clone())) {
             idx
@@ -806,9 +810,13 @@ fn assemble_routes(
             &mut identities,
         )
     })?;
-    eprintln!("Gentian assembly: routes={} transports={} timing_profiles={} elapsed_ms={}",
-        tt.route_transport_ranges.len(), tt.transport_route.len(),
-        tt.timing_profile_offsets.len().saturating_sub(1), started.elapsed().as_millis());
+    eprintln!(
+        "Gentian assembly: routes={} transports={} timing_profiles={} elapsed_ms={}",
+        tt.route_transport_ranges.len(),
+        tt.transport_route.len(),
+        tt.timing_profile_offsets.len().saturating_sub(1),
+        started.elapsed().as_millis()
+    );
     // These interners own duplicate keys and are not needed by the inverted index.
     drop(profile_index);
     drop(route_id_index);
@@ -816,8 +824,11 @@ fn assemble_routes(
     let started = Instant::now();
     eprintln!("Gentian assembly: building stop-to-route CSR");
     build_stop_routes_index(tt)?;
-    eprintln!("Gentian assembly: stop-to-route CSR entries={} elapsed_ms={}",
-        tt.location_routes.len(), started.elapsed().as_millis());
+    eprintln!(
+        "Gentian assembly: stop-to-route CSR entries={} elapsed_ms={}",
+        tt.location_routes.len(),
+        started.elapsed().as_millis()
+    );
     Ok(identities)
 }
 
@@ -1169,7 +1180,10 @@ fn load_platform_metadata(
     source_ids: &[i32],
     tt: &TimetableOwned,
 ) -> Result<Vec<catenary::routing_common::route_manager::PlatformStopMeta>> {
-    ensure!(sources.len() == source_ids.len(), "source ID count mismatch");
+    ensure!(
+        sources.len() == source_ids.len(),
+        "source ID count mismatch"
+    );
     use catenary::routing_common::route_manager::PlatformStopMeta;
     // GTFS identifiers are source-scoped: never index stops by bare GTFS ID.
     let mut index = HashMap::with_capacity(tt.coordinates.len());
@@ -1183,7 +1197,10 @@ fn load_platform_metadata(
     let mut out = vec![PlatformStopMeta::default(); tt.coordinates.len()];
     for (source_idx, (source, &source_id)) in sources.iter().zip(source_ids).enumerate() {
         let started = Instant::now();
-        eprintln!("Gentian platform metadata: loading {}", source.onestop_feed_id);
+        eprintln!(
+            "Gentian platform metadata: loading {}",
+            source.onestop_feed_id
+        );
         let mut route_labels = HashMap::<String, String>::new();
         query_source(
             client,
@@ -1224,8 +1241,11 @@ fn load_platform_metadata(
                 Ok(())
             },
         )?;
-        eprintln!("Gentian platform metadata: feed={} elapsed_ms={}",
-            source.onestop_feed_id, started.elapsed().as_millis());
+        eprintln!(
+            "Gentian platform metadata: feed={} elapsed_ms={}",
+            source.onestop_feed_id,
+            started.elapsed().as_millis()
+        );
     }
     Ok(out)
 }
@@ -1259,7 +1279,8 @@ pub fn build(
     }
     // Match service_utc_anchors' padding for overnight and UTC-offset trips.
     let first_service_date = start_date(first_utc_day)?
-        .checked_sub(Span::new().try_days(5)?).context("service date out of range")?;
+        .checked_sub(Span::new().try_days(5)?)
+        .context("service date out of range")?;
     let last_service_date = start_date(first_utc_day)?
         .checked_add(Span::new().try_days(i64::from(day_count) + 4)?)
         .context("service date out of range")?;
@@ -1271,8 +1292,10 @@ pub fn build(
         {
             continue;
         }
-        eprintln!("Gentian: compiling {}/{} attempt {} for local service dates {:?} through {:?}",
-            source.chateau, source.onestop_feed_id, source.attempt_id, start, end);
+        eprintln!(
+            "Gentian: compiling {}/{} attempt {} for local service dates {:?} through {:?}",
+            source.chateau, source.onestop_feed_id, source.attempt_id, start, end
+        );
         eligible.push(source.clone());
     }
     let sources = eligible.as_slice();
@@ -1291,8 +1314,10 @@ pub fn build(
     });
     let mut schedules = ScheduleRuns::new(scratch_root, schedule_memory_mib)?;
     let mut transfer_rules = super::transfer_rules::TransferRules::default();
-    transfer_rules.collect_exemptions(max_bus_transfer_meters.is_some() || prune_redundant_bus_footpaths);
-    let mut bus_coverage = prune_redundant_bus_footpaths.then(super::bus_footpath_pruning::CoverageBuilder::default);
+    transfer_rules
+        .collect_exemptions(max_bus_transfer_meters.is_some() || prune_redundant_bus_footpaths);
+    let mut bus_coverage =
+        prune_redundant_bus_footpaths.then(super::bus_footpath_pruning::CoverageBuilder::default);
     for (source_idx, (source, &source_id)) in sources.iter().zip(&source_ids).enumerate() {
         tt.add_source(&source.chateau, &source.onestop_feed_id, &source.attempt_id)?;
         compile_source(
@@ -1317,23 +1342,39 @@ pub fn build(
     let stage = Instant::now();
     eprintln!("Gentian: loading platform metadata");
     let platform_metadata = load_platform_metadata(client, sources, &source_ids, &tt)?;
-    eprintln!("Gentian: platform metadata completed elapsed_ms={}", stage.elapsed().as_millis());
+    eprintln!(
+        "Gentian: platform metadata completed elapsed_ms={}",
+        stage.elapsed().as_millis()
+    );
     // Finish the schedule-only rules before releasing their backing columns.
     let stage = Instant::now();
     eprintln!("Gentian: finalizing transfer rules");
     let explicit_transfer_exemptions = transfer_rules.take_exemptions();
     transfer_rules.finish(&mut tt);
-    eprintln!("Gentian: transfer rules completed elapsed_ms={}", stage.elapsed().as_millis());
+    eprintln!(
+        "Gentian: transfer rules completed elapsed_ms={}",
+        stage.elapsed().as_millis()
+    );
     let bus_coverage = bus_coverage
         .map(|coverage| coverage.finish(&tt, &explicit_transfer_exemptions))
         .transpose()?;
-    let bus_limit = max_bus_transfer_meters.zip(transfer_modes).map(|(meters, modes)| {
-        super::footpaths::BusTransferLimit::from_timetable(&tt, meters, modes, explicit_transfer_exemptions)
-    });
+    let bus_limit = max_bus_transfer_meters
+        .zip(transfer_modes)
+        .map(|(meters, modes)| {
+            super::footpaths::BusTransferLimit::from_timetable(
+                &tt,
+                meters,
+                modes,
+                explicit_transfer_exemptions,
+            )
+        });
     let stage = Instant::now();
     eprintln!("Gentian: spilling timetable columns");
     let spilled = tt.spill_for_osr(scratch_root)?;
-    eprintln!("Gentian: timetable columns spilled elapsed_ms={}", stage.elapsed().as_millis());
+    eprintln!(
+        "Gentian: timetable columns spilled elapsed_ms={}",
+        stage.elapsed().as_millis()
+    );
     eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
     let (raw_transfers, osr_candidates) = super::footpaths::compute(
         osr_dir,
@@ -1354,8 +1395,12 @@ pub fn build(
     // Search the original directed graph; prune only the completed row before
     // its scratch write so redundant edges cannot alter shortest-path closure.
     let closed_transfers = super::footpaths::bounded_closure(
-        &raw_transfers, max_seconds, scratch_root,
-        bus_limit.as_ref().map(|limit| (limit, tt.coordinates.as_slice())),
+        &raw_transfers,
+        max_seconds,
+        scratch_root,
+        bus_limit
+            .as_ref()
+            .map(|limit| (limit, tt.coordinates.as_slice())),
         bus_coverage.as_ref(),
         transfer_workers,
     )?;
@@ -2105,7 +2150,10 @@ mod tests {
     }
 
     fn unix_day(date: Date) -> i32 {
-        (date.duration_since(Date::new(1970, 1, 1).unwrap()).as_secs() / 86_400) as i32
+        (date
+            .duration_since(Date::new(1970, 1, 1).unwrap())
+            .as_secs()
+            / 86_400) as i32
     }
 
     #[test]

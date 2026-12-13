@@ -46,7 +46,9 @@ pub(crate) struct PointJourney {
 // Two-level bitmap: inspect only nonempty 64-stop blocks, in stable ID order.
 fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
-        if bits == 0 { return None; }
+        if bits == 0 {
+            return None;
+        }
         let bit = bits.trailing_zeros() as usize;
         bits &= bits - 1;
         Some(bit)
@@ -88,12 +90,15 @@ impl Marks {
         self.count = 0;
     }
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.summary.iter().enumerate().flat_map(move |(group, &summary)| {
-            set_bits(summary).flat_map(move |bit| {
-                let block = group * 64 + bit;
-                set_bits(self.blocks[block]).map(move |i| block * 64 + i)
+        self.summary
+            .iter()
+            .enumerate()
+            .flat_map(move |(group, &summary)| {
+                set_bits(summary).flat_map(move |bit| {
+                    let block = group * 64 + bit;
+                    set_bits(self.blocks[block]).map(move |i| block * 64 + i)
+                })
             })
-        })
     }
     fn indices(&self) -> Vec<usize> {
         let mut indices = Vec::with_capacity(self.count);
@@ -104,7 +109,9 @@ impl Marks {
         if self.count > values.len() / 4 {
             values.fill(invalid);
         } else {
-            for i in self.iter() { values[i] = invalid; }
+            for i in self.iter() {
+                values[i] = invalid;
+            }
         }
         self.clear();
     }
@@ -412,7 +419,9 @@ impl NigiriRaptor {
                 for (at, value) in self.best_.iter_mut().enumerate() {
                     *value = best(self.round_times_[k][at], *value, self.reverse);
                 }
-                for at in self.round_marks_[k].iter() { self.best_mark_.set(at); }
+                for at in self.round_marks_[k].iter() {
+                    self.best_mark_.set(at);
+                }
             } else {
                 for at in self.round_marks_[k].iter() {
                     self.best_[at] = best(self.round_times_[k][at], self.best_[at], self.reverse);
@@ -429,13 +438,25 @@ impl NigiriRaptor {
                 }
                 for occurrence in self.transports.occurrences(stop) {
                     let route = occurrence.route;
-                    let step = if self.reverse { occurrence.reverse } else { occurrence.forward };
-                    if step == u32::MAX { continue; }
+                    let step = if self.reverse {
+                        occurrence.reverse
+                    } else {
+                        occurrence.forward
+                    };
+                    if step == u32::MAX {
+                        continue;
+                    }
                     let id = route.idx();
                     if !self.route_mark_.test(id) {
                         if self.allowed_modes != u16::MAX
-                            && !crate::routing_common::mode_filter::allows_route(tt, route, self.allowed_modes)
-                        { continue; }
+                            && !crate::routing_common::mode_filter::allows_route(
+                                tt,
+                                route,
+                                self.allowed_modes,
+                            )
+                        {
+                            continue;
+                        }
                         self.route_mark_.set(id);
                         self.route_first_[id] = step as usize;
                     } else {
@@ -462,7 +483,9 @@ impl NigiriRaptor {
             // Suppressed transport-days are excluded by the static scanner.
             self.scan_realtime(tt, k);
             self.scan_routes(tt, k);
-            for at in self.station_mark_.iter() { self.tmp_mark_.set(at); }
+            for at in self.station_mark_.iter() {
+                self.tmp_mark_.set(at);
+            }
             self.stats_.route_scan_ms += scan.elapsed().as_secs_f64() * 1000.0;
             self.route_mark_.clear();
             std::mem::swap(&mut self.prev_station_mark_, &mut self.station_mark_);
@@ -617,10 +640,16 @@ impl NigiriRaptor {
             let tmp = &mut self.tmp_;
             let marks = &mut self.station_mark_;
             for route in routes {
-                scan.update_route(tt, RouteIdx(route as u32), route_first[route], &mut self.stats_, |loc, time| {
-                    tmp[loc] = best(time, tmp[loc], scan.reverse);
-                    marks.set(loc);
-                });
+                scan.update_route(
+                    tt,
+                    RouteIdx(route as u32),
+                    route_first[route],
+                    &mut self.stats_,
+                    |loc, time| {
+                        tmp[loc] = best(time, tmp[loc], scan.reverse);
+                        marks.set(loc);
+                    },
+                );
             }
             return;
         }
@@ -639,8 +668,11 @@ impl NigiriRaptor {
             let worker = (0..workers).min_by_key(|&w| loads[w]).unwrap();
             let route = RouteIdx(r as u32);
             loads[worker] = loads[worker].saturating_add(
-                tt.stops_on(route).len().saturating_sub(route_first[r])
-                    .saturating_mul(self.transports.chains(route).len()));
+                tt.stops_on(route)
+                    .len()
+                    .saturating_sub(route_first[r])
+                    .saturating_mul(self.transports.chains(route).len()),
+            );
             buckets[worker].push(r);
         }
         self.route_buffers[..workers]
@@ -655,12 +687,18 @@ impl NigiriRaptor {
                     ..
                 } = buffer;
                 for &route in &buckets[worker] {
-                    scan.update_route(tt, RouteIdx(route as u32), route_first[route], stats, |loc, time| {
-                        if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
-                            touched.push(loc);
-                        }
-                        arrivals[loc] = best(time, arrivals[loc], scan.reverse);
-                    });
+                    scan.update_route(
+                        tt,
+                        RouteIdx(route as u32),
+                        route_first[route],
+                        stats,
+                        |loc, time| {
+                            if arrivals[loc] == if scan.reverse { NEG_INF } else { INF } {
+                                touched.push(loc);
+                            }
+                            arrivals[loc] = best(time, arrivals[loc], scan.reverse);
+                        },
+                    );
                 }
             });
         let merge = Instant::now();
@@ -781,7 +819,11 @@ impl NigiriRaptor {
                 let to = fp.target().idx();
                 // Raw walk duration is a lower bound on the effective transfer.
                 // A non-improving raw label cannot improve even the PING row.
-                if !better(shift_delta(tmp, fp.seconds(), self.reverse), self.best_[to], self.reverse) {
+                if !better(
+                    shift_delta(tmp, fp.seconds(), self.reverse),
+                    self.best_[to],
+                    self.reverse,
+                ) {
                     continue;
                 }
                 let (a, b) = if self.reverse { (to, from) } else { (from, to) };
@@ -860,15 +902,35 @@ impl RouteScan<'_> {
         emit: impl FnMut(usize, DeltaTime),
     ) {
         // Dispatch outside the chain and stop loops.
-        match (self.reverse, self.realtime.is_some(), self.ping_bounds.is_some()) {
-            (false, false, false) => self.update_route_inner::<false, false, false>(tt, route, first_step, stats, emit),
-            (false, false, true) => self.update_route_inner::<false, false, true>(tt, route, first_step, stats, emit),
-            (false, true, false) => self.update_route_inner::<false, true, false>(tt, route, first_step, stats, emit),
-            (false, true, true) => self.update_route_inner::<false, true, true>(tt, route, first_step, stats, emit),
-            (true, false, false) => self.update_route_inner::<true, false, false>(tt, route, first_step, stats, emit),
-            (true, false, true) => self.update_route_inner::<true, false, true>(tt, route, first_step, stats, emit),
-            (true, true, false) => self.update_route_inner::<true, true, false>(tt, route, first_step, stats, emit),
-            (true, true, true) => self.update_route_inner::<true, true, true>(tt, route, first_step, stats, emit),
+        match (
+            self.reverse,
+            self.realtime.is_some(),
+            self.ping_bounds.is_some(),
+        ) {
+            (false, false, false) => {
+                self.update_route_inner::<false, false, false>(tt, route, first_step, stats, emit)
+            }
+            (false, false, true) => {
+                self.update_route_inner::<false, false, true>(tt, route, first_step, stats, emit)
+            }
+            (false, true, false) => {
+                self.update_route_inner::<false, true, false>(tt, route, first_step, stats, emit)
+            }
+            (false, true, true) => {
+                self.update_route_inner::<false, true, true>(tt, route, first_step, stats, emit)
+            }
+            (true, false, false) => {
+                self.update_route_inner::<true, false, false>(tt, route, first_step, stats, emit)
+            }
+            (true, false, true) => {
+                self.update_route_inner::<true, false, true>(tt, route, first_step, stats, emit)
+            }
+            (true, true, false) => {
+                self.update_route_inner::<true, true, false>(tt, route, first_step, stats, emit)
+            }
+            (true, true, true) => {
+                self.update_route_inner::<true, true, true>(tt, route, first_step, stats, emit)
+            }
         }
     }
 
@@ -910,17 +972,22 @@ impl RouteScan<'_> {
                             shift_delta(by_transport, self.lower_bounds[loc], REVERSE),
                             REVERSE,
                         )
-                        && (!BOUNDS || self.ping_bounds.is_none_or(|row| {
-                            !better(
-                                shift_delta(
-                                    row[loc],
-                                    bound_transfer_seconds(tt, loc, self.transfer_sensitive[loc]),
+                        && (!BOUNDS
+                            || self.ping_bounds.is_none_or(|row| {
+                                !better(
+                                    shift_delta(
+                                        row[loc],
+                                        bound_transfer_seconds(
+                                            tt,
+                                            loc,
+                                            self.transfer_sensitive[loc],
+                                        ),
+                                        REVERSE,
+                                    ),
+                                    by_transport,
                                     REVERSE,
-                                ),
-                                by_transport,
-                                REVERSE,
-                            )
-                        }))
+                                )
+                            }))
                     {
                         emit(loc, by_transport);
                         stats.labels_improved += 1;

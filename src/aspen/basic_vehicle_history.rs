@@ -240,7 +240,8 @@ fn infer_operation_date(
         .and_then(|timestamp| i64::try_from(timestamp).ok())
         .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
         .unwrap_or_else(catenary::time_compat::utc_now);
-    let Some(timezone) = agency_timezone.and_then(|value| value.parse::<catenary::time_compat::Tz>().ok())
+    let Some(timezone) =
+        agency_timezone.and_then(|value| value.parse::<catenary::time_compat::Tz>().ok())
     else {
         return observed_at.date_naive();
     };
@@ -713,7 +714,9 @@ mod tests {
     use super::*;
 
     fn toronto_timestamp(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
-        let timezone = "America/Toronto".parse::<catenary::time_compat::Tz>().unwrap();
+        let timezone = "America/Toronto"
+            .parse::<catenary::time_compat::Tz>()
+            .unwrap();
         timezone
             .with_ymd_and_hms(year, month, day, hour, minute, 0)
             .single()

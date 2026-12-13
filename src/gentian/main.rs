@@ -12,8 +12,8 @@ use catenary::routing_common::routing_regions::{
     RegionSelection, RoutingRegionsConfig, resolve_with_progress,
 };
 use catenary::routing_common::timetable::{MAX_DAYS, TimetableOwned};
-use jiff::{Timestamp, tz::Offset};
 use clap::Parser;
+use jiff::{Timestamp, tz::Offset};
 use postgres::{Client, NoTls};
 mod bus_footpath_pruning;
 mod compile;
@@ -168,28 +168,42 @@ fn inspect_timetable(path: &Path, stop_names: &[String]) -> Result<()> {
     });
     if !stop_names.is_empty() {
         use catenary::routing_common::timetable::LocationIdx;
-        let wanted = stop_names.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
-        let describe = |i: usize| serde_json::json!({
-            "index": i,
-            "name": tt.get_string(tt.location_name()[i]),
-            "id": tt.get_string(tt.location_id()[i]),
-            "source": tt.location_source()[i].idx(),
-            "location_type": tt.location_type()[i],
-            "parent": if tt.location_parent()[i] == LocationIdx::INVALID {
-                None
-            } else {
-                tt.get_string(tt.location_id()[tt.location_parent()[i].idx()])
-            },
-        });
+        let wanted = stop_names
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>();
+        let describe = |i: usize| {
+            serde_json::json!({
+                "index": i,
+                "name": tt.get_string(tt.location_name()[i]),
+                "id": tt.get_string(tt.location_id()[i]),
+                "source": tt.location_source()[i].idx(),
+                "location_type": tt.location_type()[i],
+                "parent": if tt.location_parent()[i] == LocationIdx::INVALID {
+                    None
+                } else {
+                    tt.get_string(tt.location_id()[tt.location_parent()[i].idx()])
+                },
+            })
+        };
         let mut rows = Vec::new();
         for (i, &name) in tt.location_name().iter().enumerate() {
-            let Some(name) = tt.get_string(name) else { continue };
-            if !wanted.contains(&name.to_lowercase()) { continue; }
+            let Some(name) = tt.get_string(name) else {
+                continue;
+            };
+            if !wanted.contains(&name.to_lowercase()) {
+                continue;
+            }
             let loc = LocationIdx(u32::try_from(i)?);
             let edges = |paths: &[catenary::routing_common::timetable::PackedFootpath]| {
-                paths.iter().map(|edge| serde_json::json!({
-                    "stop": describe(edge.target().idx()), "seconds": edge.seconds(),
-                })).collect::<Vec<_>>()
+                paths
+                    .iter()
+                    .map(|edge| {
+                        serde_json::json!({
+                            "stop": describe(edge.target().idx()), "seconds": edge.seconds(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
             };
             rows.push(serde_json::json!({
                 "stop": describe(i),
@@ -343,8 +357,9 @@ fn main() -> Result<()> {
         resolve_horizon(args.first_utc_day, args.day_count, utc_day_today)?;
     let start = Timestamp::from_second(i64::from(first_utc_day) * 86_400)
         .context("invalid start of timetable horizon")?;
-    let last = Timestamp::from_second((i64::from(first_utc_day) + i64::from(day_count) - 1) * 86_400)
-    .context("invalid end of timetable horizon")?;
+    let last =
+        Timestamp::from_second((i64::from(first_utc_day) + i64::from(day_count) - 1) * 86_400)
+            .context("invalid end of timetable horizon")?;
     eprintln!(
         "Gentian timetable horizon: {} through {} ({} UTC days)",
         Offset::UTC.to_datetime(start).date(),
@@ -388,7 +403,11 @@ fn main() -> Result<()> {
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
             args.prune_redundant_bus_footpaths,
-            (args.transfer_workers as usize).min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)),
+            (args.transfer_workers as usize).min(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1),
+            ),
         )?;
         return file_sizes::print_published(&selection.id, &output);
     }
@@ -549,13 +568,14 @@ mod tests {
         let base = ["gentian", "--region", "europe", "--build"];
         let args = Args::try_parse_from(base).unwrap();
         assert_eq!(args.max_bus_transfer_meters, None);
-        let args = Args::try_parse_from(
-            base.into_iter().chain(["--max-bus-transfer-meters", "500"]),
-        ).unwrap();
+        let args =
+            Args::try_parse_from(base.into_iter().chain(["--max-bus-transfer-meters", "500"]))
+                .unwrap();
         assert_eq!(args.max_bus_transfer_meters, Some(500));
-        assert!(Args::try_parse_from(
-            base.into_iter().chain(["--max-bus-transfer-meters", "0"]),
-        ).is_err());
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--max-bus-transfer-meters", "0"]),)
+                .is_err()
+        );
     }
 
     #[test]

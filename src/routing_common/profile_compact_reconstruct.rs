@@ -265,7 +265,8 @@ pub(super) fn valid_journey_with_realtime(
                         .get(from_stop as usize)
                         .is_some_and(|&change| {
                             tt.scale_station_change_seconds(change)
-                                .max(reflexive_rule.map_or(0, |rule| rule.min_seconds)) == seconds
+                                .max(reflexive_rule.map_or(0, |rule| rule.min_seconds))
+                                == seconds
                         })
                     && !reflexive_rule.is_some_and(|rule| rule.prohibited());
                 if stop != Some(from_stop)
@@ -385,7 +386,8 @@ pub(super) fn valid_journey_with_realtime(
                     if rule.is_some_and(|x| x.prohibited()) {
                         return false;
                     }
-                    let seconds = tt.station_change_seconds(last)
+                    let seconds = tt
+                        .station_change_seconds(last)
                         .max(tt.station_change_seconds(to))
                         .max(rule.map_or(0, |x| x.min_seconds));
                     if last_time + i64::from(seconds) > departure_unix_seconds {

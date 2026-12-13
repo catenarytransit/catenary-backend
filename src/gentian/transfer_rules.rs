@@ -24,7 +24,10 @@ impl TransferRules {
     pub(super) fn take_exemptions(&mut self) -> HashSet<(usize, usize)> {
         let mut pairs = self.exemptions.take().unwrap_or_default();
         pairs.retain(|&(from, to)| {
-            !self.rules.get(&(from as u32, to as u32)).is_some_and(|r| r.prohibited())
+            !self
+                .rules
+                .get(&(from as u32, to as u32))
+                .is_some_and(|r| r.prohibited())
         });
         pairs
     }

@@ -225,8 +225,11 @@ impl ScheduleRuns {
         let mut assembled = 0u64;
         let started = Instant::now();
         let mut last_log = started;
-        eprintln!("Gentian assembly: consuming final sorted run schedules={} bytes={}",
-            self.count, fs::metadata(path)?.len());
+        eprintln!(
+            "Gentian assembly: consuming final sorted run schedules={} bytes={}",
+            self.count,
+            fs::metadata(path)?.len()
+        );
         while let Some(schedule) = read_record(&mut input, self.limit)? {
             let size = charge(&schedule);
             ensure!(
@@ -242,9 +245,14 @@ impl ScheduleRuns {
                 assembled += batch_len;
                 batch_bytes = 0;
                 if last_log.elapsed() >= Duration::from_secs(5) {
-                    eprintln!("Gentian assembly: assembled={}/{} ({:.1}%) decoded={} elapsed_ms={}",
-                        assembled, self.count, 100.0 * assembled as f64 / self.count.max(1) as f64,
-                        processed, started.elapsed().as_millis());
+                    eprintln!(
+                        "Gentian assembly: assembled={}/{} ({:.1}%) decoded={} elapsed_ms={}",
+                        assembled,
+                        self.count,
+                        100.0 * assembled as f64 / self.count.max(1) as f64,
+                        processed,
+                        started.elapsed().as_millis()
+                    );
                     last_log = Instant::now();
                 }
             }
@@ -262,8 +270,11 @@ impl ScheduleRuns {
             assembled += batch_len;
         }
         ensure!(assembled == self.count, "external assembly lost schedules");
-        eprintln!("Gentian assembly: consumed all {} schedules elapsed_ms={}",
-            assembled, started.elapsed().as_millis());
+        eprintln!(
+            "Gentian assembly: consumed all {} schedules elapsed_ms={}",
+            assembled,
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
 }

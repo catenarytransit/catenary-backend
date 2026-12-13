@@ -3,12 +3,12 @@
 // Attribution cannot be removed
 
 use catenary::postgres_tools::CatenaryPostgresPool;
-use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use diesel::SelectableHelper;
 use diesel::query_dsl::methods::FilterDsl;
 use diesel::query_dsl::methods::SelectDsl;
 use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -322,7 +322,8 @@ pub async fn assign_production_tables(
         // attempts stay in production; only the attempt whose effective
         // feed_info date range contains today is spatially queriable.
         for production_list_id in production_list_ids {
-            let source_id = catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
+            let source_id =
+                catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
             let is_this_feed_spatial_queriable = current_feed_id
                 .as_ref()
                 .map(|current_feed_id| current_feed_id == &production_list_id)
@@ -339,15 +340,17 @@ pub async fn assign_production_tables(
                 ("stops", is_this_feed_spatial_queriable),
             ] {
                 diesel::sql_query("SELECT gtfs.source_set_spatial($1,$2,$3)")
-                    .bind::<diesel::sql_types::Text,_>(table)
-                    .bind::<diesel::sql_types::Integer,_>(source_id)
-                    .bind::<diesel::sql_types::Bool,_>(allowed)
-                    .execute(conn).await?;
+                    .bind::<diesel::sql_types::Text, _>(table)
+                    .bind::<diesel::sql_types::Integer, _>(source_id)
+                    .bind::<diesel::sql_types::Bool, _>(allowed)
+                    .execute(conn)
+                    .await?;
             }
             if feed_id != "f-networkrail" {
                 diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
-                    .bind::<diesel::sql_types::Integer,_>(source_id)
-                    .execute(conn).await?;
+                    .bind::<diesel::sql_types::Integer, _>(source_id)
+                    .execute(conn)
+                    .await?;
             }
 
             let _ = diesel::update(
@@ -475,7 +478,10 @@ mod tests {
     fn national_rail_raw_shapes_are_never_spatially_queryable() {
         for active in [false, true] {
             assert!(!raw_shapes_spatially_queryable("f-networkrail", active));
-            assert_eq!(raw_shapes_spatially_queryable("f-networkrail~rt", active), active);
+            assert_eq!(
+                raw_shapes_spatially_queryable("f-networkrail~rt", active),
+                active
+            );
             assert_eq!(raw_shapes_spatially_queryable("f-sncf~fr", active), active);
         }
     }
@@ -542,24 +548,16 @@ mod tests {
         let attempts = england_attempts();
         let feed = "f-bus~dft~gov~uk~england";
         for day in [15, 16, 20] {
-            let plan = successful_cleanup_plan(
-                feed,
-                &attempts,
-                Date::new(2026, 11, day).unwrap(),
-            )
-            .unwrap();
+            let plan = successful_cleanup_plan(feed, &attempts, Date::new(2026, 11, day).unwrap())
+                .unwrap();
             assert!(plan.obsolete_attempts.is_empty());
             assert_eq!(
                 plan.current_attempt.as_deref(),
                 Some(if day == 15 { "october" } else { "november" })
             );
         }
-        let plan = successful_cleanup_plan(
-            feed,
-            &attempts,
-            Date::new(2026, 11, 26).unwrap(),
-        )
-        .unwrap();
+        let plan =
+            successful_cleanup_plan(feed, &attempts, Date::new(2026, 11, 26).unwrap()).unwrap();
         assert_eq!(plan.obsolete_attempts, vec!["october"]);
         assert_eq!(plan.current_attempt.as_deref(), Some("november"));
     }

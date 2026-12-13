@@ -6,13 +6,13 @@ use catenary::EtcdConnectionIps;
 use catenary::models::IpToGeoAddr;
 use catenary::postgis_to_diesel::diesel_multi_polygon_to_geo;
 use catenary::postgres_tools::{CatenaryPostgresPool, make_async_pool};
-use jiff::civil::{Date, Weekday};
 use compact_str::CompactString;
 use diesel::SelectableHelper;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use geojson::{Feature, GeoJson, JsonValue};
 use itertools::Itertools;
+use jiff::civil::{Date, Weekday};
 use ordered_float::Pow;
 use serde::Deserialize;
 use serde::Serialize;
@@ -133,7 +133,8 @@ pub async fn block_api(
 
     //get tz
 
-    let tz = catenary::time_compat::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
+    let tz =
+        catenary::time_compat::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
 
     //sort itin rows into a HashMap of vecs
 
@@ -226,7 +227,11 @@ pub async fn block_api(
             .map(|(key, group)| (key, group.collect()))
             .collect();
 
-    let reference_midnight = tz.jiff().to_ambiguous_timestamp(naive_date.at(0, 0, 0, 0)).unambiguous().unwrap();
+    let reference_midnight = tz
+        .jiff()
+        .to_ambiguous_timestamp(naive_date.at(0, 0, 0, 0))
+        .unambiguous()
+        .unwrap();
 
     let mut trips_in_block: Vec<TripInBlock> = vec![];
 

@@ -685,7 +685,10 @@ fn change_seconds_for_search(
     // static transfer path is a direct time-array lookup, not a binary search
     // over every country's transfer rules for each relaxed edge.
     if !sensitive[from] || !sensitive[to] {
-        Some(tt.station_change_seconds(from).max(tt.station_change_seconds(to)))
+        Some(
+            tt.station_change_seconds(from)
+                .max(tt.station_change_seconds(to)),
+        )
     } else {
         change_seconds(tt, from, to)
     }

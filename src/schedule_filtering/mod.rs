@@ -1,6 +1,6 @@
 use ahash::AHashMap;
-use jiff::civil::{Date, Weekday};
 use gtfs_structures::*;
+use jiff::civil::{Date, Weekday};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -15,7 +15,12 @@ pub fn include_only_route_types(
     let route_ids_to_keep: BTreeSet<String> = gtfs
         .routes
         .iter()
-        .filter(|(route_id, route)| route_types.iter().any(|ty| crate::enum_to_int::route_type_to_int(ty) == crate::enum_to_int::route_type_to_int(&route.route_type)))
+        .filter(|(route_id, route)| {
+            route_types.iter().any(|ty| {
+                crate::enum_to_int::route_type_to_int(ty)
+                    == crate::enum_to_int::route_type_to_int(&route.route_type)
+            })
+        })
         .map(|(route_id, route)| route_id)
         .cloned()
         .collect();
@@ -141,7 +146,9 @@ pub fn minimum_day_filter(gtfs: Gtfs, naive_date: Date) -> Gtfs {
                             break;
                         }
                     }
-                    if current_date == cal_end_date { break; }
+                    if current_date == cal_end_date {
+                        break;
+                    }
                     current_date = current_date.tomorrow().expect("next service day");
                 }
             }
@@ -246,7 +253,9 @@ mod tests {
 
     #[tokio::test]
     async fn filter_amtrak() {
-        let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
+        let today = jiff::tz::Offset::UTC
+            .to_datetime(jiff::Timestamp::now())
+            .date();
 
         let gtfs = gtfs_structures::Gtfs::from_url_async(
             "https://content.amtrak.com/content/gtfs/GTFS.zip",

@@ -132,7 +132,11 @@ impl Socket {
     }
 
     fn active_limit(&self) -> usize {
-        if self.multiplex { MAX_MULTIPLEX_ACTIVE } else { 1 }
+        if self.multiplex {
+            MAX_MULTIPLEX_ACTIVE
+        } else {
+            1
+        }
     }
 
     fn command(&mut self, command: Command, ctx: &mut ws::WebsocketContext<Self>) {
@@ -148,13 +152,25 @@ impl Socket {
                     Self::error(ctx, Some(&request_id), "request is not active");
                 }
             }
-            Command::Route { request_id, query, replace_all } => {
+            Command::Route {
+                request_id,
+                query,
+                replace_all,
+            } => {
                 if request_id.is_empty() || request_id.len() > 128 {
-                    Self::error(ctx, Some(&request_id), "requestId must contain 1..128 bytes");
+                    Self::error(
+                        ctx,
+                        Some(&request_id),
+                        "requestId must contain 1..128 bytes",
+                    );
                     return;
                 }
                 if replace_all && !self.multiplex {
-                    Self::error(ctx, Some(&request_id), "replaceAll requires edelweiss.multiplex.v1");
+                    Self::error(
+                        ctx,
+                        Some(&request_id),
+                        "replaceAll requires edelweiss.multiplex.v1",
+                    );
                     return;
                 }
                 let fingerprint = match super::pagination::digest(&query) {
@@ -166,19 +182,33 @@ impl Socket {
                 };
                 if let Some(known) = self.identities.get(&request_id) {
                     if known != &fingerprint {
-                        Self::error(ctx, Some(&request_id), "requestId already identifies a different query");
+                        Self::error(
+                            ctx,
+                            Some(&request_id),
+                            "requestId already identifies a different query",
+                        );
                         return;
                     }
                 } else if self.identities.len() >= MAX_IDENTITIES {
-                    Self::error(ctx, Some(&request_id), "request ID history is full; reconnect to start a new session");
+                    Self::error(
+                        ctx,
+                        Some(&request_id),
+                        "request ID history is full; reconnect to start a new session",
+                    );
                     return;
                 }
                 if self.active.contains_key(&request_id) {
-                    ctx.text(json!({"type":"accepted","requestId":request_id,"duplicate":true}).to_string());
+                    ctx.text(
+                        json!({"type":"accepted","requestId":request_id,"duplicate":true})
+                            .to_string(),
+                    );
                     return;
                 }
                 if self.pending.iter().any(|p| p.id == request_id) {
-                    ctx.text(json!({"type":"queued","requestId":request_id,"duplicate":true}).to_string());
+                    ctx.text(
+                        json!({"type":"queued","requestId":request_id,"duplicate":true})
+                            .to_string(),
+                    );
                     return;
                 }
 
@@ -191,7 +221,9 @@ impl Socket {
                             active.cancel();
                         }
                         for pending in self.pending.drain(..) {
-                            ctx.text(json!({"type":"cancelled","requestId":pending.id}).to_string());
+                            ctx.text(
+                                json!({"type":"cancelled","requestId":pending.id}).to_string(),
+                            );
                         }
                     }
                     if self.active.len() >= self.active_limit() {
@@ -200,36 +232,61 @@ impl Socket {
                             return;
                         }
                         self.identities.insert(request_id.clone(), fingerprint);
-                        ctx.text(json!({"type":"queued","requestId":request_id,"duplicate":false}).to_string());
-                        self.pending.push_back(Pending { id: request_id, query });
+                        ctx.text(
+                            json!({"type":"queued","requestId":request_id,"duplicate":false})
+                                .to_string(),
+                        );
+                        self.pending.push_back(Pending {
+                            id: request_id,
+                            query,
+                        });
                         return;
                     }
                 } else if let Some((active_id, active)) = self.active.iter().next() {
                     // Preserve the original one-worker, one-replacement protocol.
                     if !self.pending.is_empty() {
-                        Self::error(ctx, Some(&request_id), "one replacement request is already queued");
+                        Self::error(
+                            ctx,
+                            Some(&request_id),
+                            "one replacement request is already queued",
+                        );
                         return;
                     }
                     active.cancel();
                     ctx.text(json!({"type":"queued","requestId":request_id,"replacesRequestId":active_id}).to_string());
                     self.identities.insert(request_id.clone(), fingerprint);
-                    self.pending.push_back(Pending { id: request_id, query });
+                    self.pending.push_back(Pending {
+                        id: request_id,
+                        query,
+                    });
                     return;
                 }
                 self.identities.insert(request_id.clone(), fingerprint);
-                self.launch(Pending { id: request_id, query }, ctx);
+                self.launch(
+                    Pending {
+                        id: request_id,
+                        query,
+                    },
+                    ctx,
+                );
             }
         }
     }
 
     fn launch(&mut self, pending: Pending, ctx: &mut ws::WebsocketContext<Self>) {
-        let Pending { id: request_id, query } = pending;
+        let Pending {
+            id: request_id,
+            query,
+        } = pending;
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_signal = Arc::new(Notify::new());
-        self.active.insert(request_id.clone(), Active {
-            cancelled: cancelled.clone(),
-            cancel_signal: cancel_signal.clone(),
-        });
+        self.active.insert(
+            request_id.clone(),
+            Active {
+                cancelled: cancelled.clone(),
+                cancel_signal: cancel_signal.clone(),
+            },
+        );
         ctx.text(json!({"type":"accepted","requestId":request_id,"duplicate":false}).to_string());
         let runner = self.runner.clone();
         let sender = self.sender.clone();
@@ -275,19 +332,33 @@ impl Socket {
                     json!({"type":"cancelled","requestId":request_id})
                 } else {
                     match result {
-                        Ok(Ok(response)) => json!({"type":"complete","requestId":request_id,"response":response}),
-                        Ok(Err(error)) => json!({"type":"error","requestId":request_id,"message":error.to_string()}),
-                        Err(error) => json!({"type":"error","requestId":request_id,"message":error.to_string()}),
+                        Ok(Ok(response)) => {
+                            json!({"type":"complete","requestId":request_id,"response":response})
+                        }
+                        Ok(Err(error)) => {
+                            json!({"type":"error","requestId":request_id,"message":error.to_string()})
+                        }
+                        Err(error) => {
+                            json!({"type":"error","requestId":request_id,"message":error.to_string()})
+                        }
                     }
                 }
             };
-            let _ = sender.send(Output { id: request_id, value, finished: true }).await;
+            let _ = sender
+                .send(Output {
+                    id: request_id,
+                    value,
+                    finished: true,
+                })
+                .await;
         });
     }
 
     fn drain_pending(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
         while self.active.len() < self.active_limit() {
-            let Some(pending) = self.pending.pop_front() else { break };
+            let Some(pending) = self.pending.pop_front() else {
+                break;
+            };
             self.launch(pending, ctx);
         }
     }

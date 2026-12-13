@@ -776,9 +776,13 @@ struct FeedResponse {
 fn is_connection_reset(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(cause) = current {
-        if cause.downcast_ref::<std::io::Error>()
+        if cause
+            .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset)
-            || cause.to_string().to_ascii_lowercase().contains("connection reset by peer")
+            || cause
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("connection reset by peer")
         {
             return true;
         }
@@ -794,17 +798,15 @@ fn wget_eligible(request: &reqwest::Request) -> bool {
         && matches!(request.url().scheme(), "http" | "https")
         && request.url().username().is_empty()
         && request.url().password().is_none()
-        && request.headers().keys().all(|name| {
-            matches!(name.as_str(), "user-agent" | "cache-control")
-        })
+        && request
+            .headers()
+            .keys()
+            .all(|name| matches!(name.as_str(), "user-agent" | "cache-control"))
 }
 
-async fn wget_fallback(
-    request: &reqwest::Request,
-    timeout: Duration,
-) -> Option<FeedResponse> {
-    use tokio::io::AsyncWriteExt;
+async fn wget_fallback(request: &reqwest::Request, timeout: Duration) -> Option<FeedResponse> {
     use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
 
     let mut command = tokio::process::Command::new("wget");
     command
@@ -830,7 +832,10 @@ async fn wget_fallback(
         stdin.write_all(b"\n").await?;
         drop(stdin);
         child.wait_with_output().await
-    }).await.ok()?.ok()?;
+    })
+    .await
+    .ok()?
+    .ok()?;
 
     let status = String::from_utf8_lossy(&result.stderr)
         .lines()
@@ -844,10 +849,16 @@ async fn wget_fallback(
         .last()?;
 
     if result.status.success() && status == 200 {
-        Some(FeedResponse { status, body: Ok(result.stdout) })
+        Some(FeedResponse {
+            status,
+            body: Ok(result.stdout),
+        })
     } else if status == 429 {
         // Preserve the existing rate-limit handling; never forward error bodies.
-        Some(FeedResponse { status, body: Ok(Vec::new()) })
+        Some(FeedResponse {
+            status,
+            body: Ok(Vec::new()),
+        })
     } else {
         None
     }
@@ -901,16 +912,30 @@ mod wget_tests {
 
     #[test]
     fn detects_connection_reset_only() {
-        assert!(is_connection_reset(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)));
-        assert!(!is_connection_reset(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        assert!(is_connection_reset(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_connection_reset(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
     }
 
     #[test]
     fn only_replays_safe_get_requests() {
         let client = reqwest::Client::new();
-        assert!(wget_eligible(&client.get("https://example.com/feed").build().unwrap()));
-        assert!(!wget_eligible(&client.post("https://example.com/feed").build().unwrap()));
-        assert!(!wget_eligible(&client.get("https://example.com/feed").header("Authorization", "secret").build().unwrap()));
+        assert!(wget_eligible(
+            &client.get("https://example.com/feed").build().unwrap()
+        ));
+        assert!(!wget_eligible(
+            &client.post("https://example.com/feed").build().unwrap()
+        ));
+        assert!(!wget_eligible(
+            &client
+                .get("https://example.com/feed")
+                .header("Authorization", "secret")
+                .build()
+                .unwrap()
+        ));
     }
 }
 
