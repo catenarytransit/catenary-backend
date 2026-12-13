@@ -360,4 +360,6 @@ path = "src/journey_notifier/main.rs"
 
 # Override registry GTFS dependencies throughout the graph with the Jiff 1.x fork.
 [patch.crates-io]
+# Diesel 2.4 foreign_derive emits illegal Rc/Arc impls for CompactString.
+compact_str = { path = "vendor/compact_str" }
 gtfs-structures = { git = "https://github.com/catenarytransit/gtfs-structure", rev = "fc2202aa654be4aa7ed11084ad9608f76465e965" }
