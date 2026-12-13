@@ -77,9 +77,10 @@ pub struct UpExpressBoardDeparture {
 }
 
 fn board_timestamp(timestamp: &str) -> Option<NaiveDateTime> {
+    let toronto = "America/Toronto".parse::<catenary::time_compat::Tz>().ok()?;
     chrono::DateTime::parse_from_rfc3339(timestamp)
         .ok()
-        .map(|dt| dt.with_timezone(&chrono_tz::America::Toronto).naive_local())
+        .map(|dt| dt.with_timezone(&toronto).naive_local())
         .or_else(|| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S%.f").ok())
 }
 
@@ -270,11 +271,13 @@ fn service_active(
     calendars: &[Calendar],
     exceptions: &[CalendarDate],
 ) -> bool {
+    // Calendar storage uses Jiff civil dates; RT trip identities use chrono dates.
+    let gtfs_date = catenary::chrono_to_gtfs_date(date);
     // Never mix the calendar from another feed/import attempt with the trip.
     let mut added = false;
     for exception in exceptions.iter().filter(|c| {
         c.onestop_feed_id == trip.onestop_feed_id && c.attempt_id == trip.attempt_id
-            && c.service_id == trip.service_id.as_str() && c.gtfs_date == date
+            && c.service_id == trip.service_id.as_str() && c.gtfs_date == gtfs_date
     }) {
         match exception.exception_type {
             1 => added = true,
@@ -288,7 +291,7 @@ fn service_active(
     calendars.iter().any(|c| {
         c.onestop_feed_id == trip.onestop_feed_id && c.attempt_id == trip.attempt_id
             && c.service_id == trip.service_id.as_str()
-            && c.gtfs_start_date <= date && date <= c.gtfs_end_date
+            && c.gtfs_start_date <= gtfs_date && gtfs_date <= c.gtfs_end_date
             && match date.weekday() {
                 chrono::Weekday::Mon => c.monday,
                 chrono::Weekday::Tue => c.tuesday,
@@ -308,7 +311,8 @@ fn scheduled_departure(
 ) -> Option<NaiveDateTime> {
     // GTFS defines time relative to local noon minus twelve hours. Use the
     // same service-day anchor as Aspen, including on daylight-saving transitions.
-    let noon = chrono_tz::America::Toronto
+    let toronto = "America/Toronto".parse::<catenary::time_compat::Tz>().ok()?;
+    let noon = toronto
         .from_local_datetime(&date.and_hms_opt(12, 0, 0)?)
         .single()?;
     let seconds = i64::from(start_time) + i64::from(offset);
@@ -485,8 +489,10 @@ pub async fn resolve_upexpress_departures(
         .filter(calendar::service_id.eq_any(&service_ids))
         .select(Calendar::as_select())
         .load::<Calendar>(conn).await?;
-    let dates: AHashSet<NaiveDate> = trips.iter().filter_map(|t| dated_trip_id(&t.trip_id).map(|v| v.0)).collect();
-    let dates: Vec<NaiveDate> = dates.into_iter().collect();
+    let dates: AHashSet<jiff::civil::Date> = trips.iter()
+        .filter_map(|t| dated_trip_id(&t.trip_id).map(|v| catenary::chrono_to_gtfs_date(v.0)))
+        .collect();
+    let dates: Vec<jiff::civil::Date> = dates.into_iter().collect();
     let exceptions = calendar_dates::table
         .filter(calendar_dates::chateau.eq(UP_CHATEAU))
         .filter(calendar_dates::service_id.eq_any(&service_ids))
@@ -580,8 +586,8 @@ mod tests {
             friday: true,
             saturday: true,
             sunday: true,
-            gtfs_start_date: date(1),
-            gtfs_end_date: date(31),
+            gtfs_start_date: catenary::chrono_to_gtfs_date(date(1)),
+            gtfs_end_date: catenary::chrono_to_gtfs_date(date(31)),
             chateau: UP_CHATEAU.into(),
         }
     }
@@ -591,7 +597,7 @@ mod tests {
             onestop_feed_id: "fixture-feed".into(),
             attempt_id: "fixture-attempt".into(),
             service_id: "fixture-service".into(),
-            gtfs_date: date(10),
+            gtfs_date: catenary::chrono_to_gtfs_date(date(10)),
             exception_type: kind,
             chateau: UP_CHATEAU.into(),
         }
