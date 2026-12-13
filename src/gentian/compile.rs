@@ -383,7 +383,7 @@ fn expand_frequency_departures(
 fn start_date(first_utc_day: i32) -> Result<Date> {
     Date::new(1970, 1, 1)
         .context("invalid Unix epoch")?
-        .checked_add(Span::new().try_days(i64::from(first_utc_day)?))
+        .checked_add(Span::new().try_days(i64::from(first_utc_day))?)
         .context("UTC timetable day out of range")
 }
 
