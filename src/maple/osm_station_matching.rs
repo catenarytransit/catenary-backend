@@ -228,13 +228,11 @@ async fn fetch_osm_stations_in_bbox(
 
     // Force usage of the spatial index by disabling seqscan for this query
     // This addresses the concern that Postgres might choose a sequential scan
-    conn.transaction(|conn| {
-        Box::pin(async move {
-            diesel::sql_query("SET LOCAL enable_seqscan = OFF")
-                .execute(conn)
-                .await?;
-            diesel::sql_query(query).load::<OsmStation>(conn).await
-        })
+    conn.transaction(async move |conn| {
+        diesel::sql_query("SET LOCAL enable_seqscan = OFF")
+            .execute(conn)
+            .await?;
+        diesel::sql_query(query).load::<OsmStation>(conn).await
     })
     .await
 }

@@ -211,8 +211,8 @@ fn collect_observations(
 fn local_service_start(
     service_date: NaiveDate,
     gtfs_start_time: u32,
-    timezone: catenary_time::Tz,
-) -> Option<DateTime<catenary_time::Tz>> {
+    timezone: catenary::time_compat::Tz,
+) -> Option<DateTime<catenary::time_compat::Tz>> {
     let service_day_offset = u64::from(gtfs_start_time / (24 * 60 * 60));
     let seconds_after_midnight = gtfs_start_time % (24 * 60 * 60);
     let local_date = service_date.checked_add_days(Days::new(service_day_offset))?;
@@ -239,8 +239,8 @@ fn infer_operation_date(
     let observed_at = observed_at_unix
         .and_then(|timestamp| i64::try_from(timestamp).ok())
         .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
-        .unwrap_or_else(catenary_time::utc_now);
-    let Some(timezone) = agency_timezone.and_then(|value| value.parse::<catenary_time::Tz>().ok())
+        .unwrap_or_else(catenary::time_compat::utc_now);
+    let Some(timezone) = agency_timezone.and_then(|value| value.parse::<catenary::time_compat::Tz>().ok())
     else {
         return observed_at.date_naive();
     };
@@ -660,7 +660,7 @@ pub async fn upsert_basic_vehicle_history(
             vehicle_label: observation.vehicle_label.clone(),
             trip_id: observation.trip_id.clone(),
             block_id: block_id.clone(),
-            operation_date,
+            operation_date: catenary::chrono_to_gtfs_date(operation_date),
         });
 
         if let Some(unified_agency_id) = &agency_scope.unified_agency_id {
@@ -713,7 +713,7 @@ mod tests {
     use super::*;
 
     fn toronto_timestamp(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
-        let timezone = "America/Toronto".parse::<catenary_time::Tz>().unwrap();
+        let timezone = "America/Toronto".parse::<catenary::time_compat::Tz>().unwrap();
         timezone
             .with_ymd_and_hms(year, month, day, hour, minute, 0)
             .single()

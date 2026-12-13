@@ -1279,7 +1279,7 @@ pub async fn new_rt_data(
         // Amtrak's static feed can be replaced while its trains are still running.
         // Refresh active trip metadata periodically rather than retaining a stale
         // trip_short_name (or itinerary) for the lifetime of the realtime trip.
-        let now = catenary_time::utc_now();
+        let now = catenary::time_compat::utc_now();
         if chateau_id == "amtrak"
             && now.signed_duration_since(compressed_trip_internal_cache.last_time_full_refreshed)
                 >= chrono::Duration::minutes(5)
@@ -1404,8 +1404,8 @@ pub async fn new_rt_data(
 
                     use std::str::FromStr;
                     let tz =
-                        catenary_time::Tz::from_str("Europe/Paris").unwrap_or(catenary_time::UTC);
-                    let today = catenary_time::utc_now()
+                        catenary::time_compat::Tz::from_str("Europe/Paris").unwrap_or(catenary::time_compat::UTC);
+                    let today = catenary::time_compat::utc_now()
                         .with_timezone(&tz)
                         .naive_local()
                         .date();
@@ -2516,7 +2516,7 @@ pub async fn new_rt_data(
 
                         let timezone = itinerary_meta
                             .map(|itinerary_meta| {
-                                catenary_time::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
+                                catenary::time_compat::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
                             })
                             .flatten();
 
@@ -2822,35 +2822,36 @@ pub async fn new_rt_data(
                                                 .or(r.arrival_time_since_start)
                                         })
                                         .unwrap_or(0) as i64;
-                                    let now_ts = catenary_time::utc_now().timestamp();
-                                    let today = catenary_time::utc_now()
-                                        .with_timezone(tz)
-                                        .date_naive();
+                                    let now = jiff::Timestamp::now();
+                                    let zone = tz.jiff();
+                                    let today = now.to_zoned_datetime(zone.clone()).date();
                                     calendar_structure
                                         .get(ct.service_id.as_str())
                                         .and_then(|service| {
                                             (-2i64..=1)
                                                 .filter_map(|d| {
-                                                    let day = if d < 0 {
-                                                        today - chrono::Days::new((-d) as u64)
-                                                    } else {
-                                                        today + chrono::Days::new(d as u64)
-                                                    };
-                                                    if !catenary::datetime_in_service(service, day)
-                                                    {
+                                                    let day = today
+                                                        .checked_add(jiff::Span::new().days(d))
+                                                        .ok()?;
+                                                    // The shared calendar still stores Chrono dates.
+                                                    let calendar_day =
+                                                        catenary::gtfs_date_to_chrono(day);
+                                                    if !catenary::datetime_in_service(
+                                                        service,
+                                                        calendar_day,
+                                                    ) {
                                                         return None;
                                                     }
-                                                    let midnight = tz
-                                                        .from_local_datetime(
-                                                            &day.and_hms_opt(12, 0, 0)?,
-                                                        )
-                                                        .single()?
-                                                        .timestamp()
+                                                    let midnight = zone
+                                                        .to_ambiguous_timestamp(day.at(12, 0, 0, 0))
+                                                        .unambiguous()
+                                                        .ok()?
+                                                        .as_second()
                                                         - 12 * 3600;
                                                     let sched = midnight
                                                         + ct.start_time as i64
                                                         + first_offset;
-                                                    Some(((now_ts - sched).abs(), day))
+                                                    Some(((now.as_second() - sched).abs(), calendar_day))
                                                 })
                                                 .min_by_key(|(diff, _)| *diff)
                                                 .map(|(_, day)| day)
@@ -2867,13 +2868,16 @@ pub async fn new_rt_data(
                             .copied()
                             .or(inferred_start_date);
                         let base_midnight_ts = effective_start_date.as_ref().and_then(|nd| {
+                            let day = catenary::chrono_to_gtfs_date(*nd);
                             timezone
                                 .as_ref()
                                 .and_then(|tz| {
-                                    tz.from_local_datetime(&nd.and_hms_opt(12, 0, 0).unwrap())
-                                        .single()
+                                    tz.jiff()
+                                        .to_ambiguous_timestamp(day.at(12, 0, 0, 0))
+                                        .unambiguous()
+                                        .ok()
                                 })
-                                .map(|dt| dt.timestamp() - (12 * 3600))
+                                .map(|ts| ts.as_second() - (12 * 3600))
                         });
                         let compressed_start_time_seconds =
                             compressed_trip.map(|ct| ct.start_time as i64).unwrap_or(0);
@@ -4587,7 +4591,7 @@ pub async fn new_rt_data(
         compressed_trip_internal_cache,
         itinerary_pattern_internal_cache: ItineraryPatternInternalCache {
             itinerary_patterns: accumulated_itinerary_patterns,
-            last_time_full_refreshed: catenary_time::utc_now(),
+            last_time_full_refreshed: catenary::time_compat::utc_now(),
         },
         last_updated_time_ms: catenary::duration_since_unix_epoch().as_millis() as u64,
         trip_updates_lookup_by_route_id_to_trip_update_ids:
