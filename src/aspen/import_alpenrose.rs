@@ -1246,7 +1246,7 @@ pub async fn new_rt_data(
         // Amtrak's static feed can be replaced while its trains are still running.
         // Refresh active trip metadata periodically rather than retaining a stale
         // trip_short_name (or itinerary) for the lifetime of the realtime trip.
-        let now = catenary_time::utc_now();
+        let now = catenary::time_compat::utc_now();
         if chateau_id == "amtrak"
             && now.signed_duration_since(compressed_trip_internal_cache.last_time_full_refreshed)
                 >= chrono::Duration::minutes(5)
@@ -1371,8 +1371,8 @@ pub async fn new_rt_data(
 
                     use std::str::FromStr;
                     let tz =
-                        catenary_time::Tz::from_str("Europe/Paris").unwrap_or(catenary_time::UTC);
-                    let today = catenary_time::utc_now()
+                        catenary::time_compat::Tz::from_str("Europe/Paris").unwrap_or(catenary::time_compat::UTC);
+                    let today = catenary::time_compat::utc_now()
                         .with_timezone(&tz)
                         .naive_local()
                         .date();
@@ -2483,7 +2483,7 @@ pub async fn new_rt_data(
 
                         let timezone = itinerary_meta
                             .map(|itinerary_meta| {
-                                catenary_time::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
+                                catenary::time_compat::Tz::from_str(itinerary_meta.timezone.as_str()).ok()
                             })
                             .flatten();
 
@@ -4493,7 +4493,7 @@ pub async fn new_rt_data(
         compressed_trip_internal_cache,
         itinerary_pattern_internal_cache: ItineraryPatternInternalCache {
             itinerary_patterns: accumulated_itinerary_patterns,
-            last_time_full_refreshed: catenary_time::utc_now(),
+            last_time_full_refreshed: catenary::time_compat::utc_now(),
         },
         last_updated_time_ms: catenary::duration_since_unix_epoch().as_millis() as u64,
         trip_updates_lookup_by_route_id_to_trip_update_ids:
