@@ -15,7 +15,7 @@ use crate::metrolink_california_additions::vehicle_pos_supplement;
 use crate::persistence;
 use crate::route_type_overrides::apply_route_type_overrides;
 use crate::stop_time_logic::find_closest_stop_time_update;
-use crate::trajectory::ALLOWED_CHATEAUX;
+use crate::trajectory::{ALLOWED_CHATEAUX, trajectory_route_allowed};
 use crate::trip_id_assigner_with_known_route_and_known_trip_updates;
 use ahash::{AHashMap, AHashSet};
 use catenary::aspen_dataset::option_i32_to_occupancy_status;
@@ -1727,18 +1727,15 @@ pub async fn new_rt_data(
 
                         // Also add ALL stop_ids to lookup so we have their coordinates for trajectories
                         if ALLOWED_CHATEAUX.contains(&chateau_id) {
-                            let should_add =
-                                if chateau_id == "busÉireann" || chateau_id == "nederland" {
-                                    trip_update
-                                        .trip
-                                        .route_id
-                                        .as_ref()
-                                        .and_then(|r_id| route_id_to_route.get(r_id))
-                                        .map(|route| route.route_type == 2)
-                                        .unwrap_or(false)
-                                } else {
-                                    true
-                                };
+                            let route_id = trip_update.trip.route_id.as_ref();
+                            let route_type = route_id
+                                .and_then(|r_id| route_id_to_route.get(r_id))
+                                .map(|route| route.route_type);
+                            let should_add = trajectory_route_allowed(
+                                chateau_id,
+                                route_id.map(|id| id.as_ref()),
+                                route_type,
+                            );
                             if should_add {
                                 for stu in &trip_update.stop_time_update {
                                     if let Some(stop_id) = &stu.stop_id {
