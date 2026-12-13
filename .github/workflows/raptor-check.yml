@@ -18,5 +18,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tools/raptor-check
+      - name: Resolve migration lockfile for inspection
+        if: github.head_ref == 'disable-legacy-cta-converters'
+        run: |
+          cargo metadata --manifest-path tools/raptor-check/Cargo.toml --format-version 1 > /dev/null
+          cat tools/raptor-check/Cargo.lock
       - name: Routing kernel regression tests
         run: cargo test --locked --manifest-path tools/raptor-check/Cargo.toml
