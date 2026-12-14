@@ -17,8 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      # Freeze the actual production main immediately before this experiment.
-      BASELINE_REV: 2b8f9d72aea5373c669f8da1ba3658f0df897927
+      # Pin the main commit merged into the experiment branch.
+      BASELINE_REV: 21bcfb5f46ada3d8fb437e0728ea15c39b3834bb
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14

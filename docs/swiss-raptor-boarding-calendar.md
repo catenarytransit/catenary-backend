@@ -1,6 +1,6 @@
 # Swiss sparse boarding / FIFO calendar experiment
 
-Baseline: production main `2b8f9d72aea5373c669f8da1ba3658f0df897927`. Reuse the existing Swiss production kernel A/B workflow and its shared GTFS/OSM fixture, 1,000 identical station pairs, 20 warmups, ABBA order, four workers, exact-second frontiers, p95 and geometric speedup gates.
+Baseline: main merged into the experiment branch `21bcfb5f46ada3d8fb437e0728ea15c39b3834bb`. Reuse the existing Swiss production kernel A/B workflow and its shared GTFS/OSM fixture, 1,000 identical station pairs, 20 warmups, ABBA order, four workers, exact-second frontiers, p95 and geometric speedup gates.
 
 ## Hypotheses
 - Track both ends of the directional marked boarding span using two u32 positions (same per-route storage as one usize on a 64-bit host). A chain without an onboard transport can stop at the last boarding opportunity; a small shared bitmap skips unmarked gaps in multi-chain routes. After boarding, scan the complete downstream suffix. This preserves pickup/dropoff, repeated stops, both directions and realtime-suppressed static instances.
