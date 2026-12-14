@@ -15,6 +15,9 @@ on:
       - 'src/spruce/**'
       - 'scripts/source_id_storage_probe.sql'
       - 'scripts/source_id_direction_compact_*'
+      - 'scripts/source_id_physical_maintenance.sql'
+      - 'scripts/source_id_trips_compressed_*'
+      - 'tests/sql/source_trips_compressed_fixture.sql'
       - 'tests/sql/source_direction_compaction_fixture.sql'
       - '.github/workflows/source-id-migration.yml'
   workflow_dispatch:
@@ -51,3 +54,7 @@ jobs:
         run: |
           bash -n scripts/source_id_direction_compact_run.sh
           bash -n scripts/source_id_direction_compact_refresh_run.sh
+      - name: Test in-place trips source migration and direct numeric writes
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE source_trips_test'
+          psql "${DATABASE_URL%/*}/source_trips_test" -X -v ON_ERROR_STOP=1 -f tests/sql/source_trips_compressed_fixture.sql
