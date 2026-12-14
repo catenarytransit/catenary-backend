@@ -192,9 +192,7 @@ impl Ride {
         } else {
             let midnight =
                 (i64::from(tt.header().first_utc_day) + i64::from(self.service_day)) * 86_400;
-            transport_event_second(
-                tt, self.route, self.transport, position, arrival, midnight,
-            )
+            transport_event_second(tt, self.route, self.transport, position, arrival, midnight)
         }
     }
 
@@ -225,10 +223,8 @@ impl Ride {
 fn change_seconds(tt: &ZeroCopyTimetable<'_>, from: u32, to: u32) -> Option<u32> {
     let a = from as usize;
     let b = to as usize;
-    let from_change =
-        tt.scale_station_change_seconds(*tt.location_transfer_seconds().get(a)?);
-    let to_change =
-        tt.scale_station_change_seconds(*tt.location_transfer_seconds().get(b)?);
+    let from_change = tt.scale_station_change_seconds(*tt.location_transfer_seconds().get(a)?);
+    let to_change = tt.scale_station_change_seconds(*tt.location_transfer_seconds().get(b)?);
     let rule = tt.station_transfer_rule(LocationIdx(from), LocationIdx(to));
     if rule.is_some_and(|r| r.prohibited()) {
         return None;
@@ -483,7 +479,8 @@ fn optimize_transfers(
 fn endpoint_index(endpoints: &[WalkingEndpoint]) -> HashMap<u32, u32> {
     let mut result = HashMap::<u32, u32>::with_capacity(endpoints.len());
     for ep in endpoints {
-        result.entry(ep.stop.0)
+        result
+            .entry(ep.stop.0)
             .and_modify(|seconds| *seconds = (*seconds).min(ep.seconds))
             .or_insert(ep.seconds);
     }
@@ -500,7 +497,9 @@ fn optimize_access(
         return;
     };
     let Some(r) = ride(first) else { return };
-    let Some(stops) = r.checked_stops(tt, snapshot) else { return };
+    let Some(stops) = r.checked_stops(tt, snapshot) else {
+        return;
+    };
     let access = endpoint_index(&q.access);
     let mut best = None;
     let mut best_walk = *seconds;
@@ -509,9 +508,15 @@ fn optimize_access(
         if !stop.outbound() {
             continue;
         }
-        let Some(&walk) = access.get(&stop.location().0) else { continue };
-        let Some(event) = r.event(tt, snapshot, position, false) else { continue };
-        let Some(start) = event.checked_sub(i64::from(walk)) else { continue };
+        let Some(&walk) = access.get(&stop.location().0) else {
+            continue;
+        };
+        let Some(event) = r.event(tt, snapshot, position, false) else {
+            continue;
+        };
+        let Some(start) = event.checked_sub(i64::from(walk)) else {
+            continue;
+        };
         if event > r.arrival || start < j.departure_unix_seconds {
             continue;
         }
@@ -522,8 +527,17 @@ fn optimize_access(
         }
     }
     if let Some((position, stop, event)) = best {
-        j.legs[0] = Leg::Access { to_stop: stop, seconds: best_walk };
-        if let Leg::Ride { from_stop, board_stop_index, departure_unix_seconds, .. } = &mut j.legs[1] {
+        j.legs[0] = Leg::Access {
+            to_stop: stop,
+            seconds: best_walk,
+        };
+        if let Leg::Ride {
+            from_stop,
+            board_stop_index,
+            departure_unix_seconds,
+            ..
+        } = &mut j.legs[1]
+        {
             *from_stop = stop;
             *board_stop_index = position;
             *departure_unix_seconds = event;
@@ -542,7 +556,9 @@ fn optimize_egress(
         return;
     };
     let Some(r) = ride(last) else { return };
-    let Some(stops) = r.checked_stops(tt, snapshot) else { return };
+    let Some(stops) = r.checked_stops(tt, snapshot) else {
+        return;
+    };
     let egress = endpoint_index(&q.egress);
     let mut best = None;
     let mut best_walk = *seconds;
@@ -551,9 +567,15 @@ fn optimize_egress(
         if !stop.inbound() {
             continue;
         }
-        let Some(&walk) = egress.get(&stop.location().0) else { continue };
-        let Some(event) = r.event(tt, snapshot, position, true) else { continue };
-        let Some(end) = event.checked_add(i64::from(walk)) else { continue };
+        let Some(&walk) = egress.get(&stop.location().0) else {
+            continue;
+        };
+        let Some(event) = r.event(tt, snapshot, position, true) else {
+            continue;
+        };
+        let Some(end) = event.checked_add(i64::from(walk)) else {
+            continue;
+        };
         if event < r.departure || end > j.arrival_unix_seconds {
             continue;
         }
@@ -565,12 +587,21 @@ fn optimize_egress(
     }
     if let Some((position, stop, event)) = best {
         let i = j.legs.len() - 2;
-        if let Leg::Ride { to_stop, alight_stop_index, arrival_unix_seconds, .. } = &mut j.legs[i] {
+        if let Leg::Ride {
+            to_stop,
+            alight_stop_index,
+            arrival_unix_seconds,
+            ..
+        } = &mut j.legs[i]
+        {
             *to_stop = stop;
             *alight_stop_index = position;
             *arrival_unix_seconds = event;
         }
-        j.legs[i + 1] = Leg::Egress { from_stop: stop, seconds: best_walk };
+        j.legs[i + 1] = Leg::Egress {
+            from_stop: stop,
+            seconds: best_walk,
+        };
         j.arrival_unix_seconds = best_end;
     }
 }
@@ -1074,23 +1105,59 @@ mod tests {
     fn finds_downstream_same_stop_without_self_footpath() {
         let mut owned = fixture();
         owned.route_stops[5] = PackedStop::new(LocationIdx(2), true, true, true, true).unwrap();
-        owned.location_routes = vec![RouteIdx(0), RouteIdx(0), RouteIdx(0), RouteIdx(1),
-            RouteIdx(0), RouteIdx(1), RouteIdx(1)];
+        owned.location_routes = vec![
+            RouteIdx(0),
+            RouteIdx(0),
+            RouteIdx(0),
+            RouteIdx(1),
+            RouteIdx(0),
+            RouteIdx(1),
+            RouteIdx(1),
+        ];
         owned.location_routes_offsets = vec![0, 1, 2, 4, 5, 6, 6, 7];
         let bytes = owned.encode().unwrap();
         let tt = ZeroCopyTimetable::new(&bytes).unwrap();
         let mut j = journey();
-        assert_eq!(optimize_internal_transfers(&tt, &mut j).transfers_improved, 1);
-        assert!(matches!(j.legs[2], Leg::Transfer { from_stop: 2, to_stop: 2, seconds: 120 }));
-        assert!(matches!(j.legs[1], Leg::Ride { alight_stop_index: 2, .. }));
-        assert!(matches!(j.legs[3], Leg::Ride { board_stop_index: 1, .. }));
+        assert_eq!(
+            optimize_internal_transfers(&tt, &mut j).transfers_improved,
+            1
+        );
+        assert!(matches!(
+            j.legs[2],
+            Leg::Transfer {
+                from_stop: 2,
+                to_stop: 2,
+                seconds: 120
+            }
+        ));
+        assert!(matches!(
+            j.legs[1],
+            Leg::Ride {
+                alight_stop_index: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            j.legs[3],
+            Leg::Ride {
+                board_stop_index: 1,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn indexed_transfer_checks_later_repeated_boarding_occurrence() {
         let mut owned = fixture();
         owned.route_stops[4] = PackedStop::new(LocationIdx(5), true, true, true, true).unwrap();
-        owned.location_routes = vec![RouteIdx(0), RouteIdx(0), RouteIdx(0), RouteIdx(0), RouteIdx(1), RouteIdx(1)];
+        owned.location_routes = vec![
+            RouteIdx(0),
+            RouteIdx(0),
+            RouteIdx(0),
+            RouteIdx(0),
+            RouteIdx(1),
+            RouteIdx(1),
+        ];
         owned.location_routes_offsets = vec![0, 1, 2, 3, 4, 4, 5, 6];
         owned.transport_first_dep_offset[1] = Delta::from_seconds(8 * 3600 + 500).unwrap();
         let bytes = owned.encode().unwrap();
@@ -1105,19 +1172,36 @@ mod tests {
         // At stop 2 (08:10), the first visit to stop 5 (08:08:20)
         // has departed. The second visit (08:13:20) is feasible.
         let best = best_transfer(
-            &tt, &importance, None, previous, 1, 5, 524, next,
+            &tt,
+            &importance,
+            None,
+            previous,
+            1,
+            5,
+            524,
+            next,
             &mut OptimizationStats::default(),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!((best.from_position, best.to_position), (2, 1));
     }
 
     fn endpoint_query(base: i64, arrive_by: bool) -> Query {
         Query {
             departure_unix_seconds: base + if arrive_by { 780 } else { -60 },
-            access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
+            access: vec![WalkingEndpoint {
+                stop: LocationIdx(0),
+                seconds: 0,
+            }],
             egress: vec![
-                WalkingEndpoint { stop: LocationIdx(1), seconds: 420 },
-                WalkingEndpoint { stop: LocationIdx(2), seconds: 120 },
+                WalkingEndpoint {
+                    stop: LocationIdx(1),
+                    seconds: 420,
+                },
+                WalkingEndpoint {
+                    stop: LocationIdx(2),
+                    seconds: 120,
+                },
             ],
             direct_walk_seconds: None,
             max_boardings: 1,
@@ -1136,12 +1220,28 @@ mod tests {
         let mut j = journey();
         j.boardings = 1;
         j.legs.truncate(2);
-        j.legs.push(Leg::Egress { from_stop: 1, seconds: 420 });
+        j.legs.push(Leg::Egress {
+            from_stop: 1,
+            seconds: 420,
+        });
         j.arrival_unix_seconds = base + 720;
         assert!(valid_journey(&tt, &q, &j));
         optimize_journey_with_realtime(&tt, &StationImportance::build(&tt), &q, None, &mut j);
-        assert!(matches!(j.legs[1], Leg::Ride { to_stop: 2, alight_stop_index: 2, .. }));
-        assert!(matches!(j.legs[2], Leg::Egress { from_stop: 2, seconds: 120 }));
+        assert!(matches!(
+            j.legs[1],
+            Leg::Ride {
+                to_stop: 2,
+                alight_stop_index: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            j.legs[2],
+            Leg::Egress {
+                from_stop: 2,
+                seconds: 120
+            }
+        ));
         assert_eq!(j.arrival_unix_seconds, base + 720);
         assert!(valid_journey(&tt, &q, &j));
     }
@@ -1157,13 +1257,26 @@ mod tests {
         for arrive_by in [false, true] {
             let q = endpoint_query(base, arrive_by);
             let (journeys, _) = route_pong_with_stats_precomputed(
-                &tt, &q, ProfileOptions { min_itineraries: 1, ..ProfileOptions::default() },
-                arrive_by, None,
-            ).unwrap();
+                &tt,
+                &q,
+                ProfileOptions {
+                    min_itineraries: 1,
+                    ..ProfileOptions::default()
+                },
+                arrive_by,
+                None,
+            )
+            .unwrap();
             assert!(!journeys.is_empty());
             for j in journeys {
                 assert!(valid_journey(&tt, &q, &j));
-                assert!(matches!(j.legs.last(), Some(Leg::Egress { from_stop: 2, seconds: 120 })));
+                assert!(matches!(
+                    j.legs.last(),
+                    Some(Leg::Egress {
+                        from_stop: 2,
+                        seconds: 120
+                    })
+                ));
                 assert_eq!(j.arrival_unix_seconds, base + 720);
             }
         }
@@ -1174,7 +1287,9 @@ mod tests {
         use crate::routing_common::pong::{PongControl, route_pong_observed};
         use crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
         use crate::routing_common::profile_search::ProfileOptions;
-        use crate::routing_common::realtime_overlay::{RealtimeOverlayBuilder, RtPatternInput, RtRunInput};
+        use crate::routing_common::realtime_overlay::{
+            RealtimeOverlayBuilder, RtPatternInput, RtRunInput,
+        };
         use crate::routing_common::realtime_region::ChateauRealtimeShard;
         use crate::routing_common::timetable::{DayIdx, SourceIdx};
         use std::collections::BTreeSet;
@@ -1188,39 +1303,62 @@ mod tests {
             // Cancel the scheduled run. The replacement is an ADDED trip
             // with a shorter, dynamic stop pattern and no static route ID.
             builder.cancel_static(TransportIdx(0), DayIdx(0)).unwrap();
-            builder.add_run(RtRunInput {
-                source: SourceIdx(0),
-                original: None,
-                service_date: 20_000,
-                external_id: Some("5:extra::20000".into()),
-                pattern: RtPatternInput::Stops(tt.stops_on(RouteIdx(0))[..3].to_vec()),
-                event_times: vec![base + 60, base + 360, base + 360, base + later_arrival],
-                metadata: None,
-            }).unwrap();
-            builder.add_run(RtRunInput {
-                source: SourceIdx(0),
-                original: Some((TransportIdx(1), DayIdx(0))),
-                service_date: 20_000,
-                external_id: None,
-                pattern: RtPatternInput::Static(RouteIdx(1)),
-                event_times: vec![base + 1260, base + 1560, base + 1560, base + 2160],
-                metadata: None,
-            }).unwrap();
-            let snapshot = Arc::new(RegionRealtimeSnapshot::compose(
-                &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
-                vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
-            ).unwrap());
+            builder
+                .add_run(RtRunInput {
+                    source: SourceIdx(0),
+                    original: None,
+                    service_date: 20_000,
+                    external_id: Some("5:extra::20000".into()),
+                    pattern: RtPatternInput::Stops(tt.stops_on(RouteIdx(0))[..3].to_vec()),
+                    event_times: vec![base + 60, base + 360, base + 360, base + later_arrival],
+                    metadata: None,
+                })
+                .unwrap();
+            builder
+                .add_run(RtRunInput {
+                    source: SourceIdx(0),
+                    original: Some((TransportIdx(1), DayIdx(0))),
+                    service_date: 20_000,
+                    external_id: None,
+                    pattern: RtPatternInput::Static(RouteIdx(1)),
+                    event_times: vec![base + 1260, base + 1560, base + 1560, base + 2160],
+                    metadata: None,
+                })
+                .unwrap();
+            let snapshot = Arc::new(
+                RegionRealtimeSnapshot::compose(
+                    &tt,
+                    [4; 32],
+                    1,
+                    &BTreeSet::from(["test".to_owned()]),
+                    vec![ChateauRealtimeShard {
+                        chateau: "test".into(),
+                        overlay: Arc::new(builder.finish().unwrap()),
+                    }],
+                )
+                .unwrap(),
+            );
             for arrive_by in [false, true] {
                 let q = Query {
                     departure_unix_seconds: base + if arrive_by { 3600 } else { -60 },
-                    access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
-                    egress: vec![WalkingEndpoint { stop: LocationIdx(6), seconds: 0 }],
+                    access: vec![WalkingEndpoint {
+                        stop: LocationIdx(0),
+                        seconds: 0,
+                    }],
+                    egress: vec![WalkingEndpoint {
+                        stop: LocationIdx(6),
+                        seconds: 0,
+                    }],
                     direct_walk_seconds: None,
                     max_boardings: 2,
                     max_duration_seconds: 3600,
                     allowed_modes: u16::MAX,
                 };
-                let expected = if later_arrival == 660 { (2, 5, 149) } else { (1, 4, 524) };
+                let expected = if later_arrival == 660 {
+                    (2, 5, 149)
+                } else {
+                    (1, 4, 524)
+                };
                 let check = |j: &Journey| {
                     assert!(valid_journey_with_realtime(&tt, &q, j, Some(&snapshot)));
                     assert_eq!(j.boardings, 2);
@@ -1228,24 +1366,45 @@ mod tests {
                     assert_eq!(j.arrival_unix_seconds, base + 2160);
                     assert!(matches!(&j.legs[1], Leg::Ride {
                         transport: u32::MAX, realtime: Some(_), to_stop, .. } if *to_stop == expected.0));
-                    assert!(matches!(&j.legs[2], Leg::Transfer { from_stop, to_stop, seconds }
-                        if (*from_stop, *to_stop, *seconds) == expected));
+                    assert!(
+                        matches!(&j.legs[2], Leg::Transfer { from_stop, to_stop, seconds }
+                        if (*from_stop, *to_stop, *seconds) == expected)
+                    );
                     assert!(matches!(&j.legs[3], Leg::Ride {
                         transport: 1, realtime: Some(_), from_stop, .. } if *from_stop == expected.1));
                 };
                 let mut emitted = 0;
                 let (journeys, _) = route_pong_observed(
-                    &tt, &q, ProfileOptions { min_itineraries: 1, ..Default::default() },
-                    arrive_by, None,
-                    &PongControl { realtime: Some(Arc::clone(&snapshot)), emit_updates: true, ..Default::default() },
+                    &tt,
+                    &q,
+                    ProfileOptions {
+                        min_itineraries: 1,
+                        ..Default::default()
+                    },
+                    arrive_by,
+                    None,
+                    &PongControl {
+                        realtime: Some(Arc::clone(&snapshot)),
+                        emit_updates: true,
+                        ..Default::default()
+                    },
                     &mut |journeys, _| {
-                        for j in journeys { check(j); emitted += 1; }
+                        for j in journeys {
+                            check(j);
+                            emitted += 1;
+                        }
                         Ok(())
                     },
-                ).unwrap();
-                assert!(!journeys.is_empty(), "arrive_by={arrive_by}, later_arrival={later_arrival}");
+                )
+                .unwrap();
+                assert!(
+                    !journeys.is_empty(),
+                    "arrive_by={arrive_by}, later_arrival={later_arrival}"
+                );
                 assert!(emitted > 0);
-                for j in &journeys { check(j); }
+                for j in &journeys {
+                    check(j);
+                }
             }
         }
     }
@@ -1253,7 +1412,9 @@ mod tests {
     #[test]
     fn realtime_access_optimization_exposes_an_earlier_alighting() {
         use crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
-        use crate::routing_common::realtime_overlay::{RealtimeOverlayBuilder, RtPatternInput, RtRunInput};
+        use crate::routing_common::realtime_overlay::{
+            RealtimeOverlayBuilder, RtPatternInput, RtRunInput,
+        };
         use crate::routing_common::realtime_region::ChateauRealtimeShard;
         use crate::routing_common::timetable::{DayIdx, SourceIdx};
         use std::collections::BTreeSet;
@@ -1266,32 +1427,64 @@ mod tests {
         let tt = ZeroCopyTimetable::new(&bytes).unwrap();
         let base = 20_000_i64 * 86_400 + 8 * 3600;
         let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
-        builder.add_run(RtRunInput {
-            source: SourceIdx(0),
-            original: Some((TransportIdx(0), DayIdx(0))),
-            service_date: 20_000,
-            external_id: None,
-            pattern: RtPatternInput::Stops(tt.stops_on(RouteIdx(0))[..3].to_vec()),
-            event_times: vec![base + 60, base + 360, base + 360, base + 660],
-            metadata: None,
-        }).unwrap();
+        builder
+            .add_run(RtRunInput {
+                source: SourceIdx(0),
+                original: Some((TransportIdx(0), DayIdx(0))),
+                service_date: 20_000,
+                external_id: None,
+                pattern: RtPatternInput::Stops(tt.stops_on(RouteIdx(0))[..3].to_vec()),
+                event_times: vec![base + 60, base + 360, base + 360, base + 660],
+                metadata: None,
+            })
+            .unwrap();
         let snapshot = RegionRealtimeSnapshot::compose(
-            &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
-            vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
-        ).unwrap();
+            &tt,
+            [4; 32],
+            1,
+            &BTreeSet::from(["test".to_owned()]),
+            vec![ChateauRealtimeShard {
+                chateau: "test".into(),
+                overlay: Arc::new(builder.finish().unwrap()),
+            }],
+        )
+        .unwrap();
         let handle = snapshot.original_run(TransportIdx(0), DayIdx(0)).unwrap();
         let pattern = snapshot.patterns_at(LocationIdx(0))[0];
         let mut j = journey();
         j.departure_unix_seconds = base - 60;
-        j.legs[0] = Leg::Access { to_stop: 1, seconds: 420 };
-        j.legs[1] = Leg::Ride {
-            from_stop: 1, to_stop: 2, route: 0, transport: 0, service_day: 0,
-            board_stop_index: 1, alight_stop_index: 2,
-            departure_unix_seconds: base + 360, arrival_unix_seconds: base + 660,
-            realtime: Some(RtRideRef { publication_seq: snapshot.publication_seq, run: handle, pattern }),
+        j.legs[0] = Leg::Access {
+            to_stop: 1,
+            seconds: 420,
         };
-        j.legs[2] = Leg::Transfer { from_stop: 2, to_stop: 5, seconds: 149 };
-        if let Leg::Ride { from_stop, board_stop_index, departure_unix_seconds, .. } = &mut j.legs[3] {
+        j.legs[1] = Leg::Ride {
+            from_stop: 1,
+            to_stop: 2,
+            route: 0,
+            transport: 0,
+            service_day: 0,
+            board_stop_index: 1,
+            alight_stop_index: 2,
+            departure_unix_seconds: base + 360,
+            arrival_unix_seconds: base + 660,
+            realtime: Some(RtRideRef {
+                publication_seq: snapshot.publication_seq,
+                run: handle,
+                pattern,
+            }),
+        };
+        j.legs[2] = Leg::Transfer {
+            from_stop: 2,
+            to_stop: 5,
+            seconds: 149,
+        };
+        if let Leg::Ride {
+            from_stop,
+            board_stop_index,
+            departure_unix_seconds,
+            ..
+        } = &mut j.legs[3]
+        {
             *from_stop = 5;
             *board_stop_index = 1;
             *departure_unix_seconds = base + 1500;
@@ -1299,27 +1492,59 @@ mod tests {
         let q = Query {
             departure_unix_seconds: base - 60,
             access: vec![
-                WalkingEndpoint { stop: LocationIdx(1), seconds: 420 },
-                WalkingEndpoint { stop: LocationIdx(0), seconds: 0 },
+                WalkingEndpoint {
+                    stop: LocationIdx(1),
+                    seconds: 420,
+                },
+                WalkingEndpoint {
+                    stop: LocationIdx(0),
+                    seconds: 0,
+                },
             ],
-            egress: vec![WalkingEndpoint { stop: LocationIdx(6), seconds: 0 }],
+            egress: vec![WalkingEndpoint {
+                stop: LocationIdx(6),
+                seconds: 0,
+            }],
             direct_walk_seconds: None,
             max_boardings: 2,
             max_duration_seconds: 3600,
             allowed_modes: u16::MAX,
         };
         assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
-        let stats = optimize_journey_with_realtime(&tt, &StationImportance::build(&tt), &q, Some(&snapshot), &mut j);
+        let stats = optimize_journey_with_realtime(
+            &tt,
+            &StationImportance::build(&tt),
+            &q,
+            Some(&snapshot),
+            &mut j,
+        );
         assert_eq!(stats.transfers_improved, 1);
-        assert!(matches!(&j.legs[0], Leg::Access { to_stop: 0, seconds: 0 }));
-        assert!(matches!(&j.legs[1], Leg::Ride { board_stop_index: 0, alight_stop_index: 1, realtime: Some(rt), .. } if rt.run == handle));
-        assert!(matches!(&j.legs[2], Leg::Transfer { from_stop: 1, to_stop: 4, seconds: 10 }));
+        assert!(matches!(
+            &j.legs[0],
+            Leg::Access {
+                to_stop: 0,
+                seconds: 0
+            }
+        ));
+        assert!(
+            matches!(&j.legs[1], Leg::Ride { board_stop_index: 0, alight_stop_index: 1, realtime: Some(rt), .. } if rt.run == handle)
+        );
+        assert!(matches!(
+            &j.legs[2],
+            Leg::Transfer {
+                from_stop: 1,
+                to_stop: 4,
+                seconds: 10
+            }
+        ));
         assert!(valid_journey_with_realtime(&tt, &q, &j, Some(&snapshot)));
     }
 
     #[test]
     fn realtime_run_optimizes_transfers_and_respects_actual_events() {
-        use crate::routing_common::realtime_overlay::{RealtimeOverlayBuilder, RtPatternInput, RtRunInput};
+        use crate::routing_common::realtime_overlay::{
+            RealtimeOverlayBuilder, RtPatternInput, RtRunInput,
+        };
         use crate::routing_common::realtime_region::ChateauRealtimeShard;
         use crate::routing_common::timetable::{DayIdx, SourceIdx};
         use std::collections::BTreeSet;
@@ -1329,47 +1554,89 @@ mod tests {
             let tt = ZeroCopyTimetable::new(&bytes).unwrap();
             let base = 20_000_i64 * 86_400 + 8 * 3600;
             let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 1);
-            builder.add_run(RtRunInput {
-                source: SourceIdx(0),
-                original: Some((TransportIdx(0), DayIdx(0))),
-                service_date: 20_000,
-                external_id: None,
-                pattern: RtPatternInput::Static(RouteIdx(0)),
-                event_times: vec![base + 60, base + 360, base + 360,
-                    base + later_arrival, base + later_arrival, base + later_arrival + 180],
-                metadata: None,
-            }).unwrap();
+            builder
+                .add_run(RtRunInput {
+                    source: SourceIdx(0),
+                    original: Some((TransportIdx(0), DayIdx(0))),
+                    service_date: 20_000,
+                    external_id: None,
+                    pattern: RtPatternInput::Static(RouteIdx(0)),
+                    event_times: vec![
+                        base + 60,
+                        base + 360,
+                        base + 360,
+                        base + later_arrival,
+                        base + later_arrival,
+                        base + later_arrival + 180,
+                    ],
+                    metadata: None,
+                })
+                .unwrap();
             let snapshot = RegionRealtimeSnapshot::compose(
-                &tt, [4; 32], 1, &BTreeSet::from(["test".to_owned()]),
-                vec![ChateauRealtimeShard { chateau: "test".into(), overlay: Arc::new(builder.finish().unwrap()) }],
-            ).unwrap();
+                &tt,
+                [4; 32],
+                1,
+                &BTreeSet::from(["test".to_owned()]),
+                vec![ChateauRealtimeShard {
+                    chateau: "test".into(),
+                    overlay: Arc::new(builder.finish().unwrap()),
+                }],
+            )
+            .unwrap();
             let handle = snapshot.original_run(TransportIdx(0), DayIdx(0)).unwrap();
             let pattern = snapshot.patterns_at(LocationIdx(0))[0];
             let mut j = journey();
             j.departure_unix_seconds = base + 60;
-            if let Leg::Ride { departure_unix_seconds, arrival_unix_seconds, realtime, .. } = &mut j.legs[1] {
+            if let Leg::Ride {
+                departure_unix_seconds,
+                arrival_unix_seconds,
+                realtime,
+                ..
+            } = &mut j.legs[1]
+            {
                 *departure_unix_seconds = base + 60;
                 *arrival_unix_seconds = base + 360;
-                *realtime = Some(RtRideRef { publication_seq: snapshot.publication_seq, run: handle, pattern });
+                *realtime = Some(RtRideRef {
+                    publication_seq: snapshot.publication_seq,
+                    run: handle,
+                    pattern,
+                });
             }
             let q = Query {
                 departure_unix_seconds: base,
-                access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
-                egress: vec![WalkingEndpoint { stop: LocationIdx(6), seconds: 0 }],
+                access: vec![WalkingEndpoint {
+                    stop: LocationIdx(0),
+                    seconds: 0,
+                }],
+                egress: vec![WalkingEndpoint {
+                    stop: LocationIdx(6),
+                    seconds: 0,
+                }],
                 direct_walk_seconds: None,
                 max_boardings: 2,
                 max_duration_seconds: 3600,
                 allowed_modes: u16::MAX,
             };
-            let valid = crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
+            let valid =
+                crate::routing_common::profile_compact_reconstruct::valid_journey_with_realtime;
             assert!(valid(&tt, &q, &j, Some(&snapshot)));
-            let stats = optimize_journey_with_realtime(&tt, &StationImportance::build(&tt), &q, Some(&snapshot), &mut j);
-            assert_eq!(stats.transfers_improved, if later_arrival == 660 { 1 } else { 0 });
+            let stats = optimize_journey_with_realtime(
+                &tt,
+                &StationImportance::build(&tt),
+                &q,
+                Some(&snapshot),
+                &mut j,
+            );
+            assert_eq!(
+                stats.transfers_improved,
+                if later_arrival == 660 { 1 } else { 0 }
+            );
             assert!(valid(&tt, &q, &j, Some(&snapshot)));
             if later_arrival == 660 {
-                assert!(matches!(j.legs[1], Leg::Ride { arrival_unix_seconds, alight_stop_index: 2, realtime: Some(_), .. } if arrival_unix_seconds == base + 660));
+                assert!(
+                    matches!(j.legs[1], Leg::Ride { arrival_unix_seconds, alight_stop_index: 2, realtime: Some(_), .. } if arrival_unix_seconds == base + 660)
+                );
             }
         }
     }
-
 }

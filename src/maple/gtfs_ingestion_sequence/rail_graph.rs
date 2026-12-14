@@ -690,12 +690,12 @@ fn propagate_component(
             } else {
                 (o.a, o.b0, o.b1, o.a0, o.a1)
             };
-            if event.measure < f0.min(f1) - CUT_EPSILON
-                || event.measure > f0.max(f1) + CUT_EPSILON
+            if event.measure < f0.min(f1) - CUT_EPSILON || event.measure > f0.max(f1) + CUT_EPSILON
             {
                 continue;
             }
-            if let Some(m) = project_cut(event.measure, point, &paths[j], f0, f1, t0, t1, tolerance) {
+            if let Some(m) = project_cut(event.measure, point, &paths[j], f0, f1, t0, t1, tolerance)
+            {
                 if let Some(cut) = add_cut(&mut cuts[j], m, event.endpoint.clone()) {
                     if cuts[j].len() > max_cuts {
                         return Err((work, "propagated cut limit"));
@@ -758,8 +758,7 @@ fn propagate_cuts(
         // Keep overlap anchor insertion deterministic in original discovery order.
         overlaps.sort_unstable();
         match propagate_component(
-            &members, &overlaps, &incident, common, paths, cuts,
-            tolerance, max_cuts, max_work,
+            &members, &overlaps, &incident, common, paths, cuts, tolerance, max_cuts, max_work,
         ) {
             Ok(work) => total_work = total_work.saturating_add(work),
             Err((work, reason)) => {
@@ -767,7 +766,8 @@ fn propagate_cuts(
                 fallback_paths += members.len();
                 eprintln!(
                     "Rail graph cut propagation fallback: reason={reason} paths={} overlaps={} work={work}; retaining original edges",
-                    members.len(), overlaps.len()
+                    members.len(),
+                    overlaps.len()
                 );
                 for i in members {
                     cuts[i].clear();
@@ -778,7 +778,9 @@ fn propagate_cuts(
     common.retain(|o| !cuts[o.a].is_empty() && !cuts[o.b].is_empty());
     eprintln!(
         "Rail graph cuts: components={components} work={total_work} cuts={} fallback_paths={fallback_paths} overlaps={} elapsed={:.2}s",
-        cuts.iter().map(Vec::len).sum::<usize>(), common.len(), started.elapsed().as_secs_f64()
+        cuts.iter().map(Vec::len).sum::<usize>(),
+        common.len(),
+        started.elapsed().as_secs_f64()
     );
 }
 
@@ -930,7 +932,13 @@ pub fn consolidate_routes(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
 }
 
 fn consolidate_impl(input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<Edge> {
-    consolidate_impl_with_limits(input, tolerance, route_first, MAX_CUTS_PER_PATH, MAX_COMPONENT_CUT_WORK)
+    consolidate_impl_with_limits(
+        input,
+        tolerance,
+        route_first,
+        MAX_CUTS_PER_PATH,
+        MAX_COMPONENT_CUT_WORK,
+    )
 }
 
 fn consolidate_impl_with_limits(
@@ -982,54 +990,75 @@ fn consolidate_impl_with_limits(
         let hi = bounds.upper();
         let x = |v: f64| (v.clamp(-180.0, 180.0) / PARTITION_DEGREES).floor() as i32;
         let y = |v: f64| (v.clamp(-90.0, 90.0) / PARTITION_DEGREES).floor() as i32;
-        (x(lo[0])..=x(hi[0])).flat_map(move |i| (y(lo[1])..=y(hi[1])).map(move |j| (i,j)))
+        (x(lo[0])..=x(hi[0])).flat_map(move |i| (y(lo[1])..=y(hi[1])).map(move |j| (i, j)))
     }
-    let mut partitions: BTreeMap<(i32,i32), Vec<IndexedBox>> = BTreeMap::new();
-    let mut station_pairs: BTreeMap<(String,String), Vec<usize>> = BTreeMap::new();
-    for (i,p) in paths.iter().enumerate() {
-        for section in section_boxes(p,i,0.0) {
+    let mut partitions: BTreeMap<(i32, i32), Vec<IndexedBox>> = BTreeMap::new();
+    let mut station_pairs: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, p) in paths.iter().enumerate() {
+        for section in section_boxes(p, i, 0.0) {
             for cell in cells(&section.bounds) {
                 partitions.entry(cell).or_default().push(section.clone());
             }
         }
-        if let (Some(a),Some(b)) = (&edges[i].from.station,&edges[i].to.station) {
-            let key = if a <= b { (a.clone(),b.clone()) } else { (b.clone(),a.clone()) };
+        if let (Some(a), Some(b)) = (&edges[i].from.station, &edges[i].to.station) {
+            let key = if a <= b {
+                (a.clone(), b.clone())
+            } else {
+                (b.clone(), a.clone())
+            };
             station_pairs.entry(key).or_default().push(i);
         }
     }
-    let partitions: BTreeMap<_,_> = partitions.into_iter()
-        .map(|(cell,sections)| (cell,RTree::bulk_load(sections))).collect();
+    let partitions: BTreeMap<_, _> = partitions
+        .into_iter()
+        .map(|(cell, sections)| (cell, RTree::bulk_load(sections)))
+        .collect();
     let mut common = Vec::new();
     let mut comparisons = 0usize;
     let mut station_candidates = 0usize;
-    for (i,a) in paths.iter().enumerate() {
-        let include = |j: usize| j > i &&
-            (!route_first || edges[i].routes.len() != 1 || edges[i].routes != edges[j].routes);
+    for (i, a) in paths.iter().enumerate() {
+        let include = |j: usize| {
+            j > i
+                && (!route_first
+                    || edges[i].routes.len() != 1
+                    || edges[i].routes != edges[j].routes)
+        };
         let mut nearby = BTreeSet::new();
-        if let (Some(a),Some(b)) = (&edges[i].from.station,&edges[i].to.station) {
-            let key = if a <= b { (a.clone(),b.clone()) } else { (b.clone(),a.clone()) };
+        if let (Some(a), Some(b)) = (&edges[i].from.station, &edges[i].to.station) {
+            let key = if a <= b {
+                (a.clone(), b.clone())
+            } else {
+                (b.clone(), a.clone())
+            };
             if let Some(indices) = station_pairs.get(&key) {
                 nearby.extend(indices.iter().copied().filter(|&j| include(j)));
             }
         }
         station_candidates += nearby.len();
-        for section in section_boxes(a,i,tolerance) {
+        for section in section_boxes(a, i, tolerance) {
             for cell in cells(&section.bounds) {
                 if let Some(index) = partitions.get(&cell) {
                     for hit in index.locate_in_envelope_intersecting(&section.bounds) {
-                        if include(hit.index) { nearby.insert(hit.index); }
+                        if include(hit.index) {
+                            nearby.insert(hit.index);
+                        }
                     }
                 }
             }
         }
         for j in nearby {
             comparisons += 1;
-            common.extend(overlaps(a,&paths[j],i,j,tolerance));
+            common.extend(overlaps(a, &paths[j], i, j, tolerance));
         }
     }
     eprintln!(
         "Rail graph: paths={} partitions={} station_candidates={} comparisons={} overlaps={} elapsed={:.2}s",
-        paths.len(), partitions.len(), station_candidates, comparisons, common.len(), started.elapsed().as_secs_f64()
+        paths.len(),
+        partitions.len(),
+        station_candidates,
+        comparisons,
+        common.len(),
+        started.elapsed().as_secs_f64()
     );
     let mut cuts: Vec<Vec<Cut>> = edges
         .iter()
@@ -1047,7 +1076,14 @@ fn consolidate_impl_with_limits(
             ]
         })
         .collect();
-    propagate_cuts(&mut common, &paths, &mut cuts, tolerance, max_cuts, max_work);
+    propagate_cuts(
+        &mut common,
+        &paths,
+        &mut cuts,
+        tolerance,
+        max_cuts,
+        max_work,
+    );
     let join_started = std::time::Instant::now();
     let mut offsets = Vec::new();
     let mut endpoints = Vec::new();
@@ -1072,8 +1108,16 @@ fn consolidate_impl_with_limits(
         let end = cuts[o.a].partition_point(|c| c.measure <= o.a1 + CUT_EPSILON);
         for (offset, c) in cuts[o.a][start..end].iter().enumerate() {
             let i = start + offset;
-            let m = project_cut(c.measure, paths[o.a].point(c.measure), &paths[o.b],
-                o.a0, o.a1, o.b0, o.b1, tolerance);
+            let m = project_cut(
+                c.measure,
+                paths[o.a].point(c.measure),
+                &paths[o.b],
+                o.a0,
+                o.a1,
+                o.b0,
+                o.b1,
+                tolerance,
+            );
             if let Some(m) = m {
                 let j = cuts[o.b].partition_point(|c| c.measure < m - CUT_EPSILON);
                 if cuts[o.b]
@@ -1085,8 +1129,11 @@ fn consolidate_impl_with_limits(
             }
         }
     }
-    eprintln!("Rail graph node joins: nodes={} elapsed={:.2}s",
-        nodes.endpoints.len(), join_started.elapsed().as_secs_f64());
+    eprintln!(
+        "Rail graph node joins: nodes={} elapsed={:.2}s",
+        nodes.endpoints.len(),
+        join_started.elapsed().as_secs_f64()
+    );
     let grouping_started = std::time::Instant::now();
     let mut pieces = Vec::new();
     for (i, e) in edges.into_iter().enumerate() {
@@ -1146,8 +1193,11 @@ fn consolidate_impl_with_limits(
     }
     opaque.extend(groups.into_values().flatten().map(|(e, _)| e));
     opaque.sort_by_key(Edge::id);
-    eprintln!("Rail graph grouping: output={} elapsed={:.2}s",
-        opaque.len(), grouping_started.elapsed().as_secs_f64());
+    eprintln!(
+        "Rail graph grouping: output={} elapsed={:.2}s",
+        opaque.len(),
+        grouping_started.elapsed().as_secs_f64()
+    );
     opaque
 }
 
@@ -1202,7 +1252,10 @@ mod tests {
             assert!(out.iter().any(|e| e.id() == id));
         }
         let merged = out.iter().find(|e| e.routes.contains("c")).unwrap();
-        assert_eq!(merged.routes, BTreeSet::from(["c".to_owned(), "d".to_owned()]));
+        assert_eq!(
+            merged.routes,
+            BTreeSet::from(["c".to_owned(), "d".to_owned()])
+        );
         assert_eq!(merged.source_shape_ids, merged.routes);
     }
 
@@ -1212,14 +1265,39 @@ mod tests {
             .map(|_| Path::new(vec![[0.0, 0.0], [0.01, 0.0]]).unwrap())
             .collect();
         let length = paths[0].length();
-        let mut cuts: Vec<_> = paths.iter().map(|p| vec![
-            Cut { measure: 0.0, endpoint: Endpoint::station("A") },
-            Cut { measure: p.length(), endpoint: Endpoint::station("B") },
-        ]).collect();
+        let mut cuts: Vec<_> = paths
+            .iter()
+            .map(|p| {
+                vec![
+                    Cut {
+                        measure: 0.0,
+                        endpoint: Endpoint::station("A"),
+                    },
+                    Cut {
+                        measure: p.length(),
+                        endpoint: Endpoint::station("B"),
+                    },
+                ]
+            })
+            .collect();
         add_cut(&mut cuts[0], length * 0.5, Endpoint::station("middle"));
         let mut common = vec![
-            Overlap { a: 0, b: 1, a0: 0.0, a1: length, b0: length, b1: 0.0 },
-            Overlap { a: 1, b: 2, a0: 0.0, a1: length, b0: 0.0, b1: length },
+            Overlap {
+                a: 0,
+                b: 1,
+                a0: 0.0,
+                a1: length,
+                b0: length,
+                b1: 0.0,
+            },
+            Overlap {
+                a: 1,
+                b: 2,
+                a0: 0.0,
+                a1: length,
+                b0: 0.0,
+                b1: length,
+            },
         ];
         propagate_cuts(&mut common, &paths, &mut cuts, 20.0, 32, 100);
         assert_eq!(common.len(), 2);
@@ -1425,29 +1503,51 @@ pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
 /// Display-only contraction may cross source shape boundaries; keep all provenance.
 pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) -> Vec<Edge> {
     use std::collections::HashMap;
-    let max_length = match (route_type,cross_source) { (2,true) => 100_000.0, (2,false) => 20_000.0, (0 | 5,_) => 3_000.0, _ => 5_000.0 };
+    let max_length = match (route_type, cross_source) {
+        (2, true) => 100_000.0,
+        (2, false) => 20_000.0,
+        (0 | 5, _) => 3_000.0,
+        _ => 5_000.0,
+    };
     const MAX_VERTICES: usize = 1024;
     let mut incidence: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
-    for (i,e) in input.iter().enumerate() {
-        incidence.entry(&e.from.node).or_default().push((i,0));
-        incidence.entry(&e.to.node).or_default().push((i,1));
+    for (i, e) in input.iter().enumerate() {
+        incidence.entry(&e.from.node).or_default().push((i, 0));
+        incidence.entry(&e.to.node).or_default().push((i, 1));
     }
-    let mut links = vec![[None;2];input.len()];
+    let mut links = vec![[None; 2]; input.len()];
     for ends in incidence.values() {
-        if ends.len() != 2 { continue; }
-        let (a,sa) = ends[0];
-        let (b,sb) = ends[1];
-        if a == b { continue; }
-        let (ea,eb) = (&input[a],&input[b]);
-        if ea.opaque || eb.opaque || ea.generated || eb.generated ||
-            ea.routes != eb.routes || (!cross_source && ea.source_shape_id != eb.source_shape_id) { continue; }
+        if ends.len() != 2 {
+            continue;
+        }
+        let (a, sa) = ends[0];
+        let (b, sb) = ends[1];
+        if a == b {
+            continue;
+        }
+        let (ea, eb) = (&input[a], &input[b]);
+        if ea.opaque
+            || eb.opaque
+            || ea.generated
+            || eb.generated
+            || ea.routes != eb.routes
+            || (!cross_source && ea.source_shape_id != eb.source_shape_id)
+        {
+            continue;
+        }
         let endpoint = |e: &Edge, side: usize| {
-            if side == 0 { e.points.first().copied() } else { e.points.last().copied() }
+            if side == 0 {
+                e.points.first().copied()
+            } else {
+                e.points.last().copied()
+            }
         };
-        let pa = endpoint(ea,sa);
-        if pa.is_none() || pa != endpoint(eb,sb) { continue; }
-        links[a][sa] = Some((b,sb));
-        links[b][sb] = Some((a,sa));
+        let pa = endpoint(ea, sa);
+        if pa.is_none() || pa != endpoint(eb, sb) {
+            continue;
+        }
+        links[a][sa] = Some((b, sb));
+        links[b][sb] = Some((a, sa));
     }
     drop(incidence);
     let lengths: Vec<_> = input.iter().map(Edge::length).collect();
@@ -1455,28 +1555,43 @@ pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) 
     let mut output = Vec::new();
     // Start at natural chain boundaries first, then handle cycles and chains
     // split by size limits. Every edge is consumed exactly once.
-    for boundary_pass in [true,false] {
+    for boundary_pass in [true, false] {
         for i in 0..edges.len() {
-            if edges[i].is_none() { continue; }
-            let start = if links[i][0].is_none() { 0 }
-                else if links[i][1].is_none() { 1 }
-                else if boundary_pass { continue; } else { 0 };
+            if edges[i].is_none() {
+                continue;
+            }
+            let start = if links[i][0].is_none() {
+                0
+            } else if links[i][1].is_none() {
+                1
+            } else if boundary_pass {
+                continue;
+            } else {
+                0
+            };
             let mut corridor = edges[i].take().unwrap();
             if start == 1 {
-                std::mem::swap(&mut corridor.from,&mut corridor.to);
+                std::mem::swap(&mut corridor.from, &mut corridor.to);
                 corridor.points.reverse();
             }
             let mut length = lengths[i];
-            let mut next = links[i][1-start];
-            while let Some((j,side)) = next {
-                let Some(edge) = edges[j].as_ref() else { break; };
-                if length + lengths[j] > max_length ||
-                    corridor.points.len().saturating_add(edge.points.len().saturating_sub(1)) > MAX_VERTICES {
+            let mut next = links[i][1 - start];
+            while let Some((j, side)) = next {
+                let Some(edge) = edges[j].as_ref() else {
+                    break;
+                };
+                if length + lengths[j] > max_length
+                    || corridor
+                        .points
+                        .len()
+                        .saturating_add(edge.points.len().saturating_sub(1))
+                        > MAX_VERTICES
+                {
                     break;
                 }
                 let mut edge = edges[j].take().unwrap();
                 if side == 1 {
-                    std::mem::swap(&mut edge.from,&mut edge.to);
+                    std::mem::swap(&mut edge.from, &mut edge.to);
                     edge.points.reverse();
                 }
                 corridor.source_shape_ids.extend(edge.source_shape_ids);
@@ -1484,7 +1599,7 @@ pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) 
                 corridor.to = edge.to;
                 length += lengths[j];
                 corridor.pattern_length_m = corridor.pattern_length_m.max(edge.pattern_length_m);
-                next = links[j][1-side];
+                next = links[j][1 - side];
             }
             corridor.normalize();
             output.push(corridor);
@@ -1496,69 +1611,124 @@ pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) 
 #[cfg(test)]
 mod corridor_compaction_tests {
     use super::*;
-    fn edge(a: &str,b: &str,x: f64,y: f64,route: &str) -> Edge {
-        Edge { from: Endpoint::station(a), to: Endpoint::station(b),
-            points: vec![[x,51.0],[y,51.0]], routes: BTreeSet::from([route.to_owned()]),
-            source_shape_id: Some("source".into()), source_shape_ids: BTreeSet::from(["source".into()]), pattern_length_m: 1000.0,
-            generated: false, opaque: false }
+    fn edge(a: &str, b: &str, x: f64, y: f64, route: &str) -> Edge {
+        Edge {
+            from: Endpoint::station(a),
+            to: Endpoint::station(b),
+            points: vec![[x, 51.0], [y, 51.0]],
+            routes: BTreeSet::from([route.to_owned()]),
+            source_shape_id: Some("source".into()),
+            source_shape_ids: BTreeSet::from(["source".into()]),
+            pattern_length_m: 1000.0,
+            generated: false,
+            opaque: false,
+        }
     }
     #[test]
     fn joins_reversed_edges_without_changing_coordinates() {
-        let result = compact_map_corridors(vec![edge("a","b",0.,0.01,"r"),
-            edge("c","b",0.02,0.01,"r")],2);
-        assert_eq!(result.len(),1);
-        assert_eq!(result[0].points,vec![[0.,51.],[0.01,51.],[0.02,51.]]);
+        let result = compact_map_corridors(
+            vec![
+                edge("a", "b", 0., 0.01, "r"),
+                edge("c", "b", 0.02, 0.01, "r"),
+            ],
+            2,
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].points, vec![[0., 51.], [0.01, 51.], [0.02, 51.]]);
     }
     #[test]
     fn keeps_branches_membership_changes_and_gaps() {
-        let a=edge("a","b",0.,0.01,"r");
-        let b=edge("b","c",0.01,0.02,"r");
-        assert_eq!(compact_map_corridors(vec![a.clone(),b.clone(),edge("b","d",0.01,0.03,"r")],2).len(),3);
-        assert_eq!(compact_map_corridors(vec![a.clone(),edge("b","c",0.01,0.02,"s")],2).len(),2);
-        assert_eq!(compact_map_corridors(vec![a,edge("b","c",0.011,0.02,"r")],2).len(),2);
+        let a = edge("a", "b", 0., 0.01, "r");
+        let b = edge("b", "c", 0.01, 0.02, "r");
+        assert_eq!(
+            compact_map_corridors(
+                vec![a.clone(), b.clone(), edge("b", "d", 0.01, 0.03, "r")],
+                2
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
+            compact_map_corridors(vec![a.clone(), edge("b", "c", 0.01, 0.02, "s")], 2).len(),
+            2
+        );
+        assert_eq!(
+            compact_map_corridors(vec![a, edge("b", "c", 0.011, 0.02, "r")], 2).len(),
+            2
+        );
     }
     #[test]
     fn length_limit_and_closed_cycle() {
-        assert_eq!(compact_map_corridors(vec![edge("a","b",0.,0.04,"r"),
-            edge("b","c",0.04,0.08,"r")],0).len(),2);
-        let result=compact_map_corridors(vec![edge("a","b",0.,0.01,"r"),
-            edge("b","c",0.01,0.02,"r"),edge("c","a",0.02,0.,"r")],2);
-        assert_eq!(result.len(),1);
-        assert_eq!(result[0].points.first(),result[0].points.last());
+        assert_eq!(
+            compact_map_corridors(
+                vec![
+                    edge("a", "b", 0., 0.04, "r"),
+                    edge("b", "c", 0.04, 0.08, "r")
+                ],
+                0
+            )
+            .len(),
+            2
+        );
+        let result = compact_map_corridors(
+            vec![
+                edge("a", "b", 0., 0.01, "r"),
+                edge("b", "c", 0.01, 0.02, "r"),
+                edge("c", "a", 0.02, 0., "r"),
+            ],
+            2,
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].points.first(), result[0].points.last());
     }
 }
 
 #[cfg(test)]
 mod shared_corridor_regression {
     use super::*;
-    fn e(a: &str,b: &str,points: Vec<Point>,route: &str,source: &str) -> Edge {
-        Edge { from: Endpoint::station(a), to: Endpoint::station(b), points,
-            routes: BTreeSet::from([route.into()]), source_shape_id: Some(source.into()),
-            source_shape_ids: BTreeSet::from([source.into()]), pattern_length_m: 10_000.0,
-            generated:false, opaque:false }
+    fn e(a: &str, b: &str, points: Vec<Point>, route: &str, source: &str) -> Edge {
+        Edge {
+            from: Endpoint::station(a),
+            to: Endpoint::station(b),
+            points,
+            routes: BTreeSet::from([route.into()]),
+            source_shape_id: Some(source.into()),
+            source_shape_ids: BTreeSet::from([source.into()]),
+            pattern_length_m: 10_000.0,
+            generated: false,
+            opaque: false,
+        }
     }
     #[test]
     fn shared_path_across_partition_boundary() {
-        let b=[0.49,51.0]; let c=[0.51,51.0];
-        let edges=consolidate_routes(vec![
-            e("A","B",vec![[0.48,51.01],b],"IC","one"),
-            e("B","C",vec![b,c],"IC","one"),
-            e("C","D",vec![c,[0.52,51.01]],"IC","one"),
-            e("E","B",vec![[0.48,50.99],b],"EC","two"),
-            e("B","C",vec![b,c],"EC","two"),
-            e("C","F",vec![c,[0.52,50.99]],"EC","two"),
-        ],40.0);
-        assert_eq!(edges.len(),5);
-        let shared=edges.iter().find(|e|e.routes.len()==2).unwrap();
-        assert_eq!(shared.source_shape_ids.len(),2);
+        let b = [0.49, 51.0];
+        let c = [0.51, 51.0];
+        let edges = consolidate_routes(
+            vec![
+                e("A", "B", vec![[0.48, 51.01], b], "IC", "one"),
+                e("B", "C", vec![b, c], "IC", "one"),
+                e("C", "D", vec![c, [0.52, 51.01]], "IC", "one"),
+                e("E", "B", vec![[0.48, 50.99], b], "EC", "two"),
+                e("B", "C", vec![b, c], "EC", "two"),
+                e("C", "F", vec![c, [0.52, 50.99]], "EC", "two"),
+            ],
+            40.0,
+        );
+        assert_eq!(edges.len(), 5);
+        let shared = edges.iter().find(|e| e.routes.len() == 2).unwrap();
+        assert_eq!(shared.source_shape_ids.len(), 2);
     }
     #[test]
     fn contraction_across_sources_keeps_provenance() {
-        let edges=compact_corridors(vec![
-            e("A","B",vec![[0.0,51.0],[0.01,51.0]],"IC","one"),
-            e("B","C",vec![[0.01,51.0],[0.02,51.0]],"IC","two"),
-        ],2,true);
-        assert_eq!(edges.len(),1);
-        assert_eq!(edges[0].source_shape_ids.len(),2);
+        let edges = compact_corridors(
+            vec![
+                e("A", "B", vec![[0.0, 51.0], [0.01, 51.0]], "IC", "one"),
+                e("B", "C", vec![[0.01, 51.0], [0.02, 51.0]], "IC", "two"),
+            ],
+            2,
+            true,
+        );
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].source_shape_ids.len(), 2);
     }
 }

@@ -52,7 +52,8 @@ pub async fn insert_stop_to_stop_geometry(
         rail_segmented: false,
     };
 
-    catenary::source_writers::insert_shapes(conn, source_id, std::slice::from_ref(&shape_value)).await?;
+    catenary::source_writers::insert_shapes(conn, source_id, std::slice::from_ref(&shape_value))
+        .await?;
 
     Ok(())
 }

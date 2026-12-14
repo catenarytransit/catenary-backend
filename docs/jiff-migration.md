@@ -1,9 +1,7 @@
 # Jiff migration status
 
-All application IANA timezone lookups now use the `catenary-time` bridge backed
-by Jiff and an explicitly bundled `jiff-tzdb`. The database is vendored because
-the latest published jiff-tzdb 0.1.9 contains 2026e; this tree regenerates its
-bundle from IANA 2026f. Host zoneinfo never overrides this data.
+All application IANA timezone lookups now use the in-tree `time_compat` module backed
+by Jiff 1.1.1 and an explicitly bundled `jiff-tzdb`. The database is vendored to preserve the explicitly regenerated IANA 2026f bundle. Host zoneinfo never overrides this data.
 
 `python3 tools/update_jiff_tzdb.py 2026f` regenerates the bundle using zic built from the matching IANA code release.
 The generator does not pass `-L`, so timestamps use Unix time without leap

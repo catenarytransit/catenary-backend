@@ -4,8 +4,10 @@ use prost::Message;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 
-const DETAIL_ZOOM: u8 = 12;
+use catenary::shape_fetcher::{INTERCITY_RAIL_V2_CACHE_MAX_ZOOM, LOCAL_RAIL_V2_CACHE_MAX_ZOOM};
 const EXTENT: u32 = 4096;
+// Overview zooms already use projected, precomputed corridor geometry.
+const NATIVE_MVT_MAX_ZOOM: u8 = 11;
 
 // Envelope of the supplied Great Britain polygon (WGS84). Include the
 // MVT buffer so that a tile adjacent to the envelope still draws its edges.
@@ -15,9 +17,7 @@ pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
     }
     let n = 2_f64.powi(i32::from(z));
     let tile_x = |lon: f64| (lon + 180.0) / 360.0 * n;
-    let tile_y = |lat: f64| {
-        (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) * n / 2.0
-    };
+    let tile_y = |lat: f64| (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) * n / 2.0;
     let margin = 64.0 / f64::from(EXTENT);
     let x = f64::from(x);
     let y = f64::from(y);
@@ -27,8 +27,10 @@ pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
         && y - margin <= tile_y(49.2112376)
 }
 
-fn use_corridors(z: u8, x: u32, y: u32) -> bool {
-    z < DETAIL_ZOOM || intersects_great_britain(z, x, y)
+// Corridors provide worldwide geometry at every zoom. Raw shapes are only
+// a low-zoom fallback for feeds that have not yet been fully segmented.
+fn use_original_shapes(z: u8) -> bool {
+    z <= LOCAL_RAIL_V2_CACHE_MAX_ZOOM
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -249,6 +251,12 @@ pub(super) enum Mode {
     Local,
 }
 impl Mode {
+    fn cache_max_zoom(self) -> u8 {
+        match self {
+            Self::Rail => INTERCITY_RAIL_V2_CACHE_MAX_ZOOM,
+            Self::Local => LOCAL_RAIL_V2_CACHE_MAX_ZOOM,
+        }
+    }
     fn cache_category(self) -> i16 {
         use catenary::shape_fetcher::{Category, tile_category_to_number};
         tile_category_to_number(&match self {
@@ -264,23 +272,29 @@ impl Mode {
     }
 }
 
-// Both queries return WKB in tile coordinates, not pre-encoded MVT. Each
-// query uses its own spatial predicate. At detail zooms only National Rail
-// continues to use corridors; other feeds retain the original shape path.
+// Keep selection and clipping identical for the native and Rust encoders.
 fn segment_sql(mode: Mode, z: u8) -> String {
+    segment_sql_with_geometry(mode, z, false)
+}
+
+fn geometry_wrapper(native: bool) -> (&'static str, &'static str) {
+    if native { ("", "") } else { ("ST_AsBinary(", ")") }
+}
+
+fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool) -> String {
+    let (prefix, suffix) = geometry_wrapper(native);
     let predicate = mode.predicate("s");
-    let (geom, spatial_filter, feed_filter) = if z < DETAIL_ZOOM {
+    let (geom, spatial_filter) = if z <= 11 {
         let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
         (
             format!("s.{lod}"),
             format!("s.{lod} && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)"),
-            "",
         )
     } else {
         (
             "ST_Transform(s.linestring,3857)".to_owned(),
-            "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)".to_owned(),
-            "AND s.onestop_feed_id = 'f-networkrail'",
+            "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)"
+                .to_owned(),
         )
     };
     format!(
@@ -290,36 +304,100 @@ SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
        s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
        s.text_color, s.route_label, s.stop_to_stop_generated, s.route_members::text AS route_members,
-       ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
+       {prefix}ST_CollectionExtract(ST_AsMVTGeom(
            {geom},
-           ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2)) AS geom
+           ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2){suffix} AS geom
 FROM gtfs.rail_map_corridors s
-WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate}) {feed_filter}
+WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
   AND {spatial_filter}
 "#
     )
 }
-fn original_sql(mode: Mode, overview: bool) -> String {
+fn original_sql(mode: Mode) -> String {
+    original_sql_with_geometry(mode, false)
+}
+
+fn original_sql_with_geometry(mode: Mode, native: bool) -> String {
+    let (prefix, suffix) = geometry_wrapper(native);
     let predicate = mode.predicate("s");
     // Maple materializes full shape coverage during feed promotion.
-    let coverage = if overview {
-        "AND NOT s.rail_segmented"
-    } else {
-        ""
-    };
     format!(
         r#"
 SELECT s.onestop_feed_id, s.chateau, s.shape_id,
        s.routes, s.route_type, s.color, s.text_color, s.route_label,
        coalesce(s.stop_to_stop_generated,false) AS stop_to_stop_generated,
-       ST_AsBinary(ST_CollectionExtract(ST_AsMVTGeom(
+       {prefix}ST_CollectionExtract(ST_AsMVTGeom(
            ST_Transform(ST_Simplify(s.linestring, $4),3857),
-           ST_TileEnvelope($1,$2,$3),4096,64,true),2)) AS geom
+           ST_TileEnvelope($1,$2,$3),4096,64,true),2){suffix} AS geom
 FROM gtfs.shapes s
-WHERE s.allowed_spatial_query AND ({predicate}) {coverage}
+WHERE s.allowed_spatial_query AND ({predicate}) AND NOT s.rail_segmented
   AND s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)
 "#
     )
+}
+
+// Use one aggregate over both feature kinds so there is exactly one "data"
+// layer and a shared protobuf dictionary. All existing public properties
+// remain available; slimming the schema requires a separate client migration.
+fn native_overview_sql(mode: Mode, z: u8) -> String {
+    debug_assert!(z <= NATIVE_MVT_MAX_ZOOM && use_original_shapes(z));
+    let segments = segment_sql_with_geometry(mode, z, true);
+    let originals = original_sql_with_geometry(mode, true);
+    format!(
+        r#"
+WITH segments AS (
+    {segments}
+), originals AS (
+    SELECT o.*, array_remove(coalesce(o.routes, ARRAY[]::text[]), NULL) AS clean_routes
+    FROM ({originals}) o
+)
+SELECT coalesce(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
+FROM (
+    SELECT onestop_feed_id, chateau, shape_id, color, text_color, route_label,
+           array_to_json(array_remove(coalesce(routes, ARRAY[]::text[]), NULL))::text AS routes,
+           route_type::bigint AS route_type, stop_to_stop_generated,
+           'segment'::text AS geometry_type, route_members, segment_id,
+           route_id, agency_id, scope, group_id, from_station_id, to_station_id,
+           from_node_id, to_node_id, source_shape_id,
+           CASE WHEN length_m > '-Infinity'::float8 AND length_m < 'Infinity'::float8
+                THEN length_m END AS length_m, geom
+    FROM segments
+    UNION ALL
+    SELECT onestop_feed_id, chateau, shape_id, color, text_color, route_label,
+           array_to_json(clean_routes)::text AS routes,
+           route_type::bigint, stop_to_stop_generated,
+           'original'::text, NULL::text, NULL::text,
+           CASE WHEN cardinality(clean_routes) = 1 THEN clean_routes[1] END,
+           NULL::text, 'original'::text, NULL::text, NULL::text, NULL::text,
+           NULL::text, NULL::text, shape_id, NULL::float8, geom
+    FROM originals
+) q
+"#
+    )
+}
+
+async fn encode_native_overview(
+    conn: &mut sqlx::PgConnection,
+    mode: Mode,
+    z: u8,
+    x: u32,
+    y: u32,
+    simplification: f64,
+) -> Result<Vec<u8>, sqlx::Error> {
+    let bytes = sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(native_overview_sql(mode, z)))
+        .bind(i32::from(z))
+        .bind(x as i32)
+        .bind(y as i32)
+        .bind(simplification)
+        .fetch_one(conn)
+        .await?;
+    // ST_AsMVT emits no bytes for an empty result; preserve our existing
+    // explicit empty data layer for clients and cached empty tiles.
+    Ok(if bytes.is_empty() {
+        Encoder::default().finish()
+    } else {
+        bytes
+    })
 }
 
 fn encode_row(
@@ -371,8 +449,8 @@ fn encode_row(
         Property::Text(if segment { "segment" } else { "original" }.into()),
     ));
     if segment {
-        if let Some(v) = row.try_get::<Option<String>,_>("route_members")? {
-            props.push(("route_members",Property::Text(v)));
+        if let Some(v) = row.try_get::<Option<String>, _>("route_members")? {
+            props.push(("route_members", Property::Text(v)));
         }
         for key in [
             "segment_id",
@@ -408,6 +486,45 @@ fn encode_row(
     Ok(())
 }
 
+async fn encode_rust_tile(
+    conn: &mut sqlx::PgConnection,
+    mode: Mode,
+    z: u8,
+    x: u32,
+    y: u32,
+    simplification: f64,
+) -> Result<Vec<u8>, sqlx::Error> {
+    let mut encoder = Encoder::default();
+    {
+        let sql = segment_sql(mode, z);
+        // Only the internal Mode predicate is interpolated; tile values are bound.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(i32::from(z))
+            .bind(x as i32)
+            .bind(y as i32)
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in &rows {
+            encode_row(&mut encoder, row, true)?;
+        }
+    }
+    if use_original_shapes(z) {
+        let sql = original_sql(mode);
+        // Only internal mode predicates are interpolated.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(i32::from(z))
+            .bind(x as i32)
+            .bind(y as i32)
+            .bind(simplification)
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in &rows {
+            encode_row(&mut encoder, row, false)?;
+        }
+    }
+    Ok(encoder.finish())
+}
+
 pub(super) async fn build_tile(
     pool: &PgPool,
     z: u8,
@@ -415,12 +532,12 @@ pub(super) async fn build_tile(
     y: u32,
     mode: Mode,
 ) -> Result<Vec<u8>, sqlx::Error> {
-    let overview = z < DETAIL_ZOOM;
+    let cache_eligible = z <= mode.cache_max_zoom();
     let category = mode.cache_category();
-    // Cache overview tiles only, just like the original intercity layer.
+    // Cache through the mode-specific limit, shared with Maple invalidation.
     // A bounded lifetime also covers missed invalidations or an old snapshot
     // completing just after Maple invalidates the corresponding tile.
-    if overview {
+    if cache_eligible {
         match sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT mvt_data FROM gtfs.tile_storage WHERE category = $1 AND z = $2 AND x = $3 AND y = $4 AND added_time > now() - interval '1 hour'"
         ).bind(category).bind(i16::from(z)).bind(x as i32).bind(y as i32)
@@ -437,7 +554,7 @@ pub(super) async fn build_tile(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let snapshot_time = if overview {
+    let snapshot_time = if cache_eligible {
         Some(
             sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT transaction_timestamp()")
                 .fetch_one(&mut *tx)
@@ -446,34 +563,12 @@ pub(super) async fn build_tile(
     } else {
         None
     };
-    let mut encoder = Encoder::default();
-    if use_corridors(z, x, y) {
-        let sql = segment_sql(mode, z);
-        // Only the internal Mode predicate is interpolated; tile values are bound.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(i32::from(z))
-            .bind(x as i32)
-            .bind(y as i32)
-            .fetch_all(&mut *tx)
-            .await?;
-        for row in &rows {
-            encode_row(&mut encoder, row, true)?;
-        }
-    }
-    let sql = original_sql(mode, overview);
-    // Only internal mode/overview predicates are interpolated.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(i32::from(z))
-        .bind(x as i32)
-        .bind(y as i32)
-        .bind(simplification)
-        .fetch_all(&mut *tx)
-        .await?;
-    for row in &rows {
-        encode_row(&mut encoder, row, false)?;
-    }
+    let bytes = if z <= NATIVE_MVT_MAX_ZOOM {
+        encode_native_overview(&mut tx, mode, z, x, y, simplification).await?
+    } else {
+        encode_rust_tile(&mut tx, mode, z, x, y, simplification).await?
+    };
     tx.commit().await?;
-    let bytes = encoder.finish();
     if let Some(snapshot_time) = snapshot_time {
         // Store the completed combined MVT, including empty tiles. Concurrent
         // cache misses must not overwrite a more recent snapshot.
@@ -517,7 +612,8 @@ mod tests {
     fn unified_cache_keys_are_distinct() {
         assert_eq!(Mode::Rail.cache_category(), 5);
         assert_eq!(Mode::Local.cache_category(), 6);
-        assert_eq!(DETAIL_ZOOM, 12);
+        assert_eq!(Mode::Local.cache_max_zoom(), 12);
+        assert_eq!(Mode::Rail.cache_max_zoom(), 13);
     }
     #[test]
     fn line_commands_and_shared_cursor() {
@@ -551,41 +647,60 @@ mod tests {
         assert_eq!(l.features[1].tags, vec![0, 0]);
     }
     #[test]
-    fn national_rail_detail_tiles_are_geographically_gated() {
-        // London, Edinburgh, and London at the maximum accepted zoom.
-        for (z, x, y) in [(12, 2046, 1362), (15, 16093, 10211), (22, 2095665, 1394716)] {
-            assert!(use_corridors(z, x, y));
+    fn corridor_detail_is_worldwide_and_full_resolution() {
+        for mode in [Mode::Rail, Mode::Local] {
+            for z in [12, 13, 14, 15, 22] {
+                let sql = segment_sql(mode, z);
+                assert!(sql.contains("gtfs.rail_map_corridors"));
+                assert!(sql.contains("ST_Transform(s.linestring,3857)"));
+                assert!(sql.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
+                assert!(!sql.contains("f-networkrail"));
+                assert!(!sql.contains("geom_z11"));
+            }
+            assert!(segment_sql(mode, 9).contains("s.geom_z9"));
+            assert!(segment_sql(mode, 11).contains("s.geom_z11"));
         }
-        assert!(!use_corridors(12, 2074, 1409));
-        assert!(!use_corridors(22, 1 << 22, 0));
         assert!(!intersects_great_britain(255, 0, 0));
-        assert!(use_corridors(11, 0, 0));
-        let detail = segment_sql(Mode::Rail, 12);
-        assert!(detail.contains("s.onestop_feed_id = 'f-networkrail'"));
-        assert!(detail.contains("ST_Transform(s.linestring,3857)"));
-        assert!(detail.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
-        assert!(!detail.contains("geom_z11"));
-        assert!(!segment_sql(Mode::Rail, 11).contains("f-networkrail"));
-        let local_detail = segment_sql(Mode::Local, 12);
-        assert!(local_detail.contains("s.onestop_feed_id = 'f-networkrail'"));
-        assert!(local_detail.contains("s.route_type IN (0,1,5,7,12)"));
     }
 
     #[test]
-    fn low_zoom_excludes_covered_routes_high_zoom_does_not() {
+    fn native_overview_uses_one_aggregate_and_preserves_fallback() {
+        assert_eq!(NATIVE_MVT_MAX_ZOOM, 11);
         for mode in [Mode::Rail, Mode::Local] {
-            let sql = original_sql(mode, true);
+            for z in [0, 3, 6, 9, 10, 11] {
+                let sql = native_overview_sql(mode, z);
+                assert_eq!(sql.matches("ST_AsMVT(q,").count(), 1);
+                assert!(sql.contains("UNION ALL"));
+                assert!(sql.contains("gtfs.rail_map_corridors"));
+                assert!(sql.contains("gtfs.shapes"));
+                assert!(sql.contains("NOT s.rail_segmented"));
+                assert!(sql.contains("s.allowed_spatial_query AND s.use_for_map"));
+                assert!(sql.contains("margin => 64.0/4096"));
+                assert!(sql.contains(if z <= 9 { "s.geom_z9" } else { "s.geom_z11" }));
+                assert!(sql.contains(&mode.predicate("s")));
+                assert!(!sql.contains("ST_AsBinary"));
+                assert!(sql.contains("route_members"));
+                assert!(sql.contains("array_remove"));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_fallback_and_cache_zoom_boundaries() {
+        for z in 0..=22 {
+            assert_eq!(use_original_shapes(z), z <= 12);
+            assert_eq!(z <= Mode::Local.cache_max_zoom(), z <= 12);
+            assert_eq!(z <= Mode::Rail.cache_max_zoom(), z <= 13);
+        }
+        for mode in [Mode::Rail, Mode::Local] {
+            let sql = original_sql(mode);
             assert!(sql.contains("s.routes, s.route_type"));
+            assert!(sql.contains("NOT s.rail_segmented"));
             for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_map_corridors"] {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
-        assert!(original_sql(Mode::Rail, true).contains("NOT s.rail_segmented"));
-        assert!(original_sql(Mode::Local, true).contains("NOT s.rail_segmented"));
-        assert!(!original_sql(Mode::Rail, false).contains("rail_segmented"));
-        assert!(!original_sql(Mode::Local, false).contains("rail_map_corridors"));
-        assert!(segment_sql(Mode::Local,9).contains("IN (0,1,5,7,12)"));
-        assert!(segment_sql(Mode::Rail,11).contains("s.route_type = 2"));
-        assert!(!segment_sql(Mode::Rail,11).contains("IN (0,1,5,7,12)"));
+        assert!(segment_sql(Mode::Local, 9).contains("IN (0,1,5,7,12)"));
+        assert!(segment_sql(Mode::Rail, 13).contains("s.route_type = 2"));
     }
 }

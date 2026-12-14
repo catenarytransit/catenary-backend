@@ -27,6 +27,8 @@ jobs:
         cache-workspace-crates: true
     - name: Build
       run: cargo build --verbose
+    - name: Test UP Express platform and service-day regressions
+      run: cargo test --bin aspen track_number::metrolinx_platforms::tests -- --nocapture
     - name: Test response size middleware
       run: cargo test --lib response_size::tests -- --nocapture
     - name: Test OSM station ranking regions
@@ -37,3 +39,7 @@ jobs:
       run: cargo test --bin edelweiss street_geometry_cache_distinguishes_routing_parameters -- --nocapture
     - name: Test Edelweiss journey response and trip instances
       run: cargo test --bin edelweiss motis_response::tests -- --nocapture
+    - name: Test Spruce PostgreSQL route metadata and Android wire contract
+      run: |
+        cargo test --bin spruce route_metadata_lookup_tests -- --nocapture
+        cargo test --bin spruce route_metadata_tests -- --nocapture

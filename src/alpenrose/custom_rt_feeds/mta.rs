@@ -302,7 +302,13 @@ fn find_static_trip<'a>(gtfs: &'a Gtfs, train: &MtaTrain) -> Option<&'a Trip> {
         .trips
         .values()
         .filter(|trip| trip.trip_short_name.as_deref() == Some(train.train_num.as_str()))
-        .filter(|trip| gtfs.trip_days(&trip.service_id, service_date).contains(&0))
+        .filter(|trip| {
+            gtfs.trip_days(
+                &trip.service_id,
+                catenary::chrono_to_gtfs_date(service_date),
+            )
+            .contains(&0)
+        })
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| left.id.cmp(&right.id));
 
@@ -310,7 +316,7 @@ fn find_static_trip<'a>(gtfs: &'a Gtfs, train: &MtaTrain) -> Option<&'a Trip> {
         return candidates.first().copied();
     }
 
-    let midnight = catenary_time::America::New_York
+    let midnight = catenary::time_compat::America::New_York
         .from_local_datetime(&service_date.and_hms_opt(0, 0, 0)?)
         .earliest()?
         .timestamp();
@@ -639,7 +645,7 @@ fn mnr_trip_id_fixer(gtfs: &Gtfs, input: gtfs_realtime::FeedMessage) -> gtfs_rea
                                                                         calendar_dates
                                                                             .iter()
                                                                             .map(|each_cal| {
-                                                                                each_cal.date
+                                                                                catenary::gtfs_date_to_chrono(each_cal.date)
                                                                             })
                                                                             .collect::<Vec<_>>();
 

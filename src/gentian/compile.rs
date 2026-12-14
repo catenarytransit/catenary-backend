@@ -7,9 +7,9 @@ use catenary::routing_common::timetable::{
     BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range, RouteIdx,
     TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
 };
-use catenary_time::Tz;
-use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
+use catenary::time_compat::Tz;
 use fallible_iterator::FallibleIterator;
+use jiff::{Span, civil::Date};
 use postgres::{Client, Row, types::ToSql};
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -89,10 +89,10 @@ pub(super) struct Schedule {
 #[derive(Default)]
 struct Calendar {
     weekdays: [bool; 7],
-    range: Option<(NaiveDate, NaiveDate)>,
-    exceptions: BTreeMap<NaiveDate, bool>,
+    range: Option<(Date, Date)>,
+    exceptions: BTreeMap<Date, bool>,
     // Feed version ownership overrides even calendar_dates additions.
-    ownership: (Option<NaiveDate>, Option<NaiveDate>),
+    ownership: (Option<Date>, Option<Date>),
 }
 
 // The persisted database ID is deliberately separate from the timetable's
@@ -105,10 +105,12 @@ fn resolve_source_id(client: &mut Client, source: &ChateauSource) -> Result<i32>
             &[&source.onestop_feed_id, &source.attempt_id],
         )
         .context("resolving PostgreSQL source ID (apply source_ids migration first)")?
-        .with_context(|| format!(
-            "Missing source registry entry for {}/{}; refusing to compile incomplete timetable",
-            source.onestop_feed_id, source.attempt_id
-        ))?;
+        .with_context(|| {
+            format!(
+                "Missing source registry entry for {}/{}; refusing to compile incomplete timetable",
+                source.onestop_feed_id, source.attempt_id
+            )
+        })?;
     let id: i32 = row.get(0);
     ensure!(id > 0, "invalid PostgreSQL source ID");
     Ok(id)
@@ -219,7 +221,7 @@ fn load_calendars(
         client,
         "
         SELECT service_id, monday, tuesday, wednesday, thursday, friday,
-               saturday, sunday, gtfs_start_date::text, gtfs_end_date::text
+               saturday, sunday, gtfs_start_date, gtfs_end_date
         FROM gtfs.source_calendar
         WHERE source_id = $1
     ",
@@ -237,10 +239,7 @@ fn load_calendars(
                         r.get(6),
                         r.get(7),
                     ],
-                    range: Some((
-                        NaiveDate::parse_from_str(&r.get::<_, String>(8), "%Y-%m-%d")?,
-                        NaiveDate::parse_from_str(&r.get::<_, String>(9), "%Y-%m-%d")?,
-                    )),
+                    range: Some((r.try_get::<_, Date>(8)?, r.try_get::<_, Date>(9)?)),
                     ..Default::default()
                 },
             );
@@ -250,13 +249,13 @@ fn load_calendars(
     query_source(
         client,
         "
-        SELECT service_id, gtfs_date::text, exception_type
+        SELECT service_id, gtfs_date, exception_type
         FROM gtfs.source_calendar_dates
         WHERE source_id = $1
     ",
         source_id,
         |r| {
-            let date = NaiveDate::parse_from_str(&r.get::<_, String>(1), "%Y-%m-%d")?;
+            let date = r.try_get::<_, Date>(1)?;
             let exception: i16 = r.get(2);
             ensure!(
                 exception == 1 || exception == 2,
@@ -277,7 +276,7 @@ fn load_calendars(
     Ok(calendars)
 }
 
-fn active(calendar: &Calendar, date: NaiveDate) -> bool {
+fn active(calendar: &Calendar, date: Date) -> bool {
     if calendar.ownership.0.is_some_and(|start| date < start)
         || calendar.ownership.1.is_some_and(|end| date > end)
     {
@@ -289,19 +288,17 @@ fn active(calendar: &Calendar, date: NaiveDate) -> bool {
     calendar
         .range
         .is_some_and(|(start, end)| start <= date && date <= end)
-        && calendar.weekdays[date.weekday().num_days_from_monday() as usize]
+        && calendar.weekdays[date.weekday().to_monday_zero_offset() as usize]
 }
 
-fn utc_anchor(date: NaiveDate, tz: Tz) -> Result<i64> {
-    let noon = date
-        .and_hms_opt(12, 0, 0)
-        .context("invalid GTFS service day")?;
+fn utc_anchor(date: Date, tz: Tz) -> Result<i64> {
+    let noon = date.at(12, 0, 0, 0);
     let utc = tz
-        .from_local_datetime(&noon)
-        .single()
-        .context("timezone has ambiguous/nonexistent local noon")?
-        .with_timezone(&Utc);
-    Ok(utc.timestamp() - 12 * 3600)
+        .jiff()
+        .to_ambiguous_timestamp(noon)
+        .unambiguous()
+        .context("timezone has ambiguous/nonexistent local noon")?;
+    Ok(utc.as_second() - 12 * 3600)
 }
 
 /// GTFS times are elapsed seconds after the service day's "noon minus 12h".
@@ -317,7 +314,7 @@ fn service_utc_anchors(
     let mut anchors = Vec::new();
     for offset in -5_i64..i64::from(day_count) + 5 {
         let service_date = first_day
-            .checked_add_signed(Duration::days(offset))
+            .checked_add(Span::new().try_days(offset)?)
             .context("service date out of range")?;
         if active(calendar, service_date) {
             anchors.push(utc_anchor(service_date, tz)?);
@@ -383,10 +380,10 @@ fn expand_frequency_departures(
     emit_frequency_departures(trip_id, &data, emit)
 }
 
-fn start_date(first_utc_day: i32) -> Result<NaiveDate> {
-    NaiveDate::from_ymd_opt(1970, 1, 1)
+fn start_date(first_utc_day: i32) -> Result<Date> {
+    Date::new(1970, 1, 1)
         .context("invalid Unix epoch")?
-        .checked_add_signed(Duration::days(i64::from(first_utc_day)))
+        .checked_add(Span::new().try_days(i64::from(first_utc_day))?)
         .context("UTC timetable day out of range")
 }
 
@@ -577,22 +574,26 @@ fn assemble_batch(
         let mut comparisons = 0u64;
         let mut chains = Vec::<Vec<Schedule>>::new();
         for schedule in schedules {
-            if let Some(chain) = chains
-                .iter_mut()
-                .find(|chain| {
-                    comparisons += 1;
-                    non_overtaking(chain.last().expect("nonempty chain"), &schedule)
-                })
-            {
+            if let Some(chain) = chains.iter_mut().find(|chain| {
+                comparisons += 1;
+                non_overtaking(chain.last().expect("nonempty chain"), &schedule)
+            }) {
                 chain.push(schedule);
             } else {
                 chains.push(vec![schedule]);
             }
         }
         if started.elapsed().as_millis() >= 250 {
-            eprintln!("Gentian assembly: slow FIFO batch source={} route={} schedules={} stops={} chains={} comparisons={} elapsed_ms={}",
-                source, route_id, batch_size, locations.len(), chains.len(), comparisons,
-                started.elapsed().as_millis());
+            eprintln!(
+                "Gentian assembly: slow FIFO batch source={} route={} schedules={} stops={} chains={} comparisons={} elapsed_ms={}",
+                source,
+                route_id,
+                batch_size,
+                locations.len(),
+                chains.len(),
+                comparisons,
+                started.elapsed().as_millis()
+            );
         }
         let public_route_id = if let Some(&idx) = route_id_index.get(&(source, route_id.clone())) {
             idx
@@ -809,9 +810,13 @@ fn assemble_routes(
             &mut identities,
         )
     })?;
-    eprintln!("Gentian assembly: routes={} transports={} timing_profiles={} elapsed_ms={}",
-        tt.route_transport_ranges.len(), tt.transport_route.len(),
-        tt.timing_profile_offsets.len().saturating_sub(1), started.elapsed().as_millis());
+    eprintln!(
+        "Gentian assembly: routes={} transports={} timing_profiles={} elapsed_ms={}",
+        tt.route_transport_ranges.len(),
+        tt.transport_route.len(),
+        tt.timing_profile_offsets.len().saturating_sub(1),
+        started.elapsed().as_millis()
+    );
     // These interners own duplicate keys and are not needed by the inverted index.
     drop(profile_index);
     drop(route_id_index);
@@ -819,8 +824,11 @@ fn assemble_routes(
     let started = Instant::now();
     eprintln!("Gentian assembly: building stop-to-route CSR");
     build_stop_routes_index(tt)?;
-    eprintln!("Gentian assembly: stop-to-route CSR entries={} elapsed_ms={}",
-        tt.location_routes.len(), started.elapsed().as_millis());
+    eprintln!(
+        "Gentian assembly: stop-to-route CSR entries={} elapsed_ms={}",
+        tt.location_routes.len(),
+        started.elapsed().as_millis()
+    );
     Ok(identities)
 }
 
@@ -900,6 +908,7 @@ fn compile_source(
 ) -> Result<()> {
     let stops = load_stops(client, source_id)?;
     let lookup = add_locations(tt, source_idx, &stops)?;
+    drop(stops); // The source-local lookup owns IDs; release the duplicate stop records now.
     let collect_bus = bus_coverage.is_some();
     // Only one ID per itinerary that actually emits a schedule, rather
     // than retaining directional metadata per expanded frequency trip.
@@ -1171,7 +1180,10 @@ fn load_platform_metadata(
     source_ids: &[i32],
     tt: &TimetableOwned,
 ) -> Result<Vec<catenary::routing_common::route_manager::PlatformStopMeta>> {
-    ensure!(sources.len() == source_ids.len(), "source ID count mismatch");
+    ensure!(
+        sources.len() == source_ids.len(),
+        "source ID count mismatch"
+    );
     use catenary::routing_common::route_manager::PlatformStopMeta;
     // GTFS identifiers are source-scoped: never index stops by bare GTFS ID.
     let mut index = HashMap::with_capacity(tt.coordinates.len());
@@ -1180,12 +1192,15 @@ fn load_platform_metadata(
         let id = tt
             .string(tt.location_id[i])
             .context("invalid GTFS stop id")?;
-        index.insert((source, id.to_owned()), i);
+        index.insert((source, id), i);
     }
     let mut out = vec![PlatformStopMeta::default(); tt.coordinates.len()];
     for (source_idx, (source, &source_id)) in sources.iter().zip(source_ids).enumerate() {
         let started = Instant::now();
-        eprintln!("Gentian platform metadata: loading {}", source.onestop_feed_id);
+        eprintln!(
+            "Gentian platform metadata: loading {}",
+            source.onestop_feed_id
+        );
         let mut route_labels = HashMap::<String, String>::new();
         query_source(
             client,
@@ -1213,7 +1228,7 @@ fn load_platform_metadata(
                 let id: String = r.get(0);
                 let code: String = r.get(1);
                 let routes: Vec<Option<String>> = r.get(2);
-                if let Some(&i) = index.get(&(u16::try_from(source_idx)?, id)) {
+                if let Some(&i) = index.get(&(u16::try_from(source_idx)?, id.as_str())) {
                     out[i] = PlatformStopMeta {
                         platform_code: code,
                         route_names: routes
@@ -1226,8 +1241,11 @@ fn load_platform_metadata(
                 Ok(())
             },
         )?;
-        eprintln!("Gentian platform metadata: feed={} elapsed_ms={}",
-            source.onestop_feed_id, started.elapsed().as_millis());
+        eprintln!(
+            "Gentian platform metadata: feed={} elapsed_ms={}",
+            source.onestop_feed_id,
+            started.elapsed().as_millis()
+        );
     }
     Ok(out)
 }
@@ -1245,6 +1263,7 @@ pub fn build(
     scratch_dir: Option<&Path>,
     schedule_memory_mib: usize,
     prune_redundant_bus_footpaths: bool,
+    transfer_workers: usize,
 ) -> Result<()> {
     ensure!((1..=512).contains(&day_count), "invalid timetable horizon");
     for source in sources {
@@ -1260,9 +1279,10 @@ pub fn build(
     }
     // Match service_utc_anchors' padding for overnight and UTC-offset trips.
     let first_service_date = start_date(first_utc_day)?
-        .checked_sub_signed(Duration::days(5)).context("service date out of range")?;
+        .checked_sub(Span::new().try_days(5)?)
+        .context("service date out of range")?;
     let last_service_date = start_date(first_utc_day)?
-        .checked_add_signed(Duration::days(i64::from(day_count) + 4))
+        .checked_add(Span::new().try_days(i64::from(day_count) + 4)?)
         .context("service date out of range")?;
     let mut eligible = Vec::new();
     for source in sources {
@@ -1272,8 +1292,10 @@ pub fn build(
         {
             continue;
         }
-        eprintln!("Gentian: compiling {}/{} attempt {} for local service dates {:?} through {:?}",
-            source.chateau, source.onestop_feed_id, source.attempt_id, start, end);
+        eprintln!(
+            "Gentian: compiling {}/{} attempt {} for local service dates {:?} through {:?}",
+            source.chateau, source.onestop_feed_id, source.attempt_id, start, end
+        );
         eligible.push(source.clone());
     }
     let sources = eligible.as_slice();
@@ -1292,8 +1314,10 @@ pub fn build(
     });
     let mut schedules = ScheduleRuns::new(scratch_root, schedule_memory_mib)?;
     let mut transfer_rules = super::transfer_rules::TransferRules::default();
-    transfer_rules.collect_exemptions(max_bus_transfer_meters.is_some() || prune_redundant_bus_footpaths);
-    let mut bus_coverage = prune_redundant_bus_footpaths.then(super::bus_footpath_pruning::CoverageBuilder::default);
+    transfer_rules
+        .collect_exemptions(max_bus_transfer_meters.is_some() || prune_redundant_bus_footpaths);
+    let mut bus_coverage =
+        prune_redundant_bus_footpaths.then(super::bus_footpath_pruning::CoverageBuilder::default);
     for (source_idx, (source, &source_id)) in sources.iter().zip(&source_ids).enumerate() {
         tt.add_source(&source.chateau, &source.onestop_feed_id, &source.attempt_id)?;
         compile_source(
@@ -1318,25 +1342,41 @@ pub fn build(
     let stage = Instant::now();
     eprintln!("Gentian: loading platform metadata");
     let platform_metadata = load_platform_metadata(client, sources, &source_ids, &tt)?;
-    eprintln!("Gentian: platform metadata completed elapsed_ms={}", stage.elapsed().as_millis());
+    eprintln!(
+        "Gentian: platform metadata completed elapsed_ms={}",
+        stage.elapsed().as_millis()
+    );
     // Finish the schedule-only rules before releasing their backing columns.
     let stage = Instant::now();
     eprintln!("Gentian: finalizing transfer rules");
     let explicit_transfer_exemptions = transfer_rules.take_exemptions();
     transfer_rules.finish(&mut tt);
-    eprintln!("Gentian: transfer rules completed elapsed_ms={}", stage.elapsed().as_millis());
+    eprintln!(
+        "Gentian: transfer rules completed elapsed_ms={}",
+        stage.elapsed().as_millis()
+    );
     let bus_coverage = bus_coverage
         .map(|coverage| coverage.finish(&tt, &explicit_transfer_exemptions))
         .transpose()?;
-    let bus_limit = max_bus_transfer_meters.zip(transfer_modes).map(|(meters, modes)| {
-        super::footpaths::BusTransferLimit::from_timetable(&tt, meters, modes, explicit_transfer_exemptions)
-    });
+    let bus_limit = max_bus_transfer_meters
+        .zip(transfer_modes)
+        .map(|(meters, modes)| {
+            super::footpaths::BusTransferLimit::from_timetable(
+                &tt,
+                meters,
+                modes,
+                explicit_transfer_exemptions,
+            )
+        });
     let stage = Instant::now();
     eprintln!("Gentian: spilling timetable columns");
     let spilled = tt.spill_for_osr(scratch_root)?;
-    eprintln!("Gentian: timetable columns spilled elapsed_ms={}", stage.elapsed().as_millis());
+    eprintln!(
+        "Gentian: timetable columns spilled elapsed_ms={}",
+        stage.elapsed().as_millis()
+    );
     eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
-    let raw_transfers = super::footpaths::compute(
+    let (raw_transfers, osr_candidates) = super::footpaths::compute(
         osr_dir,
         &mut tt,
         spilled.string_pool_path(),
@@ -1345,6 +1385,7 @@ pub fn build(
         candidate_meters,
         bus_limit.as_ref(),
         scratch_root,
+        transfer_workers,
     )?;
     // compute() owns the router and both native match stores. All have
     // been dropped before closure and before schedule publication.
@@ -1354,9 +1395,14 @@ pub fn build(
     // Search the original directed graph; prune only the completed row before
     // its scratch write so redundant edges cannot alter shortest-path closure.
     let closed_transfers = super::footpaths::bounded_closure(
-        &raw_transfers, max_seconds, scratch_root,
-        bus_limit.as_ref().map(|limit| (limit, tt.coordinates.as_slice())),
+        &raw_transfers,
+        max_seconds,
+        scratch_root,
+        bus_limit
+            .as_ref()
+            .map(|limit| (limit, tt.coordinates.as_slice())),
         bus_coverage.as_ref(),
+        transfer_workers,
     )?;
     eprintln!(
         "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
@@ -1368,6 +1414,7 @@ pub fn build(
     // Derive both CSR directions from the same already-pruned graph.
     let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
     let mut footpath_columns = spilled.sections();
+    footpath_columns.push(osr_candidates.section());
     footpath_columns.extend([
         catenary::routing_common::timetable::ExternalTimetableSection {
             name: "footpaths_out",
@@ -1390,6 +1437,7 @@ pub fn build(
         &footpath_columns,
     )?;
     drop(footpath_columns);
+    drop(osr_candidates);
     drop(incoming);
     drop(closed_transfers);
     drop(spilled);
@@ -1698,7 +1746,7 @@ mod tests {
             ])
         );
 
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let schedules = make_schedules(
             "good-trip",
             0,
@@ -1718,7 +1766,7 @@ mod tests {
     fn malformed_trip_data_is_rejected_without_affecting_valid_trips() {
         use catenary::gtfs_schedule_protobuf::GtfsFrequencyProto;
 
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let patterns = HashMap::from([(
             "pattern".to_owned(),
             sample_frequency_pattern("America/Los_Angeles", 120),
@@ -1843,9 +1891,9 @@ mod tests {
 
     #[test]
     fn nonzero_gtfs_seconds_are_preserved_after_combining_offsets() {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let first_day = i32::try_from(date.signed_duration_since(epoch).num_days()).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
+        let epoch = Date::new(1970, 1, 1).unwrap();
+        let first_day = i32::try_from(date.duration_since(epoch).as_secs() / 86_400).unwrap();
         let pattern = Pattern {
             route_id: "test".into(),
             route_type: 3,
@@ -1886,15 +1934,15 @@ mod tests {
     #[test]
     fn spring_forward_uses_gtfs_noon_anchor() {
         let tz: Tz = "America/Los_Angeles".parse().unwrap();
-        let before = utc_anchor(NaiveDate::from_ymd_opt(2026, 3, 7).unwrap(), tz).unwrap();
-        let after = utc_anchor(NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(), tz).unwrap();
+        let before = utc_anchor(Date::new(2026, 3, 7).unwrap(), tz).unwrap();
+        let after = utc_anchor(Date::new(2026, 3, 8).unwrap(), tz).unwrap();
         assert_eq!(after - before, 23 * 3600);
     }
     #[test]
     fn fall_back_uses_gtfs_noon_anchor() {
         let tz: Tz = "America/Los_Angeles".parse().unwrap();
-        let before = utc_anchor(NaiveDate::from_ymd_opt(2026, 10, 31).unwrap(), tz).unwrap();
-        let after = utc_anchor(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), tz).unwrap();
+        let before = utc_anchor(Date::new(2026, 10, 31).unwrap(), tz).unwrap();
+        let after = utc_anchor(Date::new(2026, 11, 1).unwrap(), tz).unwrap();
         assert_eq!(after - before, 25 * 3600);
     }
     #[test]
@@ -2063,9 +2111,9 @@ mod tests {
 
     #[test]
     fn feed_version_ownership_clips_service_before_utc_conversion_and_exceptions() {
-        let change = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        let previous = change.pred_opt().unwrap();
-        let later = change.succ_opt().unwrap();
+        let change = Date::new(2026, 12, 13).unwrap();
+        let previous = change.yesterday().unwrap();
+        let later = change.tomorrow().unwrap();
         let mut old = Calendar {
             weekdays: [true; 7],
             range: Some((previous, later)),
@@ -2093,7 +2141,7 @@ mod tests {
         assert!(anchors[0] + 25 * 3600 > utc_anchor(change, tz).unwrap());
     }
 
-    fn single_date_calendar(date: NaiveDate) -> Calendar {
+    fn single_date_calendar(date: Date) -> Calendar {
         Calendar {
             weekdays: [true; 7],
             range: Some((date, date)),
@@ -2101,9 +2149,11 @@ mod tests {
         }
     }
 
-    fn unix_day(date: NaiveDate) -> i32 {
-        date.signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-            .num_days() as i32
+    fn unix_day(date: Date) -> i32 {
+        (date
+            .duration_since(Date::new(1970, 1, 1).unwrap())
+            .as_secs()
+            / 86_400) as i32
     }
 
     #[test]
@@ -2231,7 +2281,7 @@ mod tests {
 
     #[test]
     fn frequency_first_departure_is_not_shifted_by_first_stop_dwell() {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let first_day = unix_day(date);
         let departures = make_schedules(
             "GIHB_IN",
@@ -2252,7 +2302,7 @@ mod tests {
 
     #[test]
     fn post_midnight_frequency_keeps_previous_service_day() {
-        let saturday = NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        let saturday = Date::new(2026, 10, 31).unwrap();
         let first_day = unix_day(saturday);
         let schedules = make_schedules(
             "late",
@@ -2276,7 +2326,7 @@ mod tests {
 
     #[test]
     fn frequency_departure_in_tokyo_can_fall_on_previous_utc_day() {
-        let date = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let date = Date::new(2026, 10, 26).unwrap();
         let first_day = unix_day(date) - 1;
         let schedules = make_schedules(
             "tokyo",
@@ -2297,8 +2347,8 @@ mod tests {
     #[test]
     fn frequency_uses_noon_offset_on_both_dst_transition_days() {
         for (date, expected_utc_hour) in [
-            (NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(), 8),
-            (NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), 9),
+            (Date::new(2026, 3, 8).unwrap(), 8),
+            (Date::new(2026, 11, 1).unwrap(), 9),
         ] {
             let schedules = make_schedules(
                 "dst",

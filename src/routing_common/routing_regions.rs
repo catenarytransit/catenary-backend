@@ -50,11 +50,18 @@ pub struct ChateauSource {
 }
 
 impl ChateauSource {
-    pub fn service_date_bounds(&self) -> Result<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>)> {
+    pub fn service_date_bounds(
+        &self,
+    ) -> Result<(Option<jiff::civil::Date>, Option<jiff::civil::Date>)> {
         let parse = |date: &Option<String>| {
-            date.as_deref().map(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")).transpose()
+            date.as_deref()
+                .map(|d| d.parse::<jiff::civil::Date>())
+                .transpose()
         };
-        Ok((parse(&self.service_start_date)?, parse(&self.service_end_date)?))
+        Ok((
+            parse(&self.service_start_date)?,
+            parse(&self.service_end_date)?,
+        ))
     }
 }
 
