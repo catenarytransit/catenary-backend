@@ -509,7 +509,13 @@ pub async fn write_rail_map_corridors(
             } else {
                 display_edges
             };
-            let edges = rail_graph::consolidate_routes(display_edges, tolerance);
+            let edges = if feed_id == "f-sncb" && group.route_type == 2
+                && std::env::var("MAPLE_SNCB_PARALLEL_OVERLAP").as_deref() == Ok("1")
+            {
+                rail_graph::consolidate_routes_parallel(display_edges, tolerance)
+            } else {
+                rail_graph::consolidate_routes(display_edges, tolerance)
+            };
             if feed_id == "f-trenitalia~netex" {
                 let rows = writer.rows(
                     edges.clone(),
