@@ -23,7 +23,6 @@ jobs:
       CC: gcc-14
       CXX: g++-14
       OSR_BUILD_JOBS: '2'
-      SKIP_PFAEDLE: '1'
       ONLY_FEED_ID: f-sncb
       NO_ELASTIC: 'true'
       USE_GIROLLE: 'false'
@@ -61,7 +60,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq wget time
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev libzip-dev zlib1g-dev libbz2-dev libexpat1-dev jq wget time
           cargo install diesel_cli --no-default-features --features postgres --locked
       - name: Build one shared executable and run geometry tests
         run: |
@@ -76,7 +75,7 @@ jobs:
       - name: Import and compare the same SNCB snapshot
         run: |
           set -euo pipefail
-          python3 benchmarks/sncb_rail_ab.py prepare
+          python3 benchmarks/sncb_rail_ab.py prepare 2>&1 | tee benchmark-results/fixture-prepare.log
           python3 -m http.server 8765 --bind 127.0.0.1 --directory temp/sncb-ab > benchmark-results/fixture-http.log 2>&1 &
           server=$!
           trap 'kill "$server" || true' EXIT
@@ -87,15 +86,16 @@ jobs:
           for variant in baseline candidate; do
             # Fresh databases prevent carryover from the prior ingestion.
             dropdb --if-exists -h localhost -U postgres catenary
-            createdb -h localhost -U postgres catenary
+            createdb -h localhost -U postgres -T template_postgis catenary
             diesel migration run
             export GTFS_ZIP_TEMP="$PWD/temp/gtfs_zip-$variant"
             export GTFS_UNCOMPRESSED_TEMP="$PWD/temp/gtfs_uncompressed-$variant"
             mkdir -p "$GTFS_ZIP_TEMP" "$GTFS_UNCOMPRESSED_TEMP"
             export MAPLE_SNCB_PARALLEL_OVERLAP=0
             if [[ "$variant" == candidate ]]; then export MAPLE_SNCB_PARALLEL_OVERLAP=1; fi
-            /usr/bin/time -v ./target/release/maple --no-elastic --transitland "$TRANSITLAND" 2>&1 | tee "benchmark-results/$variant-maple.log"
-            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2) THEN 1 ELSE 1/COUNT(*) END FROM gtfs.rail_map_corridors WHERE false"
+            # The prepared archive already has matched shapes. Do not rematch independently.
+            SKIP_PFAEDLE=1 /usr/bin/time -v ./target/release/maple --no-elastic --transitland "$TRANSITLAND" 2>&1 | tee "benchmark-results/$variant-maple.log"
+            test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT EXISTS (SELECT 1 FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2)")" = t
             psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "SELECT scope,use_for_map,count(*) AS segments,sum(length_m) AS length_m,sum(ST_NPoints(linestring)) AS vertices FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query GROUP BY 1,2 ORDER BY 1,2" > "benchmark-results/$variant-corridors.csv"
             psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT unnest(routes) FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2 ORDER BY 1" > "benchmark-results/$variant-routes.txt"
             export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
