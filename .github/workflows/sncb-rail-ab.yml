@@ -6,6 +6,7 @@ on:
       - 'src/maple/gtfs_ingestion_sequence/rail_map_corridors_into_postgres.rs'
       - 'src/birch/rail_mvt.rs'
       - 'benchmarks/sncb_rail_ab.py'
+      - 'benchmarks/sncb_rail_coverage.sql'
       - '.github/workflows/sncb-rail-ab.yml'
   workflow_dispatch:
 permissions:
@@ -106,6 +107,10 @@ jobs:
             export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
             cargo test --release --locked --bin birch rail_mvt::tests::sncb_overview_ab -- --ignored --exact --nocapture
             test -s "$SNCB_TILE_RESULTS"
+            # Keep the expensive correctness sampling outside timed tile generation.
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "ANALYZE gtfs.rail_map_corridors"
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -f benchmarks/sncb_rail_coverage.sql > "benchmark-results/$variant-coverage.csv"
+            cat "benchmark-results/$variant-coverage.csv"
           done
           diff -u benchmark-results/{baseline,candidate}-routes.txt
           python3 benchmarks/sncb_rail_ab.py report
