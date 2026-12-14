@@ -1222,7 +1222,7 @@ pub fn consolidate_routes_parallel(input: Vec<Edge>, _tolerance: f64) -> Vec<Edg
         }
         candidates.sort_by(|a,b| (b.2-b.1).total_cmp(&(a.2-a.1))
             .then(a.0.cmp(&b.0)).then(a.1.total_cmp(&b.1)).then(a.3.total_cmp(&b.3)));
-        let mut remaining = vec![(0.0,length)];
+        let mut remaining: Vec<(f64, f64)> = vec![(0.0, length)];
         for (id,a0,a1,b0,b1) in candidates {
             let mut next = Vec::new();
             for (lo,hi) in remaining {
