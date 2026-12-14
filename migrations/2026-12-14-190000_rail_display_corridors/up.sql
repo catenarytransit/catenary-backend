@@ -135,7 +135,13 @@ BEGIN
    current_id:=next_id;
   END LOOP;
   display_id:=gtfs.rail_display_key(seed.scope,seed.group_id,seed.route_type,seed.segment_id);
-  merged:=CASE WHEN cardinality(parts)=1 THEN parts[1] ELSE ST_MakeLine(parts) END;
+  -- Preserve the original direction and station identifiers for a singleton.
+  IF cardinality(parts)=1 THEN
+   merged:=seed.g;
+   directions[1]:=false;
+  ELSE
+   merged:=ST_MakeLine(parts);
+  END IF;
   IF abs(ST_Length(merged)-total)>0.001 THEN RAISE EXCEPTION 'Rail display length mismatch: %',display_id; END IF;
   INSERT INTO gtfs.rail_display_corridors (
    source_id,corridor_id,onestop_feed_id,chateau,scope,group_id,route_type,agency_id,
