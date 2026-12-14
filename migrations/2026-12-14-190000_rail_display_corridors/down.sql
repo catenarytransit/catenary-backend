@@ -1,0 +1,10 @@
+DROP TRIGGER rail_display_after_update ON gtfs.rail_map_corridors;
+DROP TRIGGER rail_display_after_delete ON gtfs.rail_map_corridors;
+DROP FUNCTION gtfs.rail_display_after_update();
+DROP FUNCTION gtfs.rail_display_after_delete();
+DROP FUNCTION gtfs.rebuild_rail_display(integer,boolean);
+DROP FUNCTION gtfs.rail_display_contract_feed(text);
+DROP FUNCTION gtfs.rail_display_key(text,text,smallint,text);
+DROP TABLE gtfs.rail_corridor_membership;
+DROP TABLE gtfs.rail_display_corridors;
+DELETE FROM gtfs.tile_storage WHERE category IN (1,2,5,6);

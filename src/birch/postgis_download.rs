@@ -813,19 +813,17 @@ fn build_shapes_query(
             )
         } else {
             (
-                "ST_Transform(linestring,3857)".to_owned(),
-                format!(
-                    "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
-                ),
+                "geom".to_owned(),
+                format!("geom && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
             )
         };
         format!(
             "UNION ALL
-             SELECT onestop_feed_id, segment_id AS shape_id, color, routes,
+             SELECT onestop_feed_id, coalesce(original_segment_id,corridor_id) AS shape_id, color, routes,
                     route_type, route_label, text_color, chateau, stop_to_stop_generated,
                     ST_AsMVTGeom({geom}, ST_TileEnvelope({z},{x},{y}),4096,64,true) AS geom
-             FROM gtfs.rail_map_corridors
-             WHERE allowed_spatial_query AND use_for_map AND ({where_clause})
+             FROM gtfs.rail_display_corridors
+             WHERE allowed_spatial_query AND ({where_clause})
                AND onestop_feed_id = 'f-networkrail' AND {filter}"
         )
     } else {
@@ -1107,6 +1105,23 @@ fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
 }
 
 fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
+    if scope == "use_for_map" {
+        let geom = if z <= 9 { "geom_z9" } else if z <= 11 { "geom_z11" } else { "geom" };
+        return format!(r#"
+SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
+FROM (
+ SELECT onestop_feed_id,chateau,coalesce(original_segment_id,corridor_id) AS shape_id,
+        coalesce(original_segment_id,corridor_id) AS segment_id,route_id,agency_id,scope,group_id,
+        array_to_json(routes)::text AS routes,route_type,route_label,color,text_color,
+        from_station_id,to_station_id,from_node_id,to_node_id,source_shape_id,length_m,stop_to_stop_generated,
+        CASE WHEN original_segment_id IS NULL THEN 'display' ELSE 'segment' END AS geometry_type,
+        ST_AsMVTGeom({geom},ST_TileEnvelope({z},{x},{y}),4096,64,true) AS geom
+ FROM gtfs.rail_display_corridors
+ WHERE allowed_spatial_query AND ({mode})
+   AND {geom} && ST_TileEnvelope({z},{x},{y},margin => 64.0/4096)
+) q
+"#);
+    }
     let simplification = tile_width_degrees_from_z(z) * 0.001;
     let (geometry, filter) = if z <= 11 {
         let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
