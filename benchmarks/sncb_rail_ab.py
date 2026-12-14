@@ -149,7 +149,58 @@ def report():
         once = [k for k in ks if k[3] == 1]
         aa,bb = [[d[k]["ns"]/1e6 for k in ks] for d in (a,b)]
         lines.append(f"| {z} | {len(once)} | {sum(a[k]['bytes'] for k in once)} | {sum(b[k]['bytes'] for k in once)} | {sum(a[k]['features'] for k in once)} | {sum(b[k]['features'] for k in once)} | {statistics.median(aa):.3f} | {statistics.median(bb):.3f} | {p95(aa):.3f} | {p95(bb):.3f} |")
-    lines += ["", "Corridor counts and route coverage: see baseline/candidate-corridors.csv; ingestion resource usage and fallback counters are in the Maple logs."]
+    # Report stored corridors separately from repeated tile features.
+    corridor_rows = {}
+    for variant in ("baseline", "candidate"):
+        with (OUT / f"{variant}-corridors.csv").open(newline="") as f:
+            data = list(csv.DictReader(f))
+        corridor_rows[variant] = {
+            "All active corridor rows": sum(int(r["segments"]) for r in data),
+            "Visible corridors (use_for_map)": sum(int(r["segments"]) for r in data if r["use_for_map"] == "t"),
+            "Hidden corridors": sum(int(r["segments"]) for r in data if r["use_for_map"] == "f"),
+            "Visible geometry vertices": sum(int(r["vertices"]) for r in data if r["use_for_map"] == "t"),
+            "Visible geometry length (m)": sum(float(r["length_m"]) for r in data if r["use_for_map"] == "t"),
+        }
+        for scope in sorted({r["scope"] for r in data}):
+            for visible in ("t", "f"):
+                key = f"{scope} ({'visible' if visible == 't' else 'hidden'})"
+                corridor_rows[variant][key] = sum(int(r["segments"]) for r in data if r["scope"] == scope and r["use_for_map"] == visible)
+        assert corridor_rows[variant]["Visible corridors (use_for_map)"] > 0
+    lines += ["", "## Stored corridors", "", "| Metric | Baseline | Candidate | Change |", "|---|---:|---:|---:|"]
+    for key in dict.fromkeys([*corridor_rows["baseline"], *corridor_rows["candidate"]]):
+        old = corridor_rows["baseline"].get(key, 0)
+        new = corridor_rows["candidate"].get(key, 0)
+        delta = f"{(new / old - 1):+.2%}" if old else ("0%" if not new else "n/a")
+        lines.append(f"| {key} | {old:,.0f} | {new:,.0f} | {delta} |")
+    # The final graph pass can reject an entire large connected component.
+    # Surface that failure rather than reporting a no-op as an optimization.
+    import re
+    diagnostics = {}
+    for variant in ("baseline", "candidate"):
+        log = (OUT / f"{variant}-maple.log").read_text()
+        graph = re.findall(r"Rail graph: paths=(\d+) partitions=\d+ station_candidates=\d+ comparisons=(\d+) overlaps=(\d+) elapsed=([\d.]+)s", log)
+        cuts = re.findall(r"Rail graph cuts: components=(\d+) work=(\d+) cuts=(\d+) fallback_paths=(\d+) overlaps=(\d+) elapsed=([\d.]+)s", log)
+        assert graph and cuts, f"{variant}: missing rail graph diagnostics"
+        paths, comparisons, detected, seconds = graph[-1]
+        components, work, cut_count, fallback, retained, cut_seconds = cuts[-1]
+        supplemental = re.findall(r"Rail graph supplemental parallel overlaps=(\d+)", log)
+        diagnostics[variant] = {
+            "Final graph input paths": int(paths),
+            "Final graph candidate comparisons": int(comparisons),
+            "Detected overlaps": int(detected),
+            "Supplemental overlaps": int(supplemental[-1]) if supplemental else 0,
+            "Paths discarded by fallback": int(fallback),
+            "Overlaps surviving cut propagation": int(retained),
+            "Final graph overlap discovery (s)": float(seconds),
+            "Final graph cut propagation (s)": float(cut_seconds),
+        }
+    lines += ["", "## Final operator graph diagnostics", "", "| Metric | Baseline | Candidate |", "|---|---:|---:|"]
+    for key, old in diagnostics["baseline"].items():
+        new = diagnostics["candidate"][key]
+        lines.append(f"| {key} | {old:,} | {new:,} |")
+    if corridor_rows["candidate"]["Visible corridors (use_for_map)"] >= corridor_rows["baseline"]["Visible corridors (use_for_map)"]:
+        lines += ["", "**No visible corridor count reduction.** Inspect fallback counts before treating latency changes as a successful optimization."]
+    lines += ["", "Route coverage: see baseline/candidate-routes.txt. Full ingestion resource usage and fallback events remain in the Maple logs."]
     text = "\n".join(lines)+"\n"
     (OUT/"summary.md").write_text(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
