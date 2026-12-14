@@ -55,9 +55,31 @@ COMMIT;
 -- Direct old writer and numeric Maple interface both register/fill the ID.
 INSERT INTO gtfs.trips_compressed VALUES
     ('future','same','attempt','future-service',NULL,NULL,NULL,0,0,'metro',NULL,false,'p','r',45);
+-- Maple reserves a source in a separate SQL statement before writing.
+-- A newly inserted registry row is not visible to the compatibility rule's
+-- registry lookup in the same statement snapshot.
+SELECT gtfs.ensure_source_id('a','incoming') AS incoming_source_id \gset
 INSERT INTO gtfs.write_source_trips_compressed
-SELECT gtfs.ensure_source_id('a','incoming'),'same','service',NULL::text,NULL::boolean,NULL::text,
-    0::smallint,0::smallint,'metro',NULL::bytea,false,'p','r',46::oid;
+VALUES (:'incoming_source_id'::integer,'same','service',NULL::text,NULL::boolean,NULL::text,
+    0::smallint,0::smallint,'metro',NULL::bytea,false,'p','r',46::oid);
+-- Fail at the writer boundary, before capturing a potentially incomplete
+-- parity baseline or running any migration scripts.
+DO $
+BEGIN
+    IF (SELECT count(*) FROM gtfs.trips_compressed)<>5 THEN
+        RAISE EXCEPTION 'Expected five trips before backfill, got %',
+            (SELECT count(*) FROM gtfs.trips_compressed);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM gtfs.trips_compressed t JOIN gtfs.source_registry s
+        ON t.source_id=s.source_id AND t.onestop_feed_id=s.onestop_feed_id
+            AND t.attempt_id=s.attempt_id
+        WHERE s.onestop_feed_id='a' AND s.attempt_id='incoming'
+            AND t.trip_id='same' AND t.start_time=46::oid
+    ) THEN
+        RAISE EXCEPTION 'Pre-cutover numeric writer failed to insert exact source trip';
+    END IF;
+END $;
 CREATE TEMP TABLE expected AS SELECT * FROM gtfs.legacy_trips_compressed;
 \set batch_size 2
 \ir ../../scripts/source_id_trips_compressed_backfill.sql
@@ -88,8 +110,11 @@ BEGIN
         UNION ALL (SELECT * FROM gtfs.legacy_trips_compressed EXCEPT ALL SELECT * FROM expected)) THEN
         RAISE EXCEPTION 'Payload/identity parity failure';
     END IF;
-    IF (SELECT count(*) FROM gtfs.trips_compressed)<>5
-       OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='gtfs.trips_compressed'::regclass
+    IF (SELECT count(*) FROM gtfs.trips_compressed)<>5 THEN
+        RAISE EXCEPTION 'Post-cutover trip count mismatch: expected five, got %',
+            (SELECT count(*) FROM gtfs.trips_compressed);
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='gtfs.trips_compressed'::regclass
            AND attname IN ('onestop_feed_id','attempt_id') AND NOT attisdropped)
        OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='gtfs.trips_compressed'::regclass
            AND contype='p' AND pg_get_constraintdef(oid)='PRIMARY KEY (source_id, trip_id)')
