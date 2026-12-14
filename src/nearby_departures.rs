@@ -1888,7 +1888,7 @@ async fn fetch_chateau_data(
                 "compressed_trips",
                 itinerary_batch.len(),
                 pool,
-                crate::schema::gtfs::trips_compressed::dsl::trips_compressed
+                crate::models::CompressedTrip::query()
                     .filter(crate::schema::gtfs::trips_compressed::chateau.eq(&chateau))
                     .filter(crate::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
                     .filter(

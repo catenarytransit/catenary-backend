@@ -1270,7 +1270,7 @@ async fn fetch_chateau_data_optimized(
                 async move {
                     let _permit = trip_batch_limiter.acquire_owned().await.unwrap();
                     let mut conn = pool.get().await.unwrap();
-                    catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+                    catenary::models::CompressedTrip::query()
                         .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_id))
                         .filter(
                             catenary::schema::gtfs::trips_compressed::itinerary_pattern_id

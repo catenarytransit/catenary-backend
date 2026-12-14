@@ -71,7 +71,7 @@ pub async fn block_api(
     //query trips compressed using the block id and chateau idx
 
     let trips: Vec<catenary::models::CompressedTrip> =
-        catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+        catenary::models::CompressedTrip::query()
             .filter(catenary::schema::gtfs::trips_compressed::dsl::block_id.eq(&query.block_id))
             .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
             .select(catenary::models::CompressedTrip::as_select())
