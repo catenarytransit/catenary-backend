@@ -139,16 +139,47 @@ fn colour_string(c: rgb::RGB<u8>) -> String {
     format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b)
 }
 
+fn nonempty_name(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|name| !name.is_empty())
+}
+
 fn label(route: &gtfs_structures::Route) -> String {
     rename_route_string(
-        route
-            .short_name
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .or(route.long_name.as_ref())
-            .cloned()
-            .unwrap_or_else(|| route.id.clone()),
+        nonempty_name(route.short_name.as_deref())
+            .or_else(|| nonempty_name(route.long_name.as_deref()))
+            .unwrap_or(&route.id)
+            .to_owned(),
     )
+}
+
+// Only these operator-map feeds use the operator name for their display label.
+// National Rail's explicitly named lines never enter the operator map:
+// combine_national_rail_route excludes them before the graph is built.
+fn operator_map_uses_agency_label(feed_id: &str) -> bool {
+    matches!(feed_id, "f-networkrail" | "f-trenitalia~netex" | "f-sncb")
+}
+
+/// A shared map corridor can carry several distinct passenger-facing names.
+/// Prefer short names, deduplicate timetable versions, and keep the output
+/// deterministic independently of the order of route IDs.
+fn shared_map_label<'a>(
+    operator_name: Option<&str>,
+    names: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> Option<String> {
+    if let Some(name) = nonempty_name(operator_name) {
+        return Some(name.to_owned());
+    }
+    let mut short = BTreeSet::new();
+    let mut long = BTreeSet::new();
+    for (short_name, long_name) in names {
+        if let Some(name) = nonempty_name(short_name) {
+            short.insert(rename_route_string(name.to_owned()));
+        } else if let Some(name) = nonempty_name(long_name) {
+            long.insert(rename_route_string(name.to_owned()));
+        }
+    }
+    let names = if short.is_empty() { long } else { short };
+    (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>().join(", "))
 }
 
 fn route_edges(
@@ -250,16 +281,7 @@ impl Writer<'_> {
                 continue;
             };
             let (bg, fg) = colour_correction::corrected_route_colours(self.feed, self.gtfs, route);
-            let route_label = if operator_display {
-                self.gtfs
-                    .agencies
-                    .iter()
-                    .find(|a| a.id.as_deref().unwrap_or_default() == agency.unwrap_or_default())
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| label(route))
-            } else {
-                label(route)
-            };
+            let route_label = label(route);
             let scope = if route_id.is_some() {
                 "route"
             } else {
@@ -271,11 +293,13 @@ impl Writer<'_> {
             if !length_m.is_finite() || length_m <= 0.0 {
                 continue;
             }
-            let route_members = serde_json::Value::Array(edge.routes.iter().filter_map(|id| {
+            let route_members = if self.feed == "f-trenitalia~netex" {
+                serde_json::json!([])
+            } else { serde_json::Value::Array(edge.routes.iter().filter_map(|id| {
                 let r = self.gtfs.routes.get(id)?;
                 let (bg,fg) = colour_correction::corrected_route_colours(self.feed,self.gtfs,r);
                 Some(serde_json::json!({"route_id":id,"route_label":label(r),"short_name":r.short_name,"long_name":r.long_name,"color":colour_string(bg),"text_color":colour_string(fg),"agency_id":operator_id(self.gtfs,r)}))
-            }).collect());
+            }).collect()) };
             rows.push(RailMapCorridor {
                 onestop_feed_id: self.feed.to_owned(),
                 attempt_id: self.attempt.to_owned(),
@@ -286,7 +310,11 @@ impl Writer<'_> {
                 route_id: route_id.map(str::to_owned),
                 agency_id: agency.map(str::to_owned),
                 route_type,
-                routes: edge.routes.into_iter().map(Some).collect(),
+                routes: if self.feed == "f-trenitalia~netex" {
+                    Vec::new()
+                } else {
+                    edge.routes.into_iter().map(Some).collect()
+                },
                 route_members,
                 source_shape_ids: edge.source_shape_ids.into_iter().map(Some).collect(),
                 route_label: Some(route_label),
@@ -397,6 +425,8 @@ pub async fn write_rail_map_corridors(
     let mut count = 0usize;
     let mut skipped = 0usize;
     let build_operator = consolidate_operator(feed_id);
+    let operator_only = feed_id == "f-trenitalia~netex";
+    let mut covered_operator_routes = BTreeSet::new();
     for (group, mut routes) in grouped {
         routes.sort_by(|a, b| a.id.cmp(&b.id));
         println!(
@@ -435,6 +465,13 @@ pub async fn write_rail_map_corridors(
                 // reuse the consolidated display graph below.
                 if build_operator && feed_id != "f-trenitalia~netex" {
                     operator_edges.extend(edges.iter().cloned());
+                }
+                if operator_only {
+                    if let Some(geometry) = display_geometry {
+                        display_route_ids.push(route.id.clone());
+                        display_edges.extend(geometry);
+                    }
+                    continue;
                 }
                 let agency = operator_id(gtfs, route);
                 let rows = writer.rows(
@@ -516,17 +553,13 @@ pub async fn write_rail_map_corridors(
             } else {
                 rail_graph::consolidate_routes(display_edges, tolerance)
             };
-            if feed_id == "f-trenitalia~netex" {
-                let rows = writer.rows(
-                    edges.clone(),
-                    group.route_type,
-                    group.agency.as_deref(),
-                    None,
-                    false,
-                );
-                count += rows.len();
-                insert_rows(&mut conn, source_id, &rows).await?;
-            }
+            // Keep membership only transiently to determine raw-shape coverage.
+            let operator_represented: BTreeSet<String> = if operator_only {
+                edges.iter().filter(|edge| !edge.generated && edge.length().is_finite()
+                    && edge.length() > 0.0).flat_map(|edge| edge.routes.iter().cloned()).collect()
+            } else {
+                BTreeSet::new()
+            };
             let mut rows = writer.rows(
                 edges,
                 group.route_type,
@@ -534,7 +567,26 @@ pub async fn write_rail_map_corridors(
                 None,
                 group.colour.is_none(),
             );
+            // Geometry grouping and route membership are unchanged. Only
+            // the presentation label differs from the underlying route IDs.
+            let operator_name = if group.colour.is_none()
+                && operator_map_uses_agency_label(feed_id)
+            {
+                gtfs.agencies
+                    .iter()
+                    .find(|a| a.id.as_deref().unwrap_or_default()
+                        == group.agency.as_deref().unwrap_or_default())
+                    .map(|a| a.name.as_str())
+            } else {
+                None
+            };
             for row in &mut rows {
+                let names = row.routes.iter().flatten().filter_map(|id| {
+                    gtfs.routes.get(id).map(|r| (r.short_name.as_deref(), r.long_name.as_deref()))
+                });
+                if let Some(name) = shared_map_label(operator_name, names) {
+                    row.route_label = Some(name);
+                }
                 if let Some(colour) = &group.colour {
                     row.scope = "colour_map".to_owned();
                     row.group_id = if let Some(name) = &group.name {
@@ -543,11 +595,6 @@ pub async fn write_rail_map_corridors(
                         colour.clone()
                     };
                     row.use_for_map = true;
-                    if let Some(name) = &group.name {
-                        row.route_label = Some(name.clone());
-                    } else if row.routes.len() > 1 {
-                        row.route_label = Some(format!("{} routes", row.routes.len()));
-                    }
                     debug_assert_eq!(row.color.as_deref(), Some(colour.as_str()));
                 } else {
                     row.scope = "operator_map".to_owned();
@@ -559,10 +606,20 @@ pub async fn write_rail_map_corridors(
                 .iter()
                 .flat_map(|row| row.routes.iter().filter_map(|id| id.as_deref()))
                 .collect();
-            display_route_ids.retain(|id| represented.contains(id.as_str()));
+            display_route_ids.retain(|id| {
+                if operator_only {
+                    operator_represented.contains(id)
+                } else {
+                    represented.contains(id.as_str())
+                }
+            });
             if !rows.is_empty() {
                 count += rows.len();
                 insert_rows(&mut conn, source_id, &rows).await?;
+                if operator_only {
+                    covered_operator_routes.extend(display_route_ids);
+                    continue;
+                }
                 diesel::sql_query("SELECT gtfs.source_hide_corridor_routes($1,$2)")
                     .bind::<diesel::sql_types::Integer, _>(source_id)
                     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(
@@ -572,6 +629,17 @@ pub async fn write_rail_map_corridors(
                     .await?;
             }
         }
+    }
+    if operator_only {
+        // Unresolved routes retain raw fallback; never persist route-scope rows.
+        let covered: Vec<String> = covered_operator_routes.into_iter().collect();
+        diesel::sql_query("SELECT gtfs.source_set_operator_shape_coverage($1,$2)")
+            .bind::<diesel::sql_types::Integer, _>(source_id)
+            .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&covered)
+            .execute(&mut conn)
+            .await?;
+        println!("Rail corridors {feed_id}: {count} operator map rows");
+        return Ok(());
     }
     independent.sort_by(|a, b| a.id.cmp(&b.id));
     for batch in independent.chunks(workers) {
@@ -610,8 +678,48 @@ pub async fn write_rail_map_corridors(
 mod tests {
     use super::{
         combine_for_map, combine_national_rail_route, consolidate_by_colour, consolidate_operator,
-        corridor_group,
+        corridor_group, operator_map_uses_agency_label, shared_map_label,
     };
+
+    #[test]
+    fn shared_corridor_labels_use_distinct_short_names() {
+        assert_eq!(
+            shared_map_label(None, [
+                (Some("IR 95"), Some("InterRegio")),
+                (Some("IC"), None),
+                (Some(" IR 95 "), None),
+                (Some("  "), Some("Unnamed service")),
+            ]).as_deref(),
+            Some("IC, IR 95")
+        );
+        assert_eq!(
+            shared_map_label(None, [(Some("RL7"), None), (Some("RL7"), None)]).as_deref(),
+            Some("RL7")
+        );
+        assert_eq!(
+            shared_map_label(None, [(Some(" "), Some("Regional Express"))]).as_deref(),
+            Some("Regional Express")
+        );
+        assert_eq!(shared_map_label(None, [(None, Some(" "))]), None);
+    }
+
+    #[test]
+    fn only_requested_operator_map_feeds_keep_operator_names() {
+        for feed in ["f-networkrail", "f-trenitalia~netex", "f-sncb"] {
+            assert!(operator_map_uses_agency_label(feed));
+        }
+        for feed in ["f-u0-switzerland", "f-u-nl", "f-sncf~fr", "f-oebb~at"] {
+            assert!(!operator_map_uses_agency_label(feed));
+        }
+        assert_eq!(
+            shared_map_label(Some("Great Western Railway"), [(Some("IC"), None)]).as_deref(),
+            Some("Great Western Railway")
+        );
+        assert_eq!(
+            shared_map_label(Some(" "), [(Some("IC"), None)]).as_deref(),
+            Some("IC")
+        );
+    }
 
     #[test]
     fn operator_graph_is_network_rail_and_trenitalia_only() {

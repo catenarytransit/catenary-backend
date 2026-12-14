@@ -346,7 +346,7 @@ pub async fn assign_production_tables(
                     .execute(conn)
                     .await?;
             }
-            if feed_id != "f-networkrail" {
+            if !matches!(feed_id, "f-networkrail" | "f-trenitalia~netex") {
                 diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
                     .bind::<diesel::sql_types::Integer, _>(source_id)
                     .execute(conn)
