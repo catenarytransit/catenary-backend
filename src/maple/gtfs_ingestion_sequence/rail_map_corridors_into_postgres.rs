@@ -481,7 +481,9 @@ pub async fn write_rail_map_corridors(
             // Route memberships are unioned by the existing station-normalized
             // graph algorithm; unrelated geometry remains separate.
             let tolerance = rail_graph::corridor_tolerance(group.route_type);
-            let display_edges = if feed_id == "f-sncb" {
+            let representative_display = feed_id == "f-sncb" && group.route_type == 2
+                && std::env::var("MAPLE_SNCB_PARALLEL_OVERLAP").as_deref() == Ok("1");
+            let display_edges = if feed_id == "f-sncb" && !representative_display {
                 // First merge equal nonempty short names, then merge the whole operator.
                 let mut named: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
                 let mut other = Vec::new();
@@ -509,9 +511,7 @@ pub async fn write_rail_map_corridors(
             } else {
                 display_edges
             };
-            let edges = if feed_id == "f-sncb" && group.route_type == 2
-                && std::env::var("MAPLE_SNCB_PARALLEL_OVERLAP").as_deref() == Ok("1")
-            {
+            let edges = if representative_display {
                 rail_graph::consolidate_routes_parallel(display_edges, tolerance)
             } else {
                 rail_graph::consolidate_routes(display_edges, tolerance)
