@@ -228,13 +228,11 @@ async fn fetch_osm_stations_in_bbox(
 
     // Force usage of the spatial index by disabling seqscan for this query
     // This addresses the concern that Postgres might choose a sequential scan
-    conn.transaction(|conn| {
-        Box::pin(async move {
-            diesel::sql_query("SET LOCAL enable_seqscan = OFF")
-                .execute(conn)
-                .await?;
-            diesel::sql_query(query).load::<OsmStation>(conn).await
-        })
+    conn.transaction(async move |conn| {
+        diesel::sql_query("SET LOCAL enable_seqscan = OFF")
+            .execute(conn)
+            .await?;
+        diesel::sql_query(query).load::<OsmStation>(conn).await
     })
     .await
 }
@@ -250,19 +248,21 @@ async fn batch_update_stops(
         return Ok(0);
     }
 
-    use diesel::sql_types::{Array,BigInt,Integer,Nullable,Text};
+    use diesel::sql_types::{Array, BigInt, Integer, Nullable, Text};
     let source_id = catenary::source_writers::require(conn, feed_id, attempt_id).await?;
     let gtfs_ids: Vec<&str> = updates.iter().map(|(id, _, _)| id.as_str()).collect();
     let station_ids: Vec<Option<i64>> = updates.iter().map(|(_, sid, _)| *sid).collect();
     let platform_ids: Vec<Option<i64>> = updates.iter().map(|(_, _, pid)| *pid).collect();
-    Ok(diesel::sql_query("SELECT gtfs.source_update_stop_matches($1,$2,$3,$4) AS affected")
-        .bind::<Integer,_>(source_id)
-        .bind::<Array<Text>,_>(gtfs_ids)
-        .bind::<Array<Nullable<BigInt>>,_>(station_ids)
-        .bind::<Array<Nullable<BigInt>>,_>(platform_ids)
-        .get_result::<catenary::source_writers::Affected>(conn)
-        .await?.count())
-
+    Ok(
+        diesel::sql_query("SELECT gtfs.source_update_stop_matches($1,$2,$3,$4) AS affected")
+            .bind::<Integer, _>(source_id)
+            .bind::<Array<Text>, _>(gtfs_ids)
+            .bind::<Array<Nullable<BigInt>>, _>(station_ids)
+            .bind::<Array<Nullable<BigInt>>, _>(platform_ids)
+            .get_result::<catenary::source_writers::Affected>(conn)
+            .await?
+            .count(),
+    )
 }
 /// Recompute the authoritative GTFS stop count for only the OSM stations touched
 /// by this feed's matching pass, then write that exact count into the ranked table.

@@ -96,11 +96,15 @@ pub async fn stops_into_postgres_and_elastic(
                     .replace(" Light Rail", "")
             });
 
-            let point = stop.longitude.zip(stop.latitude)
+            let point = stop
+                .longitude
+                .zip(stop.latitude)
                 .filter(|&(lon, lat)| catenary::is_valid_gtfs_coordinate(lon, lat))
                 .or_else(|| {
                     let parent = gtfs.stops.get(stop.parent_station.as_ref()?)?;
-                    parent.longitude.zip(parent.latitude)
+                    parent
+                        .longitude
+                        .zip(parent.latitude)
                         .filter(|&(lon, lat)| catenary::is_valid_gtfs_coordinate(lon, lat))
                 })
                 .map(|(lon, lat)| postgis_diesel::types::Point::new(lon, lat, Some(4326)));
@@ -374,14 +378,12 @@ pub async fn stops_into_postgres_and_elastic(
     }
 
     conn.build_transaction()
-        .run::<(), diesel::result::Error, _>(|conn| {
-            Box::pin(async move {
-                for insertable_stops in stops_finished_chunks_array {
-                    catenary::source_writers::insert_stops(conn, source_id, &insertable_stops).await?;
-                }
+        .run::<(), diesel::result::Error, _>(async move |conn| {
+            for insertable_stops in stops_finished_chunks_array {
+                catenary::source_writers::insert_stops(conn, source_id, &insertable_stops).await?;
+            }
 
-                Ok(())
-            })
+            Ok(())
         })
         .await?;
 

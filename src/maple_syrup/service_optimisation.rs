@@ -1,6 +1,6 @@
 use ahash::{AHashMap, AHashSet};
-use chrono::{Datelike, Duration, NaiveDate};
 use gtfs_structures::{Calendar, CalendarDate, Exception, Gtfs};
+use jiff::civil::{Date, Weekday};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -9,8 +9,8 @@ use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ServiceSignature {
-    start_date: NaiveDate,
-    end_date: NaiveDate,
+    start_date: Date,
+    end_date: Date,
     // A bitmask or boolean vector representing active days relative to start_date
     // For memory efficiency, we can use a Vec<bool> or just hash the active dates directly.
     // The Go code uses a bool slice.
@@ -33,7 +33,7 @@ pub fn optimise_services(gtfs: &mut Gtfs) {
             let (start, end, active_dates) = resolve_active_dates(gtfs, id);
             let mut hasher = ahash::AHasher::default();
             // Sort dates to ensure consistent hashing
-            let mut sorted_dates: Vec<NaiveDate> = active_dates.into_iter().collect();
+            let mut sorted_dates: Vec<Date> = active_dates.into_iter().collect();
             sorted_dates.sort();
             for date in sorted_dates {
                 date.hash(&mut hasher);
@@ -175,10 +175,7 @@ fn get_all_service_ids(gtfs: &Gtfs) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-fn resolve_active_dates(
-    gtfs: &Gtfs,
-    service_id: &str,
-) -> (NaiveDate, NaiveDate, HashSet<NaiveDate>) {
+fn resolve_active_dates(gtfs: &Gtfs, service_id: &str) -> (Date, Date, HashSet<Date>) {
     let mut dates = HashSet::new();
 
     // Start with calendar
@@ -186,18 +183,21 @@ fn resolve_active_dates(
         let mut curr = cal.start_date;
         while curr <= cal.end_date {
             let active = match curr.weekday() {
-                chrono::Weekday::Mon => cal.monday,
-                chrono::Weekday::Tue => cal.tuesday,
-                chrono::Weekday::Wed => cal.wednesday,
-                chrono::Weekday::Thu => cal.thursday,
-                chrono::Weekday::Fri => cal.friday,
-                chrono::Weekday::Sat => cal.saturday,
-                chrono::Weekday::Sun => cal.sunday,
+                Weekday::Monday => cal.monday,
+                Weekday::Tuesday => cal.tuesday,
+                Weekday::Wednesday => cal.wednesday,
+                Weekday::Thursday => cal.thursday,
+                Weekday::Friday => cal.friday,
+                Weekday::Saturday => cal.saturday,
+                Weekday::Sunday => cal.sunday,
             };
             if active {
                 dates.insert(curr);
             }
-            curr = curr + Duration::days(1);
+            if curr == cal.end_date {
+                break;
+            }
+            curr = curr.tomorrow().expect("next service day");
         }
     }
 
@@ -218,7 +218,9 @@ fn resolve_active_dates(
     if dates.is_empty() {
         // Return dummy? Or handles gracefully?
         // Use unix epoch or something safe
-        let now = catenary_time::utc_now().naive_utc().date();
+        let now = jiff::tz::Offset::UTC
+            .to_datetime(jiff::Timestamp::now())
+            .date();
         return (now, now, dates);
     }
 
@@ -232,13 +234,13 @@ fn resolve_active_dates_from_signatures(
     gtfs: &Gtfs,
     service_id: &str,
     signatures: &HashMap<String, ServiceSignature>,
-) -> (NaiveDate, NaiveDate, HashSet<NaiveDate>) {
+) -> (Date, Date, HashSet<Date>) {
     resolve_active_dates(gtfs, service_id)
 }
 
 fn find_optimal_calendar(
     service_id: &str,
-    active_dates: &HashSet<NaiveDate>,
+    active_dates: &HashSet<Date>,
 ) -> (Option<Calendar>, Vec<CalendarDate>) {
     // Brute force optimization:
     // Try all 127 combinations of days of week.
@@ -304,7 +306,7 @@ fn find_optimal_calendar(
 
 fn calculate_exceptions(
     cal: &Calendar,
-    target_dates: &HashSet<NaiveDate>,
+    target_dates: &HashSet<Date>,
 ) -> (Vec<CalendarDate>, usize) {
     let mut exceptions = Vec::new();
     let mut score = 0;
@@ -313,13 +315,13 @@ fn calculate_exceptions(
     let mut curr = cal.start_date;
     while curr <= cal.end_date {
         let should_be_active = match curr.weekday() {
-            chrono::Weekday::Mon => cal.monday,
-            chrono::Weekday::Tue => cal.tuesday,
-            chrono::Weekday::Wed => cal.wednesday,
-            chrono::Weekday::Thu => cal.thursday,
-            chrono::Weekday::Fri => cal.friday,
-            chrono::Weekday::Sat => cal.saturday,
-            chrono::Weekday::Sun => cal.sunday,
+            Weekday::Monday => cal.monday,
+            Weekday::Tuesday => cal.tuesday,
+            Weekday::Wednesday => cal.wednesday,
+            Weekday::Thursday => cal.thursday,
+            Weekday::Friday => cal.friday,
+            Weekday::Saturday => cal.saturday,
+            Weekday::Sunday => cal.sunday,
         };
 
         let is_active = target_dates.contains(&curr);
@@ -342,7 +344,10 @@ fn calculate_exceptions(
             score += 1;
         }
 
-        curr = curr + Duration::days(1);
+        if curr == cal.end_date {
+            break;
+        }
+        curr = curr.tomorrow().expect("next service day");
     }
 
     (exceptions, score)

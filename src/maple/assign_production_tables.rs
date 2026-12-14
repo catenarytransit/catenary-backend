@@ -3,25 +3,23 @@
 // Attribution cannot be removed
 
 use catenary::postgres_tools::CatenaryPostgresPool;
-use chrono::naive::NaiveDate;
 use diesel::SelectableHelper;
 use diesel::query_dsl::methods::FilterDsl;
 use diesel::query_dsl::methods::SelectDsl;
 use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::scoped_futures::ScopedFutureExt;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use std::error::Error;
-use std::ops::Sub;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct FeedTimeRange {
     attempt_id: String,
-    start_date: Option<NaiveDate>,
-    expiration_date: Option<NaiveDate>,
+    start_date: Option<Date>,
+    expiration_date: Option<Date>,
 }
 
-fn date_is_within_feed_time_range(date: NaiveDate, feed_time_range: &FeedTimeRange) -> bool {
+fn date_is_within_feed_time_range(date: Date, feed_time_range: &FeedTimeRange) -> bool {
     let within_start_bounds = match feed_time_range.start_date {
         None => true,
         Some(start_date) => date >= start_date,
@@ -88,7 +86,7 @@ fn single_ingest_retention(
 // Share the date-range policy between production assignment and standalone cleanup.
 fn dated_ingest_retention(
     all_feeds: &[catenary::models::IngestedStatic],
-    now: NaiveDate,
+    now: Date,
 ) -> (Vec<FeedTimeRange>, Vec<String>) {
     let mut sorted_feeds = all_feeds
         .iter()
@@ -111,11 +109,11 @@ fn dated_ingest_retention(
                     continue;
                 }
                 Some(start) => {
-                    let end = start.sub(chrono::Days::new(1));
+                    let end = start.yesterday().unwrap_or(Date::MIN);
                     let end = attempt
                         .feed_expiration_date
                         .map_or(end, |date| date.min(end));
-                    if end < now.sub(chrono::Days::new(5)) {
+                    if end < now.checked_sub(Span::new().days(5)).unwrap_or(Date::MIN) {
                         obsolete.push(attempt.attempt_id.clone());
                         continue;
                     }
@@ -141,7 +139,7 @@ pub(crate) struct SuccessfulCleanupPlan {
 pub(crate) fn successful_cleanup_plan(
     feed_id: &str,
     all_feeds: &[catenary::models::IngestedStatic],
-    now: NaiveDate,
+    now: Date,
 ) -> Option<SuccessfulCleanupPlan> {
     // An unfinished production assignment must not be mistaken for retirement.
     if all_feeds.iter().any(|a| {
@@ -201,7 +199,7 @@ pub async fn assign_production_tables(
     }
     .flatten();
 
-    let now: NaiveDate = catenary_time::utc_now().naive_utc().date();
+    let now: Date = Offset::UTC.to_datetime(Timestamp::now()).date();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -239,7 +237,7 @@ pub async fn assign_production_tables(
             feed_info_columns::feed_start_date,
             feed_info_columns::feed_end_date,
         ))
-        .load::<(Option<NaiveDate>, Option<NaiveDate>)>(conn)
+        .load::<(Option<Date>, Option<Date>)>(conn)
         .await?
         .into_iter()
         .next();
@@ -299,7 +297,7 @@ pub async fn assign_production_tables(
         .map(|feed_time_range| feed_time_range.attempt_id.clone())
         .collect();
 
-    let now: NaiveDate = catenary_time::utc_now().naive_utc().date();
+    let now: Date = Offset::UTC.to_datetime(Timestamp::now()).date();
 
     // feed_time_ranges is ordered newest ingest -> oldest ingest. Pick the first
     // range that actually contains today. A future feed remains in production but
@@ -316,81 +314,79 @@ pub async fn assign_production_tables(
     );
 
     //mark old feeds as not in production anymore and new feeds as in production
-    conn.transaction::<_, diesel::result::Error, _>(|conn| {
-        {
-            async move {
-                use catenary::schema::gtfs::ingested_static::dsl as ingested_static_columns;
-                use catenary::schema::gtfs::ingested_static::dsl::ingested_static;
+    conn.transaction::<_, diesel::result::Error, _>(async move |conn| {
+        use catenary::schema::gtfs::ingested_static::dsl as ingested_static_columns;
+        use catenary::schema::gtfs::ingested_static::dsl::ingested_static;
 
-                //determine which one is active for map queries. All retained
-                // attempts stay in production; only the attempt whose effective
-                // feed_info date range contains today is spatially queriable.
-                for production_list_id in production_list_ids {
-                    let source_id = catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
-                    let is_this_feed_spatial_queriable = current_feed_id
-                        .as_ref()
-                        .map(|current_feed_id| current_feed_id == &production_list_id)
-                        .unwrap_or(false);
+        //determine which one is active for map queries. All retained
+        // attempts stay in production; only the attempt whose effective
+        // feed_info date range contains today is spatially queriable.
+        for production_list_id in production_list_ids {
+            let source_id =
+                catenary::source_writers::require(conn, feed_id, &production_list_id).await?;
+            let is_this_feed_spatial_queriable = current_feed_id
+                .as_ref()
+                .map(|current_feed_id| current_feed_id == &production_list_id)
+                .unwrap_or(false);
 
-                    // National Rail is corridor-only at all map zooms. Its raw
-                    // shapes remain stored for exact shape/trip lookup, but never
-                    // enter the map's partial spatial indexes.
-                    let raw_shapes_queryable =
-                        raw_shapes_spatially_queryable(&feed_id, is_this_feed_spatial_queriable);
-                    for (table, allowed) in [
-                        ("shapes", raw_shapes_queryable),
-                        ("rail_map_corridors", is_this_feed_spatial_queriable),
-                        ("stops", is_this_feed_spatial_queriable),
-                    ] {
-                        diesel::sql_query("SELECT gtfs.source_set_spatial($1,$2,$3)")
-                            .bind::<diesel::sql_types::Text,_>(table)
-                            .bind::<diesel::sql_types::Integer,_>(source_id)
-                            .bind::<diesel::sql_types::Bool,_>(allowed)
-                            .execute(conn).await?;
-                    }
-                    if feed_id != "f-networkrail" {
-                        diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
-                            .bind::<diesel::sql_types::Integer,_>(source_id)
-                            .execute(conn).await?;
-                    }
-
-                    let _ = diesel::update(
-                        ingested_static
-                            .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(ingested_static_columns::attempt_id.eq(&production_list_id)),
-                    )
-                    .set((
-                        ingested_static_columns::deleted.eq(false),
-                        ingested_static_columns::production.eq(true),
-                    ))
+            // National Rail is corridor-only at all map zooms. Its raw
+            // shapes remain stored for exact shape/trip lookup, but never
+            // enter the map's partial spatial indexes.
+            let raw_shapes_queryable =
+                raw_shapes_spatially_queryable(&feed_id, is_this_feed_spatial_queriable);
+            for (table, allowed) in [
+                ("shapes", raw_shapes_queryable),
+                ("rail_map_corridors", is_this_feed_spatial_queriable),
+                ("stops", is_this_feed_spatial_queriable),
+            ] {
+                diesel::sql_query("SELECT gtfs.source_set_spatial($1,$2,$3)")
+                    .bind::<diesel::sql_types::Text, _>(table)
+                    .bind::<diesel::sql_types::Integer, _>(source_id)
+                    .bind::<diesel::sql_types::Bool, _>(allowed)
                     .execute(conn)
                     .await?;
-                }
-
-                for drop_id in drop_attempt_list_transaction {
-                    let source_id = catenary::source_writers::require(conn, feed_id, &drop_id).await?;
-                    let _ = diesel::update(
-                        ingested_static
-                            .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
-                            .filter(ingested_static_columns::attempt_id.eq(&drop_id)),
-                    )
-                    .set((
-                        ingested_static_columns::deleted.eq(true),
-                        ingested_static_columns::production.eq(false),
-                    ))
+            }
+            if feed_id != "f-networkrail" {
+                diesel::sql_query("SELECT gtfs.source_refresh_shape_coverage($1)")
+                    .bind::<diesel::sql_types::Integer, _>(source_id)
                     .execute(conn)
                     .await?;
+            }
 
-                    // Preserve existing spatial retirement order, scoped to exact source.
-                    for table in ["shapes", "rail_map_corridors", "stops"] {
-                        catenary::source_writers::delete_rows(conn, table, &[source_id]).await?;
-                    }
-                }
+            let _ = diesel::update(
+                ingested_static
+                    .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
+                    .filter(ingested_static_columns::attempt_id.eq(&production_list_id)),
+            )
+            .set((
+                ingested_static_columns::deleted.eq(false),
+                ingested_static_columns::production.eq(true),
+            ))
+            .execute(conn)
+            .await?;
+        }
 
-                Ok(())
+        for drop_id in drop_attempt_list_transaction {
+            let source_id = catenary::source_writers::require(conn, feed_id, &drop_id).await?;
+            let _ = diesel::update(
+                ingested_static
+                    .filter(ingested_static_columns::onestop_feed_id.eq(&feed_id))
+                    .filter(ingested_static_columns::attempt_id.eq(&drop_id)),
+            )
+            .set((
+                ingested_static_columns::deleted.eq(true),
+                ingested_static_columns::production.eq(false),
+            ))
+            .execute(conn)
+            .await?;
+
+            // Preserve existing spatial retirement order, scoped to exact source.
+            for table in ["shapes", "rail_map_corridors", "stops"] {
+                catenary::source_writers::delete_rows(conn, table, &[source_id]).await?;
             }
         }
-        .scope_boxed()
+
+        Ok(())
     })
     .await?;
 
@@ -482,7 +478,10 @@ mod tests {
     fn national_rail_raw_shapes_are_never_spatially_queryable() {
         for active in [false, true] {
             assert!(!raw_shapes_spatially_queryable("f-networkrail", active));
-            assert_eq!(raw_shapes_spatially_queryable("f-networkrail~rt", active), active);
+            assert_eq!(
+                raw_shapes_spatially_queryable("f-networkrail~rt", active),
+                active
+            );
             assert_eq!(raw_shapes_spatially_queryable("f-sncf~fr", active), active);
         }
     }
@@ -490,14 +489,14 @@ mod tests {
     #[test]
     fn single_ingest_keeps_only_latest_successful_ingest() {
         let mut older = attempt("older", 100, true, false, false);
-        older.feed_expiration_date = NaiveDate::from_ymd_opt(2026, 11, 30);
+        older.feed_expiration_date = Date::new(2026, 11, 30).ok();
         let mut newer = attempt("newer", 200, true, false, false);
-        newer.feed_start_date = NaiveDate::from_ymd_opt(2026, 12, 1);
+        newer.feed_start_date = Date::new(2026, 12, 1).ok();
 
         let (retained, removed) =
             single_ingest_retention(&[older, newer]).expect("one successful ingest");
         assert_eq!(retained.attempt_id, "newer");
-        assert_eq!(retained.start_date, NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!(retained.start_date, Date::new(2026, 12, 1).ok());
         assert_eq!(removed, vec!["older"]);
     }
 
@@ -536,11 +535,11 @@ mod tests {
     }
     fn england_attempts() -> Vec<catenary::models::IngestedStatic> {
         let mut october = attempt("october", 100, true, false, false);
-        october.feed_start_date = NaiveDate::from_ymd_opt(2026, 10, 5);
-        october.feed_expiration_date = NaiveDate::from_ymd_opt(2027, 12, 1);
+        october.feed_start_date = Date::new(2026, 10, 5).ok();
+        october.feed_expiration_date = Date::new(2027, 12, 1).ok();
         let mut november = attempt("november", 200, true, false, false);
-        november.feed_start_date = NaiveDate::from_ymd_opt(2026, 11, 16);
-        november.feed_expiration_date = NaiveDate::from_ymd_opt(2027, 12, 27);
+        november.feed_start_date = Date::new(2026, 11, 16).ok();
+        november.feed_expiration_date = Date::new(2027, 12, 27).ok();
         vec![october, november]
     }
 
@@ -549,24 +548,16 @@ mod tests {
         let attempts = england_attempts();
         let feed = "f-bus~dft~gov~uk~england";
         for day in [15, 16, 20] {
-            let plan = successful_cleanup_plan(
-                feed,
-                &attempts,
-                NaiveDate::from_ymd_opt(2026, 11, day).unwrap(),
-            )
-            .unwrap();
+            let plan = successful_cleanup_plan(feed, &attempts, Date::new(2026, 11, day).unwrap())
+                .unwrap();
             assert!(plan.obsolete_attempts.is_empty());
             assert_eq!(
                 plan.current_attempt.as_deref(),
                 Some(if day == 15 { "october" } else { "november" })
             );
         }
-        let plan = successful_cleanup_plan(
-            feed,
-            &attempts,
-            NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
-        )
-        .unwrap();
+        let plan =
+            successful_cleanup_plan(feed, &attempts, Date::new(2026, 11, 26).unwrap()).unwrap();
         assert_eq!(plan.obsolete_attempts, vec!["october"]);
         assert_eq!(plan.current_attempt.as_deref(), Some("november"));
     }
@@ -574,7 +565,7 @@ mod tests {
     #[test]
     fn standalone_cleanup_does_not_remove_failed_or_active_ingests() {
         let mut attempts = england_attempts();
-        let now = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let now = Date::new(2026, 11, 26).unwrap();
         let feed = "f-bus~dft~gov~uk~england";
         attempts.push(attempt("failed", 300, false, false, false));
         let plan = successful_cleanup_plan(feed, &attempts, now).unwrap();
@@ -591,7 +582,7 @@ mod tests {
     #[test]
     fn standalone_cleanup_never_removes_last_successful_attempt() {
         let attempts = england_attempts();
-        let now = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let now = Date::new(2026, 11, 26).unwrap();
         let plan =
             successful_cleanup_plan("f-bus~dft~gov~uk~england", &attempts[1..], now).unwrap();
         assert!(plan.obsolete_attempts.is_empty());
@@ -601,7 +592,7 @@ mod tests {
     #[test]
     fn standalone_cleanup_preserves_single_ingest_policy() {
         let attempts = england_attempts();
-        let now = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let now = Date::new(2026, 11, 16).unwrap();
         let plan = successful_cleanup_plan("f-networkrail", &attempts, now).unwrap();
         assert_eq!(plan.obsolete_attempts, vec!["october"]);
         assert_eq!(plan.current_attempt.as_deref(), Some("november"));

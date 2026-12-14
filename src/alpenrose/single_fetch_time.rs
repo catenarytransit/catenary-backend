@@ -15,7 +15,6 @@ use leapfrog::hashmap;
 use rand::prelude::*;
 use rand::seq::IndexedRandom;
 use rand::seq::SliceRandom;
-use reqwest::Response;
 use scc::HashMap as SccHashMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -50,14 +49,17 @@ lazy_static! {
 }
 
 async fn cleanup_response(
-    response: Response,
+    response: FeedResponse,
     urltype: UrlType,
     feed_id: &str,
     hashes_of_data: Arc<SccHashMap<(String, UrlType), u64>>,
 ) -> Option<Vec<u8>> {
-    match response.bytes().await {
+    if response.status != 200 {
+        return None;
+    }
+    match response.body {
         Ok(bytes_pre) => {
-            let bytes = bytes_pre.as_ref().to_vec();
+            let bytes = bytes_pre;
 
             let hash = ahash_fast_hash(&bytes);
 
@@ -103,13 +105,13 @@ pub async fn single_fetch_time(
     assignments: Arc<RwLock<HashMap<String, RealtimeFeedFetch>>>,
     last_fetch_per_feed: Arc<DashMap<String, Instant>>,
     amtrak_gtfs: custom_rt_feeds::amtrak::AmtrakGtfsCache, //   etcd_client_addresses: Arc<RwLock<Vec<String>>>
-    chicago_text_str: Arc<RwLock<Option<String>>>,
-    chicago_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
+    // chicago_text_str: Arc<RwLock<Option<String>>>,
+    // chicago_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     marta_realtime: Arc<RwLock<Option<Arc<marta_gtfs_rt::MartaGtfsRt>>>>,
     rtcquebec_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     bridgeport_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     via_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
-    cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
+    // cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>>,
     flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>>,
     etcd_urls: Arc<Vec<String>>,
@@ -195,11 +197,11 @@ pub async fn single_fetch_time(
                 let amtrak_gtfs = Arc::clone(&amtrak_gtfs);
                 let rtcquebec_gtfs = rtcquebec_gtfs.clone();
                 let bridgeport_gtfs = bridgeport_gtfs.clone();
-                let chicago_text_str = chicago_text_str.clone();
-                let chicago_gtfs = chicago_gtfs.clone();
+                // let chicago_text_str = chicago_text_str.clone();
+                // let chicago_gtfs = chicago_gtfs.clone();
                 let marta_realtime = marta_realtime.clone();
                 let via_gtfs = via_gtfs.clone();
-                let cta_bus_gtfs = cta_bus_gtfs.clone();
+                // let cta_bus_gtfs = cta_bus_gtfs.clone();
                 let flixbus_us_aggregator = flixbus_us_aggregator.clone();
                 let flixbus_eu_aggregator = flixbus_eu_aggregator.clone();
                 let realtime_feed_cache = realtime_feed_cache.clone();
@@ -344,10 +346,10 @@ pub async fn single_fetch_time(
 
                     //run all requests concurrently
                     let vehicle_positions_future =
-                        run_optional_req(vehicle_positions_request, client_for_v_req.clone());
+                        run_optional_req(vehicle_positions_request, client_for_v_req.clone(), timeout_duration, !use_proxy);
                     let trip_updates_future =
-                        run_optional_req(trip_updates_request, client_for_t_req.clone());
-                    let alerts_future = run_optional_req(alerts_request, client_for_a_req.clone());
+                        run_optional_req(trip_updates_request, client_for_t_req.clone(), timeout_duration, !use_proxy);
+                    let alerts_future = run_optional_req(alerts_request, client_for_a_req.clone(), timeout_duration, !use_proxy);
 
                     // println!("{}: Fetching data", feed_id);
                     let (vehicle_positions_data, trip_updates_data, alerts_data) = futures::join!(
@@ -360,17 +362,17 @@ pub async fn single_fetch_time(
 
                     if !CUSTOM_FEEDS.contains(feed_id.as_str()) {
                         let vehicle_positions_http_status = match &vehicle_positions_data {
-                            Some(Ok(response)) => Some(response.status().as_u16()),
+                            Some(Ok(response)) => Some(response.status),
                             _ => None,
                         };
 
                         let trip_updates_http_status = match &trip_updates_data {
-                            Some(Ok(response)) => Some(response.status().as_u16()),
+                            Some(Ok(response)) => Some(response.status),
                             _ => None,
                         };
 
                         let alerts_http_status = match &alerts_data {
-                            Some(Ok(response)) => Some(response.status().as_u16()),
+                            Some(Ok(response)) => Some(response.status),
                             _ => None,
                         };
 
@@ -628,23 +630,23 @@ pub async fn single_fetch_time(
                                 )
                                 .await;
                             }
-                            "f-dp3-cta~rt" => {
-                                let chicago_text_lock = chicago_text_str.read().await;
-                                let chicago_gtfs_lock = chicago_gtfs.read().await;
-                                if let Some(chicago_text_str) = chicago_text_lock.as_ref() {
-                                    if let Some(chicago_gtfs) = chicago_gtfs_lock.as_ref() {
-                                        custom_rt_feeds::chicagotransit::fetch_chicago_data(
-                                            realtime_feed_cache.clone(),
-                                            &feed_id,
-                                            &client,
-                                            chicago_text_str.as_str(),
-                                            chicago_gtfs,
-                                            &assignment,
-                                        )
-                                        .await;
-                                    }
-                                }
-                            },
+                            // "f-dp3-cta~rt" => {
+                                // let chicago_text_lock = chicago_text_str.read().await;
+                                // let chicago_gtfs_lock = chicago_gtfs.read().await;
+                                // if let Some(chicago_text_str) = chicago_text_lock.as_ref() {
+                                    // if let Some(chicago_gtfs) = chicago_gtfs_lock.as_ref() {
+                                        // custom_rt_feeds::chicagotransit::fetch_chicago_data(
+                                            // realtime_feed_cache.clone(),
+                                            // &feed_id,
+                                            // &client,
+                                            // chicago_text_str.as_str(),
+                                            // chicago_gtfs,
+                                            // &assignment,
+                                        // )
+                                        // .await;
+                                    // }
+                                // }
+                            // },
                             "f-dnh-marta~catenary~rt" => {
                                 let converter = marta_realtime.read().await.clone();
                                 if let Some(converter) = converter {
@@ -692,18 +694,18 @@ pub async fn single_fetch_time(
                                 )
                                 .await;
                             }
-                            "f-dp3-cta~bus~rt" => {
-                                let cta_bus_lock = cta_bus_gtfs.read().await;
-                                if let Some(gtfs) = cta_bus_lock.as_ref() {
-                                    custom_rt_feeds::cta_bus::fetch_cta_bus_data(
-                                        realtime_feed_cache.clone(),
-                                        &feed_id,
-                                        gtfs,
-                                        &assignment,
-                                    )
-                                    .await;
-                                }
-                            }
+                            // "f-dp3-cta~bus~rt" => {
+                                // let cta_bus_lock = cta_bus_gtfs.read().await;
+                                // if let Some(gtfs) = cta_bus_lock.as_ref() {
+                                    // custom_rt_feeds::cta_bus::fetch_cta_bus_data(
+                                        // realtime_feed_cache.clone(),
+                                        // &feed_id,
+                                        // gtfs,
+                                        // &assignment,
+                                    // )
+                                    // .await;
+                                // }
+                            // }
                             "f-f244-sto~rt" => {
                                  let _ = custom_rt_feeds::sto_ca::recuperer_les_donnees_sto(
                                      realtime_feed_cache.clone(),
@@ -766,13 +768,174 @@ pub async fn single_fetch_time(
     Ok(())
 }
 
+struct FeedResponse {
+    status: u16,
+    body: Result<Vec<u8>, reqwest::Error>,
+}
+
+fn is_connection_reset(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset)
+            || cause
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("connection reset by peer")
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+// Only replay direct, ordinary GETs. Never expose authentication headers in argv
+// or bypass the existing proxy/rate-limit policy.
+fn wget_eligible(request: &reqwest::Request) -> bool {
+    request.method() == reqwest::Method::GET
+        && matches!(request.url().scheme(), "http" | "https")
+        && request.url().username().is_empty()
+        && request.url().password().is_none()
+        && request
+            .headers()
+            .keys()
+            .all(|name| matches!(name.as_str(), "user-agent" | "cache-control"))
+}
+
+async fn wget_fallback(request: &reqwest::Request, timeout: Duration) -> Option<FeedResponse> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut command = tokio::process::Command::new("wget");
+    command
+        .arg("--no-config")
+        .arg("--tries=1")
+        .arg(format!("--timeout={}", timeout.as_secs().max(1)))
+        .arg("--server-response")
+        .arg("--output-document=-")
+        .arg("--input-file=-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (name, value) in request.headers() {
+        command.arg(format!("--header={}: {}", name, value.to_str().ok()?));
+    }
+
+    // Pass the URL via stdin rather than argv (it may contain query credentials).
+    let mut child = command.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let result = tokio::time::timeout(timeout, async move {
+        stdin.write_all(request.url().as_str().as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        drop(stdin);
+        child.wait_with_output().await
+    })
+    .await
+    .ok()?
+    .ok()?;
+
+    let status = String::from_utf8_lossy(&result.stderr)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().split_whitespace();
+            if !fields.next()?.starts_with("HTTP/") {
+                return None;
+            }
+            fields.next()?.parse::<u16>().ok()
+        })
+        .last()?;
+
+    if result.status.success() && status == 200 {
+        Some(FeedResponse {
+            status,
+            body: Ok(result.stdout),
+        })
+    } else if status == 429 {
+        // Preserve the existing rate-limit handling; never forward error bodies.
+        Some(FeedResponse {
+            status,
+            body: Ok(Vec::new()),
+        })
+    } else {
+        None
+    }
+}
+
 async fn run_optional_req(
     request: Option<reqwest::Request>,
     client: reqwest::Client,
-) -> Option<Result<Response, Box<dyn std::error::Error + Sync + Send>>> {
-    match request {
-        Some(request) => Some(client.execute(request).await.map_err(|e| e.into())),
-        None => None,
+    timeout: Duration,
+    allow_wget: bool,
+) -> Option<Result<FeedResponse, Box<dyn std::error::Error + Sync + Send>>> {
+    let request = request?;
+    let replay = if allow_wget && wget_eligible(&request) {
+        request.try_clone()
+    } else {
+        None
+    };
+
+    let response = match client.execute(request).await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let body = response.bytes().await.map(|bytes| bytes.to_vec());
+            if status == 200 && body.as_ref().err().is_some_and(|e| is_connection_reset(e)) {
+                if let Some(request) = &replay {
+                    if let Some(fallback) = wget_fallback(request, timeout).await {
+                        eprintln!("Alpenrose: wget recovered a connection reset");
+                        return Some(Ok(fallback));
+                    }
+                }
+            }
+            Ok(FeedResponse { status, body })
+        }
+        Err(error) => {
+            if is_connection_reset(&error) {
+                if let Some(request) = &replay {
+                    if let Some(fallback) = wget_fallback(request, timeout).await {
+                        eprintln!("Alpenrose: wget recovered a connection reset");
+                        return Some(Ok(fallback));
+                    }
+                }
+            }
+            Err(error.into())
+        }
+    };
+    Some(response)
+}
+
+#[cfg(test)]
+mod wget_tests {
+    use super::*;
+
+    #[test]
+    fn detects_connection_reset_only() {
+        assert!(is_connection_reset(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_connection_reset(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+    }
+
+    #[test]
+    fn only_replays_safe_get_requests() {
+        let client = reqwest::Client::new();
+        assert!(wget_eligible(
+            &client.get("https://example.com/feed").build().unwrap()
+        ));
+        assert!(!wget_eligible(
+            &client.post("https://example.com/feed").build().unwrap()
+        ));
+        assert!(!wget_eligible(
+            &client
+                .get("https://example.com/feed")
+                .header("Authorization", "secret")
+                .build()
+                .unwrap()
+        ));
     }
 }
 

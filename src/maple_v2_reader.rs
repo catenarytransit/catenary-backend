@@ -390,31 +390,29 @@ pub async fn load_v2_stops(
     conn.build_transaction()
         .repeatable_read()
         .read_only()
-        .run::<_, diesel::result::Error, _>(|conn| {
-            Box::pin(async move {
-                diesel::sql_query("SET LOCAL statement_timeout = '10s'")
+        .run::<_, diesel::result::Error, _>(async move |conn| {
+            diesel::sql_query("SET LOCAL statement_timeout = '10s'")
+                .execute(conn)
+                .await?;
+            // These indexed, short-lived nearby queries do not benefit
+            // from compiling a fresh high-cost plan for every request.
+            // Keep this setting local to the native nearby transaction.
+            if nearby && directions.is_some() {
+                diesel::sql_query("SET LOCAL jit = off")
                     .execute(conn)
                     .await?;
-                // These indexed, short-lived nearby queries do not benefit
-                // from compiling a fresh high-cost plan for every request.
-                // Keep this setting local to the native nearby transaction.
-                if nearby && directions.is_some() {
-                    diesel::sql_query("SET LOCAL jit = off")
-                        .execute(conn)
-                        .await?;
-                }
-                load_v2_stops_inner(
-                    conn,
-                    chateau,
-                    stops,
-                    patterns,
-                    directions,
-                    routes,
-                    excluded_local,
-                    nearby,
-                )
-                .await
-            })
+            }
+            load_v2_stops_inner(
+                conn,
+                chateau,
+                stops,
+                patterns,
+                directions,
+                routes,
+                excluded_local,
+                nearby,
+            )
+            .await
         })
         .await
 }
@@ -741,8 +739,14 @@ mod tests {
     use super::*;
     #[test]
     fn staged_queries_keep_composite_index_anchors() {
-        for sql in [STOP_SQL, TRIP_STOPS_SQL, TIMING_KEYS_SQL, METADATA_SQL,
-                    NEARBY_DIRECTION_METADATA_SQL, TRIP_SQL] {
+        for sql in [
+            STOP_SQL,
+            TRIP_STOPS_SQL,
+            TIMING_KEYS_SQL,
+            METADATA_SQL,
+            NEARBY_DIRECTION_METADATA_SQL,
+            TRIP_SQL,
+        ] {
             assert!(!sql.contains("gtfs.source_"));
             assert!(!sql.contains("_reader"));
         }

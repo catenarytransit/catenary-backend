@@ -472,7 +472,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                 format!(
                     "Checking selected feeds for updates.\n{}\nStarted: {}",
                     discord_scope,
-                    catenary_time::utc_now().to_rfc3339()
+                    catenary::time_compat::utc_now().to_rfc3339()
                 )
             } else {
                 format!(
@@ -483,7 +483,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                         .filter(|feed| feed.spec == dmfr::FeedSpec::Gtfs)
                         .count(),
                     discord_scope,
-                    catenary_time::utc_now().to_rfc3339()
+                    catenary::time_compat::utc_now().to_rfc3339()
                 )
             };
             let hook_result = Webhook::new(discord_log_env.as_str())
@@ -567,7 +567,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                     total_downloaded_bytes.map(|x| bytefmt::format(x)),
                     total_downloaded_bytes_to_import.map(|x| bytefmt::format(x)),
                     discord_scope,
-                    catenary_time::utc_now().to_rfc3339()
+                    catenary::time_compat::utc_now().to_rfc3339()
                 )))
                 .send();
 
@@ -615,7 +615,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                             "Error feeds page {} of {}, `{}`:\n{}",
                             page_num,
                             page_count,
-                            catenary_time::utc_now().to_rfc3339(),
+                            catenary::time_compat::utc_now().to_rfc3339(),
                             error_feeds_text,
                         ))
                         .send();
@@ -838,7 +838,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                     let attempt_id = format!(
                         "{}-{}",
                         feed_id,
-                        catenary_time::utc_now().timestamp_millis()
+                        catenary::time_compat::utc_now().timestamp_millis()
                     );
                     attempt_ids.insert(feed_id.clone(), attempt_id);
                 }
@@ -884,7 +884,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                 "Processing {} feed(s).\n{}\nStarted: {}",
                                 total_feeds_to_process,
                                 discord_scope,
-                                catenary_time::utc_now().to_rfc3339()
+                                catenary::time_compat::utc_now().to_rfc3339()
                             )),
                     )
                     .send();
@@ -980,7 +980,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                             }
                         }
 
-                        let start_time = catenary_time::utc_now().timestamp_millis();
+                        let start_time = catenary::time_compat::utc_now().timestamp_millis();
 
                         // call function to process GTFS feed, accepting feed_id, diesel pool args, chateau_id, attempt_id
                         let gtfs_process_result = gtfs_process_feed(
@@ -1023,9 +1023,10 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                         .unwrap()
                                 ),
                                 ingest_start_unix_time_ms: start_time,
-                                ingest_end_unix_time_ms: catenary_time::utc_now()
+                                ingest_end_unix_time_ms: catenary::time_compat::utc_now()
                                     .timestamp_millis(),
-                                ingest_duration_ms: (catenary_time::utc_now().timestamp_millis()
+                                ingest_duration_ms: (catenary::time_compat::utc_now()
+                                    .timestamp_millis()
                                     - start_time)
                                     as i32,
                                 ingesting_in_progress: false,
@@ -1485,7 +1486,7 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                         updated_feeds_count,
                         scheduled_feeds_count,
                         discord_scope,
-                        catenary_time::utc_now().to_rfc3339()
+                        catenary::time_compat::utc_now().to_rfc3339()
                     )),
             )
             .send();

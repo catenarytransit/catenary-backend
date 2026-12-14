@@ -155,20 +155,20 @@ pub async fn departures_at_osm_station(
         .max(min_lookahead)
         .min(max_lookahead);
 
-    // First, fetch the OSM station info
-    let osm_station_query = catenary::schema::gtfs::osm_stations::dsl::osm_stations
+    // Await each query before reusing the same mutable connection.
+    let osm_station_result = catenary::schema::gtfs::osm_stations::dsl::osm_stations
         .filter(catenary::schema::gtfs::osm_stations::osm_id.eq(query.osm_station_id))
         .select(catenary::models::OsmStation::as_select())
-        .load::<catenary::models::OsmStation>(conn);
+        .load::<catenary::models::OsmStation>(conn)
+        .await;
 
     // Find all GTFS stops linked to this OSM station
-    let stops_query = catenary::schema::gtfs::stops::dsl::stops
+    let stops_result = catenary::schema::gtfs::stops::dsl::stops
         .filter(catenary::schema::gtfs::stops::osm_station_id.eq(query.osm_station_id))
         .filter(catenary::schema::gtfs::stops::allowed_spatial_query.eq(true))
         .select(catenary::models::Stop::as_select())
-        .load::<catenary::models::Stop>(conn);
-
-    let (osm_station_result, stops_result) = tokio::join!(osm_station_query, stops_query);
+        .load::<catenary::models::Stop>(conn)
+        .await;
 
     let initial_osm_query_time = initial_osm_query_timer.elapsed();
 
@@ -327,8 +327,8 @@ pub async fn departures_at_osm_station(
         }
     };
 
-    let stop_tz =
-        catenary_time::Tz::from_str_insensitive(&stop_tz_txt).unwrap_or(catenary_time::UTC);
+    let stop_tz = catenary::time_compat::Tz::from_str_insensitive(&stop_tz_txt)
+        .unwrap_or(catenary::time_compat::UTC);
 
     let gt_utc = chrono::DateTime::from_timestamp(greater_than_time as i64, 0).unwrap_or_default();
     let greater_than_date_time = gt_utc.with_timezone(&stop_tz);
@@ -745,7 +745,7 @@ pub async fn departures_at_osm_station(
                         };
 
                         // Parse Timezone
-                        let timezone = match catenary_time::Tz::from_str(meta.timezone.as_str()) {
+                        let timezone = match catenary::time_compat::Tz::from_str(meta.timezone.as_str()) {
                             Ok(tz) => tz,
                             Err(_) => continue,
                         };
@@ -1311,7 +1311,9 @@ async fn fetch_chateau_data_optimized(
         async {
             let mut conn = pool_clone.get().await.unwrap();
             catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr))
+                .filter(
+                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr),
+                )
                 .filter(
                     catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
                         .eq_any(&direction_pattern_ids_clone),
@@ -1402,8 +1404,8 @@ async fn fetch_chateau_data_optimized(
         let s_ids_1 = service_ids.clone();
         let s_ids_2 = service_ids.clone();
         let (start_date, end_date) = date_filter.unwrap_or((
-            catenary_time::utc_now().date_naive() - chrono::Duration::days(1),
-            catenary_time::utc_now().date_naive() + chrono::Duration::days(1),
+            catenary::time_compat::utc_now().date_naive() - chrono::Duration::days(1),
+            catenary::time_compat::utc_now().date_naive() + chrono::Duration::days(1),
         ));
 
         tokio::join!(

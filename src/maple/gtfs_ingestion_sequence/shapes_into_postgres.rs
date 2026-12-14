@@ -206,7 +206,12 @@ pub async fn shapes_into_postgres(
 
             {
                 if !batch_of_shapes.is_empty() {
-                    catenary::source_writers::insert_shapes_ignore_duplicates(conn, source_id, &batch_of_shapes).await?;
+                    catenary::source_writers::insert_shapes_ignore_duplicates(
+                        conn,
+                        source_id,
+                        &batch_of_shapes,
+                    )
+                    .await?;
                 }
             }
         }

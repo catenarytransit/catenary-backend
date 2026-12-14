@@ -34,7 +34,6 @@ use catenary::postgres_tools::CatenaryPostgresPool;
 use catenary::route_id_transform;
 use catenary::schedule_filtering::include_only_route_types;
 use catenary::schedule_filtering::minimum_day_filter;
-use chrono::NaiveDate;
 use compact_str::CompactString;
 use diesel::ExpressionMethods;
 use diesel::QueryDsl;
@@ -46,6 +45,7 @@ use gtfs_structures::Gtfs;
 use gtfs_translations::TranslationResult;
 use gtfs_translations::translation_csv_text_to_translations;
 use itertools::Itertools;
+use jiff::{Span, Timestamp, civil::Date, tz::Offset};
 use language_tags::LanguageTag;
 use prost::Message;
 use regex::Regex;
@@ -66,12 +66,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Command;
 
-use zotgtfs::redo_anteater_express_gtfs;
-
 #[derive(Debug)]
 pub struct GtfsSummary {
-    pub feed_start_date: Option<NaiveDate>,
-    pub feed_end_date: Option<NaiveDate>,
+    pub feed_start_date: Option<Date>,
+    pub feed_end_date: Option<Date>,
     pub languages_avaliable: HashSet<String>,
     pub default_lang: Option<String>,
     pub general_timezone: String,
@@ -1441,9 +1439,11 @@ pub async fn gtfs_process_feed(
     // still supply coordinates when the stop is written to the database.
     let mut invalid_stop_coordinates = 0;
     for stop in gtfs.stops.values_mut() {
-        if stop.longitude.zip(stop.latitude).is_some_and(|(lon, lat)| {
-            !catenary::is_valid_gtfs_coordinate(lon, lat)
-        }) {
+        if stop
+            .longitude
+            .zip(stop.latitude)
+            .is_some_and(|(lon, lat)| !catenary::is_valid_gtfs_coordinate(lon, lat))
+        {
             let stop = std::sync::Arc::make_mut(stop);
             stop.longitude = None;
             stop.latitude = None;
@@ -1550,13 +1550,6 @@ pub async fn gtfs_process_feed(
 
             println!("Filtered duplicated S-Bahn out of VVS");
             gtfs.print_stats();
-            gtfs
-        }
-        "f-uc~irvine~anteater~express" => {
-            let mut gtfs = gtfs;
-
-            gtfs = zotgtfs::redo_anteater_express_gtfs(gtfs);
-
             gtfs
         }
         "f-dpz-gotransit" | "f-dpz2-upexpress" => {
@@ -1887,6 +1880,62 @@ pub async fn gtfs_process_feed(
                         _ => {}
                     }
                 }
+            }
+
+            gtfs
+        }
+        "f-ontario~northland~ca" => {
+            let mut gtfs = gtfs;
+
+            for route in gtfs.routes.values_mut() {
+                let mut is_rail = false;
+                if let Some(long_name) = route.long_name.as_deref() {
+                    match long_name {
+                        "Northlander Northbound" => {
+                            route.short_name = Some("Northlander".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        "Northlander Southbound" => {
+                            route.short_name = Some("Northlander".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        "Moosonee - Cochrane" => {
+                            route.short_name = Some("Polar Bear Express".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        "Cochrane - Moosonee" => {
+                            route.short_name = Some("Polar Bear Express".to_string());
+                            route.route_type = gtfs_structures::RouteType::Rail;
+                            is_rail = true;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !is_rail {
+                    route.short_name = Some(format!("ONTC {}", route.id));
+                    route.route_type = gtfs_structures::RouteType::Extended(
+                        gtfs_structures::ExtendedRouteType::Coach,
+                    );
+                }
+            }
+
+            for trip in gtfs.trips.values_mut() {
+                // Trip ID uses "[timetable]:[trip number]:[internal data]" format
+                // Example: 604:1634:31542
+                let trip_id_split: Vec<&str> = trip.id.split(':').collect();
+
+                let trip_short_name = trip_id_split[1];
+                let trip_short_name = if trip_short_name.len() == 6 {
+                    format!("{}-{}", &trip_short_name[..3], &trip_short_name[3..])
+                } else {
+                    trip_short_name.to_string()
+                };
+
+                trip.trip_short_name = Some(trip_short_name);
             }
 
             gtfs
@@ -2319,14 +2368,19 @@ pub async fn gtfs_process_feed(
         }
     }
 
-    let today = catenary_time::utc_now().naive_utc().date();
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
 
     let number_of_days = match feed_id {
         "f-gtfs~de" => 7,
         _ => 20,
     };
 
-    let mut gtfs = minimum_day_filter(gtfs, today - chrono::Duration::days(number_of_days));
+    let mut gtfs = minimum_day_filter(
+        gtfs,
+        today
+            .checked_sub(Span::new().days(number_of_days))
+            .expect("valid GTFS filter horizon"),
+    );
 
     println!(
         "Finished reading GTFS for {}, took {:?}",
@@ -2545,19 +2599,17 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                // Insert or refresh the referenced parent rows before writing agencies, so
+                // agencies.unified_agency_id never points at a missing unified agency.
+                upsert_unified_agencies(conn, &unified_agency_rows).await?;
 
-                    // Insert or refresh the referenced parent rows before writing agencies, so
-                    // agencies.unified_agency_id never points at a missing unified agency.
-                    upsert_unified_agencies(conn, &unified_agency_rows).await?;
+                for agency_chunk in agency_rows.chunks(1_000) {
+                    catenary::source_writers::insert_agencies(conn, source_id, agency_chunk)
+                        .await?;
+                }
 
-                    for agency_chunk in agency_rows.chunks(1_000) {
-                        catenary::source_writers::insert_agencies(conn, source_id, agency_chunk).await?;
-                    }
-
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
 
@@ -2838,16 +2890,18 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for dir_chunk in d_final.chunks(100) {
-                        catenary::source_writers::insert_direction_pattern_meta(conn, source_id, dir_chunk).await?;
-                    }
-                    for dir_chunk in d_rows {
-                        catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk).await?;
-                    }
-                    Ok(())
-                })
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for dir_chunk in d_final.chunks(100) {
+                    catenary::source_writers::insert_direction_pattern_meta(
+                        conn, source_id, dir_chunk,
+                    )
+                    .await?;
+                }
+                for dir_chunk in d_rows {
+                    catenary::source_writers::insert_direction_pattern(conn, source_id, &dir_chunk)
+                        .await?;
+                }
+                Ok(())
             })
             .await?;
     }
@@ -2948,18 +3002,26 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for itinerary_chunk in t_final.chunks(1000) {
-                        catenary::source_writers::insert_itinerary_pattern_meta(conn, source_id, itinerary_chunk).await?;
-                    }
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for itinerary_chunk in t_final.chunks(1000) {
+                    catenary::source_writers::insert_itinerary_pattern_meta(
+                        conn,
+                        source_id,
+                        itinerary_chunk,
+                    )
+                    .await?;
+                }
 
-                    for itinerary_chunk in t_rows {
-                        catenary::source_writers::insert_itinerary_pattern(conn, source_id, &itinerary_chunk).await?;
-                    }
+                for itinerary_chunk in t_rows {
+                    catenary::source_writers::insert_itinerary_pattern(
+                        conn,
+                        source_id,
+                        &itinerary_chunk,
+                    )
+                    .await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
     }
@@ -2973,10 +3035,8 @@ pub async fn gtfs_process_feed(
         println!("Writing Maple Syrup v2 for {}", feed_id);
         let mut conn = conn_pool.get().await?;
         conn.build_transaction()
-            .run::<(), anyhow::Error, _>(|conn| {
-                Box::pin(async {
-                    maple_syrup::v2::persist(conn, source_id, &reduction).await
-                })
+            .run::<(), anyhow::Error, _>(async |conn| {
+                maple_syrup::v2::persist(conn, source_id, &reduction).await
             })
             .await?;
         println!(
@@ -3041,14 +3101,13 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for trip_chunk in t_final {
-                        catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk).await?;
-                    }
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for trip_chunk in t_final {
+                    catenary::source_writers::insert_trips_compressed(conn, source_id, &trip_chunk)
+                        .await?;
+                }
 
-                    Ok(())
-                })
+                Ok(())
             })
             .await?;
     }
@@ -3268,13 +3327,11 @@ pub async fn gtfs_process_feed(
         let mut conn = conn_pool.get().await?;
 
         conn.build_transaction()
-            .run::<(), diesel::result::Error, _>(|conn| {
-                Box::pin(async move {
-                    for route_chunk in routes_pg.chunks(50) {
-                        catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
-                    }
-                    Ok(())
-                })
+            .run::<(), diesel::result::Error, _>(async move |conn| {
+                for route_chunk in routes_pg.chunks(50) {
+                    catenary::source_writers::insert_routes(conn, source_id, route_chunk).await?;
+                }
+                Ok(())
             })
             .await?;
     }
@@ -3329,7 +3386,12 @@ pub async fn gtfs_process_feed(
 
         let mut conn = conn_pool.get().await?;
 
-        catenary::source_writers::insert_feed_info(&mut conn, source_id, std::slice::from_ref(&feed_info_pg)).await?;
+        catenary::source_writers::insert_feed_info(
+            &mut conn,
+            source_id,
+            std::slice::from_ref(&feed_info_pg),
+        )
+        .await?;
     }
     //submit hull
 

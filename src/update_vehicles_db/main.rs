@@ -158,26 +158,21 @@ async fn main() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
 
                 let insert_for_this_file = conn
                     .build_transaction()
-                    .run::<(), diesel::result::Error, _>(|conn| {
-                        Box::pin(async move {
-                            diesel::delete(
-                                catenary::schema::gtfs::vehicles::table.filter(
-                                    catenary::schema::gtfs::vehicles::dsl::file_path
-                                        .eq(&cleaned_path_copy),
-                                ),
-                            )
-                            .execute(conn)
-                            .await?;
+                    .run::<(), diesel::result::Error, _>(async move |conn| {
+                        diesel::delete(catenary::schema::gtfs::vehicles::table.filter(
+                            catenary::schema::gtfs::vehicles::dsl::file_path.eq(&cleaned_path_copy),
+                        ))
+                        .execute(conn)
+                        .await?;
 
-                            for vehicle in vehicle_data {
-                                diesel::insert_into(catenary::schema::gtfs::vehicles::table)
-                                    .values(&vehicle)
-                                    .execute(conn)
-                                    .await?;
-                            }
+                        for vehicle in vehicle_data {
+                            diesel::insert_into(catenary::schema::gtfs::vehicles::table)
+                                .values(&vehicle)
+                                .execute(conn)
+                                .await?;
+                        }
 
-                            Ok(())
-                        }) as _
+                        Ok(())
                     })
                     .await;
 

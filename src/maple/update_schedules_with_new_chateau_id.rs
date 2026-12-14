@@ -19,7 +19,21 @@ pub async fn update_schedules_with_new_chateau_id(
     println!("Reassigning feed {} to Château {}", feed_id, new_chateau_id);
 
     let sources = catenary::source_writers::sources_except(conn, feed_id, &[]).await?;
-    for table in ["agencies", "routes", "shapes", "rail_map_corridors", "stops", "calendar", "calendar_dates", "feed_info", "trips_compressed", "itinerary_pattern", "itinerary_pattern_meta", "direction_pattern", "direction_pattern_meta"] {
+    for table in [
+        "agencies",
+        "routes",
+        "shapes",
+        "rail_map_corridors",
+        "stops",
+        "calendar",
+        "calendar_dates",
+        "feed_info",
+        "trips_compressed",
+        "itinerary_pattern",
+        "itinerary_pattern_meta",
+        "direction_pattern",
+        "direction_pattern_meta",
+    ] {
         catenary::source_writers::set_chateau(conn, table, &sources, new_chateau_id).await?;
     }
     // V2 chateau is still authoritative in itinerary metadata, so no payload rewrite.
