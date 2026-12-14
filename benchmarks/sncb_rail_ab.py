@@ -108,13 +108,17 @@ def prepare():
     metadata["sha256"] = digest(archive)
     (OUT / "input.json").write_text(json.dumps(metadata, indent=2))
     feed["urls"]["static_current"] = "http://127.0.0.1:8765/sncb.zip"
-    # Preserve the real feed definition but exclude unrelated downloads.
-    doc["feeds"] = [feed]
-    for operator in doc.get("operators", []):
-        operator["associated_feeds"] = [x for x in operator.get("associated_feeds", []) if x["feed_onestop_id"] == "f-sncb"]
-    fixture = WORK / "atlas/feeds"
-    fixture.mkdir(parents=True, exist_ok=True)
-    (fixture / manifest.name).write_text(json.dumps(doc))
+    # Maple requires a full Atlas (>200 feeds and >100 operators) before
+    # ingestion. Preserve the checked-out registry, including SNCB's realtime
+    # and operator associations; ONLY_FEED_ID restricts actual downloads.
+    assert os.environ.get("ONLY_FEED_ID") == "f-sncb", "benchmark requires SNCB-only ingestion"
+    assert os.environ.get("ONLY_FEED_IDS", "f-sncb").strip() == "f-sncb"
+    manifest.write_text(json.dumps(doc))
+    metadata["atlas_revision"] = subprocess.check_output(
+        ["git", "-C", "transitland-atlas", "rev-parse", "HEAD"], text=True
+    ).strip()
+    (OUT / "input.json").write_text(json.dumps(metadata, indent=2))
+    print("Using complete Atlas registry with only f-sncb scheduled for download.", flush=True)
     def tile(lon, lat, z):
         n = 2**z
         return int((lon+180)/360*n), int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
