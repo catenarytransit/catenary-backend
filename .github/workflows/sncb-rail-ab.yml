@@ -6,6 +6,7 @@ on:
       - 'src/maple/gtfs_ingestion_sequence/rail_map_corridors_into_postgres.rs'
       - 'src/birch/rail_mvt.rs'
       - 'benchmarks/sncb_rail_ab.py'
+      - 'benchmarks/sncb_display_ab.py'
       - 'benchmarks/sncb_rail_coverage.sql'
       - '.github/workflows/sncb-rail-ab.yml'
   workflow_dispatch:
@@ -70,6 +71,7 @@ jobs:
           mkdir -p benchmark-results
           git rev-parse HEAD > benchmark-results/revision.txt
           lscpu > benchmark-results/cpu.txt
+          python3 benchmarks/sncb_display_ab.py test
           cargo generate-lockfile
           cargo build --release --locked --bin maple
           cargo test --release --locked --bin maple rail_graph:: -- --nocapture
@@ -104,6 +106,7 @@ jobs:
             test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT EXISTS (SELECT 1 FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2)")" = t || { echo "::error::No active SNCB rail display corridors after import"; exit 1; }
             psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "SELECT scope,use_for_map,count(*) AS segments,sum(length_m) AS length_m,sum(ST_NPoints(linestring)) AS vertices FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query GROUP BY 1,2 ORDER BY 1,2" > "benchmark-results/$variant-corridors.csv"
             psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT unnest(routes) FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2 ORDER BY 1" > "benchmark-results/$variant-routes.txt"
+            export SNCB_TILE_VARIANT="$variant"
             export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
             cargo test --release --locked --bin birch rail_mvt::tests::sncb_overview_ab -- --ignored --exact --nocapture
             test -s "$SNCB_TILE_RESULTS"
@@ -113,6 +116,17 @@ jobs:
             cat "benchmark-results/$variant-coverage.csv"
           done
           diff -u benchmark-results/{baseline,candidate}-routes.txt
+          # C/D/E reuse the exact same candidate rows and encoder binary.
+          # The display sidecar is built only after candidate coverage is checked.
+          for variant in slim lod separated; do
+            if [[ "$variant" == separated ]]; then
+              SNCB_AB_DISPOSABLE_DB=1 python3 benchmarks/sncb_display_ab.py build | tee benchmark-results/separated-build.log
+            fi
+            export SNCB_TILE_VARIANT="$variant"
+            export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
+            cargo test --release --locked --bin birch rail_mvt::tests::sncb_overview_ab -- --ignored --exact --nocapture
+            test -s "$SNCB_TILE_RESULTS"
+          done
           python3 benchmarks/sncb_rail_ab.py report
       - uses: actions/upload-artifact@v4
         if: always()
