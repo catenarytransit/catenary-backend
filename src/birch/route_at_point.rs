@@ -26,6 +26,7 @@ struct RouteHit {
     chateau: String,
     route_id: String,
     colour: String,
+    text_color: String,
     name: String,
     route_type: i32,
 }
@@ -121,6 +122,7 @@ pub async fn routes_at_point(
             SELECT DISTINCT ON (h.chateau, ids.route_id)
                    h.chateau, ids.route_id,
                    COALESCE(NULLIF(r.color, ''), NULLIF(h.color, ''), 'FFFFFF') AS colour,
+                   COALESCE(NULLIF(r.text_color, ''), 'FFFFFF') AS text_color,
                    COALESCE(NULLIF(r.short_name, ''), NULLIF(r.long_name, ''),
                             NULLIF(h.route_label, ''), ids.route_id) AS name,
                    h.route_type::integer AS route_type,
@@ -134,7 +136,7 @@ pub async fn routes_at_point(
              WHERE ids.route_id IS NOT NULL AND ids.route_id <> ''
              ORDER BY h.chateau, ids.route_id, h.distance_m
         )
-        SELECT chateau, route_id, colour, name, route_type
+        SELECT chateau, route_id, colour, text_color, name, route_type
           FROM unique_routes
          ORDER BY distance_m, chateau, route_id
          LIMIT 32
@@ -188,6 +190,7 @@ pub async fn routes_at_point(
                     chateau: row.get("chateau"),
                     route_id: row.get("route_id"),
                     colour: row.get("colour"),
+                    text_color: row.get("text_color"),
                     name: row.get("name"),
                     route_type: row.get("route_type"),
                 })

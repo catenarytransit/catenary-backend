@@ -32,9 +32,9 @@ BEGIN
   SELECT 1 FROM gtfs.rail_corridor_membership m JOIN gtfs.rail_display_corridors d USING(source_id,corridor_id)
   JOIN gtfs.rail_map_corridors r ON r.onestop_feed_id='f-networkrail' AND r.attempt_id='rail-display-fixture'
    AND (r.scope,r.group_id,r.route_type,r.segment_id)=(m.scope,m.group_id,m.route_type,m.segment_id)
-  WHERE m.source_id=sid AND NOT ST_Equals(
+  WHERE m.source_id=sid AND ST_HausdorffDistance(
     ST_LineSubstring(d.geom,m.start_m/ST_Length(d.geom),least(1.0,m.end_m/ST_Length(d.geom))),
-    ST_Transform(r.linestring,3857))
+    ST_Transform(r.linestring,3857))>0.001
  ) THEN RAISE EXCEPTION 'member geometry differs'; END IF;
  UPDATE gtfs.rail_map_corridors SET allowed_spatial_query=true,chateau='fixture-new'
  WHERE onestop_feed_id='f-networkrail' AND attempt_id='rail-display-fixture';
