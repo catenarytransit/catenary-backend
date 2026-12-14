@@ -33,10 +33,17 @@ CREATE TABLE gtfs.ingested_static (
     ingestion_errored boolean, deleted boolean, ingest_end_unix_time_ms bigint,
     PRIMARY KEY (onestop_feed_id, attempt_id)
 );
+CREATE TABLE gtfs.source_registry (
+    source_id integer PRIMARY KEY, onestop_feed_id text NOT NULL, attempt_id text NOT NULL,
+    UNIQUE (onestop_feed_id, attempt_id)
+);
+INSERT INTO gtfs.source_registry VALUES
+    (1,'feed','old'), (2,'feed','current'), (3,'feed','incomplete'),
+    (4,'other-feed','current'), (5,'elsewhere','current'), (6,'noise','current');
 CREATE TABLE gtfs.trips_compressed (
-    chateau text, onestop_feed_id text, attempt_id text, trip_id text,
+    chateau text, source_id integer REFERENCES gtfs.source_registry, trip_id text,
     route_id text, trip_short_name text, itinerary_pattern_id text, direction_id boolean,
-    PRIMARY KEY (onestop_feed_id, attempt_id, trip_id)
+    PRIMARY KEY (source_id, trip_id)
 );
 CREATE INDEX trips_compressed_idx_chateau_id_trip_id ON gtfs.trips_compressed(chateau, trip_id);
 CREATE TABLE gtfs.routes (
@@ -99,11 +106,11 @@ INSERT INTO gtfs.ingested_static VALUES
     ('other-feed', 'current', true, true, false, false, false, 1),
     ('elsewhere', 'current', true, true, false, false, false, 5);
 INSERT INTO gtfs.trips_compressed VALUES
-    ('metro', 'feed', 'old', 'old-T', 'R', 'old trip', 'P', false),
-    ('metro', 'feed', 'current', 'T', 'R', 'current trip', 'P', true),
-    ('metro', 'feed', 'incomplete', 'incomplete-T', 'R', 'unfinished trip', 'P', false),
-    ('metro', 'other-feed', 'current', 'legacy-T', 'legacy-R', 'collision trip', 'P', false),
-    ('different-chateau', 'elsewhere', 'current', 'T', 'R', 'wrong chateau', 'P', false);
+    ('metro', 1, 'old-T', 'R', 'old trip', 'P', false),
+    ('metro', 2, 'T', 'R', 'current trip', 'P', true),
+    ('metro', 3, 'incomplete-T', 'R', 'unfinished trip', 'P', false),
+    ('metro', 4, 'legacy-T', 'legacy-R', 'collision trip', 'P', false),
+    ('different-chateau', 5, 'T', 'R', 'wrong chateau', 'P', false);
 INSERT INTO gtfs.routes VALUES
     ('metro', 'feed', 'old', 'old-R', 'old route', NULL, 'A', '000000', NULL, 2),
     ('metro', 'feed', 'current', 'R', 'current route', NULL, 'A', '123456', NULL, 2),
@@ -185,7 +192,7 @@ assert.equal((await query(trips,['metro',['T']]))[0][4],'current trip');
 console.log('PASS: raw chateau presentation, missing-trip fallback, timing provenance, sparse exceptions, geometry deduplication and fallback');
 
 await db.exec(`
-INSERT INTO gtfs.trips_compressed (chateau,onestop_feed_id,attempt_id,trip_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
+INSERT INTO gtfs.trips_compressed (chateau,source_id,trip_id) SELECT 'metro',6,'noise-'||g FROM generate_series(1,30000) g;
 INSERT INTO gtfs.routes (chateau,onestop_feed_id,attempt_id,route_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
 INSERT INTO gtfs.itinerary_pattern_meta (chateau,onestop_feed_id,attempt_id,itinerary_pattern_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
 INSERT INTO gtfs.direction_pattern_meta (chateau,onestop_feed_id,attempt_id,direction_pattern_id) SELECT 'metro','noise','current','noise-'||g FROM generate_series(1,30000) g;
