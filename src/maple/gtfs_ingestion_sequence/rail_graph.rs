@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Point = [f64; 2];
 const METRES_PER_DEGREE: f64 = 111_195.0;
 const CUT_EPSILON: f64 = 0.5;
-// Experimental, display-only supplement. The original overlap rules are unchanged.
+// Experimental, display-only representative matching. Route-level rules stay unchanged.
 const PARALLEL_RADIUS: f64 = 30.0;
 const PARALLEL_MIN_RUN: f64 = 1_000.0;
 const PARALLEL_SAMPLE: f64 = 10.0;
@@ -1009,8 +1009,8 @@ pub fn consolidate_routes(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
 }
 
 // Fixed representatives: match directly against existing source geometry,
- // record memberships as intervals, then split only once. No overlap-component
- // closure or recursive cut propagation is needed.
+// record memberships as intervals, then split only once. No overlap-component
+// closure or recursive cut propagation is needed.
 #[derive(Clone)]
 struct CoverageInterval {
     start: f64,
@@ -1313,22 +1313,11 @@ fn consolidate_impl(input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<
 }
 
 fn consolidate_impl_with_limits(
-    input: Vec<Edge>,
-    tolerance: f64,
-    route_first: bool,
-    max_cuts: usize,
-    max_work: usize,
-) -> Vec<Edge> {
-    consolidate_impl_mode(input, tolerance, route_first, max_cuts, max_work, false)
-}
-
-fn consolidate_impl_mode(
     mut input: Vec<Edge>,
     tolerance: f64,
     route_first: bool,
     max_cuts: usize,
     max_work: usize,
-    parallel: bool,
 ) -> Vec<Edge> {
     for e in &mut input {
         e.normalize();
@@ -1398,7 +1387,6 @@ fn consolidate_impl_mode(
     let mut common = Vec::new();
     let mut comparisons = 0usize;
     let mut station_candidates = 0usize;
-    let mut supplemental_overlaps = 0usize;
     for (i, a) in paths.iter().enumerate() {
         let include = |j: usize| {
             j > i
@@ -1431,25 +1419,7 @@ fn consolidate_impl_mode(
         }
         for j in nearby {
             comparisons += 1;
-            let ordinary = overlaps(a, &paths[j], i, j, tolerance);
-            if parallel && a.length().min(paths[j].length()) >= PARALLEL_MIN_RUN {
-                for candidate in overlaps_impl(a, &paths[j], i, j, PARALLEL_RADIUS, true) {
-                    // Both detectors orient pairs by the shorter path. Do not
-                    // introduce additional cuts for already-covered intervals.
-                    let covered = ordinary.iter().any(|o| {
-                        o.a == candidate.a && o.b == candidate.b
-                            && o.a0 <= candidate.a0 + PARALLEL_SAMPLE
-                            && o.a1 >= candidate.a1 - PARALLEL_SAMPLE
-                            && o.b0.min(o.b1) <= candidate.b0.min(candidate.b1) + PARALLEL_SAMPLE
-                            && o.b0.max(o.b1) >= candidate.b0.max(candidate.b1) - PARALLEL_SAMPLE
-                    });
-                    if !covered {
-                        common.push(candidate);
-                        supplemental_overlaps += 1;
-                    }
-                }
-            }
-            common.extend(ordinary);
+            common.extend(overlaps(a, &paths[j], i, j, tolerance));
         }
     }
     eprintln!(
@@ -1461,9 +1431,6 @@ fn consolidate_impl_mode(
         common.len(),
         started.elapsed().as_secs_f64()
     );
-    if parallel {
-        eprintln!("Rail graph supplemental parallel overlaps={supplemental_overlaps}");
-    }
     let mut cuts: Vec<Vec<Cut>> = edges
         .iter()
         .zip(&paths)
@@ -1585,8 +1552,6 @@ fn consolidate_impl_mode(
             .or_default();
         let matched = group.iter_mut().find(|(e, p)| {
             equivalent(&path, 0.0, path.length(), p, 0.0, p.length(), tolerance)
-                || (parallel && path.length().min(p.length()) >= PARALLEL_MIN_RUN
-                    && parallel_equivalent(&path, 0.0, path.length(), p, 0.0, p.length()))
                 || (e.from == e.to
                     && equivalent(&path, 0.0, path.length(), p, p.length(), 0.0, tolerance))
         });
