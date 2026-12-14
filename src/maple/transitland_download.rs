@@ -1173,19 +1173,16 @@ mod tests {
 
         let response = try_to_download("f-genentech", &client, url, &parsed_url).await;
 
-        match response {
-            Ok(resp) => {
+        let bytes = match response {
+            Ok(DownloadResult::Response(resp)) => {
                 println!("Response status: {}", resp.status());
                 assert!(resp.status().is_success());
-                let bytes = resp.bytes().await;
-                assert!(bytes.is_ok());
-                let len = bytes.unwrap().len();
-                println!("Downloaded {} bytes", len);
-                assert!(len > 1000);
+                resp.bytes().await.expect("Failed to read response body")
             }
-            Err(e) => {
-                panic!("Download failed: {:?}", e);
-            }
-        }
+            Ok(DownloadResult::WgetBytes(bytes)) => bytes,
+            Err(e) => panic!("Download failed: {:?}", e),
+        };
+        println!("Downloaded {} bytes", bytes.len());
+        assert!(bytes.len() > 1000);
     }
 }
