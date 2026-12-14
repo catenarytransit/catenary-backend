@@ -661,7 +661,7 @@ async fn fetch_chateau_intermediate(
     let trips_compressed_raw: Vec<catenary::models::CompressedTrip> = {
         let chateau_clone_trips = chateau.clone();
         let mut conn = pool.get().await.unwrap();
-        catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+        catenary::models::CompressedTrip::query()
             .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_clone_trips))
             .filter(catenary::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
             .select(catenary::models::CompressedTrip::as_select())

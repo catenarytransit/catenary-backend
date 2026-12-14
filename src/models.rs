@@ -84,11 +84,16 @@ pub struct ItineraryPatternMeta {
     pub row_count: i32,
 }
 
-#[derive(Queryable, Selectable, Insertable, Clone, Serialize, Deserialize, Debug)]
+// Keep the public/realtime payload unchanged across physical cutover.
+#[derive(Queryable, Selectable, Clone, Serialize, Deserialize, Debug)]
 #[diesel(table_name = crate::schema::gtfs::trips_compressed)]
 pub struct CompressedTrip {
+    #[diesel(select_expression = crate::schema::gtfs::source_registry::onestop_feed_id)]
+    #[diesel(select_expression_type = crate::schema::gtfs::source_registry::onestop_feed_id)]
     pub onestop_feed_id: String,
     pub trip_id: String,
+    #[diesel(select_expression = crate::schema::gtfs::source_registry::attempt_id)]
+    #[diesel(select_expression_type = crate::schema::gtfs::source_registry::attempt_id)]
     pub attempt_id: String,
     pub service_id: CompactString,
     pub trip_short_name: Option<CompactString>,
@@ -102,6 +107,18 @@ pub struct CompressedTrip {
     pub itinerary_pattern_id: String,
     pub route_id: String,
     pub start_time: u32,
+}
+
+impl CompressedTrip {
+    /// Direct physical trip read; resolve DTO provenance using only the
+    /// numeric registry key. Deploy after Stage 1 verification.
+    pub fn query() -> diesel::dsl::InnerJoin<
+        crate::schema::gtfs::trips_compressed::table,
+        crate::schema::gtfs::source_registry::table,
+    > {
+        use crate::schema::gtfs::{source_registry, trips_compressed};
+        trips_compressed::table.inner_join(source_registry::table)
+    }
 }
 
 #[derive(Queryable, Selectable, Insertable, Clone)]

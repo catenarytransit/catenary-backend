@@ -482,7 +482,7 @@ pub async fn fetch_stop_data_for_chateau(
 
                 async move {
                     let mut conn = pool.get().await.unwrap();
-                    let mut query = crate::schema::gtfs::trips_compressed::dsl::trips_compressed
+                    let mut query = crate::models::CompressedTrip::query()
                         .into_boxed()
                         .filter(crate::schema::gtfs::trips_compressed::chateau.eq(chateau))
                         .filter(
@@ -514,7 +514,7 @@ pub async fn fetch_stop_data_for_chateau(
             results.into_iter().flatten().collect::<Vec<_>>()
         } else {
             let mut conn2 = pool_for_schedule.get().await.unwrap();
-            let mut query = crate::schema::gtfs::trips_compressed::dsl::trips_compressed
+            let mut query = crate::models::CompressedTrip::query()
                 .into_boxed()
                 .filter(
                     crate::schema::gtfs::trips_compressed::chateau.eq(chateau_id_clone2.clone()),
