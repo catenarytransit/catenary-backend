@@ -64,7 +64,7 @@ VALUES (:'incoming_source_id'::integer,'same','service',NULL::text,NULL::boolean
     0::smallint,0::smallint,'metro',NULL::bytea,false,'p','r',46::oid);
 -- Fail at the writer boundary, before capturing a potentially incomplete
 -- parity baseline or running any migration scripts.
-DO $
+DO $precutover$
 BEGIN
     IF (SELECT count(*) FROM gtfs.trips_compressed)<>5 THEN
         RAISE EXCEPTION 'Expected five trips before backfill, got %',
@@ -79,7 +79,7 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Pre-cutover numeric writer failed to insert exact source trip';
     END IF;
-END $;
+END $precutover$;
 CREATE TEMP TABLE expected AS SELECT * FROM gtfs.legacy_trips_compressed;
 \set batch_size 2
 \ir ../../scripts/source_id_trips_compressed_backfill.sql
