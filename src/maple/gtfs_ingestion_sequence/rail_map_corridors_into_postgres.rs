@@ -139,16 +139,47 @@ fn colour_string(c: rgb::RGB<u8>) -> String {
     format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b)
 }
 
+fn nonempty_name(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|name| !name.is_empty())
+}
+
 fn label(route: &gtfs_structures::Route) -> String {
     rename_route_string(
-        route
-            .short_name
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .or(route.long_name.as_ref())
-            .cloned()
-            .unwrap_or_else(|| route.id.clone()),
+        nonempty_name(route.short_name.as_deref())
+            .or_else(|| nonempty_name(route.long_name.as_deref()))
+            .unwrap_or(&route.id)
+            .to_owned(),
     )
+}
+
+// Only these operator-map feeds use the operator name for their display label.
+// National Rail's explicitly named lines never enter the operator map:
+// combine_national_rail_route excludes them before the graph is built.
+fn operator_map_uses_agency_label(feed_id: &str) -> bool {
+    matches!(feed_id, "f-networkrail" | "f-trenitalia~netex" | "f-sncb")
+}
+
+/// A shared map corridor can carry several distinct passenger-facing names.
+/// Prefer short names, deduplicate timetable versions, and keep the output
+/// deterministic independently of the order of route IDs.
+fn shared_map_label<'a>(
+    operator_name: Option<&str>,
+    names: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> Option<String> {
+    if let Some(name) = nonempty_name(operator_name) {
+        return Some(name.to_owned());
+    }
+    let mut short = BTreeSet::new();
+    let mut long = BTreeSet::new();
+    for (short_name, long_name) in names {
+        if let Some(name) = nonempty_name(short_name) {
+            short.insert(rename_route_string(name.to_owned()));
+        } else if let Some(name) = nonempty_name(long_name) {
+            long.insert(rename_route_string(name.to_owned()));
+        }
+    }
+    let names = if short.is_empty() { long } else { short };
+    (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>().join(", "))
 }
 
 fn route_edges(
@@ -250,16 +281,7 @@ impl Writer<'_> {
                 continue;
             };
             let (bg, fg) = colour_correction::corrected_route_colours(self.feed, self.gtfs, route);
-            let route_label = if operator_display {
-                self.gtfs
-                    .agencies
-                    .iter()
-                    .find(|a| a.id.as_deref().unwrap_or_default() == agency.unwrap_or_default())
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| label(route))
-            } else {
-                label(route)
-            };
+            let route_label = label(route);
             let scope = if route_id.is_some() {
                 "route"
             } else {
@@ -528,7 +550,26 @@ pub async fn write_rail_map_corridors(
                 None,
                 group.colour.is_none(),
             );
+            // Geometry grouping and route membership are unchanged. Only
+            // the presentation label differs from the underlying route IDs.
+            let operator_name = if group.colour.is_none()
+                && operator_map_uses_agency_label(feed_id)
+            {
+                gtfs.agencies
+                    .iter()
+                    .find(|a| a.id.as_deref().unwrap_or_default()
+                        == group.agency.as_deref().unwrap_or_default())
+                    .map(|a| a.name.as_str())
+            } else {
+                None
+            };
             for row in &mut rows {
+                let names = row.routes.iter().flatten().filter_map(|id| {
+                    gtfs.routes.get(id).map(|r| (r.short_name.as_deref(), r.long_name.as_deref()))
+                });
+                if let Some(name) = shared_map_label(operator_name, names) {
+                    row.route_label = Some(name);
+                }
                 if let Some(colour) = &group.colour {
                     row.scope = "colour_map".to_owned();
                     row.group_id = if let Some(name) = &group.name {
@@ -537,11 +578,6 @@ pub async fn write_rail_map_corridors(
                         colour.clone()
                     };
                     row.use_for_map = true;
-                    if let Some(name) = &group.name {
-                        row.route_label = Some(name.clone());
-                    } else if row.routes.len() > 1 {
-                        row.route_label = Some(format!("{} routes", row.routes.len()));
-                    }
                     debug_assert_eq!(row.color.as_deref(), Some(colour.as_str()));
                 } else {
                     row.scope = "operator_map".to_owned();
@@ -604,8 +640,48 @@ pub async fn write_rail_map_corridors(
 mod tests {
     use super::{
         combine_for_map, combine_national_rail_route, consolidate_by_colour, consolidate_operator,
-        corridor_group,
+        corridor_group, operator_map_uses_agency_label, shared_map_label,
     };
+
+    #[test]
+    fn shared_corridor_labels_use_distinct_short_names() {
+        assert_eq!(
+            shared_map_label(None, [
+                (Some("IR 95"), Some("InterRegio")),
+                (Some("IC"), None),
+                (Some(" IR 95 "), None),
+                (Some("  "), Some("Unnamed service")),
+            ]).as_deref(),
+            Some("IC, IR 95")
+        );
+        assert_eq!(
+            shared_map_label(None, [(Some("RL7"), None), (Some("RL7"), None)]).as_deref(),
+            Some("RL7")
+        );
+        assert_eq!(
+            shared_map_label(None, [(Some(" "), Some("Regional Express"))]).as_deref(),
+            Some("Regional Express")
+        );
+        assert_eq!(shared_map_label(None, [(None, Some(" "))]), None);
+    }
+
+    #[test]
+    fn only_requested_operator_map_feeds_keep_operator_names() {
+        for feed in ["f-networkrail", "f-trenitalia~netex", "f-sncb"] {
+            assert!(operator_map_uses_agency_label(feed));
+        }
+        for feed in ["f-u0-switzerland", "f-u-nl", "f-sncf~fr", "f-oebb~at"] {
+            assert!(!operator_map_uses_agency_label(feed));
+        }
+        assert_eq!(
+            shared_map_label(Some("Great Western Railway"), [(Some("IC"), None)]).as_deref(),
+            Some("Great Western Railway")
+        );
+        assert_eq!(
+            shared_map_label(Some(" "), [(Some("IC"), None)]).as_deref(),
+            Some("IC")
+        );
+    }
 
     #[test]
     fn operator_graph_is_network_rail_and_trenitalia_only() {
