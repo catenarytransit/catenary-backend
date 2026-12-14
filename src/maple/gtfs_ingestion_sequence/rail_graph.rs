@@ -1054,6 +1054,16 @@ fn display_piece(edge: &Edge, path: &Path, start: f64, end: f64) -> Edge {
 // A lower-cost discovery pass locates candidates; the existing bidirectional
 // 10 m verification still decides whether to accept them.
 fn representative_overlaps(input: &Path, rep: &Path, id: usize) -> Vec<(f64, f64, f64, f64)> {
+    // Most local services are fully contained in a longer representative.
+    // Try both endpoint projections before scanning partial overlaps.
+    let end = input.length();
+    let project = |m| rep.nearest(input.point(m), PARALLEL_RADIUS, 0.0, rep.length(), Some(input.tangent(m)));
+    if let (Some(a),Some(b)) = (project(0.0),project(end)) {
+        if (b.measure-a.measure).abs() >= PARALLEL_MIN_RUN
+            && parallel_equivalent(input,0.0,end,rep,a.measure,b.measure) {
+            return vec![(0.0,end,a.measure,b.measure)];
+        }
+    }
     overlaps_impl(input, rep, usize::MAX, id, PARALLEL_RADIUS, true)
         .into_iter()
         .map(|o| {
@@ -1203,6 +1213,9 @@ pub fn consolidate_routes_parallel(input: Vec<Edge>, _tolerance: f64) -> Vec<Edg
                 candidates.push((id,a0,a1,b0,b1));
                 detected += 1;
             }
+            if candidates.last().is_some_and(|c| c.1 == 0.0 && c.2 == length) {
+                break;
+            }
         }
         candidates.sort_by(|a,b| (b.2-b.1).total_cmp(&(a.2-a.1))
             .then(a.0.cmp(&b.0)).then(a.1.total_cmp(&b.1)).then(a.3.total_cmp(&b.3)));
@@ -1249,20 +1262,21 @@ pub fn consolidate_routes_parallel(input: Vec<Edge>, _tolerance: f64) -> Vec<Edg
         }
         // Only unmatched geometry becomes a new immutable representative.
         // This prevents transitive snapping and retains all uncovered tails.
+        if remaining.as_slice() == [(0.0,length)] {
+            unmatched_m += length;
+            add_representative(edge,path,&mut reps,&mut index);
+            continue;
+        }
         for (lo,hi) in remaining {
             unmatched_m += hi-lo;
-            if lo == 0.0 && hi == length {
-                add_representative(edge.clone(), Path::new(edge.points.clone()).unwrap(), &mut reps, &mut index);
+            let piece = display_piece(&edge,&path,lo,hi);
+            if let Some(p) = Path::new(piece.points.clone()) {
+                add_representative(piece,p,&mut reps,&mut index);
             } else {
-                let piece = display_piece(&edge,&path,lo,hi);
-                if let Some(p) = Path::new(piece.points.clone()) {
-                    add_representative(piece,p,&mut reps,&mut index);
-                } else {
-                    // A tiny residual must not silently disappear.
-                    let mut piece = piece;
-                    piece.normalize();
-                    out.push(piece);
-                }
+                // A tiny residual must not silently disappear.
+                let mut piece = piece;
+                piece.normalize();
+                out.push(piece);
             }
         }
     }
@@ -1271,7 +1285,6 @@ pub fn consolidate_routes_parallel(input: Vec<Edge>, _tolerance: f64) -> Vec<Edg
     for rep in reps {
         emit_representative(rep,&mut out);
     }
-    out.sort_by_cached_key(Edge::id);
     // Different representatives can acquire identical output pieces after
     // slicing. Union exact IDs before the database primary key sees them.
     let mut unique: BTreeMap<String,Edge> = BTreeMap::new();
@@ -2143,5 +2156,78 @@ mod parallel_overlap_tests {
         assert!(overlaps_impl(&a, &far, 0, 1, PARALLEL_RADIUS, true).is_empty());
         let crossing = Path::new(vec![[4.02, 49.98], [4.02, 50.02]]).unwrap();
         assert!(overlaps_impl(&a, &crossing, 0, 1, PARALLEL_RADIUS, true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod representative_tests {
+    use super::*;
+    fn edge(route: &str, points: Vec<Point>) -> Edge {
+        Edge {
+            from: Endpoint::station(&format!("{route}-start")),
+            to: Endpoint::station(&format!("{route}-end")),
+            points,
+            routes: BTreeSet::from([route.to_owned()]),
+            source_shape_id: Some(route.to_owned()),
+            source_shape_ids: BTreeSet::from([route.to_owned()]),
+            pattern_length_m: 5000.0,
+            generated: false,
+            opaque: false,
+        }
+    }
+    #[test]
+    fn contained_parallel_reversed_path_has_exact_memberships_and_provenance() {
+        let a = edge("a",vec![[4.0,50.0],[4.08,50.0]]);
+        let b = edge("b",vec![[4.06,50.0001],[4.02,50.0001]]);
+        let out = consolidate_routes_parallel(vec![a,b],100.0);
+        let shared: Vec<_> = out.iter().filter(|e| e.routes.len()==2).collect();
+        assert_eq!(shared.len(),1);
+        assert_eq!(shared[0].source_shape_ids,BTreeSet::from(["a".to_owned(),"b".to_owned()]));
+        assert!(shared[0].length()>2500.0);
+        assert!(out.iter().filter(|e| e.routes.contains("b")).all(|e| e.routes.contains("a")));
+        assert!(out.iter().all(|e| e.points.iter().all(|p| p[1]==50.0)));
+    }
+    #[test]
+    fn exact_short_reversed_geometry_is_deduplicated() {
+        let a=edge("a",vec![[4.0,50.0],[4.001,50.0]]);
+        let b=edge("b",vec![[4.001,50.0],[4.0,50.0]]);
+        let out=consolidate_routes_parallel(vec![a,b],100.0);
+        assert_eq!(out.len(),1);
+        assert_eq!(out[0].routes.len(),2);
+    }
+    #[test]
+    fn fixed_representative_prevents_transitive_drift() {
+        let a=edge("a",vec![[4.0,50.0],[4.09,50.0]]);
+        let b=edge("b",vec![[4.01,50.00020],[4.08,50.00020]]);
+        let c=edge("c",vec![[4.02,50.00040],[4.07,50.00040]]);
+        let out=consolidate_routes_parallel(vec![c,b,a],100.0);
+        assert!(out.iter().any(|e| e.routes.contains("a") && e.routes.contains("b")));
+        assert!(out.iter().any(|e| e.routes.contains("c")));
+        assert!(!out.iter().any(|e| e.routes.contains("a") && e.routes.contains("c")));
+    }
+    #[test]
+    fn uncovered_branch_and_short_parallel_track_survive() {
+        let a=edge("a",vec![[4.0,50.0],[4.1,50.0]]);
+        let b=edge("b",vec![[4.01,50.0001],[4.05,50.0001],[4.055,50.01]]);
+        let c=edge("c",vec![[4.02,50.00015],[4.025,50.00015]]);
+        let out=consolidate_routes_parallel(vec![a,b,c],100.0);
+        assert!(out.iter().any(|e| e.routes.contains("a") && e.routes.contains("b")));
+        assert!(out.iter().any(|e| e.routes.contains("b") && !e.routes.contains("a")
+            && e.points.iter().any(|p| p[1]>50.005)));
+        assert!(out.iter().any(|e| e.routes.len()==1 && e.routes.contains("c")));
+    }
+    #[test]
+    fn sweep_reference_counts_preserve_overlapping_same_route_intervals() {
+        let e=edge("a",vec![[4.0,50.0],[4.09,50.0]]);
+        let path=Path::new(e.points.clone()).unwrap();
+        let coverage=vec![
+            CoverageInterval{start:1000.0,end:3000.0,routes:BTreeSet::from(["b".into()]),shapes:BTreeSet::from(["b".into()])},
+            CoverageInterval{start:2000.0,end:4000.0,routes:BTreeSet::from(["b".into()]),shapes:BTreeSet::from(["b".into()])},
+        ];
+        let mut out=Vec::new();
+        emit_representative(Representative{edge:e,path,coverage},&mut out);
+        let shared: Vec<_>=out.iter().filter(|e|e.routes.contains("b")).collect();
+        assert_eq!(shared.len(),1);
+        assert!((shared[0].length()-3000.0).abs()<1.0);
     }
 }
