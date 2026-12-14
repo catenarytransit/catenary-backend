@@ -283,7 +283,7 @@ impl Mode {
 
 // Keep selection and clipping identical for the native and Rust encoders.
 fn segment_sql(mode: Mode, z: u8) -> String {
-    segment_sql_with_geometry(mode, z, false)
+    display_segment_sql(mode, z, false)
 }
 
 fn geometry_wrapper(native: bool) -> (&'static str, &'static str) {
@@ -322,6 +322,27 @@ WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
 "#
     )
 }
+// Production map tiles use the display read model at every zoom.
+fn display_segment_sql(mode: Mode, z: u8, native: bool) -> String {
+    let (prefix, suffix) = geometry_wrapper(native);
+    let predicate = mode.predicate("s");
+    let lod = if z <= 9 { "geom_z9" } else if z <= 11 { "geom_z11" } else { "geom" };
+    format!(r#"
+SELECT s.onestop_feed_id, s.chateau, coalesce(s.original_segment_id,s.corridor_id) AS shape_id,
+       coalesce(s.original_segment_id,s.corridor_id) AS segment_id,
+       s.route_id, s.agency_id, s.scope, s.group_id,
+       s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
+       s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
+       s.text_color, s.route_label, s.stop_to_stop_generated, NULL::text AS route_members,
+       CASE WHEN s.original_segment_id IS NULL THEN 'display' ELSE 'segment' END AS geometry_type,
+       {prefix}ST_CollectionExtract(ST_AsMVTGeom(
+           s.{lod}, ST_TileEnvelope($1,$2,$3),4096,64,true),2){suffix} AS geom
+FROM gtfs.rail_display_corridors s
+WHERE s.allowed_spatial_query AND ({predicate})
+  AND s.{lod} && ST_TileEnvelope($1,$2,$3,margin => 64.0/4096)
+"#)
+}
+
 fn original_sql(mode: Mode) -> String {
     original_sql_with_geometry(mode, false)
 }
@@ -349,8 +370,14 @@ WHERE s.allowed_spatial_query AND ({predicate}) AND NOT s.rail_segmented
 // layer and a shared protobuf dictionary. All existing public properties
 // remain available; slimming the schema requires a separate client migration.
 fn native_overview_sql(mode: Mode, z: u8) -> String {
+    native_overview_sql_for(mode, z, true)
+}
+
+fn native_overview_sql_for(mode: Mode, z: u8, display: bool) -> String {
     debug_assert!(z <= NATIVE_MVT_MAX_ZOOM && use_original_shapes(z));
-    let segments = segment_sql_with_geometry(mode, z, true);
+    let segments = if display { display_segment_sql(mode, z, true) }
+        else { segment_sql_with_geometry(mode, z, true) };
+    let geometry_type = if display { "geometry_type" } else { "'segment'::text AS geometry_type" };
     let originals = original_sql_with_geometry(mode, true);
     format!(
         r#"
@@ -365,7 +392,7 @@ FROM (
     SELECT onestop_feed_id, chateau, shape_id, color, text_color, route_label,
            array_to_json(array_remove(coalesce(routes, ARRAY[]::text[]), NULL))::text AS routes,
            route_type::bigint AS route_type, stop_to_stop_generated,
-           'segment'::text AS geometry_type, route_members, segment_id,
+           {geometry_type}, route_members, segment_id,
            route_id, agency_id, scope, group_id, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id,
            CASE WHEN length_m > '-Infinity'::float8 AND length_m < 'Infinity'::float8
@@ -455,7 +482,7 @@ fn encode_row(
     ));
     props.push((
         "geometry_type",
-        Property::Text(if segment { "segment" } else { "original" }.into()),
+        Property::Text(if segment { row.try_get::<String, _>("geometry_type")? } else { "original".into() }),
     ));
     if segment {
         if let Some(v) = row.try_get::<Option<String>, _>("route_members")? {
@@ -609,7 +636,7 @@ mod tests {
     // Experimental SQL is confined to this ignored benchmark. Production
     // endpoints and cache keys remain untouched.
     fn experiment_sql(z: u8, variant: &str) -> String {
-        let mut sql = native_overview_sql(Mode::Rail, z);
+        let mut sql = native_overview_sql_for(Mode::Rail, z, false);
         if matches!(variant, "baseline" | "candidate") {
             return sql;
         }
@@ -700,7 +727,7 @@ mod tests {
 
     #[test]
     fn experiment_sql_keeps_baseline_and_isolates_display() {
-        assert_eq!(experiment_sql(5,"baseline"),native_overview_sql(Mode::Rail,5));
+        assert_eq!(experiment_sql(5,"baseline"),native_overview_sql_for(Mode::Rail,5,false));
         let c = experiment_sql(5,"slim");
         assert!(c.contains("NULL::text AS route_members"));
         assert!(!c.contains("sncb_ab."));
@@ -808,9 +835,9 @@ mod tests {
         for mode in [Mode::Rail, Mode::Local] {
             for z in [12, 13, 14, 15, 22] {
                 let sql = segment_sql(mode, z);
-                assert!(sql.contains("gtfs.rail_map_corridors"));
-                assert!(sql.contains("ST_Transform(s.linestring,3857)"));
-                assert!(sql.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
+                assert!(sql.contains("gtfs.rail_display_corridors"));
+                assert!(sql.contains("s.geom, ST_TileEnvelope"));
+                assert!(sql.contains("s.geom && ST_TileEnvelope"));
                 assert!(!sql.contains("f-networkrail"));
                 assert!(!sql.contains("geom_z11"));
             }
@@ -828,10 +855,10 @@ mod tests {
                 let sql = native_overview_sql(mode, z);
                 assert_eq!(sql.matches("ST_AsMVT(q,").count(), 1);
                 assert!(sql.contains("UNION ALL"));
-                assert!(sql.contains("gtfs.rail_map_corridors"));
+                assert!(sql.contains("gtfs.rail_display_corridors"));
                 assert!(sql.contains("gtfs.shapes"));
                 assert!(sql.contains("NOT s.rail_segmented"));
-                assert!(sql.contains("s.allowed_spatial_query AND s.use_for_map"));
+                assert!(sql.contains("s.allowed_spatial_query AND"));
                 assert!(sql.contains("margin => 64.0/4096"));
                 assert!(sql.contains(if z <= 9 { "s.geom_z9" } else { "s.geom_z11" }));
                 assert!(sql.contains(&mode.predicate("s")));

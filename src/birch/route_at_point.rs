@@ -85,15 +85,20 @@ pub async fn routes_at_point(
              ORDER BY s.linestring <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)
              LIMIT 256
         ), corridor_candidates AS MATERIALIZED (
-            -- National Rail raw shapes are no longer in the spatial map
-            -- indexes. Hit-test displayed corridors and their route memberships.
+            -- Contracted display features deliberately omit chain-wide routes. The
+            -- indexed attributed segments retain the exact local membership.
             SELECT s.chateau, s.onestop_feed_id, s.attempt_id,
                    s.routes, s.route_type, s.route_label, s.color, s.linestring
               FROM gtfs.rail_map_corridors AS s
              WHERE (($10::boolean AND s.route_type = 2)
                     OR ($9::boolean AND s.route_type IN (0,1,5,7,12)))
-               AND s.onestop_feed_id = 'f-networkrail'
                AND s.allowed_spatial_query AND s.use_for_map
+               AND EXISTS (
+                   SELECT 1 FROM gtfs.source_registry src
+                   JOIN gtfs.rail_corridor_membership m USING(source_id)
+                   WHERE src.onestop_feed_id=s.onestop_feed_id AND src.attempt_id=s.attempt_id
+                     AND (m.scope,m.group_id,m.route_type,m.segment_id)=(s.scope,s.group_id,s.route_type,s.segment_id)
+               )
                AND s.linestring && ST_MakeEnvelope($3, $4, $5, $6, 4326)
              ORDER BY s.linestring <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)
              LIMIT 256

@@ -8,6 +8,8 @@ on:
       - 'benchmarks/sncb_rail_ab.py'
       - 'benchmarks/sncb_display_ab.py'
       - 'benchmarks/sncb_rail_coverage.sql'
+      - 'migrations/**rail_display_corridors/**'
+      - 'tests/sql/rail_display_corridors_fixture.sql'
       - '.github/workflows/sncb-rail-ab.yml'
   workflow_dispatch:
 permissions:
@@ -92,6 +94,7 @@ jobs:
             dropdb --if-exists -h localhost -U postgres catenary
             createdb -h localhost -U postgres -T template_postgis catenary
             diesel migration run
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f tests/sql/rail_display_corridors_fixture.sql
             export GTFS_ZIP_TEMP="$PWD/temp/gtfs_zip-$variant"
             export GTFS_UNCOMPRESSED_TEMP="$PWD/temp/gtfs_uncompressed-$variant"
             mkdir -p "$GTFS_ZIP_TEMP" "$GTFS_UNCOMPRESSED_TEMP"
