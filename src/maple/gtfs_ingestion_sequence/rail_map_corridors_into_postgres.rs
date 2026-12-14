@@ -293,11 +293,13 @@ impl Writer<'_> {
             if !length_m.is_finite() || length_m <= 0.0 {
                 continue;
             }
-            let route_members = serde_json::Value::Array(edge.routes.iter().filter_map(|id| {
+            let route_members = if self.feed == "f-trenitalia~netex" {
+                serde_json::json!([])
+            } else { serde_json::Value::Array(edge.routes.iter().filter_map(|id| {
                 let r = self.gtfs.routes.get(id)?;
                 let (bg,fg) = colour_correction::corrected_route_colours(self.feed,self.gtfs,r);
                 Some(serde_json::json!({"route_id":id,"route_label":label(r),"short_name":r.short_name,"long_name":r.long_name,"color":colour_string(bg),"text_color":colour_string(fg),"agency_id":operator_id(self.gtfs,r)}))
-            }).collect());
+            }).collect()) };
             rows.push(RailMapCorridor {
                 onestop_feed_id: self.feed.to_owned(),
                 attempt_id: self.attempt.to_owned(),
@@ -308,7 +310,11 @@ impl Writer<'_> {
                 route_id: route_id.map(str::to_owned),
                 agency_id: agency.map(str::to_owned),
                 route_type,
-                routes: edge.routes.into_iter().map(Some).collect(),
+                routes: if self.feed == "f-trenitalia~netex" {
+                    Vec::new()
+                } else {
+                    edge.routes.into_iter().map(Some).collect()
+                },
                 route_members,
                 source_shape_ids: edge.source_shape_ids.into_iter().map(Some).collect(),
                 route_label: Some(route_label),
@@ -419,6 +425,8 @@ pub async fn write_rail_map_corridors(
     let mut count = 0usize;
     let mut skipped = 0usize;
     let build_operator = consolidate_operator(feed_id);
+    let operator_only = feed_id == "f-trenitalia~netex";
+    let mut covered_operator_routes = BTreeSet::new();
     for (group, mut routes) in grouped {
         routes.sort_by(|a, b| a.id.cmp(&b.id));
         println!(
@@ -457,6 +465,13 @@ pub async fn write_rail_map_corridors(
                 // reuse the consolidated display graph below.
                 if build_operator && feed_id != "f-trenitalia~netex" {
                     operator_edges.extend(edges.iter().cloned());
+                }
+                if operator_only {
+                    if let Some(geometry) = display_geometry {
+                        display_route_ids.push(route.id.clone());
+                        display_edges.extend(geometry);
+                    }
+                    continue;
                 }
                 let agency = operator_id(gtfs, route);
                 let rows = writer.rows(
@@ -532,17 +547,13 @@ pub async fn write_rail_map_corridors(
                 display_edges
             };
             let edges = rail_graph::consolidate_routes(display_edges, tolerance);
-            if feed_id == "f-trenitalia~netex" {
-                let rows = writer.rows(
-                    edges.clone(),
-                    group.route_type,
-                    group.agency.as_deref(),
-                    None,
-                    false,
-                );
-                count += rows.len();
-                insert_rows(&mut conn, source_id, &rows).await?;
-            }
+            // Keep membership only transiently to determine raw-shape coverage.
+            let operator_represented: BTreeSet<String> = if operator_only {
+                edges.iter().filter(|edge| !edge.generated && edge.length().is_finite()
+                    && edge.length() > 0.0).flat_map(|edge| edge.routes.iter().cloned()).collect()
+            } else {
+                BTreeSet::new()
+            };
             let mut rows = writer.rows(
                 edges,
                 group.route_type,
@@ -589,10 +600,20 @@ pub async fn write_rail_map_corridors(
                 .iter()
                 .flat_map(|row| row.routes.iter().filter_map(|id| id.as_deref()))
                 .collect();
-            display_route_ids.retain(|id| represented.contains(id.as_str()));
+            display_route_ids.retain(|id| {
+                if operator_only {
+                    operator_represented.contains(id)
+                } else {
+                    represented.contains(id.as_str())
+                }
+            });
             if !rows.is_empty() {
                 count += rows.len();
                 insert_rows(&mut conn, source_id, &rows).await?;
+                if operator_only {
+                    covered_operator_routes.extend(display_route_ids);
+                    continue;
+                }
                 diesel::sql_query("SELECT gtfs.source_hide_corridor_routes($1,$2)")
                     .bind::<diesel::sql_types::Integer, _>(source_id)
                     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(
@@ -602,6 +623,17 @@ pub async fn write_rail_map_corridors(
                     .await?;
             }
         }
+    }
+    if operator_only {
+        // Unresolved routes retain raw fallback; never persist route-scope rows.
+        let covered: Vec<String> = covered_operator_routes.into_iter().collect();
+        diesel::sql_query("SELECT gtfs.source_set_operator_shape_coverage($1,$2)")
+            .bind::<diesel::sql_types::Integer, _>(source_id)
+            .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&covered)
+            .execute(&mut conn)
+            .await?;
+        println!("Rail corridors {feed_id}: {count} operator map rows");
+        return Ok(());
     }
     independent.sort_by(|a, b| a.id.cmp(&b.id));
     for batch in independent.chunks(workers) {
