@@ -597,6 +597,36 @@ pub(super) async fn build_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Benchmark the real production encoder, deliberately bypassing tile cache.
+    #[tokio::test]
+    #[ignore = "requires imported SNCB PostGIS fixture"]
+    async fn sncb_overview_ab() {
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let coords = std::env::var("SNCB_TILE_COORDS").unwrap();
+        let tiles: Vec<(u8,u32,u32)> = coords.lines().map(|line| {
+            let v: Vec<u32> = line.split(',').map(|s| s.parse().unwrap()).collect();
+            (v[0] as u8, v[1], v[2])
+        }).collect();
+        assert!(!tiles.is_empty());
+        let mut rows = Vec::new();
+        for round in 0..4 {
+            for &(z,x,y) in &tiles {
+                let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
+                let start = std::time::Instant::now();
+                let bytes = encode_native_overview(&mut conn, Mode::Rail, z,x,y,simplification).await.unwrap();
+                let nanos = start.elapsed().as_nanos() as u64;
+                let tile = Tile::decode(bytes.as_slice()).unwrap();
+                let features: usize = tile.layers.iter().map(|l| l.features.len()).sum();
+                if round != 0 {
+                    rows.push(serde_json::json!({"z":z,"x":x,"y":y,"round":round,"ns":nanos,"bytes":bytes.len(),"features":features}));
+                }
+            }
+        }
+        assert!(rows.iter().any(|r| r["features"].as_u64().unwrap() > 0));
+        std::fs::write(std::env::var("SNCB_TILE_RESULTS").unwrap(), serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+    }
+
     fn line(points: &[[f64; 2]]) -> Vec<u8> {
         let mut bytes = vec![1];
         bytes.extend(2u32.to_le_bytes());
