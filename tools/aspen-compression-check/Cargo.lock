@@ -333,9 +333,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "i24"
-version = "2.3.5"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e22122006ada38509ff99640386102f27a31e7f7239ae2151e30852f1741031"
+checksum = "8ce12389601a94b523caafc964d970637e2d6bd634fd61fa162c974d39dbc282"
 dependencies = [
  "bytemuck",
  "num-traits",
