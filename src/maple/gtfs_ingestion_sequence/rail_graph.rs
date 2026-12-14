@@ -547,7 +547,10 @@ fn parallel_equivalent(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64) -
                 if left.1 + right.1 + (right.0-left.0).abs() <= 2.0*PARALLEL_RADIUS {
                     return true;
                 }
-                if depth == 12 { return false; }
+                // Bound work on nearly threshold-parallel lines. Reject an
+                // uncertifiable sub-metre interval rather than spending
+                // unbounded time trying to prove equality at 30 m.
+                if depth == 5 { return false; }
                 let m = (left.0+right.0)*0.5;
                 let Some(p) = b.nearest(a.point(m),PARALLEL_RADIUS,lo,hi,None) else { return false; };
                 certify(a,b,left,(m,p.error),lo,hi,depth+1)
@@ -2180,6 +2183,22 @@ mod representative_tests {
         assert!(out.iter().any(|e| e.routes.contains("b") && !e.routes.contains("a")
             && e.points.iter().any(|p| p[1]>50.005)));
         assert!(out.iter().any(|e| e.routes.len()==1 && e.routes.contains("c")));
+    }
+    #[test]
+    fn dense_shared_trunk_avoids_component_wide_fallback() {
+        let base=edge("trunk",vec![[4.0,50.0],[4.12,50.0]]);
+        let baseline_length=base.length();
+        let mut input=vec![base];
+        for i in 0..64 {
+            let shift=i as f64*0.0001;
+            input.push(edge(&format!("route-{i}"),
+                vec![[4.01+shift,50.0001],[4.10-shift,50.0001]]));
+        }
+        let out=consolidate_routes_parallel(input,100.0);
+        assert!((out.iter().map(Edge::length).sum::<f64>()-baseline_length).abs()<1.0);
+        let represented:BTreeSet<_>=out.iter().flat_map(|e|e.routes.iter()).collect();
+        assert_eq!(represented.len(),65);
+        assert!(out.iter().all(|e| e.routes.contains("trunk")));
     }
     #[test]
     fn sweep_reference_counts_preserve_overlapping_same_route_intervals() {
