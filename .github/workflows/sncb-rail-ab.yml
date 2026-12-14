@@ -24,6 +24,7 @@ jobs:
       CXX: g++-14
       OSR_BUILD_JOBS: '2'
       ONLY_FEED_ID: f-sncb
+      ONLY_FEED_IDS: f-sncb
       NO_ELASTIC: 'true'
       USE_GIROLLE: 'false'
       THREADS_GTFS: '1'
@@ -81,7 +82,7 @@ jobs:
           trap 'kill "$server" || true' EXIT
           for i in {1..30}; do curl -fsI http://127.0.0.1:8765/sncb.zip && break; sleep 1; done
           curl -fsI http://127.0.0.1:8765/sncb.zip
-          export TRANSITLAND="$PWD/temp/sncb-ab/atlas"
+          export TRANSITLAND="$PWD/transitland-atlas"
           export SNCB_TILE_COORDS="$(cat benchmark-results/tiles.csv)"
           for variant in baseline candidate; do
             # Fresh databases prevent carryover from the prior ingestion.
@@ -95,7 +96,11 @@ jobs:
             if [[ "$variant" == candidate ]]; then export MAPLE_SNCB_PARALLEL_OVERLAP=1; fi
             # The prepared archive already has matched shapes. Do not rematch independently.
             SKIP_PFAEDLE=1 /usr/bin/time -v ./target/release/maple --no-elastic --transitland "$TRANSITLAND" 2>&1 | tee "benchmark-results/$variant-maple.log"
-            test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT EXISTS (SELECT 1 FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2)")" = t
+            # Maple may report success even if no feed was imported. Record
+            # actual imported sources and fail with a useful diagnostic.
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "SELECT onestop_feed_id, ingestion_successfully_finished, deleted FROM gtfs.ingested_static ORDER BY 1" > "benchmark-results/$variant-imports.csv"
+            test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT onestop_feed_id FROM gtfs.ingested_static WHERE ingestion_successfully_finished AND NOT deleted ORDER BY 1")" = f-sncb || { echo "::error::Expected only a successful SNCB import"; cat "benchmark-results/$variant-imports.csv"; exit 1; }
+            test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT EXISTS (SELECT 1 FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2)")" = t || { echo "::error::No active SNCB rail display corridors after import"; exit 1; }
             psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "SELECT scope,use_for_map,count(*) AS segments,sum(length_m) AS length_m,sum(ST_NPoints(linestring)) AS vertices FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query GROUP BY 1,2 ORDER BY 1,2" > "benchmark-results/$variant-corridors.csv"
             psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT unnest(routes) FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2 ORDER BY 1" > "benchmark-results/$variant-routes.txt"
             export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
