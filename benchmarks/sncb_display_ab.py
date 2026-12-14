@@ -37,14 +37,24 @@ def length(points):
 def chains(edges):
     """Consume each edge once; contract exact-coordinate degree-two chains.
 
-    The degree counts all selected edges, including differently styled ones.
+    The degree counts all noncollapsed edges, including differently styled ones.
     Never connect merely nearby endpoints, nor infer a junction at a crossing.
     The original row identity and orientation are kept for each interval.
     """
     incidence = defaultdict(list)
+    lengths = []
     for i, e in enumerate(edges):
         p = e["points"]
-        assert len(p) >= 2 and all(math.isfinite(v) for q in p for v in q)
+        if len(p) < 2 or not all(len(q) == 2 and all(math.isfinite(v) for v in q) for q in p):
+            raise ValueError(f"Invalid display geometry for {e['key']!r}")
+        m = length(p)
+        if not math.isfinite(m):
+            raise ValueError(f"Nonfinite display length for {e['key']!r}: {m}")
+        lengths.append(m)
+        # A collapsed source corridor still owns route membership, but it is
+        # not a physical edge and must not change the degree at its endpoint.
+        if m == 0:
+            continue
         incidence[p[0]].append((i, 0))
         incidence[p[-1]].append((i, 1))
     links = [[None, None] for _ in edges]
@@ -56,8 +66,13 @@ def chains(edges):
             links[a][sa] = (b, sb)
             links[b][sb] = (a, sa)
     used = set()
-    lengths = [length(e["points"]) for e in edges]
-    assert all(m > 0 and math.isfinite(m) for m in lengths)
+    # Emit each collapsed corridor independently with its exact source key.
+    # It has one point measure, no drawable extent and no graph neighbours.
+    for i, m in enumerate(lengths):
+        if m == 0:
+            e = edges[i]
+            used.add(i)
+            yield e["style"], e["points"], [(e["key"], 0.0, 0.0, False)]
     # First traverse from real boundaries, then closed cycles and residual
     # pieces after size limits. A single input edge is never truncated.
     for boundary in (True, False):
@@ -81,6 +96,7 @@ def chains(edges):
                     e = edges[i]
                     p = e["points"] if side == 0 else e["points"][::-1]
                     if points and (total + lengths[i] > MAX_LENGTH
+                                   or total + lengths[i] == total
                                    or len(points) + len(p) - 1 > MAX_VERTICES):
                         break
                     assert e["style"] == style
@@ -143,6 +159,8 @@ def load():
         for key, start, end, reverse in members:
             intervals.append((cid, *key, start, end, reverse))
     assert len(intervals) == len(edges) and len(display) <= len(edges)
+    zero_length_segments = sum(start == end for _, _, _, _, start, end, _ in intervals)
+    print(f"Collapsed source corridors retained as membership-only rows: {zero_length_segments}")
     psql("""
         CREATE SCHEMA sncb_ab;
         CREATE TABLE sncb_ab.display_corridors (
@@ -153,9 +171,9 @@ def load():
             stop_to_stop_generated boolean,
             geom geometry(LineString,3857) NOT NULL,
             geom_z9 geometry(LineString,3857) GENERATED ALWAYS AS
-                (ST_Simplify(geom,75.0,true)) STORED,
+                (CASE WHEN ST_Length(geom)>0 THEN ST_Simplify(geom,75.0,true) END) STORED,
             geom_z11 geometry(LineString,3857) GENERATED ALWAYS AS
-                (ST_Simplify(geom,20.0,true)) STORED
+                (CASE WHEN ST_Length(geom)>0 THEN ST_Simplify(geom,20.0,true) END) STORED
         );
         CREATE TABLE sncb_ab.membership_intervals (
             corridor_id text NOT NULL REFERENCES sncb_ab.display_corridors,
@@ -163,7 +181,7 @@ def load():
             start_m double precision NOT NULL, end_m double precision NOT NULL,
             reversed boolean NOT NULL,
             PRIMARY KEY(attempt_id,group_id,segment_id),
-            CHECK(start_m >= 0 AND end_m > start_m)
+            CHECK(start_m >= 0 AND end_m >= start_m)
         );
         CREATE INDEX sncb_ab_membership_measure ON sncb_ab.membership_intervals
             (corridor_id,start_m,end_m);
@@ -209,32 +227,46 @@ def load():
             FROM gtfs.rail_map_corridors WHERE {FILTER}
         ), checks AS (
             SELECT s.segment_id, m.corridor_id,
-                   CASE WHEN m.corridor_id IS NOT NULL THEN
-                       ST_LineSubstring(d.geom,
-                           LEAST(1.0,m.start_m/ST_Length(d.geom)),
-                           LEAST(1.0,m.end_m/ST_Length(d.geom))) END AS piece,
+                   CASE WHEN ST_Length(d.geom)=0 THEN d.geom
+                        WHEN ST_Length(d.geom)>0 THEN
+                           ST_LineSubstring(d.geom,
+                               LEAST(1.0,m.start_m/ST_Length(d.geom)),
+                               LEAST(1.0,m.end_m/ST_Length(d.geom))) END AS piece,
                    s.geom AS expected, m.end_m-m.start_m AS measure_length,
-                   ST_Length(d.geom) AS chain_length, m.end_m
+                   ST_Length(d.geom) AS chain_length, m.start_m, m.end_m,
+                   m.reversed, d.geom_z9, d.geom_z11
             FROM detailed s
             LEFT JOIN sncb_ab.membership_intervals m USING(attempt_id,group_id,segment_id)
             LEFT JOIN sncb_ab.display_corridors d USING(corridor_id)
         )
         SELECT jsonb_build_object(
             'segments', count(*), 'unmapped',count(*) FILTER (WHERE corridor_id IS NULL),
-            'invalid_intervals',count(*) FILTER (WHERE piece IS NULL OR
-                ST_HausdorffDistance(piece,expected,0.25)>0.001 OR
-                abs(ST_Length(expected)-measure_length)>0.001 OR end_m>chain_length+0.001)
+            'invalid_intervals',count(*) FILTER (WHERE
+                CASE WHEN piece IS NULL THEN true
+                     WHEN ST_Length(expected)=0 THEN
+                         chain_length<>0 OR start_m<>0 OR end_m<>0 OR reversed OR
+                         geom_z9 IS NOT NULL OR geom_z11 IS NOT NULL OR
+                         COALESCE(ST_Distance(ST_StartPoint(piece),ST_StartPoint(expected))>0.001,true)
+                     ELSE
+                         chain_length<=0 OR measure_length<=0 OR
+                         COALESCE(ST_HausdorffDistance(piece,expected,0.25)>0.001,true) OR
+                         abs(ST_Length(expected)-measure_length)>0.001 OR end_m>chain_length+0.001
+                END)
         )::text FROM checks
     """, capture=True))
     assert verification == {"segments": len(edges), "unmapped": 0, "invalid_intervals": 0}, verification
     stats = json.loads(psql("""
         SELECT jsonb_build_object('display_corridors',count(*),
+            'renderable_display_corridors',count(*) FILTER (WHERE ST_Length(geom)>0),
+            'zero_length_corridors',count(*) FILTER (WHERE ST_Length(geom)=0),
             'vertices',sum(ST_NPoints(geom)),
-            'length_m',sum(ST_Length(ST_Transform(geom,4326)::geography)),
+            'length_m',COALESCE(sum(ST_Length(ST_Transform(geom,4326)::geography))
+                FILTER (WHERE ST_Length(geom)>0),0),
             'display_relation_bytes',pg_total_relation_size('sncb_ab.display_corridors'),
             'membership_relation_bytes',pg_total_relation_size('sncb_ab.membership_intervals'))::text
         FROM sncb_ab.display_corridors
     """, capture=True))
+    assert stats["zero_length_corridors"] == zero_length_segments, stats
     stats.update(verification, membership_intervals=len(intervals),
                  build_seconds=time.perf_counter()-started)
     (OUT / "separated-display.json").write_text(json.dumps(stats, indent=2))
@@ -260,6 +292,26 @@ class ChainTests(unittest.TestCase):
               self.edge("C",[(1,0),(1,1)]), self.edge("D",[(2.01,0),(3,0)]),
               self.edge("E",[(3,0),(4,0)],("other",))]
         self.assertEqual(len(list(chains(es))),5)
+
+    def test_collapsed_edges_keep_membership_without_blocking_contraction(self):
+        es = [self.edge("A",[(0,0),(1,0)]), self.edge("zero",[(1,0),(1,0)]),
+              self.edge("B",[(1,0),(2,0)]), self.edge("isolated",[(5,5),(5,5),(5,5)])]
+        out = list(chains(es))
+        self.assertEqual(len(out),3)
+        self.assertEqual(out[0], (("SNCB",), [(1,0),(1,0)], [(("zero",),0,0,False)]))
+        self.assertEqual(out[1], (("SNCB",), [(5,5),(5,5),(5,5)], [(("isolated",),0,0,False)]))
+        self.assertEqual(out[2], (("SNCB",), [(0,0),(1,0),(2,0)],
+                                  [(("A",),0,1,False),(("B",),1,2,False)]))
+
+    def test_all_collapsed_edges_and_nonfinite_input(self):
+        es = [self.edge("A",[(0,0),(0,0)]), self.edge("B",[(0,0),(0,0)])]
+        self.assertEqual(len(list(chains(es))),2)
+        with self.assertRaisesRegex(ValueError, "bad"):
+            list(chains([self.edge("bad",[(0,0),(math.inf,0)])]))
+
+    def test_positive_closed_edge_is_not_collapsed(self):
+        es = [self.edge("loop",[(0,0),(1,0),(0,0)])]
+        self.assertEqual(list(chains(es))[0][2],[(("loop",),0,2,False)])
 
     def test_crossing_is_not_noded(self):
         es = [self.edge("A",[(0,0),(2,2)]), self.edge("B",[(0,2),(2,0)])]
