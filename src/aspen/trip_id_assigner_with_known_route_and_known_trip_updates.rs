@@ -322,7 +322,7 @@ pub async fn assign_trips_for_dresden(
     let active_services_vec: Vec<String> = active_services.into_iter().collect();
 
     use catenary::schema::gtfs::trips_compressed::dsl as trip_dsl;
-    let trips = trip_dsl::trips_compressed
+    let trips = CompressedTrip::query()
         .filter(trip_dsl::chateau.eq("deutschland"))
         .filter(trip_dsl::route_id.eq_any(&active_routes_vec))
         .filter(trip_dsl::service_id.eq_any(&active_services_vec))

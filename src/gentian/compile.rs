@@ -1012,7 +1012,7 @@ fn compile_source(
         "
         SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,
                has_frequencies, frequencies
-        FROM gtfs.source_trips_compressed
+        FROM gtfs.trips_compressed
         WHERE source_id = $1
         ORDER BY itinerary_pattern_id, trip_id
     ",

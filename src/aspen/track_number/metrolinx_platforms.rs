@@ -521,7 +521,7 @@ pub async fn resolve_upexpress_departures(
         return Ok(Vec::new());
     }
     let trip_ids: Vec<String> = trip_ids.into_iter().collect();
-    let trips = trips_compressed::table
+    let trips = CompressedTrip::query()
         .filter(trips_compressed::chateau.eq(UP_CHATEAU))
         .filter(trips_compressed::trip_id.eq_any(&trip_ids))
         .select(CompressedTrip::as_select())

@@ -1309,13 +1309,13 @@ pub async fn new_rt_data(
             .collect::<Vec<&String>>();
         cpu_timings.add_since("trip_cache_prepare", cpu_started);
 
-        let trips = catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+        let trips = catenary::models::CompressedTrip::query()
             .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&chateau_id))
             .filter(
                 catenary::schema::gtfs::trips_compressed::dsl::trip_id
                     .eq_any(&trip_ids_to_lookup_to_hit),
             )
-            .load::<catenary::models::CompressedTrip>(conn)
+            .select(catenary::models::CompressedTrip::as_select()).load::<catenary::models::CompressedTrip>(conn)
             .await?;
 
         let trip_duration = trip_start.elapsed();
@@ -1359,7 +1359,7 @@ pub async fn new_rt_data(
 
                 if !sncf_train_nums.is_empty() {
                     let missing_sncf_trips =
-                        catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+                        catenary::models::CompressedTrip::query()
                             .filter(
                                 catenary::schema::gtfs::trips_compressed::dsl::chateau
                                     .eq(chateau_id),
@@ -1368,7 +1368,7 @@ pub async fn new_rt_data(
                                 catenary::schema::gtfs::trips_compressed::dsl::trip_short_name
                                     .eq_any(&sncf_train_nums),
                             )
-                            .load::<catenary::models::CompressedTrip>(conn)
+                            .select(catenary::models::CompressedTrip::as_select()).load::<catenary::models::CompressedTrip>(conn)
                             .await?;
 
                     let candidate_service_ids = missing_sncf_trips
@@ -1472,7 +1472,7 @@ pub async fn new_rt_data(
                     .collect::<Vec<String>>();
 
                 let mut query =
-                    catenary::schema::gtfs::trips_compressed::dsl::trips_compressed.into_boxed();
+                    catenary::models::CompressedTrip::query().into_boxed();
 
                 query = query
                     .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(chateau_id))
@@ -1489,7 +1489,7 @@ pub async fn new_rt_data(
                 }
 
                 let nyct_candidate_trips =
-                    query.load::<catenary::models::CompressedTrip>(conn).await?;
+                    query.select(catenary::models::CompressedTrip::as_select()).load::<catenary::models::CompressedTrip>(conn).await?;
 
                 let candidate_service_ids = nyct_candidate_trips
                     .iter()
