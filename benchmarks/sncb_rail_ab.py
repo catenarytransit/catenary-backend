@@ -138,7 +138,6 @@ def report():
     a,b = map(keyed, rows.values())
     assert a.keys() == b.keys() and a
     assert len(a) == len(rows["baseline"]) == len(rows["candidate"])
-    assert all((a[k]["features"] > 0) == (b[k]["features"] > 0) for k in a), "nonempty tile coverage differs"
     def p95(xs):
         return sorted(xs)[math.ceil(.95*len(xs))-1]
     lines = ["# SNCB parallel corridor A/B", "", "Identical GTFS archive and tile coordinates; 1 warmup + 3 measured runs per tile; native Birch encoder, no tile cache. Latencies include SQL round trip but not HTTP/network or client rendering.", "", "| Zoom | Tiles | Baseline bytes | Candidate bytes | Baseline features | Candidate features | Baseline p50 ms | Candidate p50 ms | Baseline p95 ms | Candidate p95 ms |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -172,32 +171,47 @@ def report():
         new = corridor_rows["candidate"].get(key, 0)
         delta = f"{(new / old - 1):+.2%}" if old else ("0%" if not new else "n/a")
         lines.append(f"| {key} | {old:,.0f} | {new:,.0f} | {delta} |")
-    # The final graph pass can reject an entire large connected component.
-    # Surface that failure rather than reporting a no-op as an optimization.
+    # Baseline still uses component propagation. The candidate instead
+    # assigns coverage directly to fixed representative intervals.
     import re
-    diagnostics = {}
-    for variant in ("baseline", "candidate"):
-        log = (OUT / f"{variant}-maple.log").read_text()
-        graph = re.findall(r"Rail graph: paths=(\d+) partitions=\d+ station_candidates=\d+ comparisons=(\d+) overlaps=(\d+) elapsed=([\d.]+)s", log)
-        cuts = re.findall(r"Rail graph cuts: components=(\d+) work=(\d+) cuts=(\d+) fallback_paths=(\d+) overlaps=(\d+) elapsed=([\d.]+)s", log)
-        assert graph and cuts, f"{variant}: missing rail graph diagnostics"
-        paths, comparisons, detected, seconds = graph[-1]
-        components, work, cut_count, fallback, retained, cut_seconds = cuts[-1]
-        supplemental = re.findall(r"Rail graph supplemental parallel overlaps=(\d+)", log)
-        diagnostics[variant] = {
-            "Final graph input paths": int(paths),
-            "Final graph candidate comparisons": int(comparisons),
-            "Detected overlaps": int(detected),
-            "Supplemental overlaps": int(supplemental[-1]) if supplemental else 0,
-            "Paths discarded by fallback": int(fallback),
-            "Overlaps surviving cut propagation": int(retained),
-            "Final graph overlap discovery (s)": float(seconds),
-            "Final graph cut propagation (s)": float(cut_seconds),
-        }
+    logs = {v: (OUT / f"{v}-maple.log").read_text() for v in ("baseline", "candidate")}
+    graph = re.findall(r"Rail graph: paths=(\d+) partitions=\d+ station_candidates=\d+ comparisons=(\d+) overlaps=(\d+) elapsed=([\d.]+)s", logs["baseline"])
+    cuts = re.findall(r"Rail graph cuts: components=(\d+) work=(\d+) cuts=(\d+) fallback_paths=(\d+) overlaps=(\d+) elapsed=([\d.]+)s", logs["baseline"])
+    reps = re.findall(r"Rail representative graph: input=(\d+) exact_merges=(\d+) representatives=(\d+) comparisons=(\d+) detected=(\d+) accepted=(\d+) matched_m=([\d.]+) unmatched_m=([\d.]+) output=(\d+) match_seconds=([\d.]+) elapsed=([\d.]+)", logs["candidate"])
+    assert graph and cuts and reps, "missing final graph diagnostics; experiment may not have run"
+    paths, comparisons, detected, seconds = graph[-1]
+    components, work, cut_count, fallback, retained, cut_seconds = cuts[-1]
+    inputs, exact, representatives, rep_comparisons, rep_detected, accepted, matched, unmatched, output, match_seconds, elapsed = reps[-1]
+    diagnostics = [
+        ("Final graph input paths", int(paths), int(inputs)),
+        ("Candidate comparisons", int(comparisons), int(rep_comparisons)),
+        ("Detected overlaps", int(detected), int(rep_detected)),
+        ("Accepted overlap intervals", int(retained), int(accepted)),
+        ("Paths discarded by component fallback", int(fallback), 0),
+        ("Exact geometry merges", None, int(exact)),
+        ("Fixed representatives", None, int(representatives)),
+        ("Matched input geometry (km, after exact dedup)", None, float(matched)/1000),
+        ("Unmatched input geometry (km, after exact dedup)", None, float(unmatched)/1000),
+        ("Matching/discovery time (s)", float(seconds), float(match_seconds)),
+        ("Rail consolidation time (s)", *[float(re.findall(r"rail consolidation took ([\d.]+)s", logs[v])[-1]) for v in ("baseline","candidate")]),
+    ]
     lines += ["", "## Final operator graph diagnostics", "", "| Metric | Baseline | Candidate |", "|---|---:|---:|"]
-    for key, old in diagnostics["baseline"].items():
-        new = diagnostics["candidate"][key]
-        lines.append(f"| {key} | {old:,} | {new:,} |")
+    for key, old, new in diagnostics:
+        def fmt(value):
+            return "n/a" if value is None else (f"{value:,.2f}" if isinstance(value,float) else f"{value:,}")
+        lines.append(f"| {key} | {fmt(old)} | {fmt(new)} |")
+    coverage = {}
+    for variant in ("baseline","candidate"):
+        with (OUT / f"{variant}-coverage.csv").open(newline="") as f:
+            coverage[variant], = list(csv.DictReader(f))
+    lines += ["", "## Sampled spatial route coverage (31 m geodesic tolerance)", "",
+              "| Metric | Baseline | Candidate |", "|---|---:|---:|"]
+    for key in ("samples","uncovered"):
+        lines.append(f"| {key} | {int(coverage['baseline'][key]):,} | {int(coverage['candidate'][key]):,} |")
+    assert int(coverage["baseline"]["samples"]) == int(coverage["candidate"]["samples"]) > 0, "route-level input sampling differs"
+    lost = sum(a[k]["features"] > 0 and b[k]["features"] == 0 for k in a if k[3] == 1)
+    gained = sum(a[k]["features"] == 0 and b[k]["features"] > 0 for k in a if k[3] == 1)
+    lines += ["", f"Previously nonempty tiles now empty: {lost}; newly nonempty tiles: {gained}."]
     if corridor_rows["candidate"]["Visible corridors (use_for_map)"] >= corridor_rows["baseline"]["Visible corridors (use_for_map)"]:
         lines += ["", "**No visible corridor count reduction.** Inspect fallback counts before treating latency changes as a successful optimization."]
     lines += ["", "Route coverage: see baseline/candidate-routes.txt. Full ingestion resource usage and fallback events remain in the Maple logs."]
@@ -207,6 +221,8 @@ def report():
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(text)
     print(text)
+    assert int(coverage["candidate"]["uncovered"]) == 0, "candidate lost sampled route geometry beyond 31 m"
+    assert lost == 0, "candidate lost nonempty tile coverage"
 
 if __name__ == "__main__":
     {"prepare": prepare, "report": report}[sys.argv[1]]()
