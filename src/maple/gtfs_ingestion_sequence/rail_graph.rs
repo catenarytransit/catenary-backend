@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Point = [f64; 2];
 const METRES_PER_DEGREE: f64 = 111_195.0;
 const CUT_EPSILON: f64 = 0.5;
+// Experimental, display-only supplement. The original overlap rules are unchanged.
+const PARALLEL_RADIUS: f64 = 30.0;
+const PARALLEL_MIN_RUN: f64 = 1_000.0;
+const PARALLEL_SAMPLE: f64 = 10.0;
 // Spatial partition size in degrees; matching uses metric halos per section.
 const PARTITION_DEGREES: f64 = 0.5;
 const SECTION_LENGTH_M: f64 = 2_000.0;
@@ -505,17 +509,68 @@ fn equivalent(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64, tolerance:
     })
 }
 
+// Check both traversals with ordered nearest projections instead of requiring
+// equal fractional arclength. Bound projection to the candidate subpath.
+fn parallel_equivalent(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64) -> bool {
+    fn directed(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64) -> bool {
+        let n = ((a1 - a0).abs() / PARALLEL_SAMPLE).ceil() as usize;
+        if n == 0 || n > 100_000 {
+            return false;
+        }
+        let sign = (b1 - b0).signum();
+        if sign == 0.0 {
+            return false;
+        }
+        let mut previous = b0;
+        for i in 0..=n {
+            let m = a0 + (a1 - a0) * i as f64 / n as f64;
+            let Some(p) = b.nearest(
+                a.point(m), PARALLEL_RADIUS, b0.min(b1), b0.max(b1), Some(a.tangent(m)),
+            ) else { return false; };
+            // Permit very small numerical reversals, but not jumps across loops.
+            if (p.measure - previous) * sign < -CUT_EPSILON
+                || (p.measure - previous).abs() > PARALLEL_SAMPLE * 3.0 + PARALLEL_RADIUS
+            {
+                return false;
+            }
+            if (i == 0 && (p.measure - b0).abs() > PARALLEL_RADIUS)
+                || (i == n && (p.measure - b1).abs() > PARALLEL_RADIUS)
+            {
+                return false;
+            }
+            previous = p.measure;
+        }
+        true
+    }
+    distance(a.point(a0), b.point(b0)) <= PARALLEL_RADIUS
+        && distance(a.point(a1), b.point(b1)) <= PARALLEL_RADIUS
+        && directed(a, a0, a1, b, b0, b1)
+        && directed(b, b0, b1, a, a0, a1)
+}
+
 /// Find common, ordered runs of geometry, not just identical station pairs.
 /// Samples of the shorter path plus projected endpoints make this work for
 /// express/local overlaps and branches diverging between stations.
 fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Overlap> {
+    overlaps_impl(a, b, ai, bi, tolerance, false)
+}
+
+fn overlaps_impl(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64, parallel: bool) -> Vec<Overlap> {
     if a.length() > b.length() {
-        return overlaps(b, a, bi, ai, tolerance);
+        return overlaps_impl(b, a, bi, ai, tolerance, parallel);
     }
     let al = a.length();
     let bl = b.length();
+    let matches = |a0: f64, a1: f64, b0: f64, b1: f64| {
+        if parallel {
+            (a1 - a0).abs().min((b1 - b0).abs()) >= PARALLEL_MIN_RUN
+                && parallel_equivalent(a, a0, a1, b, b0, b1)
+        } else {
+            equivalent(a, a0, a1, b, b0, b1, tolerance)
+        }
+    };
     for (b0, b1) in [(0.0, bl), (bl, 0.0)] {
-        if equivalent(a, 0.0, al, b, b0, b1, tolerance) {
+        if matches(0.0, al, b0, b1) {
             return vec![Overlap {
                 a: ai,
                 b: bi,
@@ -526,7 +581,8 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
             }];
         }
     }
-    let n = (al / (tolerance * 0.35).max(5.0)).ceil() as usize;
+    let step = if parallel { PARALLEL_SAMPLE } else { (tolerance * 0.35).max(5.0) };
+    let n = (al / step).ceil() as usize;
     if n > 100_000 {
         return Vec::new();
     }
@@ -546,7 +602,7 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
             // Full short spans may still be a genuine shared station interval.
             let full_short = a0 < CUT_EPSILON && al - a1 < CUT_EPSILON;
             if (a1 - a0 >= tolerance * 2.0 || full_short)
-                && equivalent(a, a0, a1, b, b0, b1, tolerance)
+                && matches(a0, a1, b0, b1)
             {
                 out.push(Overlap {
                     a: ai,
@@ -931,6 +987,11 @@ pub fn consolidate_routes(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
     consolidate_impl(input, tolerance, true)
 }
 
+/// Opt-in supplement for operator display graphs.
+pub fn consolidate_routes_parallel(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
+    consolidate_impl_mode(input, tolerance, true, MAX_CUTS_PER_PATH, MAX_COMPONENT_CUT_WORK, true)
+}
+
 fn consolidate_impl(input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<Edge> {
     consolidate_impl_with_limits(
         input,
@@ -942,11 +1003,22 @@ fn consolidate_impl(input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<
 }
 
 fn consolidate_impl_with_limits(
+    input: Vec<Edge>,
+    tolerance: f64,
+    route_first: bool,
+    max_cuts: usize,
+    max_work: usize,
+) -> Vec<Edge> {
+    consolidate_impl_mode(input, tolerance, route_first, max_cuts, max_work, false)
+}
+
+fn consolidate_impl_mode(
     mut input: Vec<Edge>,
     tolerance: f64,
     route_first: bool,
     max_cuts: usize,
     max_work: usize,
+    parallel: bool,
 ) -> Vec<Edge> {
     for e in &mut input {
         e.normalize();
@@ -1016,6 +1088,7 @@ fn consolidate_impl_with_limits(
     let mut common = Vec::new();
     let mut comparisons = 0usize;
     let mut station_candidates = 0usize;
+    let mut supplemental_overlaps = 0usize;
     for (i, a) in paths.iter().enumerate() {
         let include = |j: usize| {
             j > i
@@ -1048,7 +1121,25 @@ fn consolidate_impl_with_limits(
         }
         for j in nearby {
             comparisons += 1;
-            common.extend(overlaps(a, &paths[j], i, j, tolerance));
+            let ordinary = overlaps(a, &paths[j], i, j, tolerance);
+            if parallel && a.length().min(paths[j].length()) >= PARALLEL_MIN_RUN {
+                for candidate in overlaps_impl(a, &paths[j], i, j, PARALLEL_RADIUS, true) {
+                    // Both detectors orient pairs by the shorter path. Do not
+                    // introduce additional cuts for already-covered intervals.
+                    let covered = ordinary.iter().any(|o| {
+                        o.a == candidate.a && o.b == candidate.b
+                            && o.a0 <= candidate.a0 + PARALLEL_SAMPLE
+                            && o.a1 >= candidate.a1 - PARALLEL_SAMPLE
+                            && o.b0.min(o.b1) <= candidate.b0.min(candidate.b1) + PARALLEL_SAMPLE
+                            && o.b0.max(o.b1) >= candidate.b0.max(candidate.b1) - PARALLEL_SAMPLE
+                    });
+                    if !covered {
+                        common.push(candidate);
+                        supplemental_overlaps += 1;
+                    }
+                }
+            }
+            common.extend(ordinary);
         }
     }
     eprintln!(
@@ -1060,6 +1151,9 @@ fn consolidate_impl_with_limits(
         common.len(),
         started.elapsed().as_secs_f64()
     );
+    if parallel {
+        eprintln!("Rail graph supplemental parallel overlaps={supplemental_overlaps}");
+    }
     let mut cuts: Vec<Vec<Cut>> = edges
         .iter()
         .zip(&paths)
@@ -1181,6 +1275,8 @@ fn consolidate_impl_with_limits(
             .or_default();
         let matched = group.iter_mut().find(|(e, p)| {
             equivalent(&path, 0.0, path.length(), p, 0.0, p.length(), tolerance)
+                || (parallel && path.length().min(p.length()) >= PARALLEL_MIN_RUN
+                    && parallel_equivalent(&path, 0.0, path.length(), p, 0.0, p.length()))
                 || (e.from == e.to
                     && equivalent(&path, 0.0, path.length(), p, p.length(), 0.0, tolerance))
         });
@@ -1730,5 +1826,25 @@ mod shared_corridor_regression {
         );
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].source_shape_ids.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod parallel_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn supplemental_overlap_is_long_close_and_direction_independent() {
+        let a = Path::new(vec![[4.0, 50.0], [4.04, 50.0]]).unwrap();
+        let b = Path::new(vec![[4.03, 50.0001], [4.01, 50.0001]]).unwrap();
+        let runs = overlaps_impl(&a, &b, 0, 1, PARALLEL_RADIUS, true);
+        assert!(!runs.is_empty());
+        assert!(runs.iter().all(|r| (r.a1-r.a0).abs().min((r.b1-r.b0).abs()) >= PARALLEL_MIN_RUN));
+        let short = Path::new(vec![[4.01, 50.0], [4.015, 50.0]]).unwrap();
+        assert!(overlaps_impl(&a, &short, 0, 1, PARALLEL_RADIUS, true).is_empty());
+        let far = Path::new(vec![[4.01, 50.0004], [4.03, 50.0004]]).unwrap();
+        assert!(overlaps_impl(&a, &far, 0, 1, PARALLEL_RADIUS, true).is_empty());
+        let crossing = Path::new(vec![[4.02, 49.98], [4.02, 50.02]]).unwrap();
+        assert!(overlaps_impl(&a, &crossing, 0, 1, PARALLEL_RADIUS, true).is_empty());
     }
 }
