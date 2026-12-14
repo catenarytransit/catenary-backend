@@ -221,8 +221,81 @@ def report():
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(text)
     print(text)
+    report_variants()
     assert int(coverage["candidate"]["uncovered"]) == 0, "candidate lost sampled route geometry beyond 31 m"
     assert lost == 0, "candidate lost nonempty tile coverage"
+
+def report_variants():
+    variants = ("baseline", "candidate", "slim", "lod", "separated")
+    rows = {v: json.loads((OUT / f"{v}-tiles.json").read_text()) for v in variants}
+    def key(r):
+        return (r["z"], r["x"], r["y"], r["round"])
+    keyed = {v: {key(r): r for r in data} for v, data in rows.items()}
+    a = keyed["baseline"]
+    assert a and all(d.keys() == a.keys() and len(d) == len(rows[v])
+                     for v, d in keyed.items())
+    lines = ["", "## Five-way display experiment",
+             "", "A baseline; B representative; C omit route_members; "
+             "D C + zoom-specific simplification; E D + separate physical chains and membership intervals.",
+             "C/D/E reuse B's database. E is an experimental visual tile, not the legacy click contract.",
+             "Gzip is measured outside query timing. Dictionary sizes are protobuf wire bytes; "
+             "geometry/tag bytes exclude enclosing feature headers.",
+             "", "| Variant | Zoom | Tiles | Raw bytes | Gzip bytes | Features | p50 ms | p95 ms |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for z in [*range(5, 11), "All"]:
+        for v, data in rows.items():
+            subset = [r for r in data if z == "All" or r["z"] == z]
+            once = [r for r in subset if r["round"] == 1]
+            ns = sorted(r["ns"] / 1e6 for r in subset)
+            lines.append(f"| {v} | {z} | {len(once)} | "
+                         f"{sum(r['bytes'] for r in once):,} | "
+                         f"{sum(r['gzip_bytes'] for r in once):,} | "
+                         f"{sum(r['features'] for r in once):,} | "
+                         f"{statistics.median(ns):.3f} | {ns[math.ceil(.95*len(ns))-1]:.3f} |")
+    fields = ("geometry_bytes", "tag_bytes", "route_members_bytes", "routes_bytes",
+              "shared_dictionary_bytes", "other_dictionary_bytes")
+    lines += ["", "### Protobuf byte breakdown (all tiles)", "",
+              "| Variant | Geometry | Tags | Route members | Routes | Shared values | Other values | Remaining framing |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for v, data in rows.items():
+        once = [r for r in data if r["round"] == 1]
+        parts = [sum(r[f] for r in once) for f in fields]
+        rest = sum(r["bytes"] for r in once) - sum(parts)
+        assert rest >= 0, (v, rest)
+        lines.append("| " + " | ".join([v, *[f"{n:,}" for n in parts], f"{rest:,}"]) + " |")
+    stats = json.loads((OUT / "separated-display.json").read_text())
+    lines += ["", "### E: separately materialized display and membership",
+              "", "| Metric | Value |", "|---|---:|"]
+    for k, v in stats.items():
+        lines.append(f"| {k} | {v:,.3f} |" if isinstance(v, float) else f"| {k} | {v:,} |")
+    lines += ["", "| Variant | Previously nonempty tiles lost | Newly nonempty tiles |",
+              "|---|---:|---:|"]
+    losses = {}
+    for v, d in keyed.items():
+        losses[v] = sum(a[k]["features"] > 0 and d[k]["features"] == 0 for k in a if k[3] == 1)
+        gained = sum(a[k]["features"] == 0 and d[k]["features"] > 0 for k in a if k[3] == 1)
+        lines.append(f"| {v} | {losses[v]} | {gained} |")
+    lines += ["", "### Proposed performance targets (informational)",
+              "", "| Target | Result |", "|---|---|"]
+    e = [r for r in rows["separated"] if r["round"] == 1]
+    baseline = [r for r in rows["baseline"] if r["round"] == 1]
+    e5 = sorted(r["ns"] / 1e6 for r in rows["separated"] if r["z"] == 5)
+    targets = {
+        "Display corridors <= 1500": stats["display_corridors"] <= 1500,
+        "Raw tile bytes <= 50% of baseline": sum(r["bytes"] for r in e) <= .5 * sum(r["bytes"] for r in baseline),
+        "z5 p95 <= 25ms": e5[math.ceil(.95*len(e5))-1] <= 25,
+    }
+    for target, ok in targets.items():
+        lines.append(f"| {target} | {'PASS' if ok else 'MISS'} |")
+    text = "\n".join(lines) + "\n"
+    with (OUT / "summary.md").open("a") as f:
+        f.write(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text)
+    print(text)
+    assert stats["unmapped"] == stats["invalid_intervals"] == 0
+    assert not any(losses.values()), losses
 
 if __name__ == "__main__":
     {"prepare": prepare, "report": report}[sys.argv[1]]()
