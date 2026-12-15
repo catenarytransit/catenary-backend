@@ -859,15 +859,27 @@ fn trajectory_pattern_key<'a>(
         Some(id) => ('i', id),
         None => ('t', trip_id),
     };
-    write!(&mut key, "{}:{}{}{}:{}", route_id.len(), route_id, kind, base.len(), base)
-        .expect("writing to String cannot fail");
+    write!(
+        &mut key,
+        "{}:{}{}{}:{}",
+        route_id.len(),
+        route_id,
+        kind,
+        base.len(),
+        base
+    )
+    .expect("writing to String cannot fail");
     for (sequence, stop_id) in stops {
         match sequence {
-            Some(sequence) => write!(&mut key, ";s{sequence}").expect("writing to String cannot fail"),
+            Some(sequence) => {
+                write!(&mut key, ";s{sequence}").expect("writing to String cannot fail")
+            }
             None => key.push_str(";n"),
         }
         match stop_id {
-            Some(id) => write!(&mut key, ":{}:{}", id.len(), id).expect("writing to String cannot fail"),
+            Some(id) => {
+                write!(&mut key, ":{}:{}", id.len(), id).expect("writing to String cannot fail")
+            }
             None => key.push_str(":-"),
         }
     }
@@ -1228,14 +1240,25 @@ mod stop_list_geometry_tests {
         ];
         let suffix = &full[2..];
         let key = |trip, stops: &[(Option<u16>, Option<&str>)]| {
-            trajectory_pattern_key("BA:Green-N", Some("green-pattern"), trip, stops.iter().copied())
+            trajectory_pattern_key(
+                "BA:Green-N",
+                Some("green-pattern"),
+                trip,
+                stops.iter().copied(),
+            )
         };
         let mut cache = std::collections::HashMap::new();
         cache.insert(key("13:40", &full), ("Daly City", "Balboa Park"));
         assert!(cache.get(&key("14:00", suffix)).is_none());
         cache.insert(key("14:00", suffix), ("Fremont", "Warm Springs"));
-        assert_eq!(cache.get(&key("14:20", suffix)), Some(&("Fremont", "Warm Springs")));
-        assert_eq!(cache.get(&key("14:20", &full)), Some(&("Daly City", "Balboa Park")));
+        assert_eq!(
+            cache.get(&key("14:20", suffix)),
+            Some(&("Fremont", "Warm Springs"))
+        );
+        assert_eq!(
+            cache.get(&key("14:20", &full)),
+            Some(&("Daly City", "Balboa Park"))
+        );
     }
 
     #[test]
@@ -1250,7 +1273,10 @@ mod stop_list_geometry_tests {
         assert_ne!(key(&origin), key(&suffix));
         assert_ne!(key(&origin), key(&repeated));
         assert_ne!(key(&origin), key(&reversed));
-        assert_ne!(key(&origin), key(&[(Some(1), Some("A")), (Some(3), Some("B"))]));
+        assert_ne!(
+            key(&origin),
+            key(&[(Some(1), Some("A")), (Some(3), Some("B"))])
+        );
     }
 
     #[test]

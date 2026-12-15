@@ -175,8 +175,16 @@ impl CoverageAggregate {
         self.max_count = self.max_count.max(count);
         let can_board = i64::from(pos) + 1 < i64::from(count);
         let can_alight = pos > 0;
-        self.board.add(if can_board { pickup.map(|v| v == 0) } else { Some(false) });
-        self.alight.add(if can_alight { dropoff.map(|v| v == 0) } else { Some(false) });
+        self.board.add(if can_board {
+            pickup.map(|v| v == 0)
+        } else {
+            Some(false)
+        });
+        self.alight.add(if can_alight {
+            dropoff.map(|v| v == 0)
+        } else {
+            Some(false)
+        });
         self.exceptional |= (has_index && stop_headsign.is_none())
             || (can_board && !matches!(pickup, Some(0 | 1)))
             || (can_alight && !matches!(dropoff, Some(0 | 1)));
@@ -184,8 +192,10 @@ impl CoverageAggregate {
     }
 
     fn uniform(&self) -> bool {
-        !self.exceptional && !self.headsign_override
-            && self.board.uniform() && self.alight.uniform()
+        !self.exceptional
+            && !self.headsign_override
+            && self.board.uniform()
+            && self.alight.uniform()
     }
 }
 
@@ -490,7 +500,12 @@ impl CoverageBuilder {
             let chunk = chunk.to_vec();
             let mut rows = tx.query(
                 scoped_sql.as_str(),
-                &[&source.onestop_feed_id, &source.attempt_id, &chunk, &source.chateau],
+                &[
+                    &source.onestop_feed_id,
+                    &source.attempt_id,
+                    &chunk,
+                    &source.chateau,
+                ],
             )?;
             // Older attempts can predate a chateau reassignment. The source
             // identity remains authoritative; never silently omit metadata.
@@ -578,15 +593,22 @@ impl CoverageBuilder {
                             .and_then(|i| usize::try_from(i).ok())
                             .and_then(|i| meta.headsigns.as_ref()?.get(i)?.as_deref());
                         let stop_headsign = explicit.or(indexed);
-                        let destination = stop_headsign.filter(|s| !s.is_empty())
+                        let destination = stop_headsign
+                            .filter(|s| !s.is_empty())
                             .unwrap_or(&meta.headsign);
-                        let service_key = (meta.route.clone(), meta.direction.clone(), destination.to_owned());
+                        let service_key = (
+                            meta.route.clone(),
+                            meta.direction.clone(),
+                            destination.to_owned(),
+                        );
                         let service = match local.services.entry(service_key) {
                             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                             std::collections::hash_map::Entry::Vacant(e) => {
                                 let base = self.next_role;
-                                self.next_role = base.checked_add(2).context("too many bus service roles")?;
-                                let operator_key = (source.onestop_feed_id.clone(), meta.agency.clone());
+                                self.next_role =
+                                    base.checked_add(2).context("too many bus service roles")?;
+                                let operator_key =
+                                    (source.onestop_feed_id.clone(), meta.agency.clone());
                                 let next = u32::try_from(self.operators.len())?;
                                 let operator = *self.operators.entry(operator_key).or_insert(next);
                                 let service = local.patterns.len();
@@ -598,9 +620,18 @@ impl CoverageBuilder {
                         // Unknown locations invalidate geographic certificates,
                         // but contribute no boarding/alighting witness.
                         let location = stop.map_or(MISSING, |s| s.0);
-                        local.groups.entry((service, location))
+                        local
+                            .groups
+                            .entry((service, location))
                             .or_insert_with(|| CoverageAggregate::new(pos, meta.count))
-                            .add(pos, meta.count, pickup, dropoff, index.is_some(), stop_headsign);
+                            .add(
+                                pos,
+                                meta.count,
+                                pickup,
+                                dropoff,
+                                index.is_some(),
+                                stop_headsign,
+                            );
                     }
                 }
             }
@@ -635,7 +666,9 @@ impl CoverageBuilder {
         }
         let mut directions = HashMap::<(&str, &str), usize>::new();
         for (route, direction, _) in local.services.keys() {
-            *directions.entry((route.as_str(), direction.as_str())).or_default() += 1;
+            *directions
+                .entry((route.as_str(), direction.as_str()))
+                .or_default() += 1;
         }
         let services = local.services.len();
         let mut eligible = vec![false; services];

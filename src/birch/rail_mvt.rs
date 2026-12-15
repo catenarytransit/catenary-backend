@@ -278,7 +278,11 @@ fn segment_sql(mode: Mode, z: u8) -> String {
 }
 
 fn geometry_wrapper(native: bool) -> (&'static str, &'static str) {
-    if native { ("", "") } else { ("ST_AsBinary(", ")") }
+    if native {
+        ("", "")
+    } else {
+        ("ST_AsBinary(", ")")
+    }
 }
 
 fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool) -> String {
