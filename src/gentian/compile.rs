@@ -130,6 +130,90 @@ fn query_source(
     Ok(())
 }
 
+// Drive timing reads from the exact source-local itinerary keys already loaded
+// by the compiler. Do not let the planner expand the global compatibility
+// view or its legacy anti-join before applying the source filter.
+const SOURCE_TIMING_SQL: &str = "
+SELECT k.id, s.stop_id, s.arrival, s.departure, s.interpolated, s.gtfs_sequence
+FROM unnest($3::text[], $5::integer[]) AS k(id, expected_count)
+LEFT JOIN LATERAL (
+    SELECT structure_id, payload, byte_width, exception_indices,
+           exception_arrivals, exception_departures, exception_interpolated
+    FROM gtfs.maple_v2_trip_major
+    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
+    OFFSET 0
+) t ON true
+CROSS JOIN LATERAL (
+    SELECT u.stop_index AS pos, u.stop_id,
+           CASE WHEN e.pos IS NULL THEN gtfs.maple_v2_primary(t.payload,t.byte_width,u.stop_index)
+                ELSE t.exception_arrivals[e.pos] END AS arrival,
+           CASE WHEN e.pos IS NULL THEN gtfs.maple_v2_primary(t.payload,t.byte_width,u.stop_index)
+                ELSE t.exception_departures[e.pos] END AS departure,
+           CASE WHEN e.pos IS NULL THEN NULL::integer ELSE t.exception_interpolated[e.pos] END AS interpolated,
+           u.gtfs_stop_sequence AS gtfs_sequence
+    FROM gtfs.maple_v2_stop_unified u
+    CROSS JOIN LATERAL (SELECT array_position(t.exception_indices,u.stop_index) AS pos) e
+    WHERE t.structure_id IS NOT NULL
+      AND u.onestop_feed_id=$1 AND u.attempt_id=$2 AND u.structure_id=t.structure_id
+    UNION ALL
+    SELECT p.stop_sequence, p.stop_id, p.arrival_time_since_start,
+           p.departure_time_since_start, p.interpolated_time_since_start,
+           p.gtfs_stop_sequence::bigint
+    FROM LATERAL (
+        WITH scoped AS MATERIALIZED (
+            SELECT stop_sequence, stop_id, arrival_time_since_start, departure_time_since_start,
+                   interpolated_time_since_start, gtfs_stop_sequence
+            FROM gtfs.itinerary_pattern
+            WHERE t.structure_id IS NULL AND chateau=$4
+              AND onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
+        ), complete AS (
+            SELECT count(*) = k.expected_count AS ok FROM scoped
+        )
+        SELECT scoped.* FROM scoped, complete WHERE complete.ok
+        UNION ALL
+        SELECT p.stop_sequence, p.stop_id, p.arrival_time_since_start,
+               p.departure_time_since_start, p.interpolated_time_since_start, p.gtfs_stop_sequence
+        FROM gtfs.itinerary_pattern p
+        WHERE t.structure_id IS NULL AND p.onestop_feed_id=$1
+          AND p.attempt_id=$2 AND p.itinerary_pattern_id=k.id
+          AND NOT (SELECT ok FROM complete)
+    ) p
+    OFFSET 0
+) s
+ORDER BY k.id, s.pos
+";
+
+fn query_source_timings(
+    client: &mut Client,
+    source: &ChateauSource,
+    counts: &HashMap<String, i32>,
+    mut on_row: impl FnMut(Row) -> Result<()>,
+) -> Result<()> {
+    // Keep batches small enough that estimates and peak sort memory do not
+    // scale with a continent's itinerary population.
+    let keys = counts.keys().collect::<Vec<_>>();
+    for chunk in keys.chunks(256) {
+        let ids = chunk.iter().map(|id| id.as_str()).collect::<Vec<_>>();
+        let expected = chunk.iter().map(|id| counts[*id]).collect::<Vec<_>>();
+        let params: [&(dyn ToSql + Sync); 5] = [
+            &source.onestop_feed_id, &source.attempt_id, &ids, &source.chateau, &expected,
+        ];
+        let mut rows = client.query_raw(SOURCE_TIMING_SQL, params)
+            .context("loading exact source itinerary timings")?;
+        while let Some(row) = rows.next()? {
+            on_row(row)?;
+        }
+    }
+    Ok(())
+}
+
+fn source_stage(source: &ChateauSource, stage: &str) {
+    eprintln!(
+        "Gentian source stage: chateau={} feed={} attempt={} stage={}",
+        source.chateau, source.onestop_feed_id, source.attempt_id, stage
+    );
+}
+
 fn as_u32(value: usize) -> Result<u32> {
     u32::try_from(value).context("compiled timetable exceeds 32-bit column index capacity")
 }
@@ -906,6 +990,8 @@ fn compile_source(
     transfer_rules: &mut super::transfer_rules::TransferRules,
     bus_coverage: Option<&mut super::bus_footpath_pruning::CoverageBuilder>,
 ) -> Result<()> {
+    let source_started = Instant::now();
+    source_stage(source, "stops");
     let stops = load_stops(client, source_id)?;
     let lookup = add_locations(tt, source_idx, &stops)?;
     drop(stops); // The source-local lookup owns IDs; release the duplicate stop records now.
@@ -913,8 +999,11 @@ fn compile_source(
     // Only one ID per itinerary that actually emits a schedule, rather
     // than retaining directional metadata per expanded frequency trip.
     let mut active_bus_patterns = HashSet::<String>::new();
+    source_stage(source, "transfer_rules");
     super::transfer_rules::load(client, source, source_id, &lookup, tt, transfer_rules)?;
+    source_stage(source, "calendars");
     let calendars = load_calendars(client, source, source_id)?;
+    source_stage(source, "routes");
     let mut route_types = HashMap::new();
     query_source(
         client,
@@ -928,12 +1017,14 @@ fn compile_source(
             Ok(())
         },
     )?;
+    source_stage(source, "itinerary_metadata");
+    let mut counts = HashMap::<String, i32>::new();
     let mut patterns = HashMap::<String, Pattern>::new();
     let mut invalid_metadata_patterns = HashSet::<String>::new();
     query_source(
         client,
         "
-        SELECT itinerary_pattern_id, route_id, timezone
+        SELECT itinerary_pattern_id, route_id, timezone, row_count
         FROM gtfs.source_itinerary_pattern_meta
         WHERE source_id = $1
     ",
@@ -950,6 +1041,7 @@ fn compile_source(
                 invalid_metadata_patterns.insert(itinerary);
                 return Ok(());
             };
+            counts.insert(itinerary.clone(), r.get(3));
             patterns.insert(
                 itinerary,
                 Pattern {
@@ -963,18 +1055,12 @@ fn compile_source(
             Ok(())
         },
     )?;
+    source_stage(source, "itinerary_timings");
     let mut negative_patterns = HashSet::<String>::new();
-    query_source(
+    query_source_timings(
         client,
-        "
-        SELECT itinerary_pattern_id, stop_id,
-            arrival_time_since_start, departure_time_since_start,
-            interpolated_time_since_start, gtfs_stop_sequence::bigint
-        FROM gtfs.source_itinerary_pattern_gentian
-        WHERE source_id = $1
-        ORDER BY itinerary_pattern_id, stop_sequence
-    ",
-        source_id,
+        source,
+        &counts,
         |r| {
             let id: String = r.get(0);
             if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
@@ -1000,6 +1086,8 @@ fn compile_source(
             Ok(())
         },
     )?;
+    drop(counts);
+    source_stage(source, "validate_patterns");
     let invalid_patterns = invalid_itinerary_patterns(&patterns, &negative_patterns, &lookup);
     let mut skipped_trips = 0usize;
     let mut skipped_invalid_trips = 0usize;
@@ -1007,6 +1095,7 @@ fn compile_source(
     let mut skipped_bad_data_trips = 0usize;
     let mut invalid_trip_examples = Vec::new();
     let mut bad_data_examples = Vec::new();
+    source_stage(source, "trips");
     query_source(
         client,
         "
@@ -1098,6 +1187,7 @@ fn compile_source(
     // Release all decoded timing patterns before the structural SQL pass.
     drop(patterns);
     if let Some(coverage) = bus_coverage {
+        source_stage(source, "directional_coverage");
         coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
     }
     if skipped_bad_data_trips > 0 {
@@ -1144,6 +1234,8 @@ fn compile_source(
             examples.join(", "),
         );
     }
+    eprintln!("Gentian source complete: feed={} attempt={} elapsed_ms={}",
+        source.onestop_feed_id, source.attempt_id, source_started.elapsed().as_millis());
     Ok(())
 }
 
