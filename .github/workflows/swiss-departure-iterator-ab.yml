@@ -1,0 +1,123 @@
+name: Swiss departure iterator A/B
+
+on:
+  push:
+    branches: [perf/mmap-departure-iterator]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swiss-departure-iterator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      # Main timetable API at branch creation.
+      BASELINE_REV: 0c4c40bca8785bc5eadd2ff95506f14d10cf0e57
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      PYTHONUNBUFFERED: '1'
+      EDELWEISS_RAPTOR_WORKERS: '4'
+      RAYON_NUM_THREADS: '4'
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - name: Checkout exact candidate
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          git fetch --no-tags --depth 1 origin "$BASELINE_REV"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: transitland-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: swiss-raptor-kernel-gcc14
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+            tools/raptor-check -> target
+      - name: Build and test departure kernel
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/candidate-revision.txt
+          echo "$BASELINE_REV" > benchmark-results/baseline-revision.txt
+          git diff --exit-code "$BASELINE_REV" HEAD -- src/routing_common/timetable.rs src/routing_common/timetable_mmap.rs
+          cargo test --release --manifest-path tools/raptor-check/Cargo.toml departure_iterator::tests -- --nocapture
+      - name: Install native import dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq wget time
+          python3 -m pip install 'osmium==4.3.2'
+          if ! command -v diesel >/dev/null 2>&1; then
+            cargo install diesel_cli --no-default-features --features postgres --locked
+          fi
+      - name: Compile shared fixture once
+        run: |
+          set -euo pipefail
+          cargo build --release --bin maple --bin gentian
+          bash src/osm_manager/build_matched_extractor.sh
+          mkdir -p temp/gtfs_zip temp/gtfs_uncompressed compiled/routing
+          python3 benchmarks/swiss_raptor_ab.py prepare
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory temp/swiss-ab > benchmark-results/fixture-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do curl -fsI http://127.0.0.1:8765/switzerland.zip && break; sleep 1; done
+          diesel migration run
+          ./target/release/maple 2>&1 | tee benchmark-results/maple.log
+          ./target/release/gentian --region switzerland --list-chateaux > benchmark-results/selection.json
+          python3 -c 'import json; d=json.load(open("benchmark-results/selection.json")); assert {s["onestop_feed_id"] for s in d["sources"]}=={"f-u0-switzerland"},d'
+          day=$(( $(date -u +%s) / 86400 - 7 ))
+          mkdir -p temp/swiss-ab/scratch
+          /usr/bin/time -v ./target/release/gentian --region switzerland --first-utc-day "$day" --day-count 35 \
+            --osr-dir temp/swiss-ab/osr --max-seconds 900 --candidate-meters 1200 \
+            --schedule-memory-mib 128 --scratch-dir temp/swiss-ab/scratch --build \
+            --max-bus-transfer-meters 500 --prune-redundant-bus-footpaths \
+            --output compiled/routing/switzerland.bin 2>&1 | tee benchmark-results/gentian.log
+          ./target/release/gentian --inspect-timetable compiled/routing/switzerland.bin > benchmark-results/timetable.json
+          ./target/release/gentian --precompute-routing-index compiled/routing/switzerland.bin
+          ls -l compiled/routing > benchmark-results/timetable-sizes.txt
+          sha256sum "$(find compiled/routing -name switzerland.bin -type f | head -1)" > benchmark-results/timetable.sha256
+      - name: Benchmark exact same Swiss timetable
+        run: |
+          set -euo pipefail
+          export SWISS_TIMETABLE="$PWD/compiled/routing/switzerland.bin"
+          if [ ! -f "$SWISS_TIMETABLE" ]; then
+            export SWISS_TIMETABLE="$(find "$PWD/compiled/routing" -name switzerland.bin -type f | head -1)"
+          fi
+          test -f "$SWISS_TIMETABLE"
+          /usr/bin/time -v cargo test --release --manifest-path tools/raptor-check/Cargo.toml departure_ab::departure_ab -- --ignored --exact --nocapture 2>&1 | tee benchmark-results/departure-ab.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swiss-departure-iterator-ab
+          path: benchmark-results/
+          retention-days: 14
