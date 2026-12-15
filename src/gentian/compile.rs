@@ -130,80 +130,218 @@ fn query_source(
     Ok(())
 }
 
-// Drive timing reads from the exact source-local itinerary keys already loaded
-// by the compiler. Do not let the planner expand the global compatibility
-// view or its legacy anti-join before applying the source filter.
-const SOURCE_TIMING_SQL: &str = "
-SELECT k.id, s.stop_id, s.arrival, s.departure, s.interpolated, s.gtfs_sequence
-FROM unnest($3::text[], $5::integer[]) AS k(id, expected_count)
-LEFT JOIN LATERAL (
-    SELECT structure_id, payload, byte_width, exception_indices,
-           exception_arrivals, exception_departures, exception_interpolated
-    FROM gtfs.maple_v2_trip_major
-    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
-    OFFSET 0
-) t ON true
-CROSS JOIN LATERAL (
-    SELECT u.stop_index AS pos, u.stop_id,
-           CASE WHEN e.pos IS NULL THEN gtfs.maple_v2_primary(t.payload,t.byte_width,u.stop_index)
-                ELSE t.exception_arrivals[e.pos] END AS arrival,
-           CASE WHEN e.pos IS NULL THEN gtfs.maple_v2_primary(t.payload,t.byte_width,u.stop_index)
-                ELSE t.exception_departures[e.pos] END AS departure,
-           CASE WHEN e.pos IS NULL THEN NULL::integer ELSE t.exception_interpolated[e.pos] END AS interpolated,
-           u.gtfs_stop_sequence AS gtfs_sequence
-    FROM gtfs.maple_v2_stop_unified u
-    CROSS JOIN LATERAL (SELECT array_position(t.exception_indices,u.stop_index) AS pos) e
-    WHERE t.structure_id IS NOT NULL
-      AND u.onestop_feed_id=$1 AND u.attempt_id=$2 AND u.structure_id=t.structure_id
-    UNION ALL
-    SELECT p.stop_sequence, p.stop_id, p.arrival_time_since_start,
-           p.departure_time_since_start, p.interpolated_time_since_start,
-           p.gtfs_stop_sequence::bigint
-    FROM LATERAL (
-        WITH scoped AS MATERIALIZED (
-            SELECT stop_sequence, stop_id, arrival_time_since_start, departure_time_since_start,
-                   interpolated_time_since_start, gtfs_stop_sequence
-            FROM gtfs.itinerary_pattern
-            WHERE t.structure_id IS NULL AND chateau=$4
-              AND onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
-        ), complete AS (
-            SELECT count(*) = k.expected_count AS ok FROM scoped
-        )
-        SELECT scoped.* FROM scoped, complete WHERE complete.ok
-        UNION ALL
-        SELECT p.stop_sequence, p.stop_id, p.arrival_time_since_start,
-               p.departure_time_since_start, p.interpolated_time_since_start, p.gtfs_stop_sequence
-        FROM gtfs.itinerary_pattern p
-        WHERE t.structure_id IS NULL AND p.onestop_feed_id=$1
-          AND p.attempt_id=$2 AND p.itinerary_pattern_id=k.id
-          AND NOT (SELECT ok FROM complete)
-    ) p
-    OFFSET 0
-) s
-ORDER BY k.id, s.pos
+// A feed attempt belongs to exactly one chateau. Read legacy rows with the
+// existing (chateau, itinerary_pattern_id) index, and V2 with its physical
+// composite keys. Never join or expand timing payloads in PostgreSQL.
+const TIMING_BATCH: usize = 1024;
+const STRUCTURE_BATCH: usize = 256;
+
+const V2_MAPPING_SQL: &str = "
+SELECT itinerary_pattern_id, structure_id
+FROM gtfs.maple_v2_trip_major
+WHERE onestop_feed_id=$1 AND attempt_id=$2
+  AND itinerary_pattern_id=ANY($3::text[])
 ";
+
+const LEGACY_TIMING_SQL: &str = "
+SELECT itinerary_pattern_id, stop_id, arrival_time_since_start,
+       departure_time_since_start, interpolated_time_since_start,
+       gtfs_stop_sequence::bigint
+FROM gtfs.itinerary_pattern
+WHERE chateau=$4 AND onestop_feed_id=$1 AND attempt_id=$2
+  AND itinerary_pattern_id=ANY($3::text[])
+ORDER BY itinerary_pattern_id, stop_sequence
+";
+
+const V2_STRUCTURE_SQL: &str = "
+SELECT structure_id, stop_index, stop_id, gtfs_stop_sequence
+FROM gtfs.maple_v2_stop_unified
+WHERE onestop_feed_id=$1 AND attempt_id=$2
+  AND structure_id=ANY($3::text[])
+ORDER BY structure_id, stop_index
+";
+
+const V2_PAYLOAD_SQL: &str = "
+SELECT itinerary_pattern_id, structure_id, byte_width, payload,
+       exception_indices, exception_arrivals, exception_departures,
+       exception_interpolated
+FROM gtfs.maple_v2_trip_major
+WHERE onestop_feed_id=$1 AND attempt_id=$2
+  AND itinerary_pattern_id=ANY($3::text[])
+";
+
+struct NativeTimingStop {
+    index: i32,
+    id: String,
+    gtfs_sequence: i64,
+}
 
 fn query_source_timings(
     client: &mut Client,
     source: &ChateauSource,
     counts: &HashMap<String, i32>,
-    mut on_row: impl FnMut(Row) -> Result<()>,
+    mut on_row: impl FnMut(&str, String, Option<i32>, Option<i32>, Option<i32>, i64) -> Result<()>,
 ) -> Result<()> {
-    // Keep batches small enough that estimates and peak sort memory do not
-    // scale with a continent's itinerary population.
-    let keys = counts.keys().collect::<Vec<_>>();
-    for chunk in keys.chunks(256) {
-        let ids = chunk.iter().map(|id| id.as_str()).collect::<Vec<_>>();
-        let expected = chunk.iter().map(|id| counts[*id]).collect::<Vec<_>>();
-        let params: [&(dyn ToSql + Sync); 5] = [
-            &source.onestop_feed_id, &source.attempt_id, &ids, &source.chateau, &expected,
-        ];
-        let mut rows = client.query_raw(SOURCE_TIMING_SQL, params)
-            .context("loading exact source itinerary timings")?;
+    use catenary::maple_v2_reader::TripTimingDecoder;
+    use std::time::Duration;
+
+    if counts.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    // Keep the format decision, structures and payloads in one snapshot.
+    let mut tx = client.transaction()?;
+    tx.batch_execute(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+         SET LOCAL plan_cache_mode = force_custom_plan;
+         SET LOCAL statement_timeout = '120s';",
+    )?;
+    let mut ids = counts.keys().map(String::as_str).collect::<Vec<_>>();
+    ids.sort_unstable();
+    let mut legacy = ids.iter().copied().collect::<HashSet<_>>();
+    let mut v2 = BTreeMap::<String, Vec<String>>::new();
+
+    source_stage(source, "itinerary_timing_mapping");
+    let mapping_started = Instant::now();
+    let mapping = tx.prepare(V2_MAPPING_SQL)?;
+    for chunk in ids.chunks(TIMING_BATCH) {
+        let keys = chunk.to_vec();
+        let params: [&(dyn ToSql + Sync); 3] =
+            [&source.onestop_feed_id, &source.attempt_id, &keys];
+        let mut rows = tx.query_raw(&mapping, params)
+            .context("loading source V2 itinerary mappings")?;
         while let Some(row) = rows.next()? {
-            on_row(row)?;
+            let id: String = row.get(0);
+            ensure!(legacy.remove(id.as_str()), "duplicate or unexpected V2 itinerary {id}");
+            v2.entry(row.get(1)).or_default().push(id);
         }
     }
+    let mapping_ms = mapping_started.elapsed().as_millis();
+    ids.retain(|id| legacy.contains(*id));
+    drop(legacy);
+    let legacy_count = ids.len();
+    let v2_count = counts.len() - legacy_count;
+    let structure_count = v2.len();
+
+    let mut legacy_db = Duration::ZERO;
+    let mut legacy_assemble = Duration::ZERO;
+    let mut legacy_rows = 0usize;
+    if !ids.is_empty() {
+        source_stage(source, "itinerary_timing_legacy_bulk");
+        let stmt = tx.prepare(LEGACY_TIMING_SQL)?;
+        for chunk in ids.chunks(TIMING_BATCH) {
+            let keys = chunk.to_vec();
+            let params: [&(dyn ToSql + Sync); 4] = [
+                &source.onestop_feed_id, &source.attempt_id, &keys, &source.chateau,
+            ];
+            let read_started = Instant::now();
+            let mut rows = tx.query_raw(&stmt, params)
+                .context("bulk reading chateau-scoped legacy itinerary timings")?;
+            legacy_db += read_started.elapsed();
+            loop {
+                let read_started = Instant::now();
+                let row = rows.next()?;
+                legacy_db += read_started.elapsed();
+                let Some(row) = row else { break };
+                let assemble_started = Instant::now();
+                on_row(row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5))?;
+                legacy_assemble += assemble_started.elapsed();
+                legacy_rows += 1;
+            }
+        }
+    }
+    drop(ids);
+
+    // Every structure belongs to one batch, even when many itineraries
+    // share it. Retain only this batch of stop IDs and one packed payload
+    // at a time, in addition to the compiler's final patterns.
+    let mut v2_stop_db = Duration::ZERO;
+    let mut v2_payload_db = Duration::ZERO;
+    let mut v2_decode = Duration::ZERO;
+    let mut v2_stop_rows = 0usize;
+    let mut v2_payload_rows = 0usize;
+    let mut v2_decoded_rows = 0usize;
+    if !v2.is_empty() {
+        source_stage(source, "itinerary_timing_v2_native");
+        let stop_stmt = tx.prepare(V2_STRUCTURE_SQL)?;
+        let payload_stmt = tx.prepare(V2_PAYLOAD_SQL)?;
+        let structures = v2.keys().map(String::as_str).collect::<Vec<_>>();
+        for group in structures.chunks(STRUCTURE_BATCH) {
+            let structure_keys = group.to_vec();
+            let params: [&(dyn ToSql + Sync); 3] =
+                [&source.onestop_feed_id, &source.attempt_id, &structure_keys];
+            let read_started = Instant::now();
+            let mut rows = tx.query_raw(&stop_stmt, params)
+                .context("bulk reading V2 stop structures")?;
+            let mut stops = HashMap::<String, Vec<NativeTimingStop>>::new();
+            while let Some(row) = rows.next()? {
+                stops.entry(row.get(0)).or_default().push(NativeTimingStop {
+                    index: row.get(1),
+                    id: row.get(2),
+                    gtfs_sequence: row.get(3),
+                });
+                v2_stop_rows += 1;
+            }
+            drop(rows);
+            v2_stop_db += read_started.elapsed();
+
+            let mut payload_keys = group.iter()
+                .flat_map(|id| v2[*id].iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            payload_keys.sort_unstable();
+            for chunk in payload_keys.chunks(TIMING_BATCH) {
+                let keys = chunk.to_vec();
+                let params: [&(dyn ToSql + Sync); 3] =
+                    [&source.onestop_feed_id, &source.attempt_id, &keys];
+                let read_started = Instant::now();
+                let mut rows = tx.query_raw(&payload_stmt, params)
+                    .context("bulk reading packed V2 trip-major timings")?;
+                v2_payload_db += read_started.elapsed();
+                let mut received = 0usize;
+                loop {
+                    let read_started = Instant::now();
+                    let row = rows.next()?;
+                    v2_payload_db += read_started.elapsed();
+                    let Some(row) = row else { break };
+                    let decode_started = Instant::now();
+                    let id: &str = row.get(0);
+                    let structure: &str = row.get(1);
+                    let width: i32 = row.get(2);
+                    let payload: &[u8] = row.get(3);
+                    let indices: Vec<Option<i32>> = row.get(4);
+                    let arrivals: Vec<Option<i32>> = row.get(5);
+                    let departures: Vec<Option<i32>> = row.get(6);
+                    let interpolated: Vec<Option<i32>> = row.get(7);
+                    let decoder = TripTimingDecoder::new(
+                        payload, width, &indices, &arrivals, &departures, &interpolated,
+                    ).with_context(|| format!("invalid V2 timing payload for {id}"))?;
+                    // No legacy fallback for a mapped V2 itinerary, matching
+                    // the old view's precedence. Missing stops invalidate it.
+                    if let Some(structure_stops) = stops.get(structure) {
+                        for stop in structure_stops {
+                            let (arrival, departure, interpolation) = decoder.times(stop.index)
+                                .with_context(|| format!("decoding V2 itinerary {id} at {}", stop.index))?;
+                            on_row(id, stop.id.clone(), arrival, departure, interpolation, stop.gtfs_sequence)?;
+                            v2_decoded_rows += 1;
+                        }
+                    }
+                    v2_decode += decode_started.elapsed();
+                    received += 1;
+                    v2_payload_rows += 1;
+                }
+                ensure!(received == keys.len(), "V2 timing mapping/payload count mismatch");
+            }
+        }
+    }
+    tx.commit()?;
+    eprintln!(
+        "Gentian itinerary timings: feed={} attempt={} chateau={} legacy_itineraries={} v2_itineraries={} structures={} legacy_rows={} v2_stop_rows={} v2_payloads={} v2_decoded_rows={} mapping_ms={} legacy_db_ms={} legacy_assemble_ms={} v2_stop_db_ms={} v2_payload_db_ms={} v2_decode_assemble_ms={} elapsed_ms={}",
+        source.onestop_feed_id, source.attempt_id, source.chateau,
+        legacy_count, v2_count, structure_count, legacy_rows, v2_stop_rows, v2_payload_rows,
+        v2_decoded_rows, mapping_ms, legacy_db.as_millis(), legacy_assemble.as_millis(),
+        v2_stop_db.as_millis(), v2_payload_db.as_millis(), v2_decode.as_millis(),
+        started.elapsed().as_millis(),
+    );
     Ok(())
 }
 
@@ -1024,13 +1162,18 @@ fn compile_source(
     query_source(
         client,
         "
-        SELECT itinerary_pattern_id, route_id, timezone, row_count
+        SELECT itinerary_pattern_id, route_id, timezone, row_count, chateau
         FROM gtfs.source_itinerary_pattern_meta
         WHERE source_id = $1
     ",
         source_id,
         |r| {
             let itinerary: String = r.get(0);
+            ensure!(
+                r.get::<_, &str>(4) == source.chateau.as_str(),
+                "itinerary metadata chateau mismatch for {}/{}",
+                source.onestop_feed_id, source.attempt_id,
+            );
             let route_id: String = r.get(1);
             let tz: String = r.get(2);
             let Some(&route_type) = route_types.get(&route_id) else {
@@ -1061,24 +1204,22 @@ fn compile_source(
         client,
         source,
         &counts,
-        |r| {
-            let id: String = r.get(0);
-            if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
+        |id, stop_id, arrival, departure, interpolated, raw_sequence| {
+            if negative_patterns.contains(id) || invalid_metadata_patterns.contains(id) {
                 return Ok(());
             }
-            let Some(pattern) = patterns.get_mut(&id) else {
-                invalid_metadata_patterns.insert(id);
+            let Some(pattern) = patterns.get_mut(id) else {
+                invalid_metadata_patterns.insert(id.to_owned());
                 return Ok(());
             };
-            let raw_sequence: i64 = r.get(5);
             let Ok(raw_sequence) = u32::try_from(raw_sequence) else {
-                negative_patterns.insert(id);
+                negative_patterns.insert(id.to_owned());
                 pattern.stops.clear();
                 pattern.stop_sequences.clear();
                 return Ok(());
             };
-            if !append_pattern_stop(pattern, r.get(1), r.get(2), r.get(3), r.get(4))? {
-                negative_patterns.insert(id);
+            if !append_pattern_stop(pattern, stop_id, arrival, departure, interpolated)? {
+                negative_patterns.insert(id.to_owned());
                 pattern.stop_sequences.clear();
             } else {
                 pattern.stop_sequences.push(raw_sequence);
