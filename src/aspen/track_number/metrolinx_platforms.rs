@@ -284,19 +284,16 @@ fn dated_trip_id(trip_id: &str) -> Option<(NaiveDate, &str)> {
 
 fn service_active(
     trip: &CompressedTrip,
-    feed: &str,
-    attempt: &str,
     date: NaiveDate,
     calendars: &[Calendar],
     exceptions: &[CalendarDate],
 ) -> bool {
     // Calendar storage uses Jiff civil dates; RT trip identities use chrono dates.
     let gtfs_date = catenary::chrono_to_gtfs_date(date);
-    // Never mix the calendar from another feed/import attempt with the trip.
+    // Public service IDs are scoped to chateau.
     let mut added = false;
     for exception in exceptions.iter().filter(|c| {
-        c.onestop_feed_id == feed
-            && c.attempt_id == attempt
+        c.chateau == trip.chateau
             && c.service_id == trip.service_id.as_str()
             && c.gtfs_date == gtfs_date
     }) {
@@ -310,8 +307,7 @@ fn service_active(
         return true;
     }
     calendars.iter().any(|c| {
-        c.onestop_feed_id == feed
-            && c.attempt_id == attempt
+        c.chateau == trip.chateau
             && c.service_id == trip.service_id.as_str()
             && c.gtfs_start_date <= gtfs_date
             && gtfs_date <= c.gtfs_end_date
@@ -352,11 +348,10 @@ fn format_start_time(seconds: u32) -> String {
 
 /// Resolve a board row to a unique active trip and its exact scheduled station.
 /// The board clock is only an identity check, never a fabricated RT prediction.
-fn resolve_board_with_sources<'a>(
+fn resolve_board<'a>(
     board: &UpExpressBoardDeparture,
     trips: &'a [CompressedTrip],
     rows: &'a [ItineraryPatternRow],
-    sources: &std::collections::HashMap<i32, (String, String)>,
     calendars: &[Calendar],
     exceptions: &[CalendarDate],
 ) -> Option<(&'a CompressedTrip, NaiveDate, &'a ItineraryPatternRow)> {
@@ -364,21 +359,17 @@ fn resolve_board_with_sources<'a>(
     let mut best_difference = i64::MAX;
     let mut ambiguous = false;
     for trip in trips {
-        let Some((feed, attempt)) = sources.get(&trip.source_id) else {
-            continue;
-        };
         let Some((date, number)) = dated_trip_id(&trip.trip_id) else {
             continue;
         };
         if number != board.trip_number.as_str()
             || trip.has_frequencies
-            || !service_active(trip, feed, attempt, date, calendars, exceptions)
+            || !service_active(trip, date, calendars, exceptions)
         {
             continue;
         }
         for row in rows.iter().filter(|r| {
-            r.onestop_feed_id == feed.as_str()
-                && r.attempt_id == attempt.as_str()
+            r.chateau == trip.chateau
                 && r.itinerary_pattern_id == trip.itinerary_pattern_id
                 && r.stop_id.as_str() == board.stop_code.as_str()
         }) {
@@ -407,20 +398,6 @@ fn resolve_board_with_sources<'a>(
         }
     }
     if ambiguous { None } else { best }
-}
-
-#[cfg(test)]
-fn resolve_board<'a>(
-    board: &UpExpressBoardDeparture,
-    trips: &'a [CompressedTrip],
-    rows: &'a [ItineraryPatternRow],
-    calendars: &[Calendar],
-    exceptions: &[CalendarDate],
-) -> Option<(&'a CompressedTrip, NaiveDate, &'a ItineraryPatternRow)> {
-    let sources = std::collections::HashMap::from([
-        (1, ("fixture-feed".to_owned(), "fixture-attempt".to_owned())),
-    ]);
-    resolve_board_with_sources(board, trips, rows, &sources, calendars, exceptions)
 }
 
 fn platform_stop(row: &ItineraryPatternRow, platform: &str) -> AspenisedStopTimeUpdate {
@@ -550,8 +527,6 @@ pub async fn resolve_upexpress_departures(
     if trips.is_empty() {
         return Ok(Vec::new());
     }
-    let source_ids: Vec<_> = trips.iter().map(|t| t.source_id).collect();
-    let sources = catenary::models::load_trip_source_identities(conn, &source_ids).await?;
     let service_ids: AHashSet<String> = trips.iter().map(|t| t.service_id.to_string()).collect();
     let service_ids: Vec<String> = service_ids.into_iter().collect();
     let patterns: AHashSet<String> = trips
@@ -583,7 +558,7 @@ pub async fn resolve_upexpress_departures(
     let mut updates: AHashMap<String, (CompressedTrip, AspenisedTripUpdate)> = AHashMap::new();
     for board in boards {
         if let Some((trip, date, row)) =
-            resolve_board_with_sources(board, &trips, &rows, &sources, &calendars, &exceptions)
+            resolve_board(board, &trips, &rows, &calendars, &exceptions)
         {
             let (_, update) = updates
                 .entry(trip.trip_id.clone())
@@ -620,7 +595,6 @@ mod tests {
 
     fn fixture_trip(id: &str, start_time: u32, pattern: &str) -> CompressedTrip {
         CompressedTrip {
-            source_id: 1,
             trip_id: id.into(),
             service_id: "fixture-service".into(),
             trip_short_name: None,
@@ -795,7 +769,7 @@ mod tests {
         );
 
         let mut unrelated = fixture_exception(1);
-        unrelated.attempt_id = "another-import".into();
+        unrelated.chateau = "another-chateau".into();
         assert!(resolve_board(&boards[0], &trips, &rows, &[], &[unrelated]).is_none());
     }
 

@@ -826,17 +826,6 @@ pub async fn fetch_trip_information(
     let mut consist: Option<crate::formation_v1::UnifiedConsist> = None;
 
     let trip_compressed = trip_compressed[0].clone();
-    let source_identities =
-        crate::models::load_trip_source_identities(conn, &[trip_compressed.source_id])
-            .await
-            .map_err(|err| {
-                eprintln!("Trip source lookup {}: {err}", trip_compressed.source_id);
-                "Error fetching trip source identity".to_string()
-            })?;
-    let (trip_feed, trip_attempt) = source_identities
-        .get(&trip_compressed.source_id)
-        .ok_or_else(|| "Trip source identity missing".to_string())?;
-
     // Diesel 2.4's async query futures hold their connection borrow until
     // completion. Keep the three existing connections concurrent, but run
     // multiple queries on any single connection sequentially.
@@ -859,12 +848,10 @@ pub async fn fetch_trip_information(
                 .await;
             (itin_meta, calendar_req)
         },
-        crate::maple_v2_reader::load_trip_rows_scoped(
+        crate::maple_v2_reader::load_trip_rows(
             conn2,
             &chateau,
             std::slice::from_ref(&trip_compressed.itinerary_pattern_id),
-            Some(trip_feed.as_str()),
-            Some(trip_attempt.as_str()),
         ),
         async {
             let route = routes_pg_schema::dsl::routes
