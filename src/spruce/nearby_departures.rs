@@ -483,8 +483,13 @@ async fn fetch_chateau_intermediate(
         if !stops_to_check.is_empty() {
             let mut conn = pool.get().await.unwrap();
             let direction_rows = catenary::departures_shared::load_departure_direction_rows(
-                &mut conn, &chateau, None, Some(&stops_to_check),
-            ).await.unwrap_or_else(|e| {
+                &mut conn,
+                &chateau,
+                None,
+                Some(&stops_to_check),
+            )
+            .await
+            .unwrap_or_else(|e| {
                 eprintln!("Spruce nearest directions failed for {chateau}: {e}");
                 Vec::new()
             });
@@ -514,8 +519,13 @@ async fn fetch_chateau_intermediate(
     // 3. Optimized Fetch Pipeline (The "OSM-ification")
     let mut dir_conn = pool.get().await.unwrap();
     let direction_rows_list = catenary::departures_shared::load_departure_direction_rows(
-        &mut dir_conn, &chateau, None, Some(&final_stop_ids),
-    ).await.unwrap_or_else(|e| {
+        &mut dir_conn,
+        &chateau,
+        None,
+        Some(&final_stop_ids),
+    )
+    .await
+    .unwrap_or_else(|e| {
         eprintln!("Spruce stop directions failed for {chateau}: {e}");
         Vec::new()
     });

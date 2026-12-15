@@ -176,11 +176,7 @@ pub async fn apply_departure_realtime_timed(
                 let timezones = im::table
                     .filter(im::chateau.eq(chateau))
                     .filter(im::itinerary_pattern_id.eq_any(&patterns))
-                    .select((
-                        im::itinerary_pattern_id,
-                        im::timezone,
-                        im::trip_headsign,
-                    ))
+                    .select((im::itinerary_pattern_id, im::timezone, im::trip_headsign))
                     .load::<(String, String, Option<String>)>(&mut conn)
                     .await
                     .unwrap_or_default();
@@ -193,10 +189,9 @@ pub async fn apply_departure_realtime_timed(
                             .iter()
                             .filter(|trip| selected.trip_ids.contains(&trip.trip_id))
                         {
-                            let Some((_, timezone, headsign)) =
-                                timezones.iter().find(|(pattern, _, _)| {
-                                    pattern == &trip.itinerary_pattern_id
-                                })
+                            let Some((_, timezone, headsign)) = timezones
+                                .iter()
+                                .find(|(pattern, _, _)| pattern == &trip.itinerary_pattern_id)
                             else {
                                 continue;
                             };

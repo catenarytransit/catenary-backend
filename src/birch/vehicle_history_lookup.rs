@@ -571,7 +571,9 @@ async fn load_trip_metadata(
     ),
     LookupError,
 > {
-    use catenary::schema::gtfs::{ingested_static, itinerary_pattern_meta, source_registry, trips_compressed};
+    use catenary::schema::gtfs::{
+        ingested_static, itinerary_pattern_meta, source_registry, trips_compressed,
+    };
 
     if history.is_empty() {
         return Ok((BTreeMap::new(), BTreeMap::new()));
