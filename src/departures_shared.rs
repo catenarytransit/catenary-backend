@@ -16,13 +16,93 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+
+/// Direction rows used by public departure readers, independent of ingestion provenance.
+#[derive(Debug, Clone, QueryableByName)]
+pub struct DepartureDirectionRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub chateau: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub direction_pattern_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub stop_id: String,
+    #[diesel(sql_type = diesel::sql_types::Oid)]
+    pub stop_sequence: u32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub arrival_time_since_start: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub departure_time_since_start: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub interpolated_time_since_start: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::SmallInt>)]
+    pub stop_headsign_idx: Option<i16>,
+}
+
+#[derive(QueryableByName)]
+struct DirectionRelation {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    legacy_table: bool,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    compact_ready: bool,
+}
+const DIRECTION_RELATION_SQL: &str = r#"
+SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class
+               WHERE oid=to_regclass('gtfs.direction_pattern') AND relkind IN ('r','p')) AS legacy_table,
+       (EXISTS (SELECT 1 FROM pg_catalog.pg_class
+                WHERE oid=to_regclass('gtfs.direction_pattern') AND relkind='v')
+        AND EXISTS (SELECT 1 FROM pg_catalog.pg_class
+                    WHERE oid=to_regclass('gtfs.direction_pattern_compact') AND relkind IN ('r','p'))) AS compact_ready
+"#;
+
+fn direction_rows_sql(compact: bool, patterns: bool, stops: bool) -> String {
+    let table = if compact { "gtfs.direction_pattern_compact" } else { "gtfs.direction_pattern" };
+    let pattern_filter = if patterns { "direction_pattern_id = ANY($2::text[])" } else { "$2::text[] IS NULL" };
+    let stop_filter = if stops { "stop_id = ANY($3::text[])" } else { "$3::text[] IS NULL" };
+    format!("SELECT chateau, direction_pattern_id, stop_id, stop_sequence, \
+             arrival_time_since_start, departure_time_since_start, interpolated_time_since_start, stop_headsign_idx \
+             FROM {table} WHERE chateau=$1 AND {pattern_filter} AND {stop_filter}")
+}
+
+/// Select only the active physical direction table, never a compatibility view.
+/// A compact candidate is not active until the legacy name has been switched.
+pub async fn load_departure_direction_rows(
+    conn: &mut diesel_async::AsyncPgConnection,
+    chateau: &str,
+    patterns: Option<&[String]>,
+    stops: Option<&[String]>,
+) -> diesel::QueryResult<Vec<DepartureDirectionRow>> {
+    use diesel::sql_types::{Array, Nullable, Text};
+    if (patterns.is_none() && stops.is_none())
+        || patterns.is_some_and(|ids| ids.is_empty())
+        || stops.is_some_and(|ids| ids.is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let relation: DirectionRelation = diesel::sql_query(DIRECTION_RELATION_SQL)
+        .get_result(conn).await?;
+    let compact = if relation.legacy_table {
+        false
+    } else if relation.compact_ready {
+        true
+    } else {
+        return Err(diesel::result::Error::QueryBuilderError(
+            std::io::Error::other("No active physical direction_pattern table").into(),
+        ));
+    };
+    diesel::sql_query(direction_rows_sql(compact, patterns.is_some(), stops.is_some()))
+        .bind::<Text, _>(chateau)
+        .bind::<Nullable<Array<Text>>, _>(patterns)
+        .bind::<Nullable<Array<Text>>, _>(stops)
+        .load(conn).await
+}
+
 pub type StopDataResult = (
     String,                                                    // chateau_id
     BTreeMap<String, Vec<crate::models::ItineraryPatternRow>>, // itins_btreemap
     BTreeMap<String, crate::models::ItineraryPatternMeta>,     // itin_meta_btreemap
     BTreeMap<String, crate::models::DirectionPatternMeta>,     // direction_meta_btreemap
     BTreeMap<String, crate::models::CompressedTrip>,           // trip_compressed_btreemap
-    BTreeMap<String, Vec<crate::models::DirectionPatternRow>>, // direction_rows_for_chateau
+    BTreeMap<String, Vec<DepartureDirectionRow>>, // direction_rows_for_chateau
     BTreeMap<String, crate::models::Route>,                    // routes_btreemap
     BTreeMap<String, crate::models::Agency>,                   // agencies_btreemap
     BTreeMap<EcoString, String>,                               // shape_polyline_for_chateau
@@ -37,28 +117,29 @@ pub type StopDataResult = (
 const STOP_ITINERARY_SQL: &str = r#"
 WITH stop_rows AS MATERIALIZED (
     SELECT
-        ip.source_id, ip.onestop_feed_id, ip.attempt_id, ip.itinerary_pattern_id,
+        ip.onestop_feed_id, ip.attempt_id, ip.itinerary_pattern_id,
         ip.stop_sequence, ip.arrival_time_since_start,
         ip.departure_time_since_start, ip.interpolated_time_since_start,
         ip.stop_id, ip.chateau, ip.gtfs_stop_sequence,
         ip.timepoint, ip.stop_headsign_idx, ip.pickup_type, ip.drop_off_type
-    FROM gtfs.source_itinerary_pattern ip
+    FROM gtfs.itinerary_pattern ip
     WHERE ip.chateau = $1 AND ip.stop_id = ANY($2)
 ),
 pattern_keys AS MATERIALIZED (
-    SELECT DISTINCT source_id, itinerary_pattern_id
+    SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
     FROM stop_rows
 ),
 metadata AS MATERIALIZED (
-    SELECT k.source_id, k.itinerary_pattern_id,
+    SELECT k.onestop_feed_id, k.attempt_id, k.itinerary_pattern_id,
            m.trip_headsign, m.trip_headsign_translations, m.shape_id,
            m.timezone, m.route_id, m.direction_pattern_id, m.row_count
     FROM pattern_keys k
     CROSS JOIN LATERAL (
         SELECT im.trip_headsign, im.trip_headsign_translations, im.shape_id,
                im.timezone, im.route_id, im.direction_pattern_id, im.row_count
-        FROM gtfs.source_itinerary_pattern_meta im
-        WHERE im.source_id = k.source_id
+        FROM gtfs.itinerary_pattern_meta im
+        WHERE im.onestop_feed_id = k.onestop_feed_id
+          AND im.attempt_id = k.attempt_id
           AND im.itinerary_pattern_id = k.itinerary_pattern_id
           AND im.chateau = $1
           AND ($3::text[] IS NULL OR im.direction_pattern_id = ANY($3))
@@ -69,7 +150,7 @@ SELECT s.*, ARRAY[]::text[] AS trip_ids,
        m.trip_headsign, m.trip_headsign_translations, m.shape_id,
        m.timezone, m.route_id, m.direction_pattern_id, m.row_count
 FROM stop_rows s
-JOIN metadata m USING (source_id, itinerary_pattern_id)
+JOIN metadata m USING (onestop_feed_id, attempt_id, itinerary_pattern_id)
 "#;
 
 // Avoid naming an embedded field `row`: Diesel's generated QueryableByName
@@ -237,19 +318,12 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            crate::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(
-                    crate::schema::gtfs::source_direction_pattern::chateau
-                        .eq(chateau_id_clone_rows),
-                )
-                .filter(
-                    crate::schema::gtfs::source_direction_pattern::direction_pattern_id
-                        .eq_any(&direction_ids_clone2),
-                )
-                .select(crate::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-                .load::<crate::models::DirectionPatternRow>(&mut conn)
+            load_departure_direction_rows(&mut conn, &chateau_id_clone_rows, Some(&direction_ids_clone2), None)
                 .await
-                .unwrap_or_default()
+                .unwrap_or_else(|e| {
+                    eprintln!("Departure direction rows failed for {chateau_id_clone_rows}: {e}");
+                    Vec::new()
+                })
         };
 
         let routes_task = async {
@@ -335,7 +409,7 @@ pub async fn fetch_stop_data_for_chateau(
         }
 
         let mut direction_rows_for_chateau =
-            BTreeMap::<String, Vec<crate::models::DirectionPatternRow>>::new();
+            BTreeMap::<String, Vec<DepartureDirectionRow>>::new();
         for direction_row in direction_rows {
             let entry = direction_rows_for_chateau
                 .entry(direction_row.direction_pattern_id.clone())
@@ -819,13 +893,29 @@ mod stop_itinerary_query_tests {
     use super::*;
 
     #[test]
+    fn direction_reads_use_physical_tables_without_source_provenance() {
+        for compact in [false, true] {
+            for (patterns, stops) in [(true,false),(false,true),(true,true)] {
+                let sql = direction_rows_sql(compact, patterns, stops);
+                assert!(sql.contains(if compact {"FROM gtfs.direction_pattern_compact WHERE"} else {"FROM gtfs.direction_pattern WHERE"}));
+                assert!(!sql.contains("source_id"));
+                assert!(!sql.contains("source_registry"));
+                assert!(!sql.contains("source_direction_pattern"));
+            }
+        }
+    }
+
+    #[test]
     fn stop_first_query_uses_complete_metadata_keys() {
         for name in ["stop_rows", "pattern_keys", "metadata"] {
             assert!(STOP_ITINERARY_SQL.contains(&format!("{name} AS MATERIALIZED")));
         }
         assert!(STOP_ITINERARY_SQL.contains("ip.stop_id = ANY($2)"));
-        assert!(STOP_ITINERARY_SQL.contains("im.source_id = k.source_id"));
-        assert!(STOP_ITINERARY_SQL.contains("USING (source_id, itinerary_pattern_id)"));
+        assert!(STOP_ITINERARY_SQL.contains("FROM gtfs.itinerary_pattern ip"));
+        assert!(STOP_ITINERARY_SQL.contains("FROM gtfs.itinerary_pattern_meta im"));
+        assert!(STOP_ITINERARY_SQL.contains("USING (onestop_feed_id, attempt_id, itinerary_pattern_id)"));
+        assert!(!STOP_ITINERARY_SQL.contains("source_registry"));
+        assert!(!STOP_ITINERARY_SQL.contains("source_itinerary_pattern"));
         assert!(STOP_ITINERARY_SQL.contains("im.itinerary_pattern_id = k.itinerary_pattern_id"));
         assert!(STOP_ITINERARY_SQL.contains("OFFSET 0"));
         assert!(!STOP_ITINERARY_SQL.contains("im.trip_ids"));
@@ -879,12 +969,6 @@ VALUES
     ('f1','a1','p',1,'far','test',2::oid,0,0),
     ('f1','a1','p',2,'near','test',3::oid,0,0),
     ('f1','a1','orphan',0,'near','test',1::oid,0,0);
-CREATE TEMP TABLE source_registry (source_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, onestop_feed_id text NOT NULL, attempt_id text NOT NULL, UNIQUE(onestop_feed_id, attempt_id));
-INSERT INTO source_registry (onestop_feed_id, attempt_id)
-SELECT DISTINCT onestop_feed_id, attempt_id FROM itinerary_pattern_meta;
-CREATE TEMP VIEW source_itinerary_pattern AS SELECT s.source_id, t.* FROM itinerary_pattern t JOIN source_registry s USING (onestop_feed_id, attempt_id);
-CREATE TEMP VIEW source_itinerary_pattern_meta AS SELECT s.source_id, t.* FROM itinerary_pattern_meta t JOIN source_registry s USING (onestop_feed_id, attempt_id);
-
 "#,
         )
         .await
