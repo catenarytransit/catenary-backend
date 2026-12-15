@@ -72,6 +72,7 @@ jobs:
           echo "$BASELINE_REV" > benchmark-results/baseline-revision.txt
           git diff --exit-code "$BASELINE_REV" HEAD -- src/routing_common/timetable.rs src/routing_common/timetable_mmap.rs
           cargo test --release --manifest-path tools/raptor-check/Cargo.toml departure_iterator::tests -- --nocapture
+          cargo test --release --manifest-path tools/raptor-check/Cargo.toml nearby_departure_index::tests -- --nocapture
       - name: Install native import dependencies
         run: |
           sudo apt-get update
@@ -115,6 +116,7 @@ jobs:
           fi
           test -f "$SWISS_TIMETABLE"
           /usr/bin/time -v cargo test --release --manifest-path tools/raptor-check/Cargo.toml departure_ab::departure_ab -- --ignored --exact --nocapture 2>&1 | tee benchmark-results/departure-ab.log
+          /usr/bin/time -v cargo test --release --manifest-path tools/raptor-check/Cargo.toml departure_ab::nearby_landmark_ab -- --ignored --exact --nocapture 2>&1 | tee benchmark-results/nearby-landmark-ab.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
