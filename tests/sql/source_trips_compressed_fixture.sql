@@ -84,6 +84,12 @@ CREATE TEMP TABLE expected AS SELECT * FROM gtfs.legacy_trips_compressed;
 \set batch_size 2
 \ir ../../scripts/source_id_trips_compressed_backfill.sql
 \ir ../../scripts/source_id_trips_compressed_backfill.sql
+-- Exercise actual Diesel SQL as autocommit statements, including existing indexes.
+\ir ../../migrations/2026-12-14-235000_trips_compressed_source_trip_index/up.sql
+\ir ../../migrations/2026-12-14-235001_trips_compressed_source_itinerary_index/up.sql
+\ir ../../migrations/2026-12-14-235000_trips_compressed_source_trip_index/up.sql
+\ir ../../migrations/2026-12-14-235001_trips_compressed_source_itinerary_index/up.sql
+\ir ../../migrations/2026-12-14-235002_trips_compressed_numeric_index_check/up.sql
 \ir ../../scripts/source_id_trips_compressed_verify.sql
 \ir ../../scripts/source_id_trips_compressed_verify.sql
 DO $$
@@ -94,15 +100,15 @@ BEGIN
            OR s.attempt_id IS DISTINCT FROM t.attempt_id) THEN
         RAISE EXCEPTION 'Wrong source mapping';
     END IF;
-    BEGIN
-        UPDATE gtfs.trips_compressed SET source_id=gtfs.ensure_source_id('other','attempt')
-        WHERE onestop_feed_id='a' AND attempt_id='old';
-        RAISE EXCEPTION USING ERRCODE='P0002', MESSAGE='Mismatched source accepted';
-    EXCEPTION WHEN foreign_key_violation THEN NULL;
-    END;
+    IF EXISTS (SELECT 1 FROM pg_constraint
+        WHERE conname IN ('source_registry_trip_mapping_key','trips_compressed_exact_source_fk','trips_compressed_source_id_fk')) THEN
+        RAISE EXCEPTION 'Reader readiness unexpectedly installed a constraint';
+    END IF;
 END $$;
 \ir ../../scripts/source_id_trips_compressed_reader_preflight.sql
 \ir source_trips_compressed_reader_parity.sql
+\ir ../../scripts/source_id_trips_compressed_prepare_cutover.sql
+\ir ../../scripts/source_id_trips_compressed_prepare_cutover.sql
 \set confirm DROP_LEGACY_TRIP_IDS
 \ir ../../scripts/source_id_trips_compressed_cutover.sql
 \ir ../../scripts/source_id_trips_compressed_reader_preflight.sql
