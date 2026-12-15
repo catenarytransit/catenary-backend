@@ -449,7 +449,7 @@ impl CoverageBuilder {
         let read_started = Instant::now();
         let scoped_sql = format!("{METADATA_SQL} AND m.chateau=$4");
         let mut metadata = tx.query(
-            &scoped_sql,
+            scoped_sql.as_str(),
             &[&source.onestop_feed_id, &source.attempt_id, &ids, &source.chateau],
         )?;
         // Older attempts can predate a chateau reassignment. The source
@@ -577,7 +577,7 @@ impl CoverageBuilder {
         }
         let mut directions = HashMap::<(&str, &str), usize>::new();
         for (route, direction, _) in local.services.keys() {
-            *directions.entry((route, direction)).or_default() += 1;
+            *directions.entry((route.as_str(), direction.as_str())).or_default() += 1;
         }
         let services = local.services.len();
         let mut eligible = vec![false; services];
