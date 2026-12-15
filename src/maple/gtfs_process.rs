@@ -2971,8 +2971,9 @@ pub async fn gtfs_process_feed(
                 .iter()
                 .enumerate()
                 .map(|(stop_index, stop_sequence)| ItineraryPatternRow {
-                    source_id,
+                    onestop_feed_id: feed_id.to_string(),
                     chateau: chateau_id.to_string(),
+                    attempt_id: attempt_id.to_string(),
                     itinerary_pattern_id: encode_pattern_id(*itinerary_id),
                     stop_sequence: stop_index as i32,
                     stop_id: stop_sequence.stop_id.clone(),
@@ -3060,9 +3061,7 @@ pub async fn gtfs_process_feed(
             let trip_pg = compressed_trip_list
                 .iter()
                 .map(|compressed_trip_raw| catenary::models::CompressedTrip {
-                    onestop_feed_id: feed_id.to_string(),
                     chateau: chateau_id.to_string(),
-                    attempt_id: attempt_id.to_string(),
                     itinerary_pattern_id: encode_pattern_id(*itinerary_id),
                     trip_id: compressed_trip_raw.trip_id.to_string(),
                     service_id: compressed_trip_raw.service_id.clone(),
