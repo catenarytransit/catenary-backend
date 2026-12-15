@@ -229,7 +229,8 @@ tinypointers = "0.2.2"
 fast-float2 = "0.2.4"
 itoa = "1.0.18"
 parking_lot = "0.12.5"
-marta-gtfs-rt = { git = "https://github.com/catenarytransit/marta-gtfs-rt", rev = "36cac56351d8591a10f52bf6689dace22ba8a69d", version = "0.2.0" }
+marta-gtfs-rt = { git = "https://github.com/catenarytransit/marta-gtfs-rt", rev = "4e8a1443a9a17358926931d876e429b9ddcbc96b", version = "0.2.1" }
+reqwest_marta = { package = "reqwest", version = "0.12.5" }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = {version = "0.6", features = ["profiling"]}
