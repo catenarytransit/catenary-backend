@@ -39,19 +39,19 @@ CROSS JOIN LATERAL (
            trip_headsign, chateau
     FROM gtfs.itinerary_pattern_meta
     WHERE onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
-    /*chateau*/
+    AND chateau=$4
     OFFSET 0
 ) m
 LEFT JOIN LATERAL (
     SELECT direction_id, headsign_or_destination, stop_headsigns_unique_list
     FROM gtfs.direction_pattern_meta
     WHERE onestop_feed_id=$1 AND attempt_id=$2
-      AND direction_pattern_id=m.direction_pattern_id
+      AND chateau=$4 AND direction_pattern_id=m.direction_pattern_id
     OFFSET 0
 ) d ON true
 LEFT JOIN LATERAL (
     SELECT route_type, agency_id FROM gtfs.routes
-    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND route_id=m.route_id
+    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND chateau=$4 AND route_id=m.route_id
     OFFSET 0
 ) r ON true
 LEFT JOIN LATERAL (
@@ -62,44 +62,27 @@ LEFT JOIN LATERAL (
 ";
 
 const V2_STOPS_SQL: &str = "
-SELECT k.id, s.stop_id, s.stop_index,
-       NULLIF(s.metadata->>'stop_headsign',''),
-       (s.metadata->>'stop_headsign_idx')::integer,
-       (s.metadata->>'pickup_type')::smallint,
-       (s.metadata->>'drop_off_type')::smallint
-FROM unnest($3::text[]) AS k(id)
-CROSS JOIN LATERAL (
-    SELECT stop_id, stop_index, metadata
-    FROM gtfs.maple_v2_stop_unified
-    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND structure_id=k.id
-    OFFSET 0
-) s
+SELECT structure_id, stop_id, stop_index,
+       NULLIF(metadata->>'stop_headsign',''),
+       (metadata->>'stop_headsign_idx')::integer,
+       (metadata->>'pickup_type')::smallint,
+       (metadata->>'drop_off_type')::smallint
+FROM gtfs.maple_v2_stop_unified
+WHERE onestop_feed_id=$1 AND attempt_id=$2
+  AND structure_id=ANY($3::text[])
+ORDER BY structure_id, stop_index
 ";
 
-// Only pass legacy itinerary IDs. The usual access path is the existing
-// (chateau, itinerary_pattern_id) index. Reassigned/malformed sources fall
-// back to the full physical key if the scoped rows disagree with row_count.
+// The compiler's source metadata verifies the single-chateau invariant.
+// Use the existing (chateau, itinerary_pattern_id) index without doing a
+// separate count/materialization and unscoped fallback for every pattern.
 const LEGACY_STOPS_SQL: &str = "
-SELECT k.id, p.stop_id, p.stop_sequence, NULL::text,
-       p.stop_headsign_idx::integer, p.pickup_type, p.drop_off_type
-FROM unnest($3::text[], $5::integer[]) AS k(id, expected_count)
-CROSS JOIN LATERAL (
-    WITH scoped AS MATERIALIZED (
-        SELECT stop_id, stop_sequence, stop_headsign_idx, pickup_type, drop_off_type
-        FROM gtfs.itinerary_pattern
-        WHERE chateau=$4 AND onestop_feed_id=$1 AND attempt_id=$2
-          AND itinerary_pattern_id=k.id
-    ), complete AS (
-        SELECT count(*) = k.expected_count AS ok FROM scoped
-    )
-    SELECT scoped.* FROM scoped, complete WHERE complete.ok
-    UNION ALL
-    SELECT p.stop_id, p.stop_sequence, p.stop_headsign_idx, p.pickup_type, p.drop_off_type
-    FROM gtfs.itinerary_pattern p
-    WHERE p.onestop_feed_id=$1 AND p.attempt_id=$2 AND p.itinerary_pattern_id=k.id
-      AND NOT (SELECT ok FROM complete)
-    OFFSET 0
-) p
+SELECT itinerary_pattern_id, stop_id, stop_sequence, NULL::text,
+       stop_headsign_idx::integer, pickup_type, drop_off_type
+FROM gtfs.itinerary_pattern
+WHERE chateau=$4 AND onestop_feed_id=$1 AND attempt_id=$2
+  AND itinerary_pattern_id=ANY($3::text[])
+ORDER BY itinerary_pattern_id, stop_sequence
 ";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -488,33 +471,33 @@ impl CoverageBuilder {
         if active.is_empty() {
             return Ok(());
         }
-        let ids = active.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut ids = active.iter().map(String::as_str).collect::<Vec<_>>();
+        ids.sort_unstable();
         let mut tx = client.transaction()?;
         tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL statement_timeout = '15min'")?;
         let read_started = Instant::now();
-        let scoped_sql = METADATA_SQL.replace("/*chateau*/", "AND chateau=$4");
         let mut metadata = Vec::new();
-        eprintln!("Gentian coverage stage: feed={} attempt={} stage=metadata active_itineraries={}",
-            source.onestop_feed_id, source.attempt_id, ids.len());
-        for chunk in ids.chunks(256) {
-            let chunk = chunk.to_vec();
-            let mut rows = tx.query(
-                scoped_sql.as_str(),
+        eprintln!(
+            "Gentian coverage stage: feed={} attempt={} stage=metadata active_itineraries={}",
+            source.onestop_feed_id, source.attempt_id, ids.len(),
+        );
+        let stmt = tx.prepare(METADATA_SQL)?;
+        for chunk in ids.chunks(1024) {
+            let keys = chunk.to_vec();
+            let rows = tx.query(
+                &stmt,
                 &[
                     &source.onestop_feed_id,
                     &source.attempt_id,
-                    &chunk,
+                    &keys,
                     &source.chateau,
                 ],
             )?;
-            // Older attempts can predate a chateau reassignment. The source
-            // identity remains authoritative; never silently omit metadata.
-            if rows.len() != chunk.len() {
-                rows = tx.query(
-                    METADATA_SQL,
-                    &[&source.onestop_feed_id, &source.attempt_id, &chunk],
-                )?;
-            }
+            ensure!(
+                rows.len() == keys.len(),
+                "missing active itinerary metadata for {}/{}",
+                source.onestop_feed_id, source.attempt_id,
+            );
             metadata.extend(rows);
         }
         let mut db_time = read_started.elapsed();
@@ -545,26 +528,24 @@ impl CoverageBuilder {
             if structures.is_empty() {
                 continue;
             }
-            let keys = structures.keys().map(String::as_str).collect::<Vec<_>>();
+            let mut keys = structures.keys().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
             let is_legacy = sql == LEGACY_STOPS_SQL;
-            eprintln!("Gentian coverage stage: feed={} attempt={} stage={} keys={}",
+            eprintln!(
+                "Gentian coverage stage: feed={} attempt={} stage={} keys={}",
                 source.onestop_feed_id, source.attempt_id,
-                if is_legacy { "legacy_stops" } else { "v2_stops" }, keys.len());
-            for chunk in keys.chunks(256) {
+                if is_legacy { "legacy_stops" } else { "v2_stops" }, keys.len(),
+            );
+            let stmt = tx.prepare(sql)?;
+            for chunk in keys.chunks(1024) {
                 let chunk = chunk.to_vec();
-                let expected = if is_legacy {
-                    chunk.iter().map(|id| structures[*id].iter().next().unwrap().count).collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
                 let mut params: Vec<&(dyn ToSql + Sync)> =
                     vec![&source.onestop_feed_id, &source.attempt_id, &chunk];
                 if is_legacy {
                     params.push(&source.chateau);
-                    params.push(&expected);
                 }
                 let read_started = Instant::now();
-                let mut rows = tx.query_raw(sql, params).with_context(|| {
+                let mut rows = tx.query_raw(&stmt, params).with_context(|| {
                     format!("directional bus stop read for {}", source.onestop_feed_id)
                 })?;
                 db_time += read_started.elapsed();
