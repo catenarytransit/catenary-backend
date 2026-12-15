@@ -33,38 +33,73 @@ SELECT m.itinerary_pattern_id, m.route_id, m.row_count,
             ELSE 'i:' || m.itinerary_pattern_id END,
        COALESCE(NULLIF(m.trip_headsign,''), NULLIF(d.headsign_or_destination,''), ''),
        d.stop_headsigns_unique_list, t.structure_id
-FROM gtfs.itinerary_pattern_meta m
-LEFT JOIN gtfs.direction_pattern_meta d
-  ON d.onestop_feed_id=m.onestop_feed_id AND d.attempt_id=m.attempt_id
- AND d.direction_pattern_id=m.direction_pattern_id
-LEFT JOIN gtfs.routes r
-  ON r.onestop_feed_id=m.onestop_feed_id AND r.attempt_id=m.attempt_id
- AND r.route_id=m.route_id
-LEFT JOIN gtfs.maple_v2_trip_major t
-  ON t.onestop_feed_id=m.onestop_feed_id AND t.attempt_id=m.attempt_id
- AND t.itinerary_pattern_id=m.itinerary_pattern_id
-WHERE m.onestop_feed_id=$1 AND m.attempt_id=$2
-  AND m.itinerary_pattern_id=ANY($3::text[])
+FROM unnest($3::text[]) AS k(id)
+CROSS JOIN LATERAL (
+    SELECT itinerary_pattern_id, route_id, row_count, direction_pattern_id,
+           trip_headsign, chateau
+    FROM gtfs.itinerary_pattern_meta
+    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
+    /*chateau*/
+    OFFSET 0
+) m
+LEFT JOIN LATERAL (
+    SELECT direction_id, headsign_or_destination, stop_headsigns_unique_list
+    FROM gtfs.direction_pattern_meta
+    WHERE onestop_feed_id=$1 AND attempt_id=$2
+      AND direction_pattern_id=m.direction_pattern_id
+    OFFSET 0
+) d ON true
+LEFT JOIN LATERAL (
+    SELECT route_type, agency_id FROM gtfs.routes
+    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND route_id=m.route_id
+    OFFSET 0
+) r ON true
+LEFT JOIN LATERAL (
+    SELECT structure_id FROM gtfs.maple_v2_trip_major
+    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND itinerary_pattern_id=k.id
+    OFFSET 0
+) t ON true
 ";
 
 const V2_STOPS_SQL: &str = "
-SELECT structure_id, stop_id, stop_index,
-       NULLIF(metadata->>'stop_headsign',''),
-       (metadata->>'stop_headsign_idx')::integer,
-       (metadata->>'pickup_type')::smallint,
-       (metadata->>'drop_off_type')::smallint
-FROM gtfs.maple_v2_stop_unified
-WHERE onestop_feed_id=$1 AND attempt_id=$2
-  AND structure_id=ANY($3::text[])
+SELECT k.id, s.stop_id, s.stop_index,
+       NULLIF(s.metadata->>'stop_headsign',''),
+       (s.metadata->>'stop_headsign_idx')::integer,
+       (s.metadata->>'pickup_type')::smallint,
+       (s.metadata->>'drop_off_type')::smallint
+FROM unnest($3::text[]) AS k(id)
+CROSS JOIN LATERAL (
+    SELECT stop_id, stop_index, metadata
+    FROM gtfs.maple_v2_stop_unified
+    WHERE onestop_feed_id=$1 AND attempt_id=$2 AND structure_id=k.id
+    OFFSET 0
+) s
 ";
 
-// Only pass legacy itinerary IDs. No anti-join against trip-major storage.
+// Only pass legacy itinerary IDs. The usual access path is the existing
+// (chateau, itinerary_pattern_id) index. Reassigned/malformed sources fall
+// back to the full physical key if the scoped rows disagree with row_count.
 const LEGACY_STOPS_SQL: &str = "
-SELECT itinerary_pattern_id, stop_id, stop_sequence, NULL::text,
-       stop_headsign_idx::integer, pickup_type, drop_off_type
-FROM gtfs.itinerary_pattern
-WHERE onestop_feed_id=$1 AND attempt_id=$2
-  AND itinerary_pattern_id=ANY($3::text[])
+SELECT k.id, p.stop_id, p.stop_sequence, NULL::text,
+       p.stop_headsign_idx::integer, p.pickup_type, p.drop_off_type
+FROM unnest($3::text[], $5::integer[]) AS k(id, expected_count)
+CROSS JOIN LATERAL (
+    WITH scoped AS MATERIALIZED (
+        SELECT stop_id, stop_sequence, stop_headsign_idx, pickup_type, drop_off_type
+        FROM gtfs.itinerary_pattern
+        WHERE chateau=$4 AND onestop_feed_id=$1 AND attempt_id=$2
+          AND itinerary_pattern_id=k.id
+    ), complete AS (
+        SELECT count(*) = k.expected_count AS ok FROM scoped
+    )
+    SELECT scoped.* FROM scoped, complete WHERE complete.ok
+    UNION ALL
+    SELECT p.stop_id, p.stop_sequence, p.stop_headsign_idx, p.pickup_type, p.drop_off_type
+    FROM gtfs.itinerary_pattern p
+    WHERE p.onestop_feed_id=$1 AND p.attempt_id=$2 AND p.itinerary_pattern_id=k.id
+      AND NOT (SELECT ok FROM complete)
+    OFFSET 0
+) p
 ";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -457,23 +492,30 @@ impl CoverageBuilder {
         let mut tx = client.transaction()?;
         tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL statement_timeout = '15min'")?;
         let read_started = Instant::now();
-        let scoped_sql = format!("{METADATA_SQL} AND m.chateau=$4");
-        let mut metadata = tx.query(
-            scoped_sql.as_str(),
-            &[
-                &source.onestop_feed_id,
-                &source.attempt_id,
-                &ids,
-                &source.chateau,
-            ],
-        )?;
-        // Older attempts can predate a chateau reassignment. The source
-        // identity remains authoritative; never silently omit their metadata.
-        if metadata.len() != active.len() {
-            metadata = tx.query(
-                METADATA_SQL,
-                &[&source.onestop_feed_id, &source.attempt_id, &ids],
+        let scoped_sql = METADATA_SQL.replace("/*chateau*/", "AND chateau=$4");
+        let mut metadata = Vec::new();
+        eprintln!("Gentian coverage stage: feed={} attempt={} stage=metadata active_itineraries={}",
+            source.onestop_feed_id, source.attempt_id, ids.len());
+        for chunk in ids.chunks(256) {
+            let chunk = chunk.to_vec();
+            let mut rows = tx.query(
+                scoped_sql.as_str(),
+                &[
+                    &source.onestop_feed_id,
+                    &source.attempt_id,
+                    &chunk,
+                    &source.chateau,
+                ],
             )?;
+            // Older attempts can predate a chateau reassignment. The source
+            // identity remains authoritative; never silently omit metadata.
+            if rows.len() != chunk.len() {
+                rows = tx.query(
+                    METADATA_SQL,
+                    &[&source.onestop_feed_id, &source.attempt_id, &chunk],
+                )?;
+            }
+            metadata.extend(rows);
         }
         let mut db_time = read_started.elapsed();
         let mut v2 = HashMap::<String, HashSet<CoverageMeta>>::new();
@@ -504,77 +546,93 @@ impl CoverageBuilder {
                 continue;
             }
             let keys = structures.keys().map(String::as_str).collect::<Vec<_>>();
-            let params: [&(dyn ToSql + Sync); 3] =
-                [&source.onestop_feed_id, &source.attempt_id, &keys];
-            let read_started = Instant::now();
-            let mut rows = tx.query_raw(sql, params).with_context(|| {
-                format!("directional bus stop read for {}", source.onestop_feed_id)
-            })?;
-            db_time += read_started.elapsed();
-            loop {
+            let is_legacy = sql == LEGACY_STOPS_SQL;
+            eprintln!("Gentian coverage stage: feed={} attempt={} stage={} keys={}",
+                source.onestop_feed_id, source.attempt_id,
+                if is_legacy { "legacy_stops" } else { "v2_stops" }, keys.len());
+            for chunk in keys.chunks(256) {
+                let chunk = chunk.to_vec();
+                let expected = if is_legacy {
+                    chunk.iter().map(|id| structures[*id].iter().next().unwrap().count).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let mut params: Vec<&(dyn ToSql + Sync)> =
+                    vec![&source.onestop_feed_id, &source.attempt_id, &chunk];
+                if is_legacy {
+                    params.push(&source.chateau);
+                    params.push(&expected);
+                }
                 let read_started = Instant::now();
-                let row = rows.next()?;
+                let mut rows = tx.query_raw(sql, params).with_context(|| {
+                    format!("directional bus stop read for {}", source.onestop_feed_id)
+                })?;
                 db_time += read_started.elapsed();
-                let Some(row) = row else { break };
-                let key: &str = row.get(0);
-                let stop_id: &str = row.get(1);
-                let stop = lookup.get(stop_id).copied();
-                let pos: i32 = row.get(2);
-                let explicit: Option<&str> = row.get(3);
-                let index: Option<i32> = row.get(4);
-                let pickup: Option<i16> = row.get(5);
-                let dropoff: Option<i16> = row.get(6);
-                for meta in &structures[key] {
-                    occurrences += 1;
-                    if meta.route_type != 3 {
-                        if let Some(stop) = stop {
-                            self.non_bus[stop.idx()] = true;
+                loop {
+                    let read_started = Instant::now();
+                    let row = rows.next()?;
+                    db_time += read_started.elapsed();
+                    let Some(row) = row else { break };
+                    let key: &str = row.get(0);
+                    let stop_id: &str = row.get(1);
+                    let stop = lookup.get(stop_id).copied();
+                    let pos: i32 = row.get(2);
+                    let explicit: Option<&str> = row.get(3);
+                    let index: Option<i32> = row.get(4);
+                    let pickup: Option<i16> = row.get(5);
+                    let dropoff: Option<i16> = row.get(6);
+                    for meta in &structures[key] {
+                        occurrences += 1;
+                        if meta.route_type != 3 {
+                            if let Some(stop) = stop {
+                                self.non_bus[stop.idx()] = true;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let indexed = index
-                        .and_then(|i| usize::try_from(i).ok())
-                        .and_then(|i| meta.headsigns.as_ref()?.get(i)?.as_deref());
-                    let stop_headsign = explicit.or(indexed);
-                    let destination = stop_headsign
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&meta.headsign);
-                    let service_key = (
-                        meta.route.clone(),
-                        meta.direction.clone(),
-                        destination.to_owned(),
-                    );
-                    let service = match local.services.entry(service_key) {
-                        std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            let base = self.next_role;
-                            self.next_role =
-                                base.checked_add(2).context("too many bus service roles")?;
-                            let operator_key =
-                                (source.onestop_feed_id.clone(), meta.agency.clone());
-                            let next = u32::try_from(self.operators.len())?;
-                            let operator = *self.operators.entry(operator_key).or_insert(next);
-                            let service = local.patterns.len();
-                            local.patterns.push(PatternBuilder::new(base, operator));
-                            e.insert(service);
-                            service
-                        }
-                    };
-                    // Unknown locations invalidate geographic certificates,
-                    // but contribute no boarding/alighting witness.
-                    let location = stop.map_or(MISSING, |s| s.0);
-                    local
-                        .groups
-                        .entry((service, location))
-                        .or_insert_with(|| CoverageAggregate::new(pos, meta.count))
-                        .add(
-                            pos,
-                            meta.count,
-                            pickup,
-                            dropoff,
-                            index.is_some(),
-                            stop_headsign,
+                        let indexed = index
+                            .and_then(|i| usize::try_from(i).ok())
+                            .and_then(|i| meta.headsigns.as_ref()?.get(i)?.as_deref());
+                        let stop_headsign = explicit.or(indexed);
+                        let destination = stop_headsign
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&meta.headsign);
+                        let service_key = (
+                            meta.route.clone(),
+                            meta.direction.clone(),
+                            destination.to_owned(),
                         );
+                        let service = match local.services.entry(service_key) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let base = self.next_role;
+                                self.next_role =
+                                    base.checked_add(2).context("too many bus service roles")?;
+                                let operator_key =
+                                    (source.onestop_feed_id.clone(), meta.agency.clone());
+                                let next = u32::try_from(self.operators.len())?;
+                                let operator = *self.operators.entry(operator_key).or_insert(next);
+                                let service = local.patterns.len();
+                                local.patterns.push(PatternBuilder::new(base, operator));
+                                e.insert(service);
+                                service
+                            }
+                        };
+                        // Unknown locations invalidate geographic certificates,
+                        // but contribute no boarding/alighting witness.
+                        let location = stop.map_or(MISSING, |s| s.0);
+                        local
+                            .groups
+                            .entry((service, location))
+                            .or_insert_with(|| CoverageAggregate::new(pos, meta.count))
+                            .add(
+                                pos,
+                                meta.count,
+                                pickup,
+                                dropoff,
+                                index.is_some(),
+                                stop_headsign,
+                            );
+                    }
                 }
             }
         }
