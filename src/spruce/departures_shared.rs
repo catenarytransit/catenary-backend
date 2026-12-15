@@ -17,17 +17,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub type StopDataResult = (
-    String,                                                       // chateau_id
-    BTreeMap<String, Vec<catenary::models::ItineraryPatternRow>>, // itins_btreemap
-    BTreeMap<String, catenary::models::ItineraryPatternMeta>,     // itin_meta_btreemap
-    BTreeMap<String, catenary::models::DirectionPatternMeta>,     // direction_meta_btreemap
-    BTreeMap<String, catenary::models::CompressedTrip>,           // trip_compressed_btreemap
+    String,                                                                    // chateau_id
+    BTreeMap<String, Vec<catenary::models::ItineraryPatternRow>>,              // itins_btreemap
+    BTreeMap<String, catenary::models::ItineraryPatternMeta>,                  // itin_meta_btreemap
+    BTreeMap<String, catenary::models::DirectionPatternMeta>, // direction_meta_btreemap
+    BTreeMap<String, catenary::models::CompressedTrip>,       // trip_compressed_btreemap
     BTreeMap<String, Vec<catenary::departures_shared::DepartureDirectionRow>>, // direction_rows_for_chateau
-    BTreeMap<String, catenary::models::Route>,                    // routes_btreemap
-    BTreeMap<String, catenary::models::Agency>,                   // agencies_btreemap
-    BTreeMap<EcoString, String>,                                  // shape_polyline_for_chateau
-    Vec<catenary::models::Calendar>,                              // calendar
-    Vec<catenary::models::CalendarDate>,                          // calendar_dates
+    BTreeMap<String, catenary::models::Route>,                                 // routes_btreemap
+    BTreeMap<String, catenary::models::Agency>,                                // agencies_btreemap
+    BTreeMap<EcoString, String>,         // shape_polyline_for_chateau
+    Vec<catenary::models::Calendar>,     // calendar
+    Vec<catenary::models::CalendarDate>, // calendar_dates
 );
 
 pub async fn fetch_stop_data_for_chateau(
@@ -64,17 +64,22 @@ pub async fn fetch_stop_data_for_chateau(
         // Case B: Infer directions from stops (V2 Logic)
         // We fetch direction_pattern for these stops to see what directions serve them.
         let distinct_directions: Vec<String> =
-            catenary::departures_shared::load_departure_direction_rows(&mut conn, &chateau_id, None, Some(&stop_ids))
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("Spruce directions failed for {chateau_id}: {e}");
-                    Vec::new()
-                })
-                .into_iter()
-                .map(|row| row.direction_pattern_id)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            catenary::departures_shared::load_departure_direction_rows(
+                &mut conn,
+                &chateau_id,
+                None,
+                Some(&stop_ids),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Spruce directions failed for {chateau_id}: {e}");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|row| row.direction_pattern_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
         if distinct_directions.is_empty() {
             return (
@@ -216,7 +221,10 @@ pub async fn fetch_stop_data_for_chateau(
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
             catenary::departures_shared::load_departure_direction_rows(
-                &mut conn, &chateau_id_clone_rows, Some(&direction_ids_clone2), None,
+                &mut conn,
+                &chateau_id_clone_rows,
+                Some(&direction_ids_clone2),
+                None,
             )
             .await
             .unwrap_or_else(|e| {

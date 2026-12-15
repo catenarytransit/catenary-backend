@@ -637,7 +637,8 @@ async fn resolve_train_requests(
             .filter(
                 catenary::schema::gtfs::trips_compressed::dsl::trip_id.eq_any(&unresolved_trip_ids),
             )
-            .select(CompressedTrip::as_select()).load::<CompressedTrip>(&mut conn)
+            .select(CompressedTrip::as_select())
+            .load::<CompressedTrip>(&mut conn)
             .await?;
 
         let route_ids = compressed_trips

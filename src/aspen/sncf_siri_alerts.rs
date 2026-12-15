@@ -81,7 +81,8 @@ pub async fn fetch_alerts(
                 catenary::schema::gtfs::trips_compressed::dsl::trip_short_name
                     .eq_any(&query_train_numbers),
             )
-            .select(catenary::models::CompressedTrip::as_select()).load::<catenary::models::CompressedTrip>(conn)
+            .select(catenary::models::CompressedTrip::as_select())
+            .load::<catenary::models::CompressedTrip>(conn)
             .await?
     };
 

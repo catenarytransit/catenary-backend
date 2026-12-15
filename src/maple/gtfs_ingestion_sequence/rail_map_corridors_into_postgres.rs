@@ -295,11 +295,13 @@ impl Writer<'_> {
             }
             let route_members = if self.feed == "f-trenitalia~netex" {
                 serde_json::json!([])
-            } else { serde_json::Value::Array(edge.routes.iter().filter_map(|id| {
+            } else {
+                serde_json::Value::Array(edge.routes.iter().filter_map(|id| {
                 let r = self.gtfs.routes.get(id)?;
                 let (bg,fg) = colour_correction::corrected_route_colours(self.feed,self.gtfs,r);
                 Some(serde_json::json!({"route_id":id,"route_label":label(r),"short_name":r.short_name,"long_name":r.long_name,"color":colour_string(bg),"text_color":colour_string(fg),"agency_id":operator_id(self.gtfs,r)}))
-            }).collect()) };
+            }).collect())
+            };
             rows.push(RailMapCorridor {
                 onestop_feed_id: self.feed.to_owned(),
                 attempt_id: self.attempt.to_owned(),
@@ -549,8 +551,13 @@ pub async fn write_rail_map_corridors(
             let edges = rail_graph::consolidate_routes(display_edges, tolerance);
             // Keep membership only transiently to determine raw-shape coverage.
             let operator_represented: BTreeSet<String> = if operator_only {
-                edges.iter().filter(|edge| !edge.generated && edge.length().is_finite()
-                    && edge.length() > 0.0).flat_map(|edge| edge.routes.iter().cloned()).collect()
+                edges
+                    .iter()
+                    .filter(|edge| {
+                        !edge.generated && edge.length().is_finite() && edge.length() > 0.0
+                    })
+                    .flat_map(|edge| edge.routes.iter().cloned())
+                    .collect()
             } else {
                 BTreeSet::new()
             };
@@ -563,20 +570,23 @@ pub async fn write_rail_map_corridors(
             );
             // Geometry grouping and route membership are unchanged. Only
             // the presentation label differs from the underlying route IDs.
-            let operator_name = if group.colour.is_none()
-                && operator_map_uses_agency_label(feed_id)
+            let operator_name = if group.colour.is_none() && operator_map_uses_agency_label(feed_id)
             {
                 gtfs.agencies
                     .iter()
-                    .find(|a| a.id.as_deref().unwrap_or_default()
-                        == group.agency.as_deref().unwrap_or_default())
+                    .find(|a| {
+                        a.id.as_deref().unwrap_or_default()
+                            == group.agency.as_deref().unwrap_or_default()
+                    })
                     .map(|a| a.name.as_str())
             } else {
                 None
             };
             for row in &mut rows {
                 let names = row.routes.iter().flatten().filter_map(|id| {
-                    gtfs.routes.get(id).map(|r| (r.short_name.as_deref(), r.long_name.as_deref()))
+                    gtfs.routes
+                        .get(id)
+                        .map(|r| (r.short_name.as_deref(), r.long_name.as_deref()))
                 });
                 if let Some(name) = shared_map_label(operator_name, names) {
                     row.route_label = Some(name);
@@ -678,12 +688,16 @@ mod tests {
     #[test]
     fn shared_corridor_labels_use_distinct_short_names() {
         assert_eq!(
-            shared_map_label(None, [
-                (Some("IR 95"), Some("InterRegio")),
-                (Some("IC"), None),
-                (Some(" IR 95 "), None),
-                (Some("  "), Some("Unnamed service")),
-            ]).as_deref(),
+            shared_map_label(
+                None,
+                [
+                    (Some("IR 95"), Some("InterRegio")),
+                    (Some("IC"), None),
+                    (Some(" IR 95 "), None),
+                    (Some("  "), Some("Unnamed service")),
+                ]
+            )
+            .as_deref(),
             Some("IC, IR 95")
         );
         assert_eq!(
