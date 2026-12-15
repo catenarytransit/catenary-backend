@@ -1,0 +1,38 @@
+[
+  {
+    "id": "geneva-jet-deau",
+    "name": "Geneva Jet d'eau",
+    "lat": 46.20722,
+    "lon": 6.15611
+  },
+  {
+    "id": "geneva-un",
+    "name": "Palais des Nations",
+    "lat": 46.22656,
+    "lon": 6.14048
+  },
+  {
+    "id": "lausanne-olympic-museum",
+    "name": "Olympic Museum Lausanne",
+    "lat": 46.508732,
+    "lon": 6.634088
+  },
+  {
+    "id": "lausanne-cathedral",
+    "name": "Lausanne Cathedral",
+    "lat": 46.5225,
+    "lon": 6.63556
+  },
+  {
+    "id": "zurich-grossmunster",
+    "name": "Grossmünster Zürich",
+    "lat": 47.37,
+    "lon": 8.54417
+  },
+  {
+    "id": "zurich-kunsthaus",
+    "name": "Kunsthaus Zürich",
+    "lat": 47.37028,
+    "lon": 8.54806
+  }
+]
