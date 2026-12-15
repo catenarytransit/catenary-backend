@@ -49,7 +49,11 @@ pub mod routing_index;
 #[path = "../../../src/routing_common/departure_iterator.rs"]
 pub mod departure_iterator;
 
+#[path = "../../../src/routing_common/nearby_departure_index.rs"]
+pub mod nearby_departure_index;
+
 pub mod routing_common {
+    pub use crate::nearby_departure_index;
     pub use crate::departure_iterator;
     pub use crate::mmap_residency;
     pub use crate::timetable_mmap;
