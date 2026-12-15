@@ -87,7 +87,7 @@ fn lower_bound(mut lo: u32, mut hi: u32, pred: impl Fn(u32) -> bool) -> u32 {
 
 fn key(event: StopDeparture, reverse: bool) -> (i64, u32, usize, u32, u16) {
     (if reverse { -event.unix_seconds } else { event.unix_seconds },
-        event.route, event.stop_position, event.transport, event.start_day)
+        event.route, event.stop_position, if reverse { u32::MAX - event.transport } else { event.transport }, event.start_day)
 }
 
 /// Inclusive time window. No allocation proportional to the whole timetable,
