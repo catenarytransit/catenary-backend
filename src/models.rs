@@ -122,7 +122,13 @@ mod compressed_trip_read_tests {
             .select(CompressedTrip::as_select());
         let sql = diesel::debug_query::<Pg, _>(&query).to_string();
         assert!(sql.contains("\"gtfs\".\"trips_compressed\""));
-        for forbidden in ["source_registry", "source_id", "onestop_feed_id", "attempt_id", " JOIN "] {
+        for forbidden in [
+            "source_registry",
+            "source_id",
+            "onestop_feed_id",
+            "attempt_id",
+            " JOIN ",
+        ] {
             assert!(!sql.contains(forbidden), "{sql}");
         }
     }

@@ -70,14 +70,13 @@ pub async fn block_api(
 
     //query trips compressed using the block id and chateau idx
 
-    let trips: Vec<catenary::models::CompressedTrip> =
-        catenary::models::CompressedTrip::query()
-            .filter(catenary::schema::gtfs::trips_compressed::dsl::block_id.eq(&query.block_id))
-            .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
-            .select(catenary::models::CompressedTrip::as_select())
-            .load(conn)
-            .await
-            .unwrap();
+    let trips: Vec<catenary::models::CompressedTrip> = catenary::models::CompressedTrip::query()
+        .filter(catenary::schema::gtfs::trips_compressed::dsl::block_id.eq(&query.block_id))
+        .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
+        .select(catenary::models::CompressedTrip::as_select())
+        .load(conn)
+        .await
+        .unwrap();
 
     if trips.len() == 0 {
         return HttpResponse::NotFound().body("No trips found for block");

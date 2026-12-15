@@ -287,7 +287,10 @@ pub fn load_trajectory_data(
             let data: catenary::aspen_dataset::AspenTrajectoryStore =
                 decode_from_reader(&mut decoder)?;
             if data.patterns.iter().any(|pattern| {
-                !pattern.pattern_id_str.as_str().starts_with(crate::trajectory::TRAJECTORY_PATTERN_KEY_PREFIX)
+                !pattern
+                    .pattern_id_str
+                    .as_str()
+                    .starts_with(crate::trajectory::TRAJECTORY_PATTERN_KEY_PREFIX)
             }) {
                 return Ok(None);
             }
@@ -340,7 +343,10 @@ pub fn load_trajectory_data(
     // Geometry from before stop-list versioning cannot be safely paired
     // with the persisted realtime stop arrays. Rebuild on the next update.
     if store.patterns.iter().any(|pattern| {
-        !pattern.pattern_id_str.as_str().starts_with(crate::trajectory::TRAJECTORY_PATTERN_KEY_PREFIX)
+        !pattern
+            .pattern_id_str
+            .as_str()
+            .starts_with(crate::trajectory::TRAJECTORY_PATTERN_KEY_PREFIX)
     }) {
         return Ok(None);
     }

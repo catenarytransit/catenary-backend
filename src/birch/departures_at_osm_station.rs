@@ -1311,8 +1311,13 @@ async fn fetch_chateau_data_optimized(
         async {
             let mut conn = pool_clone.get().await.unwrap();
             catenary::departures_shared::load_departure_direction_rows(
-                &mut conn, &chateau_clone_dr, Some(&direction_pattern_ids_clone), Some(&stop_ids),
-            ).await.unwrap_or_else(|e| {
+                &mut conn,
+                &chateau_clone_dr,
+                Some(&direction_pattern_ids_clone),
+                Some(&stop_ids),
+            )
+            .await
+            .unwrap_or_else(|e| {
                 eprintln!("OSM board direction rows failed for {chateau_clone_dr}: {e}");
                 Vec::new()
             })
