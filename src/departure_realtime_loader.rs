@@ -177,13 +177,11 @@ pub async fn apply_departure_realtime_timed(
                     .filter(im::chateau.eq(chateau))
                     .filter(im::itinerary_pattern_id.eq_any(&patterns))
                     .select((
-                        im::onestop_feed_id,
-                        im::attempt_id,
                         im::itinerary_pattern_id,
                         im::timezone,
                         im::trip_headsign,
                     ))
-                    .load::<(String, String, String, String, Option<String>)>(&mut conn)
+                    .load::<(String, String, Option<String>)>(&mut conn)
                     .await
                     .unwrap_or_default();
                 drop(conn);
@@ -195,11 +193,9 @@ pub async fn apply_departure_realtime_timed(
                             .iter()
                             .filter(|trip| selected.trip_ids.contains(&trip.trip_id))
                         {
-                            let Some((_, _, _, timezone, headsign)) =
-                                timezones.iter().find(|(feed, attempt, pattern, _, _)| {
-                                    feed == &trip.onestop_feed_id
-                                        && attempt == &trip.attempt_id
-                                        && pattern == &trip.itinerary_pattern_id
+                            let Some((_, timezone, headsign)) =
+                                timezones.iter().find(|(pattern, _, _)| {
+                                    pattern == &trip.itinerary_pattern_id
                                 })
                             else {
                                 continue;
@@ -210,8 +206,7 @@ pub async fn apply_departure_realtime_timed(
                             let trip_rows: Vec<_> = rows
                                 .iter()
                                 .filter(|row| {
-                                    row.onestop_feed_id == trip.onestop_feed_id
-                                        && row.attempt_id == trip.attempt_id
+                                    row.chateau == trip.chateau
                                         && row.itinerary_pattern_id == trip.itinerary_pattern_id
                                 })
                                 .collect();

@@ -24,7 +24,7 @@ pub type SbbFormationStore = Arc<RwLock<HashMap<String, Option<SbbFormationData>
 
 type RealtimeTripRequests = HashMap<String, HashMap<chrono::NaiveDate, RealtimeTripTiming>>;
 type TrainRequests = HashMap<(String, u64, String), TrainRequest>;
-type AgencyKey = (String, String, String);
+type AgencyKey = String;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct RealtimeTripTiming {
@@ -52,8 +52,6 @@ struct ScheduledTrainCandidate {
     trip_id: String,
     operation_dates: HashMap<chrono::NaiveDate, RealtimeTripTiming>,
     trip_short_name: Option<String>,
-    onestop_feed_id: String,
-    attempt_id: String,
     agency_id: Option<String>,
 }
 
@@ -578,12 +576,7 @@ fn evu_for_candidate(
     agency_names: &HashMap<AgencyKey, String>,
 ) -> Option<&'static str> {
     let agency_id = candidate.agency_id.as_ref()?;
-    let agency_key = (
-        candidate.onestop_feed_id.clone(),
-        candidate.attempt_id.clone(),
-        agency_id.clone(),
-    );
-    let agency_name = agency_names.get(&agency_key)?;
+    let agency_name = agency_names.get(agency_id)?;
 
     evu_for_agency_name(agency_name)
 }
@@ -595,7 +588,6 @@ async fn resolve_train_requests(
 ) -> Result<TrainRequests, Box<dyn std::error::Error + Sync + Send>> {
     let mut candidates = Vec::new();
     let mut unresolved_trip_ids = Vec::new();
-
     for (trip_id, operation_dates) in realtime_trip_requests {
         let Some(compressed_trip) = data
             .metadata()
@@ -627,8 +619,6 @@ async fn resolve_train_requests(
                 .trip_short_name
                 .as_deref()
                 .map(ToString::to_string),
-            onestop_feed_id: compressed_trip.onestop_feed_id.clone(),
-            attempt_id: compressed_trip.attempt_id.clone(),
             agency_id: route.agency_id.clone(),
         });
     }
@@ -671,28 +661,14 @@ async fn resolve_train_requests(
 
         let routes_by_key = routes
             .into_iter()
-            .map(|route| {
-                (
-                    (
-                        route.onestop_feed_id.clone(),
-                        route.attempt_id.clone(),
-                        route.route_id.clone(),
-                    ),
-                    route,
-                )
-            })
-            .collect::<HashMap<(String, String, String), Route>>();
+            .map(|route| (route.route_id.clone(), route))
+            .collect::<HashMap<String, Route>>();
 
         for compressed_trip in compressed_trips {
             let Some(operation_dates) = realtime_trip_requests.get(&compressed_trip.trip_id) else {
                 continue;
             };
-            let route_key = (
-                compressed_trip.onestop_feed_id.clone(),
-                compressed_trip.attempt_id.clone(),
-                compressed_trip.route_id.clone(),
-            );
-            let Some(route) = routes_by_key.get(&route_key) else {
+            let Some(route) = routes_by_key.get(&compressed_trip.route_id) else {
                 continue;
             };
 
@@ -707,8 +683,6 @@ async fn resolve_train_requests(
                     .trip_short_name
                     .as_deref()
                     .map(ToString::to_string),
-                onestop_feed_id: compressed_trip.onestop_feed_id,
-                attempt_id: compressed_trip.attempt_id,
                 agency_id: route.agency_id.clone(),
             });
         }
@@ -730,16 +704,7 @@ async fn resolve_train_requests(
             .load::<Agency>(&mut conn)
             .await?
             .into_iter()
-            .map(|agency| {
-                (
-                    (
-                        agency.static_onestop_id,
-                        agency.attempt_id,
-                        agency.agency_id,
-                    ),
-                    agency.agency_name,
-                )
-            })
+            .map(|agency| (agency.agency_id, agency.agency_name))
             .collect::<HashMap<AgencyKey, String>>()
     };
 
@@ -748,8 +713,6 @@ async fn resolve_train_requests(
         let Some(evu) = evu_for_candidate(&candidate, &agency_names) else {
             tracing::debug!(
                 trip_id = %candidate.trip_id,
-                onestop_feed_id = %candidate.onestop_feed_id,
-                attempt_id = %candidate.attempt_id,
                 agency_id = ?candidate.agency_id,
                 "Skipping Swiss formation lookup because the GTFS agency does not map to a supported EVU"
             );

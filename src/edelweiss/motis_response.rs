@@ -22,12 +22,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 // Keep the indexed chateau/trip lookup independent of the join planner.
-// Resolve provenance via the registry's numeric PK only for returned trips.
+// Public metadata reads the numeric trip row without a registry lookup.
 const METADATA_SQL: &str = r#"
-SELECT trip_id,
-       (SELECT s.onestop_feed_id FROM gtfs.source_registry s WHERE s.source_id = t.source_id) AS onestop_feed_id,
-       (SELECT s.attempt_id FROM gtfs.source_registry s WHERE s.source_id = t.source_id) AS attempt_id,
-       route_id, trip_short_name,
+SELECT trip_id, route_id, trip_short_name,
        itinerary_pattern_id, direction_id, start_time::bigint, has_frequencies, frequencies
 FROM gtfs.trips_compressed t
 WHERE chateau = $1 AND trip_id = ANY($2::text[])
@@ -59,8 +56,14 @@ WHERE chateau = $1 AND shape_id = ANY($2::text[])
 "#;
 const METADATA_TIMING_SQL: &str = r#"
 WITH pattern_keys AS MATERIALIZED (
-    SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
-        AS k(trip_feed, trip_attempt, itinerary_pattern_id)
+    -- Resolve the existing physical storage key from the chateau's pattern
+    -- metadata, not from the trip or source registry.
+    SELECT DISTINCT ON (m.itinerary_pattern_id)
+           m.onestop_feed_id AS trip_feed, m.attempt_id AS trip_attempt,
+           m.itinerary_pattern_id
+    FROM gtfs.itinerary_pattern_meta m
+    WHERE m.chateau = $1 AND m.itinerary_pattern_id = ANY($2::text[])
+    ORDER BY m.itinerary_pattern_id, m.onestop_feed_id, m.attempt_id
 ), pattern_storage AS MATERIALIZED (
     SELECT k.*, v.structure_id, v.payload, v.byte_width,
            v.exception_indices, v.exception_departures
@@ -117,7 +120,7 @@ WITH pattern_keys AS MATERIALIZED (
           AND r.itinerary_pattern_id = k.itinerary_pattern_id
     ) p
 )
-SELECT trip_feed, trip_attempt, itinerary_pattern_id, stop_sequences, first_departure_offset
+SELECT itinerary_pattern_id, stop_sequences, first_departure_offset
 FROM pattern_details
 "#;
 const METADATA_SHAPE_SQL: &str = r#"
@@ -339,7 +342,7 @@ fn optional_column<T: postgres::types::FromSqlOwned>(
 
 fn selected_route(key: &TripKey, trip: Option<&postgres::Row>) -> String {
     if key.route.is_empty() {
-        optional_column(trip, 3).unwrap_or_default()
+        optional_column(trip, 1).unwrap_or_default()
     } else {
         key.route.clone()
     }
@@ -415,7 +418,7 @@ fn metadata_for_chateau_mode(
                 let agencies = public_rows(&mut tx, &statements[2], chateau, &agency_ids)
                     .context("agencies")?;
                 let pattern_ids = trips.values()
-                    .filter_map(|r| r.get::<_, Option<String>>(5)).collect::<BTreeSet<_>>();
+                    .filter_map(|r| r.get::<_, Option<String>>(3)).collect::<BTreeSet<_>>();
                 let patterns = public_rows(&mut tx, &statements[3], chateau, &pattern_ids)
                     .context("itinerary metadata")?;
 
@@ -428,7 +431,7 @@ fn metadata_for_chateau_mode(
                     if !detailed && !needs_shape_colors(route) {
                         return None;
                     }
-                    let id: String = optional_column(trip, 5)?;
+                    let id: String = optional_column(trip, 3)?;
                     patterns.get(&id)
                 }).collect::<Vec<_>>();
                 let direction_ids = shape_patterns.iter()
@@ -472,20 +475,11 @@ fn metadata_for_chateau_mode(
                 // First snapshot needs display metadata, not stop sequence,
                 // service-instance reconstruction or timing payloads.
                 let timing_start = Instant::now();
-                let mut timing_by_pattern = HashMap::<(String, String, String), (Vec<i64>, Option<i32>)>::new();
-                if include_timing {
-                    let pattern_keys = trips.values().filter_map(|row| {
-                        Some((row.get::<_, Option<String>>(1)?,
-                              row.get::<_, Option<String>>(2)?,
-                              row.get::<_, Option<String>>(5)?))
-                    }).collect::<BTreeSet<_>>();
-                    if !pattern_keys.is_empty() {
-                        let pf: Vec<_> = pattern_keys.iter().map(|k| k.0.as_str()).collect();
-                        let pa: Vec<_> = pattern_keys.iter().map(|k| k.1.as_str()).collect();
-                        let pi: Vec<_> = pattern_keys.iter().map(|k| k.2.as_str()).collect();
-                        for row in tx.query(&statements[6], &[&pf, &pa, &pi])? {
-                            timing_by_pattern.insert((row.get(0), row.get(1), row.get(2)), (row.get(3), row.get(4)));
-                        }
+                let mut timing_by_pattern = HashMap::<String, (Vec<i64>, Option<i32>)>::new();
+                if include_timing && !pattern_ids.is_empty() {
+                    let ids: Vec<_> = pattern_ids.iter().map(String::as_str).collect();
+                    for row in tx.query(&statements[6], &[&chateau, &ids])? {
+                        timing_by_pattern.insert(row.get(0), (row.get(1), row.get(2)));
                     }
                 }
                 tx.commit()?;
@@ -499,7 +493,7 @@ fn metadata_for_chateau_mode(
                     let route = routes.get(&route_id);
                     let agency_id: Option<String> = optional_column(route, 3);
                     let agency = agency_id.as_ref().and_then(|id| agencies.get(id));
-                    let pattern_id: Option<String> = optional_column(trip, 5);
+                    let pattern_id: Option<String> = optional_column(trip, 3);
                     let pattern = pattern_id.as_ref().and_then(|id| patterns.get(id));
                     let direction_id: Option<String> = optional_column(pattern, 4);
                     let direction = direction_id.as_ref().and_then(|id| directions.get(id));
@@ -512,12 +506,7 @@ fn metadata_for_chateau_mode(
                     let shape = primary.and_then(|s| s.2.as_ref())
                         .or_else(|| fallback.and_then(|s| s.2.as_ref()))
                         .cloned().unwrap_or_default();
-                    let timing_key = match (optional_column::<String>(trip, 1),
-                        optional_column::<String>(trip, 2), pattern_id) {
-                        (Some(f), Some(a), Some(p)) => Some((f, a, p)),
-                        _ => None,
-                    };
-                    let (stop_sequences, first_departure_offset) = timing_key.as_ref()
+                    let (stop_sequences, first_departure_offset) = pattern_id.as_ref()
                         .and_then(|k| timing_by_pattern.get(k)).cloned().unwrap_or_default();
                     result.insert((key.feed.clone(), key.attempt.clone(), key.trip.clone()), TripInfo {
                         chateau: None,
@@ -525,7 +514,7 @@ fn metadata_for_chateau_mode(
                         route_id,
                         short_name: optional_column(route, 1),
                         long_name: optional_column(route, 2),
-                        trip_short_name: optional_column(trip, 4),
+                        trip_short_name: optional_column(trip, 2),
                         headsign: optional_column(pattern, 1),
                         agency_id,
                         agency_name: optional_column(agency, 1),
@@ -539,12 +528,12 @@ fn metadata_for_chateau_mode(
                             fallback.and_then(|s| s.1.as_deref()),
                         ]),
                         route_type: optional_column(route, 6),
-                        direction_id: optional_column(trip, 6),
+                        direction_id: optional_column(trip, 4),
                         shape,
                         timezone: optional_column(pattern, 2),
-                        start_time: optional_column(trip, 7),
-                        has_frequencies: optional_column(trip, 8).unwrap_or(false),
-                        frequencies: optional_column(trip, 9),
+                        start_time: optional_column(trip, 5),
+                        has_frequencies: optional_column(trip, 6).unwrap_or(false),
+                        frequencies: optional_column(trip, 7),
                         stop_sequences,
                         first_departure_offset,
                     });
@@ -1730,7 +1719,9 @@ mod tests {
             assert!(!sql.contains("attempt_id ="));
             if sql == METADATA_SQL {
                 assert!(sql.contains("FROM gtfs.trips_compressed t"));
-                assert!(sql.contains("s.source_id = t.source_id"));
+                assert!(sql.contains("SELECT trip_id, route_id"));
+                assert!(!sql.contains("source_id"));
+                assert!(!sql.contains("source_registry"));
                 assert!(!sql.contains("source_trips_compressed"));
             } else {
                 assert!(!sql.contains("source_"));

@@ -826,7 +826,6 @@ pub async fn fetch_trip_information(
     let mut consist: Option<crate::formation_v1::UnifiedConsist> = None;
 
     let trip_compressed = trip_compressed[0].clone();
-
     // Diesel 2.4's async query futures hold their connection borrow until
     // completion. Keep the three existing connections concurrent, but run
     // multiple queries on any single connection sequentially.
@@ -849,12 +848,10 @@ pub async fn fetch_trip_information(
                 .await;
             (itin_meta, calendar_req)
         },
-        crate::maple_v2_reader::load_trip_rows_scoped(
+        crate::maple_v2_reader::load_trip_rows(
             conn2,
             &chateau,
             std::slice::from_ref(&trip_compressed.itinerary_pattern_id),
-            Some(&trip_compressed.onestop_feed_id),
-            Some(&trip_compressed.attempt_id),
         ),
         async {
             let route = routes_pg_schema::dsl::routes
