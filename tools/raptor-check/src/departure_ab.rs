@@ -158,7 +158,7 @@ fn nearby_landmark_ab() {
                     let new = || measure_nearby(
                         || index.within_radius(landmark.lat, landmark.lon, f64::from(radius)),
                         |locations| departures(&tt, locations, q, |_, _| true));
-                    let (a,b) = if (round + count) % 2 == 0 {
+                    let (a,b) = if (round + count / 5) % 2 == 0 {
                         (old(),new())
                     } else {
                         let b = new(); let a = old(); (a,b)
