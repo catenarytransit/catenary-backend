@@ -1316,7 +1316,10 @@ pub async fn new_rt_data(
                     .eq_any(&trip_ids_to_lookup_to_hit),
             )
             .select(catenary::models::CompressedTrip::as_select()).load::<catenary::models::CompressedTrip>(conn)
-            .await?;
+            .await.map_err(|e| {
+                tracing::error!(chateau = %chateau_id, error = ?e, "Direct gtfs.trips_compressed lookup failed");
+                e
+            })?;
 
         let trip_duration = trip_start.elapsed();
 

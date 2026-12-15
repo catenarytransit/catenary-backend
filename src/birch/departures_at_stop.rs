@@ -276,7 +276,7 @@ pub async fn departures_at_stop(
 
     let mut direction_to_rows_by_chateau: BTreeMap<
         String,
-        BTreeMap<String, Vec<catenary::models::DirectionPatternRow>>,
+        BTreeMap<String, Vec<catenary::departures_shared::DepartureDirectionRow>>,
     > = BTreeMap::new();
 
     let mut routes: BTreeMap<String, BTreeMap<String, catenary::models::Route>> = BTreeMap::new();

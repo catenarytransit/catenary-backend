@@ -110,6 +110,24 @@ impl CompressedTrip {
     }
 }
 
+#[cfg(test)]
+mod compressed_trip_read_tests {
+    use super::*;
+    #[test]
+    fn public_trip_projection_has_no_ingestion_provenance() {
+        use crate::schema::gtfs::trips_compressed as t;
+        let query = CompressedTrip::query()
+            .filter(t::chateau.eq("test"))
+            .filter(t::trip_id.eq("trip"))
+            .select(CompressedTrip::as_select());
+        let sql = diesel::debug_query::<Pg, _>(&query).to_string();
+        assert!(sql.contains("\"gtfs\".\"trips_compressed\""));
+        for forbidden in ["source_registry", "source_id", "onestop_feed_id", "attempt_id", " JOIN "] {
+            assert!(!sql.contains(forbidden), "{sql}");
+        }
+    }
+}
+
 #[derive(Queryable, Selectable, Insertable, Clone)]
 #[diesel(table_name = crate::schema::gtfs::rail_map_corridors)]
 pub struct RailMapCorridor {
