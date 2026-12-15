@@ -127,7 +127,7 @@ pub fn departures(
                 // days earlier). Intersect start-day range with the window.
                 let earliest = q.from.saturating_sub(base).saturating_sub(last);
                 let first_day = (earliest.div_euclid(DAY)
-                    + i64::from(earliest.rem_euclid(DAY) != 0)).max(0);
+                    + if earliest.rem_euclid(DAY) != 0 { 1 } else { 0 }).max(0);
                 let last_day = q.to.saturating_sub(base).saturating_sub(first)
                     .div_euclid(DAY).min(day_count - 1);
                 for day in first_day..=last_day {
