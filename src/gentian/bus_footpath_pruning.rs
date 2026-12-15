@@ -21,73 +21,146 @@ const OVERLAP_CELL: f64 = 2.0 * OVERLAP_METERS;
 const MAX_OVERLAP_CANDIDATES: usize = 128;
 const EARTH_RADIUS: f64 = 6_371_000.0;
 
-// Restrict witnesses to itineraries which actually emitted a schedule in the
-// compiled horizon. V2 collapses timing variants BEFORE expanding stops. No
-// arrival/departure offsets are decoded in this query. V1 uses its existing
-// itinerary metadata, with per-itinerary fallback for partially migrated feeds.
-const COVERAGE_SQL: &str = "
-WITH active AS MATERIALIZED (
-    SELECT m.itinerary_pattern_id, m.route_id, m.row_count,
-           COALESCE(r.route_type, -1)::smallint AS route_type,
-           COALESCE(r.agency_id,'') AS agency_id,
-           CASE WHEN d.direction_id IS NOT NULL THEN 'd:' || d.direction_id::text
-                WHEN m.direction_pattern_id IS NOT NULL THEN 'p:' || m.direction_pattern_id
-                ELSE 'i:' || m.itinerary_pattern_id END AS direction_key,
-           COALESCE(NULLIF(m.trip_headsign,''), NULLIF(d.headsign_or_destination,''), '') AS headsign,
-           d.stop_headsigns_unique_list AS headsigns
-    FROM gtfs.source_itinerary_pattern_meta m
-    LEFT JOIN gtfs.source_direction_pattern_meta d
-      ON d.source_id=m.source_id
-      AND d.direction_pattern_id=m.direction_pattern_id
-    LEFT JOIN gtfs.source_routes r ON r.source_id=m.source_id AND r.route_id=m.route_id
-    WHERE m.source_id=$1
-      AND m.itinerary_pattern_id=ANY($2::text[])
-), v2_structures AS MATERIALIZED (
-    SELECT DISTINCT t.structure_id, a.route_id, a.row_count, a.route_type,
-           a.direction_key, a.headsign, a.headsigns, a.agency_id
-    FROM gtfs.source_maple_v2_trip_major t
-    JOIN active a USING (itinerary_pattern_id)
-    WHERE t.source_id=$1
-), occurrences AS (
-    SELECT s.stop_id, v.route_id, v.route_type, v.direction_key, v.headsign,
-           COALESCE(NULLIF(s.metadata->>'stop_headsign',''),
-                    v.headsigns[(s.metadata->>'stop_headsign_idx')::integer+1]) AS stop_headsign,
-           (s.metadata->>'stop_headsign_idx') IS NOT NULL AS has_stop_headsign,
-           s.stop_index AS pos, v.row_count, v.agency_id,
-           (s.metadata->>'pickup_type')::smallint AS pickup,
-           (s.metadata->>'drop_off_type')::smallint AS dropoff
-    FROM v2_structures v
-    JOIN gtfs.source_maple_v2_stop_metadata_reader s ON s.structure_id=v.structure_id
-    WHERE s.source_id=$1
-    UNION ALL
-    SELECT p.stop_id, a.route_id, a.route_type, a.direction_key, a.headsign,
-           a.headsigns[p.stop_headsign_idx::integer+1],
-           p.stop_headsign_idx IS NOT NULL, p.stop_sequence, a.row_count, a.agency_id,
-           p.pickup_type, p.drop_off_type
-    FROM active a
-    JOIN gtfs.source_itinerary_pattern p USING (itinerary_pattern_id)
-    WHERE p.source_id=$1
-      AND NOT EXISTS (
-        SELECT 1 FROM gtfs.source_maple_v2_trip_major t
-        WHERE t.source_id=$1
-          AND t.itinerary_pattern_id=p.itinerary_pattern_id
-      )
-)
-SELECT stop_id, route_id, direction_key,
-       COALESCE(NULLIF(stop_headsign,''), headsign) AS destination, route_type,
-       bool_or(pos+1<row_count AND pickup=0) AS board,
-       bool_or(pos>0 AND dropoff=0) AS alight,
-       bool_or((has_stop_headsign AND stop_headsign IS NULL)
-            OR (pos+1<row_count AND (pickup IS NULL OR pickup NOT IN (0,1)))
-            OR (pos>0 AND (dropoff IS NULL OR dropoff NOT IN (0,1)))) AS exceptional,
-       agency_id, min(pos)::bigint, max(pos)::bigint,
-       min(row_count)::bigint, max(row_count)::bigint,
-       bool_and(pos+1<row_count AND pickup=0),
-       bool_and(pos>0 AND dropoff=0),
-       bool_or(has_stop_headsign OR stop_headsign IS NOT NULL)
-FROM occurrences
-GROUP BY 1,2,3,4,5,9
+// Metadata is narrow and keyed by chateau where available. Keep the complete
+// physical feed/attempt key: route and itinerary IDs are not globally unique.
+// Maple V2 payload tables have no chateau column; use their existing keys.
+const METADATA_SQL: &str = "
+SELECT m.itinerary_pattern_id, m.route_id, m.row_count,
+       COALESCE(r.route_type, -1)::smallint,
+       COALESCE(r.agency_id,''),
+       CASE WHEN d.direction_id IS NOT NULL THEN 'd:' || d.direction_id::text
+            WHEN m.direction_pattern_id IS NOT NULL THEN 'p:' || m.direction_pattern_id
+            ELSE 'i:' || m.itinerary_pattern_id END,
+       COALESCE(NULLIF(m.trip_headsign,''), NULLIF(d.headsign_or_destination,''), ''),
+       d.stop_headsigns_unique_list, t.structure_id
+FROM gtfs.itinerary_pattern_meta m
+LEFT JOIN gtfs.direction_pattern_meta d
+  ON d.onestop_feed_id=m.onestop_feed_id AND d.attempt_id=m.attempt_id
+ AND d.direction_pattern_id=m.direction_pattern_id
+LEFT JOIN gtfs.routes r
+  ON r.onestop_feed_id=m.onestop_feed_id AND r.attempt_id=m.attempt_id
+ AND r.route_id=m.route_id
+LEFT JOIN gtfs.maple_v2_trip_major t
+  ON t.onestop_feed_id=m.onestop_feed_id AND t.attempt_id=m.attempt_id
+ AND t.itinerary_pattern_id=m.itinerary_pattern_id
+WHERE m.onestop_feed_id=$1 AND m.attempt_id=$2
+  AND m.itinerary_pattern_id=ANY($3::text[])
 ";
+
+const V2_STOPS_SQL: &str = "
+SELECT structure_id, stop_id, stop_index,
+       NULLIF(metadata->>'stop_headsign',''),
+       (metadata->>'stop_headsign_idx')::integer,
+       (metadata->>'pickup_type')::smallint,
+       (metadata->>'drop_off_type')::smallint
+FROM gtfs.maple_v2_stop_unified
+WHERE onestop_feed_id=$1 AND attempt_id=$2
+  AND structure_id=ANY($3::text[])
+";
+
+// Only pass legacy itinerary IDs. No anti-join against trip-major storage.
+const LEGACY_STOPS_SQL: &str = "
+SELECT itinerary_pattern_id, stop_id, stop_sequence, NULL::text,
+       stop_headsign_idx::integer, pickup_type, drop_off_type
+FROM gtfs.itinerary_pattern
+WHERE onestop_feed_id=$1 AND attempt_id=$2
+  AND itinerary_pattern_id=ANY($3::text[])
+";
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CoverageMeta {
+    route: String,
+    count: i32,
+    route_type: i16,
+    agency: String,
+    direction: String,
+    headsign: String,
+    headsigns: Option<Vec<Option<String>>>,
+}
+
+// Track SQL bool_or/bool_and semantics: NULL inputs are ignored, and an
+// entirely NULL group must not certify a uniform permission.
+#[derive(Default)]
+struct Permission {
+    any_true: bool,
+    any_false: bool,
+}
+
+impl Permission {
+    fn add(&mut self, value: Option<bool>) {
+        match value {
+            Some(true) => self.any_true = true,
+            Some(false) => self.any_false = true,
+            None => {}
+        }
+    }
+
+    fn uniform(&self) -> bool {
+        self.any_true != self.any_false
+    }
+}
+
+struct CoverageAggregate {
+    min_pos: i32,
+    max_pos: i32,
+    min_count: i32,
+    max_count: i32,
+    board: Permission,
+    alight: Permission,
+    exceptional: bool,
+    headsign_override: bool,
+}
+
+impl CoverageAggregate {
+    fn new(pos: i32, count: i32) -> Self {
+        Self {
+            min_pos: pos,
+            max_pos: pos,
+            min_count: count,
+            max_count: count,
+            board: Permission::default(),
+            alight: Permission::default(),
+            exceptional: false,
+            headsign_override: false,
+        }
+    }
+
+    fn add(
+        &mut self,
+        pos: i32,
+        count: i32,
+        pickup: Option<i16>,
+        dropoff: Option<i16>,
+        has_index: bool,
+        stop_headsign: Option<&str>,
+    ) {
+        self.min_pos = self.min_pos.min(pos);
+        self.max_pos = self.max_pos.max(pos);
+        self.min_count = self.min_count.min(count);
+        self.max_count = self.max_count.max(count);
+        let can_board = i64::from(pos) + 1 < i64::from(count);
+        let can_alight = pos > 0;
+        self.board.add(if can_board { pickup.map(|v| v == 0) } else { Some(false) });
+        self.alight.add(if can_alight { dropoff.map(|v| v == 0) } else { Some(false) });
+        self.exceptional |= (has_index && stop_headsign.is_none())
+            || (can_board && !matches!(pickup, Some(0 | 1)))
+            || (can_alight && !matches!(dropoff, Some(0 | 1)));
+        self.headsign_override |= has_index || stop_headsign.is_some();
+    }
+
+    fn uniform(&self) -> bool {
+        !self.exceptional && !self.headsign_override
+            && self.board.uniform() && self.alight.uniform()
+    }
+}
+
+#[derive(Default)]
+struct SourceCoverage {
+    // Numeric service and location IDs keep the hot aggregation map compact.
+    services: HashMap<(String, String, String), usize>,
+    patterns: Vec<PatternBuilder>,
+    groups: HashMap<(usize, u32), CoverageAggregate>,
+}
 
 /** An ordinary source-scoped direction is only eligible for geographic
  * substitution if all active patterns agree on a complete ordered stop list.
@@ -359,7 +432,7 @@ impl CoverageBuilder {
         &mut self,
         client: &mut Client,
         source: &ChateauSource,
-        source_id: i32,
+        _source_id: i32,
         tt: &TimetableOwned,
         lookup: &HashMap<String, LocationIdx>,
         active: &HashSet<String>,
@@ -371,99 +444,167 @@ impl CoverageBuilder {
             return Ok(());
         }
         let ids = active.iter().map(String::as_str).collect::<Vec<_>>();
-        let params: [&(dyn ToSql + Sync); 2] = [&source_id, &ids];
         let mut tx = client.transaction()?;
-        tx.batch_execute("SET LOCAL statement_timeout = '15min'; SET LOCAL work_mem = '32MB'")?;
-        let mut intern = HashMap::<(String, String, String), PatternBuilder>::new();
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL statement_timeout = '15min'")?;
+        let read_started = Instant::now();
+        let scoped_sql = format!("{METADATA_SQL} AND m.chateau=$4");
+        let mut metadata = tx.query(
+            &scoped_sql,
+            &[&source.onestop_feed_id, &source.attempt_id, &ids, &source.chateau],
+        )?;
+        // Older attempts can predate a chateau reassignment. The source
+        // identity remains authoritative; never silently omit their metadata.
+        if metadata.len() != active.len() {
+            metadata = tx.query(
+                METADATA_SQL,
+                &[&source.onestop_feed_id, &source.attempt_id, &ids],
+            )?;
+        }
+        let mut db_time = read_started.elapsed();
+        let mut v2 = HashMap::<String, HashSet<CoverageMeta>>::new();
+        let mut legacy = HashMap::<String, HashSet<CoverageMeta>>::new();
+        for row in metadata {
+            let meta = CoverageMeta {
+                route: row.get(1),
+                count: row.get(2),
+                route_type: row.get(3),
+                agency: row.get(4),
+                direction: row.get(5),
+                headsign: row.get(6),
+                headsigns: row.get(7),
+            };
+            if let Some(structure) = row.get::<_, Option<String>>(8) {
+                v2.entry(structure).or_default().insert(meta);
+            } else {
+                legacy.entry(row.get(0)).or_default().insert(meta);
+            }
+        }
+        let unique_structures = v2.len();
+        let legacy_itineraries = legacy.len();
+        let mut local = SourceCoverage::default();
+        let mut occurrences = 0usize;
         let before = self.pairs.len();
-        {
-            let mut rows = tx.query_raw(COVERAGE_SQL, params).with_context(|| {
-                format!(
-                    "directional bus coverage query for {}",
-                    source.onestop_feed_id
-                )
+        for (sql, structures) in [(V2_STOPS_SQL, v2), (LEGACY_STOPS_SQL, legacy)] {
+            if structures.is_empty() {
+                continue;
+            }
+            let keys = structures.keys().map(String::as_str).collect::<Vec<_>>();
+            let params: [&(dyn ToSql + Sync); 3] =
+                [&source.onestop_feed_id, &source.attempt_id, &keys];
+            let read_started = Instant::now();
+            let mut rows = tx.query_raw(sql, params).with_context(|| {
+                format!("directional bus stop read for {}", source.onestop_feed_id)
             })?;
-            while let Some(row) = rows.next()? {
-                let stop_id: String = row.get(0);
-                let stop = lookup.get(&stop_id).copied();
-                let route_type: i16 = row.get(4);
-                if route_type != 3 {
-                    if let Some(stop) = stop {
-                        self.non_bus[stop.idx()] = true;
+            db_time += read_started.elapsed();
+            loop {
+                let read_started = Instant::now();
+                let row = rows.next()?;
+                db_time += read_started.elapsed();
+                let Some(row) = row else { break };
+                let key: &str = row.get(0);
+                let stop_id: &str = row.get(1);
+                let stop = lookup.get(stop_id).copied();
+                let pos: i32 = row.get(2);
+                let explicit: Option<&str> = row.get(3);
+                let index: Option<i32> = row.get(4);
+                let pickup: Option<i16> = row.get(5);
+                let dropoff: Option<i16> = row.get(6);
+                for meta in &structures[key] {
+                    occurrences += 1;
+                    if meta.route_type != 3 {
+                        if let Some(stop) = stop {
+                            self.non_bus[stop.idx()] = true;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let board = row.get::<_, Option<bool>>(5).unwrap_or(false);
-                let alight = row.get::<_, Option<bool>>(6).unwrap_or(false);
-                let exceptional = row.get::<_, Option<bool>>(7).unwrap_or(true);
-                // An exceptional service needs its own edge. Its other ordinary
-                // service roles still contribute witnesses at this platform.
-                if exceptional {
-                    if let Some(stop) = stop {
-                        self.exceptional[stop.idx()] = true;
-                    }
-                }
-                let key = (row.get(1), row.get(2), row.get(3));
-                let pattern = match intern.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let base = self.next_role;
-                        self.next_role =
-                            base.checked_add(2).context("too many bus service roles")?;
-                        let operator_key =
-                            (source.onestop_feed_id.clone(), row.get::<_, String>(8));
-                        let next = u32::try_from(self.operators.len())?;
-                        let operator = *self.operators.entry(operator_key).or_insert(next);
-                        e.insert(PatternBuilder::new(base, operator))
-                    }
-                };
-                // A geometry certificate requires a complete, unambiguous
-                // structural sequence, with uniform permissions across variants.
-                let min_pos: i64 = row.get(9);
-                let max_pos: i64 = row.get(10);
-                let min_count: i64 = row.get(11);
-                let max_count: i64 = row.get(12);
-                let uniform = !exceptional
-                    && row.get::<_, Option<bool>>(13) == Some(board)
-                    && row.get::<_, Option<bool>>(14) == Some(alight)
-                    && row.get::<_, Option<bool>>(15) == Some(false);
-                pattern.add(
-                    stop, min_pos, max_pos, min_count, max_count, board, alight, uniform,
-                );
-                if let Some(stop) = stop {
-                    if board {
-                        self.pairs.push((stop.0, pattern.base));
-                    }
-                    if alight {
-                        self.pairs.push((stop.0, pattern.base + 1));
-                    }
+                    let indexed = index
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| meta.headsigns.as_ref()?.get(i)?.as_deref());
+                    let stop_headsign = explicit.or(indexed);
+                    let destination = stop_headsign.filter(|s| !s.is_empty())
+                        .unwrap_or(&meta.headsign);
+                    let service_key = (meta.route.clone(), meta.direction.clone(), destination.to_owned());
+                    let service = match local.services.entry(service_key) {
+                        std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let base = self.next_role;
+                            self.next_role = base.checked_add(2).context("too many bus service roles")?;
+                            let operator_key = (source.onestop_feed_id.clone(), meta.agency.clone());
+                            let next = u32::try_from(self.operators.len())?;
+                            let operator = *self.operators.entry(operator_key).or_insert(next);
+                            let service = local.patterns.len();
+                            local.patterns.push(PatternBuilder::new(base, operator));
+                            e.insert(service);
+                            service
+                        }
+                    };
+                    // Unknown locations invalidate geographic certificates,
+                    // but contribute no boarding/alighting witness.
+                    let location = stop.map_or(MISSING, |s| s.0);
+                    local.groups.entry((service, location))
+                        .or_insert_with(|| CoverageAggregate::new(pos, meta.count))
+                        .add(pos, meta.count, pickup, dropoff, index.is_some(), stop_headsign);
                 }
             }
         }
         tx.commit()?;
-        // Destination changes can hide a branch outside a role's headsign
-        // subset. Keep all original role IDs; only certify unambiguous directions.
-        let mut directions = HashMap::<(String, String), usize>::new();
-        for (route, direction, _) in intern.keys() {
-            *directions
-                .entry((route.clone(), direction.clone()))
-                .or_default() += 1;
+        for ((service, location), group) in local.groups {
+            let stop = (location != MISSING).then_some(LocationIdx(location));
+            let board = group.board.any_true;
+            let alight = group.alight.any_true;
+            let pattern = &mut local.patterns[service];
+            pattern.add(
+                stop,
+                i64::from(group.min_pos),
+                i64::from(group.max_pos),
+                i64::from(group.min_count),
+                i64::from(group.max_count),
+                board,
+                alight,
+                group.uniform(),
+            );
+            if let Some(stop) = stop {
+                if group.exceptional {
+                    self.exceptional[stop.idx()] = true;
+                }
+                if board {
+                    self.pairs.push((stop.0, pattern.base));
+                }
+                if alight {
+                    self.pairs.push((stop.0, pattern.base + 1));
+                }
+            }
         }
-        let services = intern.len();
-        for ((route, direction, _), pattern) in intern {
-            if directions.get(&(route, direction)) == Some(&1) {
+        let mut directions = HashMap::<(&str, &str), usize>::new();
+        for (route, direction, _) in local.services.keys() {
+            *directions.entry((route, direction)).or_default() += 1;
+        }
+        let services = local.services.len();
+        let mut eligible = vec![false; services];
+        for ((route, direction, _), &service) in &local.services {
+            eligible[service] = directions.get(&(route.as_str(), direction.as_str())) == Some(&1);
+        }
+        for (service, pattern) in local.patterns.into_iter().enumerate() {
+            if eligible[service] {
                 if let Some(pattern) = pattern.complete() {
                     self.patterns.push(pattern);
                 }
             }
         }
+        let elapsed = started.elapsed();
         eprintln!(
-            "Gentian directional bus coverage: feed={} active_itineraries={} services={} roles={} elapsed_ms={}",
+            "Gentian directional bus coverage: feed={} active_itineraries={} services={} roles={} elapsed_ms={} chateau={} structures={} legacy_itineraries={} occurrences={} db_read_ms={} rust_other_ms={}",
             source.onestop_feed_id,
             active.len(),
             services,
             self.pairs.len() - before,
-            started.elapsed().as_millis()
+            elapsed.as_millis(),
+            source.chateau,
+            unique_structures,
+            legacy_itineraries,
+            occurrences,
+            db_time.as_millis(),
+            elapsed.saturating_sub(db_time).as_millis(),
         );
         Ok(())
     }
@@ -762,6 +903,43 @@ impl RowPruner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_aggregation_preserves_permissions_and_exceptions() {
+        let mut group = CoverageAggregate::new(1, 3);
+        group.add(1, 3, Some(0), Some(0), false, None);
+        group.add(1, 3, Some(0), Some(0), false, None);
+        assert!(group.uniform());
+        assert!(group.board.any_true && group.alight.any_true);
+        group.add(1, 3, Some(1), Some(0), false, None);
+        assert!(!group.uniform());
+        assert!(group.board.any_true && group.board.any_false);
+        assert!(!group.exceptional);
+        group.add(2, 4, None, Some(2), true, None);
+        assert!(group.exceptional);
+        assert!(group.headsign_override);
+        assert_eq!((group.min_pos, group.max_pos), (1, 2));
+        assert_eq!((group.min_count, group.max_count), (3, 4));
+    }
+
+    #[test]
+    fn terminal_permissions_and_explicit_headsigns_match_sql() {
+        let mut first = CoverageAggregate::new(0, 3);
+        first.add(0, 3, Some(0), None, false, None);
+        assert!(first.uniform());
+        assert!(first.board.any_true && first.alight.any_false);
+        let mut last = CoverageAggregate::new(2, 3);
+        last.add(2, 3, None, Some(0), false, None);
+        assert!(last.uniform());
+        assert!(last.board.any_false && last.alight.any_true);
+        last.add(2, 3, None, Some(0), false, Some("Downtown"));
+        assert!(!last.uniform());
+        assert!(!last.exceptional);
+        let mut unknown = CoverageAggregate::new(1, 3);
+        unknown.add(1, 3, None, Some(0), false, None);
+        assert!(unknown.exceptional);
+        assert!(!unknown.board.any_true && !unknown.board.uniform());
+    }
 
     fn coverage(roles: &[&[u32]]) -> BusCoverage {
         let mut offsets = vec![0];
