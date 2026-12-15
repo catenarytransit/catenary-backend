@@ -137,6 +137,46 @@ fn fixed(data: &[u8], width: i32, idx: i32) -> QueryResult<i32> {
     i32::try_from(u32::from_le_bytes(word)).map_err(|_| invalid("v2 fixed overflow"))
 }
 
+/// Borrowed decoder for one Maple V2 trip-major payload. The synchronous
+/// Gentian compiler and asynchronous readers share the fixed-width and
+/// exception decoding rules. Validate exception arrays once per itinerary.
+pub struct TripTimingDecoder<'a> {
+    payload: &'a [u8],
+    byte_width: i32,
+    exceptions: Exceptions<'a>,
+}
+
+impl<'a> TripTimingDecoder<'a> {
+    pub fn new(
+        payload: &'a [u8],
+        byte_width: i32,
+        exception_indices: &'a [Option<i32>],
+        exception_arrivals: &'a [Option<i32>],
+        exception_departures: &'a [Option<i32>],
+        exception_interpolated: &'a [Option<i32>],
+    ) -> QueryResult<Self> {
+        if !matches!(byte_width, 2 | 4) {
+            return Err(invalid("v2 fixed width"));
+        }
+        let exceptions = Exceptions {
+            exception_indices,
+            exception_arrivals,
+            exception_departures,
+            exception_interpolated,
+        };
+        exceptions.validate()?;
+        Ok(Self {
+            payload,
+            byte_width,
+            exceptions,
+        })
+    }
+
+    pub fn times(&self, index: i32) -> QueryResult<(Option<i32>, Option<i32>, Option<i32>)> {
+        self.exceptions.times(index, || fixed(self.payload, self.byte_width, index))
+    }
+}
+
 fn column(data: &[u8], base: i64, unit: i64, width: i32, idx: i32) -> QueryResult<i32> {
     if !(0..=32).contains(&width) || idx < 0 || base < 0 || unit <= 0 {
         return Err(invalid("v2 column parameters"));
@@ -921,6 +961,22 @@ mod tests {
         assert_eq!(attempts, vec!["old", "new"]);
         assert_eq!(ids, vec!["same", "same"]);
     }
+    #[test]
+    fn trip_timing_decoder_preserves_primary_and_nullable_exceptions() {
+        let payload = [0, 0, 10, 0, 20, 0];
+        let decoder = TripTimingDecoder::new(
+            &payload, 2, &[Some(1)], &[None], &[Some(12)], &[Some(11)],
+        ).unwrap();
+        assert_eq!(decoder.times(0).unwrap(), (Some(0), Some(0), None));
+        assert_eq!(decoder.times(1).unwrap(), (None, Some(12), Some(11)));
+        assert_eq!(decoder.times(2).unwrap(), (Some(20), Some(20), None));
+        assert!(decoder.times(3).is_err());
+        let four = TripTimingDecoder::new(&[0, 0, 1, 0], 4, &[], &[], &[], &[]).unwrap();
+        assert_eq!(four.times(0).unwrap(), (Some(65536), Some(65536), None));
+        assert!(TripTimingDecoder::new(&payload, 2, &[Some(1)], &[], &[], &[]).is_err());
+        assert!(TripTimingDecoder::new(&payload, 3, &[], &[], &[], &[]).is_err());
+    }
+
     #[test]
     fn fixed_and_packed_boundaries() {
         assert_eq!(fixed(&[0xff, 0xff, 1, 0], 2, 0).unwrap(), 65535);
