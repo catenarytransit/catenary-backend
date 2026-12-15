@@ -76,3 +76,6 @@ pub mod routing_common {
 
 #[cfg(test)]
 mod swiss_ab;
+
+#[cfg(test)]
+mod departure_ab;
