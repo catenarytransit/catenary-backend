@@ -166,6 +166,10 @@ pub async fn apply_departure_realtime_timed(
                     .load::<crate::models::CompressedTrip>(&mut conn)
                     .await
                     .unwrap_or_default();
+                let source_ids: Vec<_> = trips.iter().map(|trip| trip.source_id).collect();
+                let sources = crate::models::load_trip_source_identities(&mut conn, &source_ids)
+                    .await
+                    .unwrap_or_default();
                 let patterns: Vec<_> = trips
                     .iter()
                     .map(|trip| trip.itinerary_pattern_id.clone())
@@ -195,10 +199,13 @@ pub async fn apply_departure_realtime_timed(
                             .iter()
                             .filter(|trip| selected.trip_ids.contains(&trip.trip_id))
                         {
+                            let Some((trip_feed, trip_attempt)) = sources.get(&trip.source_id) else {
+                                continue;
+                            };
                             let Some((_, _, _, timezone, headsign)) =
                                 timezones.iter().find(|(feed, attempt, pattern, _, _)| {
-                                    feed == &trip.onestop_feed_id
-                                        && attempt == &trip.attempt_id
+                                    feed == trip_feed
+                                        && attempt == trip_attempt
                                         && pattern == &trip.itinerary_pattern_id
                                 })
                             else {
@@ -210,8 +217,8 @@ pub async fn apply_departure_realtime_timed(
                             let trip_rows: Vec<_> = rows
                                 .iter()
                                 .filter(|row| {
-                                    row.onestop_feed_id == trip.onestop_feed_id
-                                        && row.attempt_id == trip.attempt_id
+                                    row.onestop_feed_id.as_str() == trip_feed.as_str()
+                                        && row.attempt_id.as_str() == trip_attempt.as_str()
                                         && row.itinerary_pattern_id == trip.itinerary_pattern_id
                                 })
                                 .collect();

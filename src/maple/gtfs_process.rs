@@ -2971,9 +2971,8 @@ pub async fn gtfs_process_feed(
                 .iter()
                 .enumerate()
                 .map(|(stop_index, stop_sequence)| ItineraryPatternRow {
-                    onestop_feed_id: feed_id.to_string(),
+                    source_id,
                     chateau: chateau_id.to_string(),
-                    attempt_id: attempt_id.to_string(),
                     itinerary_pattern_id: encode_pattern_id(*itinerary_id),
                     stop_sequence: stop_index as i32,
                     stop_id: stop_sequence.stop_id.clone(),

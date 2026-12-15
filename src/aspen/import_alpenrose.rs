@@ -1324,6 +1324,14 @@ pub async fn new_rt_data(
         let mut trip_id_to_trip: AHashMap<String, catenary::models::CompressedTrip> =
             AHashMap::new();
 
+        // Preserve the existing Amtrak attempt ordering, without joining every
+        // compressed trip read to the registry.
+        let amtrak_sources = if chateau_id == "amtrak" {
+            let ids: Vec<_> = trips.iter().map(|trip| trip.source_id).collect();
+            catenary::models::load_trip_source_identities(conn, &ids).await?
+        } else {
+            std::collections::HashMap::new()
+        };
         for trip in trips {
             // Multiple static ingests can contain the same Amtrak trip_id.
             // Prefer a row with a public train number, then the newer ingest,
@@ -1335,7 +1343,8 @@ pub async fn new_rt_data(
                             .as_deref()
                             .is_some_and(|name| !name.trim().is_empty())
                     };
-                    (has_name(&trip), &trip.attempt_id) > (has_name(existing), &existing.attempt_id)
+                    (has_name(&trip), amtrak_sources.get(&trip.source_id).map(|s| &s.1))
+                        > (has_name(existing), amtrak_sources.get(&existing.source_id).map(|s| &s.1))
                 });
                 if !should_replace {
                     continue;

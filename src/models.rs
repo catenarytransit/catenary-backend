@@ -84,17 +84,12 @@ pub struct ItineraryPatternMeta {
     pub row_count: i32,
 }
 
-// Keep the public/realtime payload unchanged across physical cutover.
+// Physical trip row: provenance is a numeric source ID, not duplicated text.
 #[derive(Queryable, Selectable, Clone, Serialize, Deserialize, Debug)]
 #[diesel(table_name = crate::schema::gtfs::trips_compressed)]
 pub struct CompressedTrip {
-    #[diesel(select_expression = crate::schema::gtfs::source_registry::onestop_feed_id)]
-    #[diesel(select_expression_type = crate::schema::gtfs::source_registry::onestop_feed_id)]
-    pub onestop_feed_id: String,
+    pub source_id: i32,
     pub trip_id: String,
-    #[diesel(select_expression = crate::schema::gtfs::source_registry::attempt_id)]
-    #[diesel(select_expression_type = crate::schema::gtfs::source_registry::attempt_id)]
-    pub attempt_id: String,
     pub service_id: CompactString,
     pub trip_short_name: Option<CompactString>,
     pub direction_id: Option<bool>,
@@ -110,15 +105,29 @@ pub struct CompressedTrip {
 }
 
 impl CompressedTrip {
-    /// Direct physical trip read; resolve DTO provenance using only the
-    /// numeric registry key. Deploy after Stage 1 verification.
-    pub fn query() -> diesel::dsl::InnerJoin<
-        crate::schema::gtfs::trips_compressed::table,
-        crate::schema::gtfs::source_registry::table,
-    > {
-        use crate::schema::gtfs::{source_registry, trips_compressed};
-        trips_compressed::table.inner_join(source_registry::table)
+    /// Read only the physical trip table. Resolve legacy provenance only
+    /// at consumers that still need to access text-keyed tables.
+    pub fn query() -> crate::schema::gtfs::trips_compressed::table {
+        crate::schema::gtfs::trips_compressed::table
     }
+}
+
+/// Resolve only requested sources, in one indexed query, for legacy consumers.
+pub async fn load_trip_source_identities(
+    conn: &mut diesel_async::AsyncPgConnection,
+    ids: &[i32],
+) -> diesel::QueryResult<std::collections::HashMap<i32, (String, String)>> {
+    use crate::schema::gtfs::source_registry as s;
+    use diesel_async::RunQueryDsl;
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = s::table
+        .filter(s::source_id.eq_any(ids))
+        .select((s::source_id, s::onestop_feed_id, s::attempt_id))
+        .load::<(i32, String, String)>(conn)
+        .await?;
+    Ok(rows.into_iter().map(|(id, feed, attempt)| (id, (feed, attempt))).collect())
 }
 
 #[derive(Queryable, Selectable, Insertable, Clone)]

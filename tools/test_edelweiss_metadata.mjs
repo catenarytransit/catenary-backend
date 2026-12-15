@@ -157,7 +157,7 @@ UPDATE gtfs.shapes SET chateau='different-chateau' WHERE attempt_id='old' OR one
 `);
 const query = async (text, params) => (await db.query(text, params, {rowMode:'array'})).rows;
 const hit = (await query(trips, ['metro',['T','T','removed']]))[0];
-assert.deepEqual(hit.slice(0,7), ['T','feed','current','R','current trip','P',true]);
+assert.deepEqual(hit.slice(0,6), ['T',2,'R','current trip','P',true]);
 assert.equal((await query(trips,['metro',['removed']])).length,0);
 const route = (await query(routes,['metro',['R']]))[0];
 assert.deepEqual(route.slice(0,5), ['R','current route',null,'A','123456']);
@@ -188,7 +188,7 @@ assert.deepEqual((await query(colors,['metro',['S']]))[0],['S','abcdef',null]);
 assert.equal(rows.find(r=>r[0]==='S')[1],'abcdef');
 assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),0);
 await db.exec('DROP TABLE gtfs.ingested_static');
-assert.equal((await query(trips,['metro',['T']]))[0][4],'current trip');
+assert.equal((await query(trips,['metro',['T']]))[0][3],'current trip');
 console.log('PASS: raw chateau presentation, missing-trip fallback, timing provenance, sparse exceptions, geometry deduplication and fallback');
 
 await db.exec(`

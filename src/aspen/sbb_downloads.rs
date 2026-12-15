@@ -595,6 +595,14 @@ async fn resolve_train_requests(
 ) -> Result<TrainRequests, Box<dyn std::error::Error + Sync + Send>> {
     let mut candidates = Vec::new();
     let mut unresolved_trip_ids = Vec::new();
+    if realtime_trip_requests.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut conn = conn_pool.get().await?;
+    let cached_ids: Vec<_> = realtime_trip_requests.keys()
+        .filter_map(|id| data.metadata().compressed_trip_internal_cache.compressed_trips.get(id.as_str()))
+        .map(|trip| trip.source_id).collect();
+    let cached_sources = catenary::models::load_trip_source_identities(&mut conn, &cached_ids).await?;
 
     for (trip_id, operation_dates) in realtime_trip_requests {
         let Some(compressed_trip) = data
@@ -620,6 +628,10 @@ async fn resolve_train_requests(
             continue;
         }
 
+        let Some((feed, attempt)) = cached_sources.get(&compressed_trip.source_id) else {
+            unresolved_trip_ids.push(trip_id.clone());
+            continue;
+        };
         candidates.push(ScheduledTrainCandidate {
             trip_id: trip_id.clone(),
             operation_dates: operation_dates.clone(),
@@ -627,8 +639,8 @@ async fn resolve_train_requests(
                 .trip_short_name
                 .as_deref()
                 .map(ToString::to_string),
-            onestop_feed_id: compressed_trip.onestop_feed_id.clone(),
-            attempt_id: compressed_trip.attempt_id.clone(),
+            onestop_feed_id: feed.clone(),
+            attempt_id: attempt.clone(),
             agency_id: route.agency_id.clone(),
         });
     }
@@ -636,8 +648,6 @@ async fn resolve_train_requests(
     if candidates.is_empty() && unresolved_trip_ids.is_empty() {
         return Ok(HashMap::new());
     }
-
-    let mut conn = conn_pool.get().await?;
 
     if !unresolved_trip_ids.is_empty() {
         let compressed_trips = CompressedTrip::query()
@@ -650,6 +660,8 @@ async fn resolve_train_requests(
             .select(CompressedTrip::as_select()).load::<CompressedTrip>(&mut conn)
             .await?;
 
+        let source_ids: Vec<_> = compressed_trips.iter().map(|trip| trip.source_id).collect();
+        let sources = catenary::models::load_trip_source_identities(&mut conn, &source_ids).await?;
         let route_ids = compressed_trips
             .iter()
             .map(|trip| trip.route_id.clone())
@@ -687,11 +699,10 @@ async fn resolve_train_requests(
             let Some(operation_dates) = realtime_trip_requests.get(&compressed_trip.trip_id) else {
                 continue;
             };
-            let route_key = (
-                compressed_trip.onestop_feed_id.clone(),
-                compressed_trip.attempt_id.clone(),
-                compressed_trip.route_id.clone(),
-            );
+            let Some((feed, attempt)) = sources.get(&compressed_trip.source_id) else {
+                continue;
+            };
+            let route_key = (feed.clone(), attempt.clone(), compressed_trip.route_id.clone());
             let Some(route) = routes_by_key.get(&route_key) else {
                 continue;
             };
@@ -707,8 +718,8 @@ async fn resolve_train_requests(
                     .trip_short_name
                     .as_deref()
                     .map(ToString::to_string),
-                onestop_feed_id: compressed_trip.onestop_feed_id,
-                attempt_id: compressed_trip.attempt_id,
+                onestop_feed_id: feed.clone(),
+                attempt_id: attempt.clone(),
                 agency_id: route.agency_id.clone(),
             });
         }
