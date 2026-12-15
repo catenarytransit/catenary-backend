@@ -1326,8 +1326,8 @@ pub async fn new_rt_data(
 
         for trip in trips {
             // Multiple static ingests can contain the same Amtrak trip_id.
-            // Prefer a row with a public train number, then the newer ingest,
-            // rather than depending on PostgreSQL's unspecified row order.
+            // Prefer a row with a public train number without inspecting
+            // ingestion provenance.
             if chateau_id == "amtrak" {
                 let should_replace = trip_id_to_trip.get(&trip.trip_id).map_or(true, |existing| {
                     let has_name = |trip: &catenary::models::CompressedTrip| {
@@ -1335,7 +1335,7 @@ pub async fn new_rt_data(
                             .as_deref()
                             .is_some_and(|name| !name.trim().is_empty())
                     };
-                    (has_name(&trip), &trip.attempt_id) > (has_name(existing), &existing.attempt_id)
+                    has_name(&trip) && !has_name(existing)
                 });
                 if !should_replace {
                     continue;

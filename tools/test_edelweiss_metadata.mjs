@@ -152,12 +152,13 @@ CREATE INDEX ON gtfs.direction_pattern_meta(chateau, direction_pattern_id);
 CREATE INDEX ON gtfs.shapes(chateau, shape_id);
 -- Public IDs are unique in this fixture's chateau; overlapping imports
 -- outside it must not contaminate the presentation rows.
-UPDATE gtfs.itinerary_pattern_meta SET chateau='different-chateau' WHERE attempt_id='old' OR onestop_feed_id='other-feed';
+UPDATE gtfs.itinerary_pattern_meta SET chateau='old-chateau' WHERE attempt_id='old';
+UPDATE gtfs.itinerary_pattern_meta SET chateau='different-chateau' WHERE onestop_feed_id='other-feed';
 UPDATE gtfs.shapes SET chateau='different-chateau' WHERE attempt_id='old' OR onestop_feed_id='other-feed';
 `);
 const query = async (text, params) => (await db.query(text, params, {rowMode:'array'})).rows;
 const hit = (await query(trips, ['metro',['T','T','removed']]))[0];
-assert.deepEqual(hit.slice(0,7), ['T','feed','current','R','current trip','P',true]);
+assert.deepEqual(hit.slice(0,5), ['T','R','current trip','P',true]);
 assert.equal((await query(trips,['metro',['removed']])).length,0);
 const route = (await query(routes,['metro',['R']]))[0];
 assert.deepEqual(route.slice(0,5), ['R','current route',null,'A','123456']);
@@ -166,14 +167,14 @@ assert.deepEqual((await query(patterns,['metro',['P']]))[0],['P','correct headsi
 assert.deepEqual((await query(directions,['metro',['D']]))[0],['D','fallback']);
 assert.deepEqual((await query(colors,['metro',['S']]))[0],['S','abcdef',null]);
 assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),0);
-let rows = await query(timing, [['feed','other-feed'],['current','current'],['P','P']]);
-let v2=rows.find(r=>r[0]==='feed'), legacy=rows.find(r=>r[0]==='other-feed');
-assert.deepEqual(v2[3].map(Number), [10,15]); assert.equal(v2[4],30);
-assert.deepEqual(legacy[3].map(Number), [42,45]); assert.equal(legacy[4],null);
+let rows = await query(timing, ['metro',['P']]);
+let v2=rows[0], legacy=(await query(timing,['different-chateau',['P']]))[0];
+assert.deepEqual(v2[1].map(Number), [10,15]); assert.equal(v2[2],30);
+assert.deepEqual(legacy[1].map(Number), [42,45]); assert.equal(legacy[2],null);
 await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_indices=ARRAY[0], exception_departures=ARRAY[NULL]::integer[]");
-assert.equal((await query(timing,[['feed'],['current'],['P']]))[0][4],null);
+assert.equal((await query(timing,['metro',['P']]))[0][2],null);
 await db.exec("UPDATE gtfs.maple_v2_trip_major SET exception_departures=ARRAY[17]");
-assert.equal((await query(timing,[['feed'],['current'],['P']]))[0][4],17);
+assert.equal((await query(timing,['metro',['P']]))[0][2],17);
 rows=await query(shapes,['metro',['S','S'],['fallback','fallback'],true]);
 assert.equal(rows.find(r=>r[0]==='S')[3],'correct shape');
 assert.equal(rows.find(r=>r[0]==='fallback')[3],null);
@@ -188,7 +189,7 @@ assert.deepEqual((await query(colors,['metro',['S']]))[0],['S','abcdef',null]);
 assert.equal(rows.find(r=>r[0]==='S')[1],'abcdef');
 assert.equal(Number((await db.query('SELECT count(*) AS n FROM geometry_calls')).rows[0].n),0);
 await db.exec('DROP TABLE gtfs.ingested_static');
-assert.equal((await query(trips,['metro',['T']]))[0][4],'current trip');
+assert.equal((await query(trips,['metro',['T']]))[0][2],'current trip');
 console.log('PASS: raw chateau presentation, missing-trip fallback, timing provenance, sparse exceptions, geometry deduplication and fallback');
 
 await db.exec(`
@@ -228,10 +229,10 @@ for (const [sql,relation,id] of [
     indexed(await plan(sql,['metro',['missing']]),[relation]);
 }
 indexed(await plan(shapes,['metro',['S'],['fallback'],false]), ['shapes']);
-const v2Plan=await plan(timing,[['feed'],['current'],['P']]);
+const v2Plan=await plan(timing,['metro',['P']]);
 indexed(v2Plan,['maple_v2_trip_major','maple_v2_stop_unified']);
 assert.ok(v2Plan.filter(n=>n['Relation Name']==='itinerary_pattern').every(n=>n['Actual Loops']===0));
-const legacyPlan=await plan(timing,[['other-feed'],['current'],['P']]);
+const legacyPlan=await plan(timing,['different-chateau',['P']]);
 indexed(legacyPlan,['itinerary_pattern']);
 assert.ok(legacyPlan.filter(n=>n['Relation Name']==='maple_v2_stop_unified').every(n=>n['Actual Loops']===0));
 console.log('PASS: indexed raw probes with 30,000 unrelated same-chateau rows and exclusive timing branches');

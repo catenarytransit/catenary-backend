@@ -290,11 +290,10 @@ fn service_active(
 ) -> bool {
     // Calendar storage uses Jiff civil dates; RT trip identities use chrono dates.
     let gtfs_date = catenary::chrono_to_gtfs_date(date);
-    // Never mix the calendar from another feed/import attempt with the trip.
+    // Public service IDs are scoped to chateau.
     let mut added = false;
     for exception in exceptions.iter().filter(|c| {
-        c.onestop_feed_id == trip.onestop_feed_id
-            && c.attempt_id == trip.attempt_id
+        c.chateau == trip.chateau
             && c.service_id == trip.service_id.as_str()
             && c.gtfs_date == gtfs_date
     }) {
@@ -308,8 +307,7 @@ fn service_active(
         return true;
     }
     calendars.iter().any(|c| {
-        c.onestop_feed_id == trip.onestop_feed_id
-            && c.attempt_id == trip.attempt_id
+        c.chateau == trip.chateau
             && c.service_id == trip.service_id.as_str()
             && c.gtfs_start_date <= gtfs_date
             && gtfs_date <= c.gtfs_end_date
@@ -371,8 +369,7 @@ fn resolve_board<'a>(
             continue;
         }
         for row in rows.iter().filter(|r| {
-            r.onestop_feed_id == trip.onestop_feed_id
-                && r.attempt_id == trip.attempt_id
+            r.chateau == trip.chateau
                 && r.itinerary_pattern_id == trip.itinerary_pattern_id
                 && r.stop_id.as_str() == board.stop_code.as_str()
         }) {
@@ -598,9 +595,7 @@ mod tests {
 
     fn fixture_trip(id: &str, start_time: u32, pattern: &str) -> CompressedTrip {
         CompressedTrip {
-            onestop_feed_id: "fixture-feed".into(),
             trip_id: id.into(),
-            attempt_id: "fixture-attempt".into(),
             service_id: "fixture-service".into(),
             trip_short_name: None,
             direction_id: Some(false),
@@ -774,7 +769,7 @@ mod tests {
         );
 
         let mut unrelated = fixture_exception(1);
-        unrelated.attempt_id = "another-import".into();
+        unrelated.chateau = "another-chateau".into();
         assert!(resolve_board(&boards[0], &trips, &rows, &[], &[unrelated]).is_none());
     }
 
