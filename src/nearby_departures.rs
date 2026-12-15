@@ -212,27 +212,19 @@ FROM gtfs.direction_pattern
 WHERE chateau = $1 AND stop_id = ANY($2::text[])
 "#;
 
-// Start at the compact chateau/stop index. Translate each distinct source
-// once, only because route/direction metadata still have physical text PKs.
+// Both physical layouts expose public direction IDs. No registry lookup is
+// needed to find public route metadata in the same chateau.
 const COMPACT_PRIORITY_PREFIX: &str = r#"
-WITH compact_rows AS MATERIALIZED (
-    SELECT DISTINCT source_id, direction_pattern_id, stop_id
+WITH stop_rows AS MATERIALIZED (
+    SELECT DISTINCT direction_pattern_id, stop_id
     FROM gtfs.direction_pattern_compact
     WHERE chateau = $1 AND stop_id = ANY($2::text[])
-), sources AS MATERIALIZED (
-    SELECT DISTINCT source_id FROM compact_rows
-), source_keys AS MATERIALIZED (
-    SELECT s.source_id, s.onestop_feed_id, s.attempt_id
-    FROM sources k JOIN gtfs.source_registry s USING (source_id)
-), stop_rows AS MATERIALIZED (
-    SELECT s.onestop_feed_id, s.attempt_id, d.direction_pattern_id, d.stop_id
-    FROM compact_rows d JOIN source_keys s USING (source_id)
 )
 "#;
 
 const UNCOMPACTED_PRIORITY_PREFIX: &str = r#"
 WITH stop_rows AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id, stop_id
+    SELECT DISTINCT direction_pattern_id, stop_id
     FROM gtfs.direction_pattern
     WHERE chateau = $1 AND stop_id = ANY($2::text[])
 )
@@ -240,38 +232,32 @@ WITH stop_rows AS MATERIALIZED (
 
 const PRIORITY_ROUTE_SUFFIX: &str = r#"
 , direction_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, direction_pattern_id
-    FROM stop_rows
+    SELECT DISTINCT direction_pattern_id FROM stop_rows
 ), metadata AS MATERIALIZED (
-    SELECT k.*, m.route_id
+    SELECT DISTINCT k.direction_pattern_id, m.route_id
     FROM direction_keys k
     CROSS JOIN LATERAL (
-        SELECT m.route_id
-        FROM gtfs.direction_pattern_meta m
-        WHERE m.chateau = $1 AND m.onestop_feed_id = k.onestop_feed_id
-          AND m.attempt_id = k.attempt_id
-          AND m.direction_pattern_id = k.direction_pattern_id
+        SELECT m.route_id FROM gtfs.direction_pattern_meta m
+        WHERE m.chateau = $1 AND m.direction_pattern_id = k.direction_pattern_id
           AND m.route_id IS NOT NULL
         OFFSET 0
     ) m
 ), route_keys AS MATERIALIZED (
-    SELECT DISTINCT onestop_feed_id, attempt_id, route_id FROM metadata
+    SELECT DISTINCT route_id FROM metadata
 ), eligible_routes AS MATERIALIZED (
-    SELECT k.*, r.route_type, r.agency_id
+    SELECT k.route_id, r.route_type, r.agency_id
     FROM route_keys k
     CROSS JOIN LATERAL (
-        SELECT r.route_type, r.agency_id
-        FROM gtfs.routes r
-        WHERE r.chateau = $1 AND r.onestop_feed_id = k.onestop_feed_id
-          AND r.attempt_id = k.attempt_id AND r.route_id = k.route_id
+        SELECT r.route_type, r.agency_id FROM gtfs.routes r
+        WHERE r.chateau = $1 AND r.route_id = k.route_id
           AND r.route_type <> $3
         LIMIT 1
     ) r
 )
 SELECT DISTINCT d.stop_id, r.route_id, r.route_type, r.agency_id
 FROM stop_rows d
-JOIN metadata m USING (onestop_feed_id, attempt_id, direction_pattern_id)
-JOIN eligible_routes r USING (onestop_feed_id, attempt_id, route_id)
+JOIN metadata m USING (direction_pattern_id)
+JOIN eligible_routes r USING (route_id)
 "#;
 
 impl NearbyDirectionStorage {
@@ -3528,7 +3514,9 @@ mod nearby_metadata_projection_tests {
         assert!(!compact.rows_sql().contains("source_registry"));
         let priority = compact.priority_sql();
         assert!(priority.contains("FROM gtfs.direction_pattern_compact"));
-        assert!(priority.contains("SELECT DISTINCT source_id FROM compact_rows"));
+        assert!(priority.contains("SELECT DISTINCT direction_pattern_id, stop_id"));
+        assert!(!priority.contains("source_registry"));
+        assert!(!priority.contains("source_id"));
         assert!(priority.contains("FROM gtfs.direction_pattern_meta"));
         assert!(priority.contains("FROM gtfs.routes"));
         for sql in [compact.rows_sql(), priority.as_str()] {
