@@ -91,3 +91,108 @@ fn departure_ab() {
         println!("p{p}: baseline={} ns candidate={} ns", percentile(&mut baseline,p),percentile(&mut candidate,p));
     }
 }
+
+#[derive(serde::Deserialize)]
+struct Landmark {
+    id: String,
+    name: String,
+    lat: f64,
+    lon: f64,
+}
+
+// Same served-location eligibility and great-circle metric as the candidate,
+// but a linear scan, comparable to main's routing_common/route_manager.rs
+// nearest_stops. No PostGIS, metadata, or HTTP overhead is included.
+fn reference_radius(tt: &ZeroCopyTimetable<'_>, lat: f64, lon: f64, radius: f64) -> Vec<LocationIdx> {
+    use crate::routing_common::nearby_departure_index::distance_meters;
+    let delta = (radius / 6_371_000.0).to_degrees() + 1e-9;
+    tt.coordinates().iter().enumerate().filter_map(|(i, c)| {
+        let id = LocationIdx(i as u32);
+        let (a, b) = (f64::from(c.lat), f64::from(c.lon));
+        ((a - lat).abs() <= delta && (-90.0..=90.0).contains(&a)
+            && (-180.0..=180.0).contains(&b) && !tt.routes_at(id).is_empty()
+            && distance_meters(lat, lon, a, b) <= radius).then_some(id)
+    }).collect()
+}
+
+fn measure_nearby(
+    spatial: impl FnOnce() -> Vec<LocationIdx>,
+    events: impl FnOnce(&[LocationIdx]) -> Vec<StopDeparture>,
+) -> (Vec<LocationIdx>, Vec<StopDeparture>, u128, u128) {
+    let t = Instant::now();
+    let locations = spatial();
+    let spatial_ns = t.elapsed().as_nanos();
+    let t = Instant::now();
+    let results = events(&locations);
+    let event_ns = t.elapsed().as_nanos();
+    (locations, results, spatial_ns, event_ns)
+}
+
+#[test]
+#[ignore = "requires a real Gentian timetable"]
+fn nearby_landmark_ab() {
+    use crate::routing_common::nearby_departure_index::NearbyStopIndex;
+    let path = std::env::var("SWISS_TIMETABLE").unwrap();
+    let mapped = MappedTimetable::open_fast(Path::new(&path)).unwrap();
+    let tt = mapped.view().unwrap();
+    let start = Instant::now();
+    let index = NearbyStopIndex::new(&tt);
+    println!("{}", serde_json::json!({"kind":"index","served_locations":index.len(),
+        "allocated_id_bytes":index.index_bytes(),"build_ns":start.elapsed().as_nanos()}));
+    assert!(index.len() > 1000);
+    let mut landmarks: Vec<Landmark> = serde_json::from_str(include_str!("../../../benchmarks/swiss_landmarks.json")).unwrap();
+    landmarks.extend(serde_json::from_str::<Vec<Landmark>>(include_str!("../../../benchmarks/swiss_tourist_landmarks.json")).unwrap());
+    let base = i64::from(tt.header().first_utc_day) * 86400;
+    let mut summaries = std::collections::BTreeMap::<u32, [Vec<u128>; 6]>::new();
+    let mut populated = 0;
+    let mut count = 0;
+    for landmark in &landmarks {
+        for radius in [500u32, 1500, 5000] {
+            for (day, hour) in [(7, 7), (9, 12), (12, 17)] {
+                let from = base + day * 86400 + hour * 3600;
+                let q = DepartureQuery { from, to: from + 7200, reverse: false, arrivals: false, limit: 100 };
+                for round in 0..6 {
+                    let old = || measure_nearby(
+                        || reference_radius(&tt, landmark.lat, landmark.lon, f64::from(radius)),
+                        |locations| reference(&tt, locations, q));
+                    let new = || measure_nearby(
+                        || index.within_radius(landmark.lat, landmark.lon, f64::from(radius)),
+                        |locations| departures(&tt, locations, q, |_, _| true));
+                    let (a,b) = if (round + count) % 2 == 0 {
+                        (old(),new())
+                    } else {
+                        let b = new(); let a = old(); (a,b)
+                    };
+                    assert_eq!(a.0,b.0,"stop parity {} radius {}",landmark.id,radius);
+                    assert_eq!(a.1,b.1,"event parity {} radius {} time {}",landmark.id,radius,from);
+                    if round == 0 { continue; }
+                    count += 1;
+                    populated += usize::from(!a.1.is_empty());
+                    let entry = summaries.entry(radius).or_default();
+                    for (i,ns) in [a.2,b.2,a.3,b.3,a.2+a.3,b.2+b.3].into_iter().enumerate() {
+                        entry[i].push(ns);
+                    }
+                    println!("{}", serde_json::json!({"kind":"nearby","landmark":landmark.id,
+                        "name":landmark.name,"lat":landmark.lat,"lon":landmark.lon,"radius_m":radius,
+                        "from":from,"round":round,"stops":a.0.len(),"events":a.1.len(),
+                        "baseline_spatial_ns":a.2,"candidate_spatial_ns":b.2,
+                        "baseline_events_ns":a.3,"candidate_events_ns":b.3,
+                        "baseline_total_ns":a.2+a.3,"candidate_total_ns":b.2+b.3}));
+                }
+            }
+        }
+    }
+    assert_eq!(count, landmarks.len()*3*3*5);
+    assert!(populated > count / 2, "too few populated nearby queries");
+    for (radius, samples) in &mut summaries {
+        for p in [50,95,99] {
+            println!("{}", serde_json::json!({"kind":"nearby_summary","radius_m":radius,"percentile":p,
+                "baseline_spatial_ns":percentile(&mut samples[0],p),
+                "candidate_spatial_ns":percentile(&mut samples[1],p),
+                "baseline_events_ns":percentile(&mut samples[2],p),
+                "candidate_events_ns":percentile(&mut samples[3],p),
+                "baseline_total_ns":percentile(&mut samples[4],p),
+                "candidate_total_ns":percentile(&mut samples[5],p)}));
+        }
+    }
+}
