@@ -1,3 +1,4 @@
+pub mod departure_iterator;
 pub mod api;
 pub(crate) mod dial;
 pub mod dijkstra;
