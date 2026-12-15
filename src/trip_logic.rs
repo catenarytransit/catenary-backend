@@ -501,7 +501,7 @@ pub async fn fetch_trip_information(
     }
 
     //ask postgres first
-    let trip_compressed = trips_compressed_pg_schema::dsl::trips_compressed
+    let trip_compressed = crate::models::CompressedTrip::query()
         .filter(trips_compressed_pg_schema::dsl::chateau.eq(&chateau))
         .filter(trips_compressed_pg_schema::dsl::trip_id.eq(&query.trip_id))
         .select(crate::models::CompressedTrip::as_select())

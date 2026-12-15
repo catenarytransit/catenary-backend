@@ -101,8 +101,12 @@ BEGIN
     EXCEPTION WHEN foreign_key_violation THEN NULL;
     END;
 END $$;
+\ir ../../scripts/source_id_trips_compressed_reader_preflight.sql
+\ir source_trips_compressed_reader_parity.sql
 \set confirm DROP_LEGACY_TRIP_IDS
 \ir ../../scripts/source_id_trips_compressed_cutover.sql
+\ir ../../scripts/source_id_trips_compressed_reader_preflight.sql
+\ir source_trips_compressed_reader_parity.sql
 DO $$
 DECLARE src integer; n bigint;
 BEGIN

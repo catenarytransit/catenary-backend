@@ -21,12 +21,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-// Presentation uses independent indexed table reads. Join only the returned
-// rows in Rust; no compatibility views, source registry or SQL join planner.
+// Keep the indexed chateau/trip lookup independent of the join planner.
+// Resolve provenance via the registry's numeric PK only for returned trips.
 const METADATA_SQL: &str = r#"
-SELECT trip_id, onestop_feed_id, attempt_id, route_id, trip_short_name,
+SELECT trip_id,
+       (SELECT s.onestop_feed_id FROM gtfs.source_registry s WHERE s.source_id = t.source_id) AS onestop_feed_id,
+       (SELECT s.attempt_id FROM gtfs.source_registry s WHERE s.source_id = t.source_id) AS attempt_id,
+       route_id, trip_short_name,
        itinerary_pattern_id, direction_id, start_time::bigint, has_frequencies, frequencies
-FROM gtfs.trips_compressed
+FROM gtfs.trips_compressed t
 WHERE chateau = $1 AND trip_id = ANY($2::text[])
 "#;
 const METADATA_ROUTE_SQL: &str = r#"
@@ -1725,7 +1728,13 @@ mod tests {
             assert!(!sql.contains(" JOIN "));
             assert!(!sql.contains("MATERIALIZED"));
             assert!(!sql.contains("attempt_id ="));
-            assert!(!sql.contains("source_"));
+            if sql == METADATA_SQL {
+                assert!(sql.contains("FROM gtfs.trips_compressed t"));
+                assert!(sql.contains("s.source_id = t.source_id"));
+                assert!(!sql.contains("source_trips_compressed"));
+            } else {
+                assert!(!sql.contains("source_"));
+            }
         }
         assert!(!METADATA_COLOR_SQL.contains("linestring"));
         assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_trip_major"));

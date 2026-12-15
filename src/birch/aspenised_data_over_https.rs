@@ -865,7 +865,7 @@ pub async fn get_rt_of_route(
         }
     }
 
-    let trips = catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+    let trips = catenary::models::CompressedTrip::query()
         .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
         .filter(catenary::schema::gtfs::trips_compressed::dsl::trip_id.eq_any(&trip_ids_to_lookup))
         .select(catenary::models::CompressedTrip::as_select())

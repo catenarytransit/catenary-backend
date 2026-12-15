@@ -706,10 +706,10 @@ pub mod gtfs {
         use diesel::sql_types::*;
         use crate::custom_pg_types::*;
 
-        gtfs.trips_compressed (onestop_feed_id, attempt_id, trip_id) {
-            onestop_feed_id -> Text,
+        // Stage 2 requires the Stage 1 validated non-null CHECK.
+        gtfs.trips_compressed (source_id, trip_id) {
+            source_id -> Int4,
             trip_id -> Text,
-            attempt_id -> Text,
             service_id -> Text,
             trip_short_name -> Nullable<Text>,
             direction_id -> Nullable<Bool>,
@@ -1244,6 +1244,7 @@ pub mod gtfs {
         }
     }
 
+    diesel::joinable!(trips_compressed -> source_registry (source_id));
     diesel::joinable!(osm_stations -> osm_station_imports (import_id));
     diesel::joinable!(stop_mappings -> stations (station_id));
 
@@ -1278,6 +1279,7 @@ pub mod gtfs {
         routes,
         rail_map_corridors,
         shapes,
+        source_registry,
         static_download_attempts,
         static_feeds,
         static_passwords,

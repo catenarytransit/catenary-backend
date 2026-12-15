@@ -51,9 +51,10 @@ fn main() -> Result<()> {
     // Fixture sampling is outside timed work. One real Swiss import, no
     // synthetic rows, and deterministic ordering even across query plans.
     let rows = db.query(
-        "SELECT chateau,onestop_feed_id,attempt_id,trip_id,route_id
-         FROM gtfs.trips_compressed WHERE onestop_feed_id=$1
-         AND trip_id<>'' AND route_id<>'' ORDER BY md5(trip_id),trip_id,attempt_id LIMIT 20000",
+        "SELECT t.chateau,s.onestop_feed_id,s.attempt_id,t.trip_id,t.route_id
+         FROM gtfs.trips_compressed t JOIN gtfs.source_registry s USING(source_id)
+         WHERE s.onestop_feed_id=$1
+         AND t.trip_id<>'' AND t.route_id<>'' ORDER BY md5(t.trip_id),t.trip_id,s.attempt_id LIMIT 20000",
         &[&"f-u0-switzerland"],
     )?;
     let mut chateaux: BTreeMap<String, Vec<Key>> = BTreeMap::new();
