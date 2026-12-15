@@ -20,9 +20,21 @@ never a chateau. All trip payload fields and chateau indexes remain.
    INVALID concurrent index, inspect it and drop only the invalid candidate
    index CONCURRENTLY before retrying. Keep writers paused if fixing old
    inconsistent mappings. No hardcoded tablespace is used.
-3. Deploy upgraded readers and Maple after validation. Stop remaining old
-   readers/writers, ingestion, cleanup and reassignment during cutover.
-   Check external SQL consumers, dependent objects, grants and replication.
+3. Before deploying Stage 2 numeric readers, run the catalog-only preflight
+   against the target database using each actual application reader role:
+
+       psql "$DATABASE_URL" -X -f scripts/source_id_trips_compressed_reader_preflight.sql
+
+   Do not deploy Stage 2 until this succeeds: an incomplete backfill would
+   omit unpopulated source IDs from numeric reads. The check accepts both the
+   expanded/validated and final physical layouts. Grant SELECT on
+   gtfs.source_registry to authorized reader roles if needed; never to PUBLIC.
+   Stage 2 reads the physical table by source_id or existing chateau indexes,
+   recovering textual provenance through the registry for existing DTOs.
+   The serialized CompressedTrip format and Maple writer interface are unchanged.
+   Stop remaining old readers/writers, ingestion, cleanup and reassignment
+   during the later physical cutover. Check external SQL consumers, dependent
+   objects, grants and replication.
 4. Explicitly authorize the physical PK switch and column removal:
 
        psql "$DATABASE_URL" -X -v confirm=DROP_LEGACY_TRIP_IDS -f scripts/source_id_trips_compressed_cutover.sql

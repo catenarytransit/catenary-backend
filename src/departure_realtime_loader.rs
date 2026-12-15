@@ -159,7 +159,7 @@ pub async fn apply_departure_realtime_timed(
             let sql_started = std::time::Instant::now();
             if let Ok(mut conn) = pool.get().await {
                 use crate::schema::gtfs::{itinerary_pattern_meta as im, trips_compressed as tc};
-                let trips = tc::table
+                let trips = crate::models::CompressedTrip::query()
                     .filter(tc::chateau.eq(chateau))
                     .filter(tc::trip_id.eq_any(&affected))
                     .select(crate::models::CompressedTrip::as_select())

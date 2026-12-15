@@ -571,7 +571,7 @@ async fn load_trip_metadata(
     ),
     LookupError,
 > {
-    use catenary::schema::gtfs::{ingested_static, itinerary_pattern_meta, trips_compressed};
+    use catenary::schema::gtfs::{ingested_static, itinerary_pattern_meta, source_registry, trips_compressed};
 
     if history.is_empty() {
         return Ok((BTreeMap::new(), BTreeMap::new()));
@@ -601,18 +601,19 @@ async fn load_trip_metadata(
         .collect::<HashSet<_>>();
 
     let mut trip_rows = trips_compressed::table
+        .inner_join(source_registry::table)
         .inner_join(
             ingested_static::table.on(ingested_static::onestop_feed_id
-                .eq(trips_compressed::onestop_feed_id)
-                .and(ingested_static::attempt_id.eq(trips_compressed::attempt_id))),
+                .eq(source_registry::onestop_feed_id)
+                .and(ingested_static::attempt_id.eq(source_registry::attempt_id))),
         )
         .filter(trips_compressed::chateau.eq_any(&chateaux))
         .filter(trips_compressed::trip_id.eq_any(&trip_ids))
         .filter(ingested_static::production.eq(true))
         .filter(ingested_static::deleted.eq(false))
         .select((
-            trips_compressed::onestop_feed_id,
-            trips_compressed::attempt_id,
+            source_registry::onestop_feed_id,
+            source_registry::attempt_id,
             trips_compressed::chateau,
             trips_compressed::trip_id,
             trips_compressed::route_id,

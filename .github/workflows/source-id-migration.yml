@@ -18,6 +18,12 @@ on:
       - 'scripts/source_id_physical_maintenance.sql'
       - 'scripts/source_id_trips_compressed_*'
       - 'tests/sql/source_trips_compressed_fixture.sql'
+      - 'tests/sql/source_trips_compressed_reader_parity.sql'
+      - 'src/models.rs'
+      - 'src/aspen/**'
+      - 'src/departures_shared.rs'
+      - 'src/departure_realtime_loader.rs'
+      - 'src/edelweiss/motis_response.rs'
       - 'tests/sql/source_direction_compaction_fixture.sql'
       - '.github/workflows/source-id-migration.yml'
   workflow_dispatch:
