@@ -46,7 +46,11 @@ pub mod mode_filter;
 #[path = "../../../src/routing_common/routing_index.rs"]
 pub mod routing_index;
 
+#[path = "../../../src/routing_common/departure_iterator.rs"]
+pub mod departure_iterator;
+
 pub mod routing_common {
+    pub use crate::departure_iterator;
     pub use crate::mmap_residency;
     pub use crate::timetable_mmap;
     pub use crate::dial;
