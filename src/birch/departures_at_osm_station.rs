@@ -352,7 +352,7 @@ pub async fn departures_at_osm_station(
 
     let mut direction_to_rows_by_chateau: BTreeMap<
         String,
-        BTreeMap<String, Vec<catenary::models::DirectionPatternRow>>,
+        BTreeMap<String, Vec<catenary::departures_shared::DepartureDirectionRow>>,
     > = BTreeMap::new();
 
     let mut routes: BTreeMap<String, BTreeMap<String, catenary::models::Route>> = BTreeMap::new();
@@ -1310,19 +1310,12 @@ async fn fetch_chateau_data_optimized(
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-                .filter(
-                    catenary::schema::gtfs::source_direction_pattern::chateau.eq(chateau_clone_dr),
-                )
-                .filter(
-                    catenary::schema::gtfs::source_direction_pattern::direction_pattern_id
-                        .eq_any(&direction_pattern_ids_clone),
-                )
-                .filter(catenary::schema::gtfs::source_direction_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-                .load::<catenary::models::DirectionPatternRow>(&mut conn)
-                .await
-                .unwrap_or_default()
+            catenary::departures_shared::load_departure_direction_rows(
+                &mut conn, &chateau_clone_dr, Some(&direction_pattern_ids_clone), Some(&stop_ids),
+            ).await.unwrap_or_else(|e| {
+                eprintln!("OSM board direction rows failed for {chateau_clone_dr}: {e}");
+                Vec::new()
+            })
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
