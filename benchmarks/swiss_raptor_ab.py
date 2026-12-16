@@ -17,10 +17,26 @@ FEED = "f-u0-switzerland"
 PBF = "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"
 POLY = "https://download.geofabrik.de/europe/switzerland.poly"
 
-def download(url, path):
-    subprocess.run(["curl", "-fL", "--retry", "8", "--retry-all-errors",
+def download(url, path, retries=8):
+    subprocess.run(["curl", "-fL", "--retry", str(retries), "--retry-all-errors",
                     "--connect-timeout", "60", "--max-time", "2400",
                     "-o", str(path), url], check=True)
+
+def download_swiss_osm(pbf, poly):
+    # Keep the extract and its boundary together if either transfer fails.
+    try:
+        download(POLY, poly, retries=2)
+        download(PBF, pbf, retries=2)
+        return PBF, POLY
+    except subprocess.CalledProcessError as exc:
+        print(f"Geofabrik download failed ({exc}), trying OpenStreetMap France",
+              file=sys.stderr)
+    base = "https://download.openstreetmap.fr"
+    poly_url = base + "/polygons/europe/switzerland.poly"
+    pbf_url = base + "/extracts/europe/switzerland-latest.osm.pbf"
+    download(poly_url, poly)
+    download(pbf_url, pbf)
+    return pbf_url, poly_url
 
 def prepare():
     from check_swiss_osm import check
@@ -40,8 +56,7 @@ def prepare():
     pbf = WORK / "switzerland.osm.pbf"
     checked = WORK / "switzerland.checked.osm.pbf"
     poly = WORK / "switzerland.poly"
-    download(PBF, pbf)
-    download(POLY, poly)
+    pbf_url, poly_url = download_swiss_osm(pbf, poly)
     check(pbf, checked, OUT / "osm-validation.json")
     boundary = WORK / "switzerland.geojson"
     fixture.geojson_from_poly(poly, boundary)
@@ -55,7 +70,8 @@ def prepare():
     manifest.write_text(json.dumps(document))
     bench.dump(OUT / "inputs.json", {
         "feed": FEED, "gtfs_url": url, "gtfs_sha256": bench.digest(archive),
-        "osm_url": PBF, "osm_sha256": bench.digest(pbf),
+        "poly_url": poly_url, "poly_sha256": bench.digest(poly),
+        "osm_url": pbf_url, "osm_sha256": bench.digest(pbf),
         "checked_osm_sha256": bench.digest(checked),
         "atlas_revision": subprocess.check_output(["git", "-C", str(atlas), "rev-parse", "HEAD"], text=True).strip(),
         "bus_transfer_meters": 500, "bus_pruning": True,
