@@ -31,8 +31,9 @@ or route metadata entry. Empty boards emit no chateau counter.
 Routing exports `catenary.routing.chateau_accesses` tagged by
 `service:edelweiss`, `chateau` and `country`. It extracts GTFS provenance directly
 from compiled timetable transit rides, not from hydrated MOTIS response JSON.
-Each distinct chateau is counted once per logical query, as soon as it appears
-in a rendered result. Progressive WebSocket snapshots and a subsequent final
+Each distinct chateau is counted once per logical query, when a selected page
+starts rendering. Failed enrichment still counts. Coalesced pages that never
+reach the renderer are excluded. Progressive WebSocket snapshots and a subsequent final
 result do not double count, even if the query ends early. Walk-only routes
 emit no chateau counter.
 

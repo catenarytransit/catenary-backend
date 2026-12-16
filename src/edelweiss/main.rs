@@ -391,6 +391,18 @@ fn query_key(request: &Request) -> Result<String> {
     pagination::digest(&value)
 }
 
+fn count_new_chateaus(
+    seen: &mut HashSet<String>,
+    sources: impl IntoIterator<Item = String>,
+    mut count: impl FnMut(&str),
+) {
+    for source in sources {
+        if !source.is_empty() && seen.insert(source.clone()) {
+            count(&source);
+        }
+    }
+}
+
 /// Exclude Datadog Synthetics monitoring traffic from routing request metrics.
 fn should_emit_routing_metrics(headers: &actix_web::http::header::HeaderMap) -> bool {
     !catenary::observability::is_synthetics_request(headers)
@@ -729,6 +741,22 @@ fn run_query_observed(
             "routing request cancelled"
         );
         let start = Instant::now();
+        // Count the selected page before fallible SQL, geometry and cursor work.
+        // Coalesced pages that never reach the renderer are still excluded.
+        if emit_chateau_metrics && catenary::observability::enabled() {
+            let sources = motis_response::journey_chateaus(
+                &timetable,
+                index,
+                journeys,
+                realtime_snapshot.as_deref(),
+            );
+            count_new_chateaus(&mut counted_chateaus, sources, |chateau| {
+                catenary::observability::count(
+                    "routing.chateau_accesses",
+                    &[("chateau", chateau), ("country", country)],
+                );
+            });
+        }
         let mut snapshot_metadata_ms = 0.0;
         if !phase.pending() {
             // Provisional entries do not contain final enrichment.
@@ -820,21 +848,6 @@ fn run_query_observed(
             "realtimeSourcesLoaded":realtime_snapshot.as_ref().map(|rt| rt.chateaux.len()),
             "realtimeSourcesExpected":realtime_snapshot.as_ref().map(|rt| rt.expected_chateaux),
         });
-        if emit_chateau_metrics {
-            for chateau in motis_response::journey_chateaus(
-                &timetable,
-                index,
-                journeys,
-                realtime_snapshot.as_deref(),
-            ) {
-                if counted_chateaus.insert(chateau.clone()) {
-                    catenary::observability::count(
-                        "routing.chateau_accesses",
-                        &[("chateau", &chateau), ("country", country)],
-                    );
-                }
-            }
-        }
         rendering_total += milliseconds(start);
         Ok(response)
     };
@@ -1576,6 +1589,20 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chateau_counts_are_immediate_and_deduplicated_across_pages() {
+        let mut seen = HashSet::new();
+        let mut emitted = Vec::new();
+        count_new_chateaus(&mut seen, ["amtrak".into(), "amtrak".into()], |id| {
+            emitted.push(id.to_owned());
+        });
+        assert_eq!(emitted, ["amtrak"]);
+        count_new_chateaus(&mut seen, ["amtrak".into(), "schweiz".into()], |id| {
+            emitted.push(id.to_owned());
+        });
+        assert_eq!(emitted, ["amtrak", "schweiz"]);
+    }
 
     #[test]
     fn datadog_synthetics_are_excluded_from_routing_metrics() {
