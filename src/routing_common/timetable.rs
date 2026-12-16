@@ -136,6 +136,10 @@ impl PackedFootpath {
     pub fn seconds(self) -> u32 {
         (self.0 >> 32) as u32
     }
+    /// Query-only duration; keep on-disk validation, indexes and preprocessing nominal.
+    pub(crate) fn query_seconds(self) -> u32 {
+        crate::routing_common::pruning_experiment::walk_seconds(self.seconds())
+    }
 }
 /// Catenary v3: 5-bit day offset plus second-of-day in the upper bits.
 /// Supports up to 31 days and 23:59:59, preserving exact GTFS seconds.

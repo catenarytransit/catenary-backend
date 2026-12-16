@@ -146,6 +146,12 @@ fn accumulate_stats(total: &mut RaptorStats, one: RaptorStats) {
     total.transport_bound_prunes += one.transport_bound_prunes;
     total.profile_start_labels += one.profile_start_labels;
     total.footpath_edges_examined += one.footpath_edges_examined;
+    total.filtra_edges_avoided += one.filtra_edges_avoided;
+    total.filtra_graph_points += one.filtra_graph_points;
+    total.filtra_window_fallbacks += one.filtra_window_fallbacks;
+    total.precomputed_speed_fallbacks += one.precomputed_speed_fallbacks;
+    total.precomputed_realtime_fallbacks += one.precomputed_realtime_fallbacks;
+    total.filtra_mode_fallbacks += one.filtra_mode_fallbacks;
     total.walking_heap_pushes += one.walking_heap_pushes;
     total.labels_improved += one.labels_improved;
     total.labels_dominated += one.labels_dominated;

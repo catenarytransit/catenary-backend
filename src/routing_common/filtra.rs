@@ -63,27 +63,27 @@ impl FiltraResult {
 }
 
 /// One FIFO transport chain, expanded to concrete vehicle instances.
-struct Line {
-    stops: Vec<u32>,
-    board: Vec<bool>,
-    alight: Vec<bool>,
+pub(super) struct Line {
+    pub(super) stops: Vec<u32>,
+    pub(super) board: Vec<bool>,
+    pub(super) alight: Vec<bool>,
     /// Events per instance: `[dep 0, arr 1, dep 1, ..., arr n-1]`.
-    width: usize,
+    pub(super) width: usize,
     /// Instance-major, seconds relative to `Network::origin`, sorted by
     /// departure (FIFO within a chain).
-    times: Vec<i32>,
-    count: usize,
+    pub(super) times: Vec<i32>,
+    pub(super) count: usize,
 }
 
 impl Line {
-    fn dep(&self, instance: usize, pos: usize) -> i32 {
+    pub(super) fn dep(&self, instance: usize, pos: usize) -> i32 {
         self.times[instance * self.width + 2 * pos]
     }
-    fn arr(&self, instance: usize, pos: usize) -> i32 {
+    pub(super) fn arr(&self, instance: usize, pos: usize) -> i32 {
         self.times[instance * self.width + 2 * pos - 1]
     }
     /// Earliest instance departing `pos` at or after `t`.
-    fn earliest(&self, pos: usize, t: i32) -> Option<usize> {
+    pub(super) fn earliest(&self, pos: usize, t: i32) -> Option<usize> {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -97,22 +97,23 @@ impl Line {
     }
 }
 
-struct Network<'a> {
-    tt: ZeroCopyTimetable<'a>,
-    origin: i64,
-    lines: Vec<Line>,
+pub(super) struct Network<'a> {
+    pub(super) tt: ZeroCopyTimetable<'a>,
+    pub(super) origin: i64,
+    pub(super) speed_mm_s: u32,
+    pub(super) lines: Vec<Line>,
     /// CSR: location -> (line, position).
-    at_offsets: Vec<u32>,
-    at: Vec<(u32, u32)>,
+    pub(super) at_offsets: Vec<u32>,
+    pub(super) at: Vec<(u32, u32)>,
     /// Same-stop change time, or `None` if prohibited.
-    change: Vec<Option<u32>>,
-    fp_offsets: Vec<u32>,
+    pub(super) change: Vec<Option<u32>>,
+    pub(super) fp_offsets: Vec<u32>,
     /// Per footpath: (target, effective duration or NONE if prohibited).
-    fp: Vec<(u32, u32)>,
+    pub(super) fp: Vec<(u32, u32)>,
 }
 
 impl<'a> Network<'a> {
-    fn build(tt: ZeroCopyTimetable<'a>, opts: &FiltraOptions) -> Self {
+    pub(super) fn build(tt: ZeroCopyTimetable<'a>, opts: &FiltraOptions, speed_mm_s: u32) -> Self {
         let base = i64::from(tt.header().first_utc_day) * DAY;
         let origin = opts.from_unix - DAY;
         let latest = opts.to_unix + opts.horizon_seconds;
@@ -203,7 +204,8 @@ impl<'a> Network<'a> {
         for x in 0..locations {
             for path in tt.footpaths_from(LocationIdx(x as u32)) {
                 let y = path.target().idx();
-                let d = transfer_duration(&tt, x, y, path.seconds()).unwrap_or(NONE);
+                let walk = crate::routing_common::pruning_experiment::walk_seconds_at(path.seconds(), speed_mm_s);
+                let d = transfer_duration(&tt, x, y, walk).unwrap_or(NONE);
                 fp.push((y as u32, d));
             }
             fp_offsets.push(fp.len() as u32);
@@ -211,6 +213,7 @@ impl<'a> Network<'a> {
         Self {
             tt,
             origin,
+            speed_mm_s,
             lines,
             at_offsets: counts,
             at,
@@ -220,10 +223,10 @@ impl<'a> Network<'a> {
         }
     }
 
-    fn lines_at(&self, x: usize) -> &[(u32, u32)] {
+    pub(super) fn lines_at(&self, x: usize) -> &[(u32, u32)] {
         &self.at[self.at_offsets[x] as usize..self.at_offsets[x + 1] as usize]
     }
-    fn footpaths(&self, x: usize) -> std::ops::Range<usize> {
+    pub(super) fn footpaths(&self, x: usize) -> std::ops::Range<usize> {
         self.fp_offsets[x] as usize..self.fp_offsets[x + 1] as usize
     }
 }
@@ -444,7 +447,7 @@ impl Search {
         self.marked_lines.clear();
     }
 
-    fn run(&mut self, net: &Network<'_>, departure: i32, egress_witness: bool) {
+    fn run(&mut self, net: &Network<'_>, departure: i32, egress_witness: bool, emit: bool) {
         self.reset();
         let source = self.source;
         self.touch(source);
@@ -481,7 +484,7 @@ impl Search {
                 }
                 let t = base.saturating_add(d as i32);
                 if egress_witness {
-                    let walk = net.tt.footpaths_out()[e].seconds() as i32;
+                    let walk = crate::routing_common::pruning_experiment::walk_seconds_at(net.tt.footpaths_out()[e].seconds(), net.speed_mm_s) as i32;
                     let w = base.saturating_add(walk);
                     if w < self.e1[y] {
                         self.touch(y);
@@ -507,7 +510,7 @@ impl Search {
                 }
             }
         }
-        if !self.board2.iter().any(|&x| self.origin[x as usize] != NONE) {
+        if emit && !self.board2.iter().any(|&x| self.origin[x as usize] != NONE) {
             return;
         }
 
@@ -516,14 +519,14 @@ impl Search {
             self.mark_lines(net, x, self.t1[x]);
         }
         self.scan(net, 2);
-        if !self
+        if emit && !self
             .reached2
             .iter()
             .any(|&z| self.parent[z as usize] != NONE)
         {
             return;
         }
-        self.final_phase(net, egress_witness);
+        self.final_phase(net, egress_witness, emit);
     }
 
     fn add_board2(&mut self, x: usize) {
@@ -533,9 +536,7 @@ impl Search {
         }
     }
 
-    fn final_phase(&mut self, net: &Network<'_>, egress_witness: bool) {
-        self.tied_origins.sort_unstable_by_key(|t| t.key);
-        self.tied_parents.sort_unstable_by_key(|t| t.key);
+    fn final_phase(&mut self, net: &Network<'_>, egress_witness: bool, emit: bool) {
         // Best end states over all journeys with at most two trips.
         let relax = |s: &mut Self, z: usize| {
             let base = s.r2[z];
@@ -560,7 +561,7 @@ impl Search {
                     s.best2t[w] = t;
                 }
                 if egress_witness {
-                    let walk = base.saturating_add(net.tt.footpaths_out()[e].seconds() as i32);
+                    let walk = base.saturating_add(crate::routing_common::pruning_experiment::walk_seconds_at(net.tt.footpaths_out()[e].seconds(), net.speed_mm_s) as i32);
                     if walk < s.best2e[w] {
                         s.touch(w);
                         s.best2e[w] = walk;
@@ -577,6 +578,9 @@ impl Search {
                 relax(self, x);
             }
         }
+        if !emit {return;}
+        self.tied_origins.sort_unstable_by_key(|t| t.key);
+        self.tied_parents.sort_unstable_by_key(|t| t.key);
         for k in 0..self.reached2.len() {
             let z = self.reached2[k] as usize;
             if self.parent[z] == NONE || self.all_parents_emitted(z) {
@@ -657,9 +661,139 @@ impl Search {
     }
 }
 
+/// Conservative envelope of exact-speed FILTRA. For a fixed source departure,
+/// first-trip arrivals are independent of walking speed. The slow-endpoint
+/// search gives feasible (upper) bounds on the exact ready and end-state
+/// times at EVERY faster speed; the fast endpoint gives lower bounds on
+/// candidate arrival times. Do not use an endpoint's winning mask as a
+/// certificate: a candidate may become optimal only inside the interval.
+///
+/// If an exact search emits an edge, its ready time at the boarding stop
+/// equals the earliest ready label there. Its fastest possible ready time
+/// cannot exceed the slow search's ready label. Its second trip is no
+/// earlier than the earliest boardable instance in its FIFO chain at the
+/// fast bound. Finally, the emitted arrival must survive at least one
+/// strict one-trip and weak two-trip comparison. Testing optimistic
+/// candidate times against pessimistic witness times can only retain
+/// additional candidates. Ties and uncertain states are retained.
+/// This bounds the existing strict-egress algorithm, not a new proof
+/// of that algorithm's overall completeness.
+struct IntervalScratch {
+    ready: Vec<i32>,
+    viable: Vec<bool>,
+    boarding: Vec<usize>,
+    candidates: Vec<(u32,usize)>,
+    threshold: Vec<i64>,
+    threshold_touched: Vec<usize>,
+}
+impl IntervalScratch {
+    fn new(n:usize)->Self {
+        Self { ready:vec![NEVER;n], viable:vec![false;n], boarding:Vec::new(),
+            candidates:Vec::new(), threshold:vec![i64::MIN;n], threshold_touched:Vec::new() }
+    }
+    /// Latest optimistic arrival at z which could survive any exact end-state
+    /// comparison. NEVER is an unknown witness: it cannot justify removal.
+    fn threshold(&mut self, slow:&Search, net:&Network<'_>, fast:&[u32], z:usize)->i64 {
+        if self.threshold[z]!=i64::MIN { return self.threshold[z]; }
+        let bound=|one:i32,two:i32| (i64::from(one)-1).min(i64::from(two));
+        let mut latest=bound(slow.e1[z],slow.best2e[z]);
+        if let Some(c)=net.change[z] {
+            latest=latest.max(bound(slow.t1[z],slow.best2t[z])-i64::from(c));
+        }
+        for e in net.footpaths(z) {
+            let d=fast[e];
+            if d==NONE {continue;}
+            let w=net.fp[e].0 as usize;
+            latest=latest.max(bound(slow.t1[w],slow.best2t[w])-i64::from(d));
+        }
+        self.threshold[z]=latest;
+        self.threshold_touched.push(z);
+        latest
+    }
+    fn run(&mut self, slow:&mut Search, net:&Network<'_>, fast:&[u32], departure:i32,
+        keep:&[AtomicU64]) {
+        slow.run(net,departure,false,false);
+        // The exact slow mask is not the interval result. Only its feasible
+        // labels are used. A missing end-state label is conservative.
+        slow.keep.clear();
+        for &x in &slow.reached1 {
+            let x=x as usize;
+            for e in net.footpaths(x) {
+                // The union is monotone. A globally retained edge needs no
+                // further candidate proof; remaining candidates keep their
+                // own optimistic readiness even if that edge is skipped.
+                if keep[e/64].load(Ordering::Relaxed)&(1 << (e%64))!=0 {continue;}
+                let y=net.fp[e].0 as usize;
+                let d=fast[e];
+                if d==NONE || y==x {continue;}
+                let ready=slow.r1[x].saturating_add(d.min(i32::MAX as u32) as i32);
+                if ready==NEVER || ready>slow.t1[y] {continue;}
+                if self.ready[y]==NEVER {self.boarding.push(y);}
+                self.ready[y]=self.ready[y].min(ready);
+                self.candidates.push((e as u32,y));
+            }
+        }
+        // Group by boarding stop, but consider every occurrence and every
+        // FIFO chain (including repeated stops and overnight instances).
+        // A fast-only best parent is insufficient: another parent can win
+        // at an intermediate speed.
+        for i in 0..self.boarding.len() {
+            let y=self.boarding[i];
+            let ready=self.ready[y];
+            'lines: for &(l,p) in net.lines_at(y) {
+                let line=&net.lines[l as usize];
+                let p=p as usize;
+                if !line.board[p] {continue;}
+                let Some(j)=line.earliest(p,ready) else {continue;};
+                for q in p+1..line.stops.len() {
+                    if !line.alight[q] {continue;}
+                    let z=line.stops[q] as usize;
+                    let arrival=i64::from(line.arr(j,q));
+                    if arrival<=self.threshold(slow,net,fast,z) {
+                        self.viable[y]=true;
+                        break 'lines;
+                    }
+                }
+            }
+        }
+        for (e,y) in self.candidates.drain(..) {
+            if self.viable[y] {
+                keep[e as usize/64].fetch_or(1 << (e%64),Ordering::Relaxed);
+            }
+        }
+        for y in self.boarding.drain(..) {self.ready[y]=NEVER;self.viable[y]=false;}
+        for z in self.threshold_touched.drain(..) {self.threshold[z]=i64::MIN;}
+    }
+}
+
+fn effective_costs(net:&Network<'_>,speed:u32)->Vec<u32> {
+    let mut result=Vec::with_capacity(net.fp.len());
+    for x in 0..net.tt.coordinates().len() {
+        for e in net.footpaths(x) {
+            let walk=crate::routing_common::pruning_experiment::walk_seconds_at(net.tt.footpaths_out()[e].seconds(),speed);
+            result.push(transfer_duration(&net.tt,x,net.fp[e].0 as usize,walk).unwrap_or(NONE));
+        }
+    }
+    result
+}
+
 /// Compute which `footpaths_out` entries are needed (see module docs).
 pub fn compute(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions) -> FiltraResult {
-    let net = Network::build(tt, opts);
+    compute_at_speed(tt, opts, 1200)
+}
+
+/// Original two-round search, with exact integer query transfer costs.
+pub(crate) fn compute_at_speed(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, speed_mm_s: u32) -> FiltraResult {
+    compute_interval(tt, opts, speed_mm_s, speed_mm_s)
+}
+
+/// Inclusive integer-mm/s certificate. Singleton intervals use the
+/// original exact algorithm; wider intervals conservatively bound it.
+pub(crate) fn compute_interval(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions, lo:u32, hi:u32)->FiltraResult {
+    assert!(300<=lo && lo<=hi && hi<=10_000);
+    assert!(lo==hi || !opts.egress_witness,"interval FILTRA requires strict egress");
+    let net = Network::build(tt, opts, lo);
+    let fast=(lo!=hi).then(||effective_costs(&net,hi));
     let locations = tt.coordinates().len();
     let from = (opts.from_unix - net.origin) as i32;
     let to = (opts.to_unix - net.origin) as i32;
@@ -669,9 +803,24 @@ pub fn compute(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions) -> FiltraResult 
     let searches = AtomicU64::new(0);
     let done = AtomicUsize::new(0);
     let started = std::time::Instant::now();
-    (0..locations).into_par_iter().for_each_init(
-        || Search::new(locations, net.lines.len()),
-        |s, source| {
+    // One reusable scratch arena per worker, rather than per Rayon split.
+    // Dynamic batches balance dense hubs against empty sources without
+    // multiplying scratch memory. The network and union bitset are shared.
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = std::env::var("FILTRA_THREADS").ok()
+        .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
+        .unwrap_or(available.min(8)).min(available).max(1);
+    let next = AtomicUsize::new(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+        .expect("FILTRA worker pool");
+    eprintln!("FILTRA: {workers} workers, 16-source dynamic batches");
+    pool.install(|| (0..workers).into_par_iter().for_each(|_| {
+        let mut s = Search::new(locations, net.lines.len());
+        let mut interval=fast.as_ref().map(|_|IntervalScratch::new(locations));
+        loop {
+            let first = next.fetch_add(16, Ordering::Relaxed);
+            if first >= locations { break; }
+            for source in first..(first+16).min(locations) {
             let mut departures: Vec<i32> = Vec::new();
             for &(l, p) in net.lines_at(source) {
                 let line = &net.lines[l as usize];
@@ -690,7 +839,11 @@ pub fn compute(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions) -> FiltraResult 
             departures.dedup();
             s.source = source;
             for &d in &departures {
-                s.run(&net, d, opts.egress_witness);
+                if let (Some(interval),Some(fast))=(&mut interval,&fast) {
+                    interval.run(&mut s,&net,fast,d,&keep);
+                } else {
+                    s.run(&net,d,opts.egress_witness,true);
+                }
             }
             searches.fetch_add(departures.len() as u64, Ordering::Relaxed);
             for e in s.keep.drain(..) {
@@ -704,8 +857,9 @@ pub fn compute(tt: ZeroCopyTimetable<'_>, opts: &FiltraOptions) -> FiltraResult 
                     started.elapsed().as_secs_f64()
                 );
             }
-        },
-    );
+            }
+        }
+    }));
     let total = tt.footpaths_out().len();
     FiltraResult {
         keep: (0..total)
@@ -788,7 +942,6 @@ mod tests {
     use crate::routing_common::raptor_query::{Query, WalkingEndpoint};
     use crate::routing_common::timetable::*;
     use std::collections::BTreeSet;
-    use std::time::Duration;
 
     const BASE_DAY: i32 = 20_000;
 
@@ -1082,6 +1235,81 @@ mod tests {
     }
 
     #[test]
+    fn interval_contains_exact_masks_at_interior_speeds() {
+        let base=i64::from(BASE_DAY)*DAY;
+        let opts=FiltraOptions{from_unix:base,to_unix:base+2*DAY,horizon_seconds:DAY,egress_witness:false};
+        for seed in 1..=8 {
+            let bytes=network(seed,36,30).encode().unwrap();
+            let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+            for (lo,hi) in [(500,1000),(1000,1400),(1400,2000)] {
+                let interval=compute_interval(tt,&opts,lo,hi);
+                for speed in [lo,lo+1,(lo+hi)/2,hi-1,hi,730,910,1190,1370,1630,1810].into_iter().filter(|s|(lo..=hi).contains(s)) {
+                    let exact=compute_at_speed(tt,&opts,speed);
+                    assert_eq!(exact.keep.len(),interval.keep.len());
+                    for (e,(&required,&retained)) in exact.keep.iter().zip(&interval.keep).enumerate() {
+                        assert!(!required || retained,"seed={seed} edge={e} speed={speed} interval=[{lo},{hi}]");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interval_views_share_adjacency_and_preserve_profiles() {
+        use crate::routing_common::filtra_sidecar::Persisted;
+        use crate::routing_common::precomputed_pruning::Window;
+        use crate::routing_common::pruning_experiment::{Config,scoped};
+        use std::sync::Arc;
+        let base=i64::from(BASE_DAY)*DAY;
+        let opts=FiltraOptions{from_unix:base,to_unix:base+2*DAY,horizon_seconds:DAY,egress_witness:false};
+        let mut used=0u64;
+        for seed in 1..=3 {
+            let bytes=network(seed,36,30).encode().unwrap();
+            let tt=ZeroCopyTimetable::new(&bytes).unwrap();
+            let topology=LowerBoundTopology::build(&tt);
+            let transports=topology.transport_index();
+            let prep=transports.precomputed_pruning.get_or_init(Default::default);
+            let view=prep.prepare(&tt,Window{from:base,to:base+2*DAY},Persisted{
+                result:compute_interval(tt,&opts,1000,1400),build_ms:0.0,bytes:0,speed_from:1000,speed_to:1400
+            }).unwrap();
+            assert!(Arc::ptr_eq(&view,&prep.get(1190)[0]));
+            assert!(Arc::ptr_eq(&view,&prep.get(1370)[0]));
+            assert!(prep.get(999).is_empty());
+            assert!(prep.get(1401).is_empty());
+            let mut rng=Rng(seed*7919+3);
+            for _ in 0..12 {
+                let o=rng.next(36) as u32;
+                let d=rng.next(36) as u32;
+                if o==d {continue;}
+                let q=Query{allowed_modes:u16::MAX,
+                    departure_unix_seconds:base+6*3600+rng.next(10*3600) as i64,
+                    access:vec![WalkingEndpoint{stop:LocationIdx(o),seconds:0}],
+                    egress:vec![WalkingEndpoint{stop:LocationIdx(d),seconds:0}],
+                    direct_walk_seconds:None,max_boardings:5,max_duration_seconds:12*3600};
+                for speed in [0.999,1.0,1.19,1.37,1.4,1.401] {
+                    for reverse in [false,true] {
+                        let mut q=q.clone();
+                        if reverse {q.departure_unix_seconds+=4*3600;}
+                        let full=scoped(Config::production(speed,false).unwrap(),||
+                            frontier(&tt,&topology,&q,reverse));
+                        let (filtered,stats)=scoped(Config::production(speed,true).unwrap(),||
+                            route_pong_with_stats_precomputed(&tt,&q,ProfileOptions{
+                                search_window_seconds:2*3600,min_itineraries:1,timeout_seconds:60,
+                                ..ProfileOptions::default()
+                            },reverse,Some(&topology)).unwrap());
+                        let filtered:BTreeSet<_>=filtered.iter().filter(|j|j.boardings>0)
+                            .map(|j|(j.departure_unix_seconds,j.arrival_unix_seconds,j.boardings)).collect();
+                        assert_eq!(full,filtered,"seed={seed} speed={speed} reverse={reverse} o={o} d={d}");
+                        if !(1.0..=1.4).contains(&speed) {assert_eq!(stats.filtra_graph_points,0);}
+                        used+=stats.filtra_graph_points;
+                    }
+                }
+            }
+        }
+        assert!(used>0,"interval view was never exercised");
+    }
+
+    #[test]
     fn filtered_footpaths_keep_profiles_with_closed_egress() {
         check(true);
     }
@@ -1089,5 +1317,127 @@ mod tests {
     #[test]
     fn filtered_footpaths_keep_profiles_for_any_egress() {
         check(false);
+    }
+
+    fn random_query(rng: &mut Rng, base: i64) -> Option<Query> {
+        let o = rng.next(36) as u32;
+        let d = rng.next(36) as u32;
+        (o != d).then(|| Query {
+            allowed_modes: u16::MAX,
+            departure_unix_seconds: base + 5 * 3600 + rng.next(12 * 3600) as i64,
+            access: vec![WalkingEndpoint { stop: LocationIdx(o), seconds: rng.next(200) as u32 }],
+            egress: vec![WalkingEndpoint { stop: LocationIdx(d), seconds: rng.next(200) as u32 }],
+            direct_walk_seconds: Some(10 * DAY as u32),
+            max_boardings: 5,
+            max_duration_seconds: 12 * 3600,
+        })
+    }
+
+    /// Speed ranges (Delay-ULTRA style): at every speed of the range, the
+    /// footpaths with `min <= v <= max` give the full graph's profiles.
+    #[test]
+    fn speed_ranges_preserve_profiles_at_every_speed() {
+        use crate::routing_common::filtra_ranges;
+        use crate::routing_common::pruning_experiment::{Config, scoped};
+        let base = i64::from(BASE_DAY) * DAY;
+        let opts = FiltraOptions { from_unix: base, to_unix: base + 2 * DAY, horizon_seconds: DAY, egress_witness: false };
+        let (lo, hi) = (500, 2000);
+        let speeds = [500u32, 501, 730, 999, 1000, 1200, 1370, 1811, 1999, 2000];
+        let (mut total, mut needed, mut used, mut exact, mut compared, mut nonempty) = (0, 0, 0, 0, 0, 0);
+        for seed in 1..=8u64 {
+            let bytes = network(seed, 36, 30).encode().unwrap();
+            let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+            let grid = filtra_ranges::default_witness_speeds(lo, hi, 4);
+            let ranges = filtra_ranges::compute(tt, &opts, lo, hi, &grid);
+            total += ranges.min.len() * speeds.len();
+            needed += ranges.annotated();
+            let full_topology = LowerBoundTopology::build(&tt);
+            for &speed in &speeds {
+                let keep = ranges.keep_at(speed);
+                used += keep.iter().filter(|&&k| k).count();
+                exact += compute_at_speed(tt, &opts, speed).kept();
+                let mut reduced = bytes.clone();
+                rewrite_footpaths(&mut reduced, &keep).unwrap();
+                let small = ZeroCopyTimetable::new(&reduced).unwrap();
+                let small_topology = LowerBoundTopology::build(&small);
+                let cfg = Config::production(speed as f32 / 1000.0, false).unwrap();
+                assert_eq!(cfg.speed_mm_s, speed);
+                let mut rng = Rng(seed * 7919 + u64::from(speed));
+                for _ in 0..12 {
+                    let Some(q) = random_query(&mut rng, base) else { continue };
+                    for reverse in [false, true] {
+                        let mut q = q.clone();
+                        if reverse {
+                            q.departure_unix_seconds += 4 * 3600;
+                        }
+                        let full = scoped(cfg, || frontier(&tt, &full_topology, &q, reverse));
+                        let filtered = scoped(cfg, || frontier(&small, &small_topology, &q, reverse));
+                        assert_eq!(full, filtered, "seed={seed} speed={speed} reverse={reverse}");
+                        compared += 1;
+                        nonempty += usize::from(!full.is_empty());
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "speed ranges: {needed} edges needed at some speed; per query speed {used} used vs {exact} exact, of {total}; {compared} profiles ({nonempty} non-empty)"
+        );
+        assert!(used < total, "nothing was filtered");
+        assert!(nonempty * 3 > compared, "too few journeys to be meaningful");
+    }
+
+    /// The production path: range annotations materialise one adjacency per
+    /// requested speed, are used inside the range and fall back outside it.
+    #[test]
+    fn speed_range_views_are_used_inside_the_range_only() {
+        use crate::routing_common::filtra_ranges;
+        use crate::routing_common::filtra_sidecar::PersistedRanges;
+        use crate::routing_common::precomputed_pruning::Window;
+        use crate::routing_common::pruning_experiment::{Config, scoped};
+        let base = i64::from(BASE_DAY) * DAY;
+        let opts = FiltraOptions { from_unix: base, to_unix: base + 2 * DAY, horizon_seconds: DAY, egress_witness: false };
+        let mut used = 0u64;
+        for seed in 1..=3u64 {
+            let bytes = network(seed, 36, 30).encode().unwrap();
+            let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+            let topology = LowerBoundTopology::build(&tt);
+            let transports = topology.transport_index();
+            let prep = transports.precomputed_pruning.get_or_init(Default::default);
+            let ranges = filtra_ranges::compute(tt, &opts, 700, 1800, &[700, 1000, 1400]);
+            prep.prepare_ranges(&tt, Window { from: base, to: base + 2 * DAY },
+                PersistedRanges { ranges, build_ms: 0.0, bytes: 0 }).unwrap();
+            assert_eq!(prep.get_at(&tt, 699).len(), 0);
+            assert_eq!(prep.get_at(&tt, 1801).len(), 0);
+            let a = prep.get_at(&tt, 1190);
+            let b = prep.get_at(&tt, 1190);
+            assert!(std::sync::Arc::ptr_eq(&a[0], &b[0]), "views are cached per speed");
+            let mut rng = Rng(seed * 104_729 + 11);
+            for _ in 0..10 {
+                let Some(q) = random_query(&mut rng, base) else { continue };
+                for speed in [0.699f32, 0.7, 0.91, 1.19, 1.37, 1.8, 1.801] {
+                    for reverse in [false, true] {
+                        let mut q = q.clone();
+                        if reverse {
+                            q.departure_unix_seconds += 4 * 3600;
+                        }
+                        let full = scoped(Config::production(speed, false).unwrap(), || frontier(&tt, &topology, &q, reverse));
+                        let (filtered, stats) = scoped(Config::production(speed, true).unwrap(), || {
+                            route_pong_with_stats_precomputed(&tt, &q, ProfileOptions {
+                                search_window_seconds: 2 * 3600, min_itineraries: 1, timeout_seconds: 60,
+                                ..ProfileOptions::default()
+                            }, reverse, Some(&topology)).unwrap()
+                        });
+                        let filtered: BTreeSet<_> = filtered.iter().filter(|j| j.boardings > 0)
+                            .map(|j| (j.departure_unix_seconds, j.arrival_unix_seconds, j.boardings)).collect();
+                        assert_eq!(full, filtered, "seed={seed} speed={speed} reverse={reverse}");
+                        if !(0.7..=1.8).contains(&speed) {
+                            assert_eq!(stats.filtra_graph_points, 0);
+                        }
+                        used += stats.filtra_graph_points;
+                    }
+                }
+            }
+        }
+        assert!(used > 0, "range views were never used");
     }
 }

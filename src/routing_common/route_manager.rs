@@ -267,6 +267,76 @@ fn require_same_transit_region<'a>(
 }
 
 impl Router {
+    /// Load only persisted FILTRA views; never preprocess on the query server.
+    /// Invalid, missing or out-of-budget certificates leave the base graph intact.
+    pub fn prepare_production_filtra(&self, max_views: usize) -> Result<Vec<serde_json::Value>> {
+        if max_views == 0 { return Ok(Vec::new()); }
+        let now = chrono::Utc::now().timestamp();
+        let mut rows = Vec::new();
+        for region in &self.transit {
+            let tt = region.timetable.view()?;
+            let candidates = match crate::routing_common::filtra_sidecar::discover(&region.timetable_path,&tt,now) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    eprintln!("FILTRA discovery unavailable for {}: {error:#}",region.id);
+                    continue;
+                }
+            };
+            let ranges = crate::routing_common::filtra_sidecar::discover_ranges(&region.timetable_path,&tt,now)
+                .unwrap_or_else(|error| {
+                    eprintln!("FILTRA range discovery unavailable for {}: {error:#}",region.id);
+                    Vec::new()
+                });
+            if candidates.is_empty() && ranges.is_empty() { continue; }
+            let fingerprint = region.timetable.content_fingerprint();
+            let transports = region.lower_bound_topology.transport_index();
+            let prep = transports.precomputed_pruning.get_or_init(Default::default);
+            let mut views = Vec::new();
+            for (lo,hi,from,to) in candidates {
+                if views.len() >= max_views { break; }
+                let start = Instant::now();
+                let persisted=match crate::routing_common::filtra_sidecar::load_for_timetable(
+                    &region.timetable_path,&tt,fingerprint,lo,hi,from,to) {
+                    Ok(p)=>p,
+                    Err(error)=>{eprintln!("FILTRA unavailable for {} [{lo},{hi}]: {error:#}",region.id);continue;}
+                };
+                let load_ms=start.elapsed().as_secs_f64()*1000.0;
+                match prep.prepare(&tt,crate::routing_common::precomputed_pruning::Window{from,to},persisted) {
+                    Ok(view)=>{
+                        let mut report=view.report.clone();
+                        report["filtra_load_ms"]=serde_json::json!(load_ms);
+                        eprintln!("FILTRA loaded for {}: {}",region.id,report);
+                        views.push(report);
+                    }
+                    Err(error)=>eprintln!("FILTRA unavailable for {}: {error:#}",region.id),
+                }
+            }
+            // Speed ranges: one annotation covers every speed of its range;
+            // an adjacency per requested speed is built on first use.
+            for (lo,hi,from,to) in ranges {
+                if views.len() >= max_views { break; }
+                let start = Instant::now();
+                let persisted=match crate::routing_common::filtra_sidecar::load_ranges_for_timetable(
+                    &region.timetable_path,&tt,fingerprint,lo,hi,from,to) {
+                    Ok(p)=>p,
+                    Err(error)=>{eprintln!("FILTRA ranges unavailable for {} [{lo},{hi}]: {error:#}",region.id);continue;}
+                };
+                let load_ms=start.elapsed().as_secs_f64()*1000.0;
+                match prep.prepare_ranges(&tt,crate::routing_common::precomputed_pruning::Window{from,to},persisted) {
+                    Ok(r)=>{
+                        let mut report=r.report.clone();
+                        report["filtra_load_ms"]=serde_json::json!(load_ms);
+                        eprintln!("FILTRA speed ranges loaded for {}: {}",region.id,report);
+                        views.push(report);
+                    }
+                    Err(error)=>eprintln!("FILTRA ranges unavailable for {}: {error:#}",region.id),
+                }
+            }
+            rows.push(serde_json::json!({"region":region.id,"views":views}));
+        }
+        Ok(rows)
+    }
+
     pub fn street_region_ids(&self) -> impl Iterator<Item = &str> {
         self.streets.iter().map(|region| region.id.as_str())
     }
