@@ -55,6 +55,8 @@ struct Layer {
 }
 #[derive(Clone, PartialEq, Message)]
 struct Feature {
+    #[prost(uint64, optional, tag = "1")]
+    id: Option<u64>,
     #[prost(uint32, repeated, packed = "true", tag = "2")]
     tags: Vec<u32>,
     #[prost(uint32, optional, tag = "3")]
@@ -72,6 +74,12 @@ struct Value {
     bool_value: Option<bool>,
     #[prost(double, optional, tag = "3")]
     double_value: Option<f64>,
+    #[prost(float, optional, tag = "2")]
+    float_value: Option<f32>,
+    #[prost(uint64, optional, tag = "5")]
+    uint_value: Option<u64>,
+    #[prost(sint64, optional, tag = "6")]
+    sint_value: Option<i64>,
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -122,6 +130,7 @@ impl Encoder {
             tags.extend([key_id, value_id]);
         }
         self.features.push(Feature {
+            id: None,
             tags,
             geometry_type: Some(2),
             geometry,
@@ -274,7 +283,7 @@ impl Mode {
 
 // Keep selection and clipping identical for the native and Rust encoders.
 fn segment_sql(mode: Mode, z: u8) -> String {
-    segment_sql_with_geometry(mode, z, false)
+    display_segment_sql(mode, z, false)
 }
 
 fn geometry_wrapper(native: bool) -> (&'static str, &'static str) {
@@ -317,6 +326,27 @@ WHERE s.allowed_spatial_query AND s.use_for_map AND ({predicate})
 "#
     )
 }
+// Production map tiles use the display read model at every zoom.
+fn display_segment_sql(mode: Mode, z: u8, native: bool) -> String {
+    let (prefix, suffix) = geometry_wrapper(native);
+    let predicate = mode.predicate("s");
+    let lod = if z <= 9 { "geom_z9" } else if z <= 11 { "geom_z11" } else { "geom" };
+    format!(r#"
+SELECT s.onestop_feed_id, s.chateau, coalesce(s.original_segment_id,s.corridor_id) AS shape_id,
+       coalesce(s.original_segment_id,s.corridor_id) AS segment_id,
+       s.route_id, s.agency_id, s.scope, s.group_id,
+       s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
+       s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
+       s.text_color, s.route_label, s.stop_to_stop_generated, NULL::text AS route_members,
+       CASE WHEN s.original_segment_id IS NULL THEN 'display' ELSE 'segment' END AS geometry_type,
+       {prefix}ST_CollectionExtract(ST_AsMVTGeom(
+           s.{lod}, ST_TileEnvelope($1,$2,$3),4096,64,true),2){suffix} AS geom
+FROM gtfs.rail_display_corridors s
+WHERE s.allowed_spatial_query AND ({predicate})
+  AND s.{lod} && ST_TileEnvelope($1,$2,$3,margin => 64.0/4096)
+"#)
+}
+
 fn original_sql(mode: Mode) -> String {
     original_sql_with_geometry(mode, false)
 }
@@ -344,8 +374,14 @@ WHERE s.allowed_spatial_query AND ({predicate}) AND NOT s.rail_segmented
 // layer and a shared protobuf dictionary. All existing public properties
 // remain available; slimming the schema requires a separate client migration.
 fn native_overview_sql(mode: Mode, z: u8) -> String {
+    native_overview_sql_for(mode, z, true)
+}
+
+fn native_overview_sql_for(mode: Mode, z: u8, display: bool) -> String {
     debug_assert!(z <= NATIVE_MVT_MAX_ZOOM && use_original_shapes(z));
-    let segments = segment_sql_with_geometry(mode, z, true);
+    let segments = if display { display_segment_sql(mode, z, true) }
+        else { segment_sql_with_geometry(mode, z, true) };
+    let geometry_type = if display { "geometry_type" } else { "'segment'::text AS geometry_type" };
     let originals = original_sql_with_geometry(mode, true);
     format!(
         r#"
@@ -360,7 +396,7 @@ FROM (
     SELECT onestop_feed_id, chateau, shape_id, color, text_color, route_label,
            array_to_json(array_remove(coalesce(routes, ARRAY[]::text[]), NULL))::text AS routes,
            route_type::bigint AS route_type, stop_to_stop_generated,
-           'segment'::text AS geometry_type, route_members, segment_id,
+           {geometry_type}, route_members, segment_id,
            route_id, agency_id, scope, group_id, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id,
            CASE WHEN length_m > '-Infinity'::float8 AND length_m < 'Infinity'::float8
@@ -450,7 +486,7 @@ fn encode_row(
     ));
     props.push((
         "geometry_type",
-        Property::Text(if segment { "segment" } else { "original" }.into()),
+        Property::Text(if segment { row.try_get::<String, _>("geometry_type")? } else { "original".into() }),
     ));
     if segment {
         if let Some(v) = row.try_get::<Option<String>, _>("route_members")? {
@@ -601,6 +637,154 @@ pub(super) async fn build_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Experimental SQL is confined to this ignored benchmark. Production
+    // endpoints and cache keys remain untouched.
+    fn experiment_sql(z: u8, variant: &str) -> String {
+        let mut sql = native_overview_sql_for(Mode::Rail, z, false);
+        if matches!(variant, "baseline" | "candidate") {
+            return sql;
+        }
+        // Keep exact route IDs in C and D; omit only redundant JSON objects.
+        sql = sql.replace("'segment'::text AS geometry_type, route_members,",
+            "'segment'::text AS geometry_type, NULL::text AS route_members,");
+        if matches!(variant, "lod" | "separated") && z < 9 {
+            let tolerance = if z <= 6 { 300 } else { 100 };
+            // Use the existing index on geom_z9 for an expanded envelope:
+            // simplification can move a line by at most its tolerance.
+            sql = sql.replace("s.geom_z9,",
+                &format!("ST_Simplify(s.geom_z9,{tolerance},true),"));
+            sql = sql.replace("s.geom_z9 && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)",
+                &format!("s.geom_z9 && ST_Expand(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),{tolerance})"));
+        }
+        if variant == "separated" {
+            // Keep raw-shape fallback and any non-SNCB segments in the
+            // identical aggregate. Only replace SNCB operator-map rows.
+            sql = sql.replace("s.allowed_spatial_query AND s.use_for_map AND (",
+                "s.allowed_spatial_query AND s.use_for_map AND NOT (s.onestop_feed_id='f-sncb' AND s.scope='operator_map' AND s.route_type=2) AND (");
+            let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
+            let tolerance = if z <= 6 { 300 } else if z <= 8 { 100 } else { 0 };
+            let geom = if tolerance > 0 {
+                format!("ST_Simplify(d.{lod},{tolerance},true)")
+            } else {
+                format!("d.{lod}")
+            };
+            let display = format!(r#"
+    UNION ALL
+    SELECT d.onestop_feed_id,d.chateau,d.corridor_id,d.color,d.text_color,d.route_label,
+           NULL::text,d.route_type::bigint,d.stop_to_stop_generated,
+           'display'::text,NULL::text,d.corridor_id,NULL::text,d.agency_id,
+           'operator_map'::text,d.group_id,NULL::text,NULL::text,NULL::text,NULL::text,
+           NULL::text,NULL::float8,
+           ST_CollectionExtract(ST_AsMVTGeom({geom},ST_TileEnvelope($1,$2,$3),4096,64,true),2)
+    FROM sncb_ab.display_corridors d
+    WHERE d.{lod} && ST_Expand(ST_TileEnvelope($1,$2,$3,margin => 64.0/4096),{tolerance})
+"#);
+            sql = sql.replace("    FROM originals\n", &format!("    FROM originals\n{display}"));
+        }
+        sql
+    }
+
+    // Attribute value dictionaries are shared across keys. Classify values
+    // referenced by multiple property keys separately rather than double count.
+    fn tile_byte_breakdown(tile: &Tile) -> serde_json::Value {
+        let mut geometry = 0usize;
+        let mut tags = 0usize;
+        let mut route_members = 0usize;
+        let mut routes = 0usize;
+        let mut shared = 0usize;
+        let mut other = 0usize;
+        for layer in &tile.layers {
+            let mut usage = vec![0u8; layer.values.len()];
+            for f in &layer.features {
+                let mut stripped = f.clone();
+                stripped.geometry.clear();
+                geometry += f.encoded_len() - stripped.encoded_len();
+                let before = stripped.encoded_len();
+                stripped.tags.clear();
+                tags += before - stripped.encoded_len();
+                for pair in f.tags.chunks_exact(2) {
+                    let kind = match layer.keys[pair[0] as usize].as_str() {
+                        "route_members" => 1, "routes" => 2, _ => 4,
+                    };
+                    usage[pair[1] as usize] |= kind;
+                }
+            }
+            for (v, kind) in layer.values.iter().zip(usage) {
+                // Layer.values is repeated embedded messages, field 4.
+                let n = v.encoded_len();
+                let mut x = n;
+                let mut prefix = 1;
+                while x >= 128 { x >>= 7; prefix += 1; }
+                let bytes = n + prefix + 1;
+                match kind {
+                    1 => route_members += bytes,
+                    2 => routes += bytes,
+                    0 | 4 => other += bytes,
+                    _ => shared += bytes,
+                }
+            }
+        }
+        serde_json::json!({"geometry_bytes":geometry,"tag_bytes":tags,
+            "route_members_bytes":route_members,"routes_bytes":routes,
+            "shared_dictionary_bytes":shared,"other_dictionary_bytes":other})
+    }
+
+    #[test]
+    fn experiment_sql_keeps_baseline_and_isolates_display() {
+        assert_eq!(experiment_sql(5,"baseline"),native_overview_sql_for(Mode::Rail,5,false));
+        let c = experiment_sql(5,"slim");
+        assert!(c.contains("NULL::text AS route_members"));
+        assert!(!c.contains("sncb_ab."));
+        let d = experiment_sql(5,"lod");
+        assert!(d.contains("ST_Simplify(s.geom_z9,300,true)"));
+        let e = experiment_sql(5,"separated");
+        assert!(e.contains("sncb_ab.display_corridors"));
+        assert!(e.contains("NOT (s.onestop_feed_id='f-sncb'"));
+        assert!(e.contains("FROM originals"));
+    }
+
+    // Benchmark the real native encoder and experimental SQL, bypassing tile cache.
+    #[tokio::test]
+    #[ignore = "requires imported SNCB PostGIS fixture"]
+    async fn sncb_overview_ab() {
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap()).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let coords = std::env::var("SNCB_TILE_COORDS").unwrap();
+        let tiles: Vec<(u8,u32,u32)> = coords.lines().map(|line| {
+            let v: Vec<u32> = line.split(',').map(|s| s.parse().unwrap()).collect();
+            (v[0] as u8, v[1], v[2])
+        }).collect();
+        assert!(!tiles.is_empty());
+        let mut rows = Vec::new();
+        let variant = std::env::var("SNCB_TILE_VARIANT").unwrap_or_else(|_| "baseline".into());
+        assert!(matches!(variant.as_str(), "baseline" | "candidate" | "slim" | "lod" | "separated"));
+        for round in 0..4 {
+            for &(z,x,y) in &tiles {
+                let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
+                let sql = experiment_sql(z, &variant);
+                let start = std::time::Instant::now();
+                let bytes: Vec<u8> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(i32::from(z)).bind(x as i32).bind(y as i32)
+                    .bind(simplification).fetch_one(&mut *conn).await.unwrap();
+                let bytes = if bytes.is_empty() { Encoder::default().finish() } else { bytes };
+                let nanos = start.elapsed().as_nanos() as u64;
+                let tile = Tile::decode(bytes.as_slice()).unwrap();
+                let features: usize = tile.layers.iter().map(|l| l.features.len()).sum();
+                if round != 0 {
+                    use std::io::Write;
+                    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    gzip.write_all(&bytes).unwrap();
+                    let gzip_bytes = gzip.finish().unwrap().len();
+                    let mut row = serde_json::json!({"z":z,"x":x,"y":y,"round":round,"ns":nanos,"bytes":bytes.len(),"gzip_bytes":gzip_bytes,"features":features});
+                    row.as_object_mut().unwrap().extend(tile_byte_breakdown(&tile).as_object().unwrap().clone());
+                    rows.push(row);
+                }
+            }
+        }
+        assert!(rows.iter().any(|r| r["features"].as_u64().unwrap() > 0));
+        std::fs::write(std::env::var("SNCB_TILE_RESULTS").unwrap(), serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+    }
+
     fn line(points: &[[f64; 2]]) -> Vec<u8> {
         let mut bytes = vec![1];
         bytes.extend(2u32.to_le_bytes());
@@ -655,9 +839,9 @@ mod tests {
         for mode in [Mode::Rail, Mode::Local] {
             for z in [12, 13, 14, 15, 22] {
                 let sql = segment_sql(mode, z);
-                assert!(sql.contains("gtfs.rail_map_corridors"));
-                assert!(sql.contains("ST_Transform(s.linestring,3857)"));
-                assert!(sql.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
+                assert!(sql.contains("gtfs.rail_display_corridors"));
+                assert!(sql.contains("s.geom, ST_TileEnvelope"));
+                assert!(sql.contains("s.geom && ST_TileEnvelope"));
                 assert!(!sql.contains("f-networkrail"));
                 assert!(!sql.contains("geom_z11"));
             }
@@ -675,10 +859,10 @@ mod tests {
                 let sql = native_overview_sql(mode, z);
                 assert_eq!(sql.matches("ST_AsMVT(q,").count(), 1);
                 assert!(sql.contains("UNION ALL"));
-                assert!(sql.contains("gtfs.rail_map_corridors"));
+                assert!(sql.contains("gtfs.rail_display_corridors"));
                 assert!(sql.contains("gtfs.shapes"));
                 assert!(sql.contains("NOT s.rail_segmented"));
-                assert!(sql.contains("s.allowed_spatial_query AND s.use_for_map"));
+                assert!(sql.contains("s.allowed_spatial_query AND"));
                 assert!(sql.contains("margin => 64.0/4096"));
                 assert!(sql.contains(if z <= 9 { "s.geom_z9" } else { "s.geom_z11" }));
                 assert!(sql.contains(&mode.predicate("s")));

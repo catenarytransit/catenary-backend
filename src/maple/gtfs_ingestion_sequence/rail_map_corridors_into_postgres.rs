@@ -520,7 +520,10 @@ pub async fn write_rail_map_corridors(
             // Route memberships are unioned by the existing station-normalized
             // graph algorithm; unrelated geometry remains separate.
             let tolerance = rail_graph::corridor_tolerance(group.route_type);
-            let display_edges = if feed_id == "f-sncb" {
+            let representative_display = group.route_type == 2
+                && matches!(feed_id, "f-sncb" | "f-networkrail" | "f-trenitalia~netex" | "f-ez-renfeoperadora" | "f-u-se")
+                && std::env::var("MAPLE_SNCB_PARALLEL_OVERLAP").as_deref() != Ok("0");
+            let display_edges = if feed_id == "f-sncb" && !representative_display {
                 // First merge equal nonempty short names, then merge the whole operator.
                 let mut named: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
                 let mut other = Vec::new();
@@ -548,7 +551,11 @@ pub async fn write_rail_map_corridors(
             } else {
                 display_edges
             };
-            let edges = rail_graph::consolidate_routes(display_edges, tolerance);
+            let edges = if representative_display {
+                rail_graph::consolidate_routes_parallel(display_edges, tolerance)
+            } else {
+                rail_graph::consolidate_routes(display_edges, tolerance)
+            };
             // Keep membership only transiently to determine raw-shape coverage.
             let operator_represented: BTreeSet<String> = if operator_only {
                 edges
@@ -642,6 +649,7 @@ pub async fn write_rail_map_corridors(
             .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&covered)
             .execute(&mut conn)
             .await?;
+        rebuild_display(&mut conn, source_id).await?;
         println!("Rail corridors {feed_id}: {count} operator map rows");
         return Ok(());
     }
@@ -674,7 +682,16 @@ pub async fn write_rail_map_corridors(
             insert_rows(&mut conn, source_id, &rows).await?;
         }
     }
+    rebuild_display(&mut conn, source_id).await?;
     println!("Rail corridors {feed_id}: {count} rows, {skipped} routes retained as raw shapes");
+    Ok(())
+}
+
+async fn rebuild_display(conn: &mut diesel_async::AsyncPgConnection, source_id: i32) -> Result<()> {
+    diesel::sql_query("SELECT gtfs.rebuild_rail_display($1,true)")
+        .bind::<diesel::sql_types::Integer, _>(source_id)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 

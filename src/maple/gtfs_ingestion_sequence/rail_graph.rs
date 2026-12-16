@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Point = [f64; 2];
 const METRES_PER_DEGREE: f64 = 111_195.0;
 const CUT_EPSILON: f64 = 0.5;
+// Experimental, display-only representative matching. Route-level rules stay unchanged.
+const PARALLEL_RADIUS: f64 = 30.0;
+const PARALLEL_MIN_RUN: f64 = 1_000.0;
+const PARALLEL_SAMPLE: f64 = 10.0;
 // Spatial partition size in degrees; matching uses metric halos per section.
 const PARTITION_DEGREES: f64 = 0.5;
 const SECTION_LENGTH_M: f64 = 2_000.0;
@@ -505,17 +509,92 @@ fn equivalent(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64, tolerance:
     })
 }
 
+// Check both traversals with ordered nearest projections instead of requiring
+// equal fractional arclength. Bound projection to the candidate subpath.
+fn parallel_equivalent(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64) -> bool {
+    fn directed(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64) -> bool {
+        let n = ((a1 - a0).abs() / PARALLEL_SAMPLE).ceil() as usize;
+        if n == 0 || n > 100_000 {
+            return false;
+        }
+        let sign = (b1 - b0).signum();
+        if sign == 0.0 {
+            return false;
+        }
+        let mut previous = b0;
+        let mut previous_sample: Option<(f64, f64)> = None;
+        for i in 0..=n {
+            let m = a0 + (a1 - a0) * i as f64 / n as f64;
+            let Some(p) = b.nearest(
+                a.point(m), PARALLEL_RADIUS, b0.min(b1), b0.max(b1), Some(a.tangent(m)),
+            ) else { return false; };
+            // Permit very small numerical reversals, but not jumps across loops.
+            if (p.measure - previous) * sign < -CUT_EPSILON
+                || (p.measure - previous).abs() > PARALLEL_SAMPLE * 3.0 + PARALLEL_RADIUS
+            {
+                return false;
+            }
+            if (i == 0 && (p.measure - b0).abs() > PARALLEL_RADIUS)
+                || (i == n && (p.measure - b1).abs() > PARALLEL_RADIUS)
+            {
+                return false;
+            }
+            // The distance to a fixed polyline is 1-Lipschitz along a
+            // path. If both endpoint errors and interval length cannot
+            // certify the radius, refine the interval instead of accepting
+            // a potentially missed narrow divergence.
+            fn certify(a: &Path, b: &Path, left: (f64,f64), right: (f64,f64), lo: f64, hi: f64, depth: u8) -> bool {
+                if left.1 + right.1 + (right.0-left.0).abs() <= 2.0*PARALLEL_RADIUS {
+                    return true;
+                }
+                // Bound work on nearly threshold-parallel lines. Reject an
+                // uncertifiable sub-metre interval rather than spending
+                // unbounded time trying to prove equality at 30 m.
+                if depth == 5 { return false; }
+                let m = (left.0+right.0)*0.5;
+                let Some(p) = b.nearest(a.point(m),PARALLEL_RADIUS,lo,hi,None) else { return false; };
+                certify(a,b,left,(m,p.error),lo,hi,depth+1)
+                    && certify(a,b,(m,p.error),right,lo,hi,depth+1)
+            }
+            if let Some(prev) = previous_sample {
+                if !certify(a,b,prev,(m,p.error),b0.min(b1),b0.max(b1),0) {
+                    return false;
+                }
+            }
+            previous_sample = Some((m,p.error));
+            previous = p.measure;
+        }
+        true
+    }
+    distance(a.point(a0), b.point(b0)) <= PARALLEL_RADIUS
+        && distance(a.point(a1), b.point(b1)) <= PARALLEL_RADIUS
+        && directed(a, a0, a1, b, b0, b1)
+        && directed(b, b0, b1, a, a0, a1)
+}
+
 /// Find common, ordered runs of geometry, not just identical station pairs.
 /// Samples of the shorter path plus projected endpoints make this work for
 /// express/local overlaps and branches diverging between stations.
 fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Overlap> {
+    overlaps_impl(a, b, ai, bi, tolerance, false)
+}
+
+fn overlaps_impl(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64, parallel: bool) -> Vec<Overlap> {
     if a.length() > b.length() {
-        return overlaps(b, a, bi, ai, tolerance);
+        return overlaps_impl(b, a, bi, ai, tolerance, parallel);
     }
     let al = a.length();
     let bl = b.length();
+    let matches = |a0: f64, a1: f64, b0: f64, b1: f64| {
+        if parallel {
+            (a1 - a0).abs().min((b1 - b0).abs()) >= PARALLEL_MIN_RUN
+                && parallel_equivalent(a, a0, a1, b, b0, b1)
+        } else {
+            equivalent(a, a0, a1, b, b0, b1, tolerance)
+        }
+    };
     for (b0, b1) in [(0.0, bl), (bl, 0.0)] {
-        if equivalent(a, 0.0, al, b, b0, b1, tolerance) {
+        if matches(0.0, al, b0, b1) {
             return vec![Overlap {
                 a: ai,
                 b: bi,
@@ -526,7 +605,8 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
             }];
         }
     }
-    let n = (al / (tolerance * 0.35).max(5.0)).ceil() as usize;
+    let step = if parallel { 50.0 } else { (tolerance * 0.35).max(5.0) };
+    let n = (al / step).ceil() as usize;
     if n > 100_000 {
         return Vec::new();
     }
@@ -546,7 +626,7 @@ fn overlaps(a: &Path, b: &Path, ai: usize, bi: usize, tolerance: f64) -> Vec<Ove
             // Full short spans may still be a genuine shared station interval.
             let full_short = a0 < CUT_EPSILON && al - a1 < CUT_EPSILON;
             if (a1 - a0 >= tolerance * 2.0 || full_short)
-                && equivalent(a, a0, a1, b, b0, b1, tolerance)
+                && matches(a0, a1, b0, b1)
             {
                 out.push(Overlap {
                     a: ai,
@@ -929,6 +1009,300 @@ pub fn consolidate(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
 /// route; the final endpoint grouping still merges newly cut pieces.
 pub fn consolidate_routes(input: Vec<Edge>, tolerance: f64) -> Vec<Edge> {
     consolidate_impl(input, tolerance, true)
+}
+
+// Fixed representatives: match directly against existing source geometry,
+// record memberships as intervals, then split only once. No overlap-component
+// closure or recursive cut propagation is needed.
+#[derive(Clone)]
+struct CoverageInterval {
+    start: f64,
+    end: f64,
+    routes: BTreeSet<String>,
+    shapes: BTreeSet<String>,
+}
+
+struct Representative {
+    edge: Edge,
+    path: Path,
+    coverage: Vec<CoverageInterval>,
+}
+
+fn geometry_key(points: &[Point]) -> String {
+    // Direction-independent, exact geometry identity, independent of station IDs.
+    // Only used in the display graph; route-local station identities are untouched.
+    fn hash(points: impl Iterator<Item = Point>) -> String {
+        let mut h = blake3::Hasher::new();
+        for p in points {
+            h.update(&p[0].to_bits().to_le_bytes());
+            h.update(&p[1].to_bits().to_le_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+    hash(points.iter().copied()).min(hash(points.iter().rev().copied()))
+}
+
+fn display_piece(edge: &Edge, path: &Path, start: f64, end: f64) -> Edge {
+    let mut out = edge.clone();
+    out.points = path.slice(start, end);
+    if start > 0.001 {
+        out.from = Endpoint::virtual_at(out.points[0]);
+    }
+    if end < path.length() - 0.001 {
+        out.to = Endpoint::virtual_at(*out.points.last().unwrap());
+    }
+    out
+}
+
+// A lower-cost discovery pass locates candidates; the existing bidirectional
+// 10 m verification still decides whether to accept them.
+fn representative_overlaps(input: &Path, rep: &Path, id: usize) -> Vec<(f64, f64, f64, f64)> {
+    // Most local services are fully contained in a longer representative.
+    // Try both endpoint projections before scanning partial overlaps.
+    let end = input.length();
+    let project = |m| rep.nearest(input.point(m), PARALLEL_RADIUS, 0.0, rep.length(), Some(input.tangent(m)));
+    if let (Some(a),Some(b)) = (project(0.0),project(end)) {
+        if (b.measure-a.measure).abs() >= PARALLEL_MIN_RUN
+            && parallel_equivalent(input,0.0,end,rep,a.measure,b.measure) {
+            return vec![(0.0,end,a.measure,b.measure)];
+        }
+    }
+    overlaps_impl(input, rep, usize::MAX, id, PARALLEL_RADIUS, true)
+        .into_iter()
+        .map(|o| {
+            if o.a == usize::MAX {
+                (o.a0, o.a1, o.b0, o.b1)
+            } else if o.b0 <= o.b1 {
+                (o.b0, o.b1, o.a0, o.a1)
+            } else {
+                (o.b1, o.b0, o.a1, o.a0)
+            }
+        })
+        .collect()
+}
+
+fn add_representative(
+    edge: Edge,
+    path: Path,
+    reps: &mut Vec<Representative>,
+    index: &mut RTree<IndexedBox>,
+) {
+    let id = reps.len();
+    for section in section_boxes(&path, id, 0.0) {
+        index.insert(section);
+    }
+    reps.push(Representative { edge, path, coverage: Vec::new() });
+}
+
+fn adjust_members(counts: &mut BTreeMap<String, usize>, members: &BTreeSet<String>, add: bool) {
+    for member in members {
+        if add {
+            *counts.entry(member.clone()).or_default() += 1;
+        } else if let Some(count) = counts.get_mut(member) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(member);
+            }
+        }
+    }
+}
+
+fn emit_representative(rep: Representative, out: &mut Vec<Edge>) {
+    if rep.coverage.is_empty() {
+        let mut e = rep.edge;
+        e.normalize();
+        out.push(e);
+        return;
+    }
+    let mut events = Vec::with_capacity(rep.coverage.len() * 2 + 2);
+    // Sentinel endpoints ensure the whole representative is retained.
+    events.push((0.0, usize::MAX, true));
+    events.push((rep.path.length(), usize::MAX, false));
+    for (i, c) in rep.coverage.iter().enumerate() {
+        events.push((c.start, i, true));
+        events.push((c.end, i, false));
+    }
+    events.sort_by(|a,b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut routes: BTreeMap<_,_> = rep.edge.routes.iter().cloned().map(|r| (r,1usize)).collect();
+    let mut shapes: BTreeMap<_,_> = rep.edge.source_shape_ids.iter().cloned().map(|r| (r,1usize)).collect();
+    let mut previous = 0.0;
+    let mut runs: Vec<(f64,f64,BTreeSet<String>,BTreeSet<String>)> = Vec::new();
+    let mut i = 0;
+    while i < events.len() {
+        let at = events[i].0;
+        if at > previous {
+            let rs: BTreeSet<_> = routes.keys().cloned().collect();
+            let ss: BTreeSet<_> = shapes.keys().cloned().collect();
+            // Only remove boundaries when memberships and provenance agree.
+            // Never round a station or shrink a genuine membership interval.
+            if let Some(last) = runs.last_mut().filter(|r| r.2 == rs && r.3 == ss) {
+                last.1 = at;
+            } else {
+                runs.push((previous,at,rs,ss));
+            }
+        }
+        while i < events.len() && events[i].0 == at {
+            let (_, id, add) = events[i];
+            if id != usize::MAX {
+                let c = &rep.coverage[id];
+                adjust_members(&mut routes, &c.routes, add);
+                adjust_members(&mut shapes, &c.shapes, add);
+            }
+            i += 1;
+        }
+        previous = at;
+    }
+    for (start,end,routes,shapes) in runs {
+        let mut e = display_piece(&rep.edge, &rep.path, start, end);
+        e.routes = routes;
+        e.source_shape_ids = shapes;
+        e.normalize();
+        out.push(e);
+    }
+}
+
+/// SNCB display experiment: exact deduplication, longest-first spatial
+/// matching, direct interval attribution, and a single event sweep.
+pub fn consolidate_routes_parallel(input: Vec<Edge>, _tolerance: f64) -> Vec<Edge> {
+    let started = std::time::Instant::now();
+    let input_count = input.len();
+    let mut exact: BTreeMap<String, Edge> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut exact_merges = 0usize;
+    for mut e in input {
+        e.normalize();
+        if e.opaque || e.generated {
+            out.push(e);
+            continue;
+        }
+        let key = geometry_key(&e.points);
+        if let Some(old) = exact.get_mut(&key) {
+            old.routes.extend(e.routes);
+            old.source_shape_ids.extend(e.source_shape_ids);
+            exact_merges += 1;
+        } else {
+            exact.insert(key,e);
+        }
+    }
+    let mut ordered: Vec<_> = exact.into_values().collect();
+    ordered.sort_by_cached_key(|e| (std::cmp::Reverse(OrderedLength(e.length())), e.id()));
+    let mut reps = Vec::<Representative>::new();
+    let mut index = RTree::<IndexedBox>::new();
+    let mut comparisons = 0usize;
+    let mut detected = 0usize;
+    let mut accepted = 0usize;
+    let mut matched_m = 0.0;
+    let mut unmatched_m = 0.0;
+    for edge in ordered {
+        let Some(path) = Path::new(edge.points.clone()) else {
+            out.push(edge);
+            continue;
+        };
+        let length = path.length();
+        let mut nearby = BTreeSet::new();
+        if length >= PARALLEL_MIN_RUN {
+            for section in section_boxes(&path, 0, PARALLEL_RADIUS) {
+                for hit in index.locate_in_envelope_intersecting(&section.bounds) {
+                    if reps[hit.index].path.length() >= PARALLEL_MIN_RUN {
+                        nearby.insert(hit.index);
+                    }
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        for id in nearby {
+            comparisons += 1;
+            for (a0,a1,b0,b1) in representative_overlaps(&path, &reps[id].path, id) {
+                candidates.push((id,a0,a1,b0,b1));
+                detected += 1;
+            }
+            if candidates.last().is_some_and(|c| c.1 == 0.0 && c.2 == length) {
+                break;
+            }
+        }
+        candidates.sort_by(|a,b| (b.2-b.1).total_cmp(&(a.2-a.1))
+            .then(a.0.cmp(&b.0)).then(a.1.total_cmp(&b.1)).then(a.3.total_cmp(&b.3)));
+        let mut remaining: Vec<(f64, f64)> = vec![(0.0, length)];
+        for (id,a0,a1,b0,b1) in candidates {
+            let mut next = Vec::new();
+            for (lo,hi) in remaining {
+                let start = lo.max(a0);
+                let end = hi.min(a1);
+                if end-start < PARALLEL_MIN_RUN {
+                    next.push((lo,hi));
+                    continue;
+                }
+                let rep = &reps[id].path;
+                // Overlapping candidate runs can be clipped by an earlier
+                // assignment. Reproject and verify the clipped run directly.
+                let project = |m: f64| {
+                    rep.nearest(path.point(m), PARALLEL_RADIUS, b0.min(b1), b0.max(b1),
+                        Some(path.tangent(m))).map(|p| p.measure)
+                };
+                let full = start == a0 && end == a1;
+                let mapped = if full { Some((b0,b1)) } else { project(start).zip(project(end)) };
+                let Some((u,v)) = mapped else {
+                    next.push((lo,hi));
+                    continue;
+                };
+                if (v-u).abs() < PARALLEL_MIN_RUN
+                    || (v-u).signum() != (b1-b0).signum()
+                    || (!full && !parallel_equivalent(&path,start,end,rep,u,v)) {
+                    next.push((lo,hi));
+                    continue;
+                }
+                reps[id].coverage.push(CoverageInterval {
+                    start: u.min(v), end: u.max(v),
+                    routes: edge.routes.clone(), shapes: edge.source_shape_ids.clone(),
+                });
+                matched_m += end-start;
+                accepted += 1;
+                if start > lo { next.push((lo,start)); }
+                if end < hi { next.push((end,hi)); }
+            }
+            remaining = next;
+            if remaining.is_empty() { break; }
+        }
+        // Only unmatched geometry becomes a new immutable representative.
+        // This prevents transitive snapping and retains all uncovered tails.
+        if remaining.as_slice() == [(0.0,length)] {
+            unmatched_m += length;
+            add_representative(edge,path,&mut reps,&mut index);
+            continue;
+        }
+        for (lo,hi) in remaining {
+            unmatched_m += hi-lo;
+            let piece = display_piece(&edge,&path,lo,hi);
+            if let Some(p) = Path::new(piece.points.clone()) {
+                add_representative(piece,p,&mut reps,&mut index);
+            } else {
+                // A tiny residual must not silently disappear.
+                let mut piece = piece;
+                piece.normalize();
+                out.push(piece);
+            }
+        }
+    }
+    let representatives = reps.len();
+    let match_seconds = started.elapsed().as_secs_f64();
+    for rep in reps {
+        emit_representative(rep,&mut out);
+    }
+    // Different representatives can acquire identical output pieces after
+    // slicing. Union exact IDs before the database primary key sees them.
+    let mut unique: BTreeMap<String,Edge> = BTreeMap::new();
+    for e in out {
+        let key = e.id();
+        if let Some(old) = unique.get_mut(&key) {
+            old.routes.extend(e.routes);
+            old.source_shape_ids.extend(e.source_shape_ids);
+        } else {
+            unique.insert(key,e);
+        }
+    }
+    eprintln!("Rail representative graph: input={input_count} exact_merges={exact_merges} representatives={representatives} comparisons={comparisons} detected={detected} accepted={accepted} matched_m={matched_m:.2} unmatched_m={unmatched_m:.2} output={} match_seconds={match_seconds:.2} elapsed={:.2}",
+        unique.len(),started.elapsed().as_secs_f64());
+    unique.into_values().collect()
 }
 
 fn consolidate_impl(input: Vec<Edge>, tolerance: f64, route_first: bool) -> Vec<Edge> {
@@ -1730,5 +2104,114 @@ mod shared_corridor_regression {
         );
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].source_shape_ids.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod parallel_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn supplemental_overlap_is_long_close_and_direction_independent() {
+        let a = Path::new(vec![[4.0, 50.0], [4.04, 50.0]]).unwrap();
+        let b = Path::new(vec![[4.03, 50.0001], [4.01, 50.0001]]).unwrap();
+        let runs = overlaps_impl(&a, &b, 0, 1, PARALLEL_RADIUS, true);
+        assert!(!runs.is_empty());
+        assert!(runs.iter().all(|r| (r.a1-r.a0).abs().min((r.b1-r.b0).abs()) >= PARALLEL_MIN_RUN));
+        let short = Path::new(vec![[4.01, 50.0], [4.015, 50.0]]).unwrap();
+        assert!(overlaps_impl(&a, &short, 0, 1, PARALLEL_RADIUS, true).is_empty());
+        let far = Path::new(vec![[4.01, 50.0004], [4.03, 50.0004]]).unwrap();
+        assert!(overlaps_impl(&a, &far, 0, 1, PARALLEL_RADIUS, true).is_empty());
+        let crossing = Path::new(vec![[4.02, 49.98], [4.02, 50.02]]).unwrap();
+        assert!(overlaps_impl(&a, &crossing, 0, 1, PARALLEL_RADIUS, true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod representative_tests {
+    use super::*;
+    fn edge(route: &str, points: Vec<Point>) -> Edge {
+        Edge {
+            from: Endpoint::station(&format!("{route}-start")),
+            to: Endpoint::station(&format!("{route}-end")),
+            points,
+            routes: BTreeSet::from([route.to_owned()]),
+            source_shape_id: Some(route.to_owned()),
+            source_shape_ids: BTreeSet::from([route.to_owned()]),
+            pattern_length_m: 5000.0,
+            generated: false,
+            opaque: false,
+        }
+    }
+    #[test]
+    fn contained_parallel_reversed_path_has_exact_memberships_and_provenance() {
+        let a = edge("a",vec![[4.0,50.0],[4.08,50.0]]);
+        let b = edge("b",vec![[4.06,50.0001],[4.02,50.0001]]);
+        let out = consolidate_routes_parallel(vec![a,b],100.0);
+        let shared: Vec<_> = out.iter().filter(|e| e.routes.len()==2).collect();
+        assert_eq!(shared.len(),1);
+        assert_eq!(shared[0].source_shape_ids,BTreeSet::from(["a".to_owned(),"b".to_owned()]));
+        assert!(shared[0].length()>2500.0);
+        assert!(out.iter().filter(|e| e.routes.contains("b")).all(|e| e.routes.contains("a")));
+        assert!(out.iter().all(|e| e.points.iter().all(|p| p[1]==50.0)));
+    }
+    #[test]
+    fn exact_short_reversed_geometry_is_deduplicated() {
+        let a=edge("a",vec![[4.0,50.0],[4.001,50.0]]);
+        let b=edge("b",vec![[4.001,50.0],[4.0,50.0]]);
+        let out=consolidate_routes_parallel(vec![a,b],100.0);
+        assert_eq!(out.len(),1);
+        assert_eq!(out[0].routes.len(),2);
+    }
+    #[test]
+    fn fixed_representative_prevents_transitive_drift() {
+        let a=edge("a",vec![[4.0,50.0],[4.09,50.0]]);
+        let b=edge("b",vec![[4.01,50.00020],[4.08,50.00020]]);
+        let c=edge("c",vec![[4.02,50.00040],[4.07,50.00040]]);
+        let out=consolidate_routes_parallel(vec![c,b,a],100.0);
+        assert!(out.iter().any(|e| e.routes.contains("a") && e.routes.contains("b")));
+        assert!(out.iter().any(|e| e.routes.contains("c")));
+        assert!(!out.iter().any(|e| e.routes.contains("a") && e.routes.contains("c")));
+    }
+    #[test]
+    fn uncovered_branch_and_short_parallel_track_survive() {
+        let a=edge("a",vec![[4.0,50.0],[4.1,50.0]]);
+        let b=edge("b",vec![[4.01,50.0001],[4.05,50.0001],[4.055,50.01]]);
+        let c=edge("c",vec![[4.02,50.00015],[4.025,50.00015]]);
+        let out=consolidate_routes_parallel(vec![a,b,c],100.0);
+        assert!(out.iter().any(|e| e.routes.contains("a") && e.routes.contains("b")));
+        assert!(out.iter().any(|e| e.routes.contains("b") && !e.routes.contains("a")
+            && e.points.iter().any(|p| p[1]>50.005)));
+        assert!(out.iter().any(|e| e.routes.len()==1 && e.routes.contains("c")));
+    }
+    #[test]
+    fn dense_shared_trunk_avoids_component_wide_fallback() {
+        let base=edge("trunk",vec![[4.0,50.0],[4.12,50.0]]);
+        let baseline_length=base.length();
+        let mut input=vec![base];
+        for i in 0..64 {
+            let shift=i as f64*0.0001;
+            input.push(edge(&format!("route-{i}"),
+                vec![[4.01+shift,50.0001],[4.10-shift,50.0001]]));
+        }
+        let out=consolidate_routes_parallel(input,100.0);
+        assert!((out.iter().map(Edge::length).sum::<f64>()-baseline_length).abs()<1.0);
+        let represented:BTreeSet<_>=out.iter().flat_map(|e|e.routes.iter()).collect();
+        assert_eq!(represented.len(),65);
+        assert!(out.iter().all(|e| e.routes.contains("trunk")));
+    }
+    #[test]
+    fn sweep_reference_counts_preserve_overlapping_same_route_intervals() {
+        let e=edge("a",vec![[4.0,50.0],[4.09,50.0]]);
+        let path=Path::new(e.points.clone()).unwrap();
+        let coverage=vec![
+            CoverageInterval{start:1000.0,end:3000.0,routes:BTreeSet::from(["b".into()]),shapes:BTreeSet::from(["b".into()])},
+            CoverageInterval{start:2000.0,end:4000.0,routes:BTreeSet::from(["b".into()]),shapes:BTreeSet::from(["b".into()])},
+        ];
+        let mut out=Vec::new();
+        emit_representative(Representative{edge:e,path,coverage},&mut out);
+        let shared: Vec<_>=out.iter().filter(|e|e.routes.contains("b")).collect();
+        assert_eq!(shared.len(),1);
+        assert!((shared[0].length()-3000.0).abs()<1.0);
     }
 }

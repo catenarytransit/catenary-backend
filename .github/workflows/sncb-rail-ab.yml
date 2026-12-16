@@ -1,0 +1,139 @@
+name: SNCB rail corridor A/B
+on:
+  pull_request:
+    paths:
+      - 'src/maple/gtfs_ingestion_sequence/rail_graph.rs'
+      - 'src/maple/gtfs_ingestion_sequence/rail_map_corridors_into_postgres.rs'
+      - 'src/birch/rail_mvt.rs'
+      - 'benchmarks/sncb_rail_ab.py'
+      - 'benchmarks/sncb_display_ab.py'
+      - 'benchmarks/sncb_rail_coverage.sql'
+      - 'migrations/**rail_display_corridors/**'
+      - 'tests/sql/rail_display_corridors_fixture.sql'
+      - '.github/workflows/sncb-rail-ab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sncb-rail-ab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      ONLY_FEED_ID: f-sncb
+      ONLY_FEED_IDS: f-sncb
+      NO_ELASTIC: 'true'
+      USE_GIROLLE: 'false'
+      THREADS_GTFS: '1'
+      MAPLE_RAIL_GRAPH_THREADS: '4'
+      PYTHONUNBUFFERED: '1'
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_DB: catenary
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d catenary"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - name: Checkout exact revision
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: transitland-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev libzip-dev zlib1g-dev libbz2-dev libexpat1-dev jq wget time
+          cargo install diesel_cli --no-default-features --features postgres --locked
+      - name: Build one shared executable and run geometry tests
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          git rev-parse HEAD > benchmark-results/revision.txt
+          lscpu > benchmark-results/cpu.txt
+          python3 benchmarks/sncb_display_ab.py test
+          cargo generate-lockfile
+          cargo build --release --locked --bin maple
+          cargo test --release --locked --bin maple rail_graph:: -- --nocapture
+          cargo test --release --locked --bin birch rail_mvt::tests:: -- --skip sncb_overview_ab
+      - name: Import and compare the same SNCB snapshot
+        run: |
+          set -euo pipefail
+          python3 benchmarks/sncb_rail_ab.py prepare 2>&1 | tee benchmark-results/fixture-prepare.log
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory temp/sncb-ab > benchmark-results/fixture-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do curl -fsI http://127.0.0.1:8765/sncb.zip && break; sleep 1; done
+          curl -fsI http://127.0.0.1:8765/sncb.zip
+          export TRANSITLAND="$PWD/transitland-atlas"
+          export SNCB_TILE_COORDS="$(cat benchmark-results/tiles.csv)"
+          for variant in baseline candidate; do
+            # Fresh databases prevent carryover from the prior ingestion.
+            dropdb --if-exists -h localhost -U postgres catenary
+            createdb -h localhost -U postgres -T template_postgis catenary
+            diesel migration run
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f tests/sql/rail_display_corridors_fixture.sql
+            export GTFS_ZIP_TEMP="$PWD/temp/gtfs_zip-$variant"
+            export GTFS_UNCOMPRESSED_TEMP="$PWD/temp/gtfs_uncompressed-$variant"
+            mkdir -p "$GTFS_ZIP_TEMP" "$GTFS_UNCOMPRESSED_TEMP"
+            export MAPLE_SNCB_PARALLEL_OVERLAP=0
+            if [[ "$variant" == candidate ]]; then export MAPLE_SNCB_PARALLEL_OVERLAP=1; fi
+            # The prepared archive already has matched shapes. Do not rematch independently.
+            SKIP_PFAEDLE=1 /usr/bin/time -v ./target/release/maple --no-elastic --transitland "$TRANSITLAND" 2>&1 | tee "benchmark-results/$variant-maple.log"
+            # Maple may report success even if no feed was imported. Record
+            # actual imported sources and fail with a useful diagnostic.
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "SELECT onestop_feed_id, ingestion_successfully_finished, deleted FROM gtfs.ingested_static ORDER BY 1" > "benchmark-results/$variant-imports.csv"
+            test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT onestop_feed_id FROM gtfs.ingested_static WHERE ingestion_successfully_finished AND NOT deleted ORDER BY 1")" = f-sncb || { echo "::error::Expected only a successful SNCB import"; cat "benchmark-results/$variant-imports.csv"; exit 1; }
+            test "$(psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT EXISTS (SELECT 1 FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2)")" = t || { echo "::error::No active SNCB rail display corridors after import"; exit 1; }
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "SELECT scope,use_for_map,count(*) AS segments,sum(length_m) AS length_m,sum(ST_NPoints(linestring)) AS vertices FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query GROUP BY 1,2 ORDER BY 1,2" > "benchmark-results/$variant-corridors.csv"
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT unnest(routes) FROM gtfs.rail_map_corridors WHERE onestop_feed_id='f-sncb' AND allowed_spatial_query AND use_for_map AND route_type=2 ORDER BY 1" > "benchmark-results/$variant-routes.txt"
+            export SNCB_TILE_VARIANT="$variant"
+            export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
+            cargo test --release --locked --bin birch rail_mvt::tests::sncb_overview_ab -- --ignored --exact --nocapture
+            test -s "$SNCB_TILE_RESULTS"
+            # Keep the expensive correctness sampling outside timed tile generation.
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -c "ANALYZE gtfs.rail_map_corridors"
+            psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --csv -f benchmarks/sncb_rail_coverage.sql > "benchmark-results/$variant-coverage.csv"
+            cat "benchmark-results/$variant-coverage.csv"
+          done
+          diff -u benchmark-results/{baseline,candidate}-routes.txt
+          # C/D/E reuse the exact same candidate rows and encoder binary.
+          # The display sidecar is built only after candidate coverage is checked.
+          for variant in slim lod separated; do
+            if [[ "$variant" == separated ]]; then
+              SNCB_AB_DISPOSABLE_DB=1 python3 benchmarks/sncb_display_ab.py build | tee benchmark-results/separated-build.log
+            fi
+            export SNCB_TILE_VARIANT="$variant"
+            export SNCB_TILE_RESULTS="$PWD/benchmark-results/$variant-tiles.json"
+            cargo test --release --locked --bin birch rail_mvt::tests::sncb_overview_ab -- --ignored --exact --nocapture
+            test -s "$SNCB_TILE_RESULTS"
+          done
+          python3 benchmarks/sncb_rail_ab.py report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sncb-rail-ab
+          path: benchmark-results/
+          retention-days: 14
