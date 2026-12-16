@@ -79,7 +79,7 @@ fn emit(name: &str, value: String, kind: &str, tags: &[(&str, &str)]) {
     if matches!(
         std::env::var("DATADOG_DEBUG_METRICS").as_deref(),
         Ok("1" | "true")
-    ) && name.starts_with("spruce.")
+    ) && (name.starts_with("spruce.") || name == "routing.chateau_accesses")
     {
         eprintln!("DogStatsD -> {}: {}", exporter.address, message);
     }
