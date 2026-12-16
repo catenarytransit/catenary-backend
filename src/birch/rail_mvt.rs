@@ -27,8 +27,56 @@ pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
         && y - margin <= tile_y(49.2112376)
 }
 
-// Corridors provide worldwide geometry at every zoom. Raw shapes are only
-// a low-zoom fallback for feeds that have not yet been fully segmented.
+// Conservative European rail coverage in WGS84, ordered west, south, east, north.
+// Separate southern bands keep North Africa and Anatolia out of the fast path.
+// Use the same bounds for whole tiles and individual shapes in mixed tiles.
+const EUROPE: &[(f64, f64, f64, f64)] = &[
+    (-25.0, 38.0, 11.0, 72.0),
+    (-12.0, 36.0, -2.0, 72.0),
+    (-12.0, 37.0, 3.0, 72.0),
+    (-25.0, 39.0, 26.0, 72.0),
+    (12.4, 36.5, 18.0, 72.0),
+    (19.0, 36.0, 25.5, 72.0),
+    (-25.0, 42.2, 40.0, 72.0),
+    (-25.0, 47.0, 46.0, 72.0),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum Coverage {
+    Europe,
+    Mixed,
+    Outside,
+}
+
+fn overview_coverage(z: u8, x: u32, y: u32) -> Coverage {
+    if z > NATIVE_MVT_MAX_ZOOM {
+        return Coverage::Outside;
+    }
+    let n = 2_f64.powi(i32::from(z));
+    let margin = 64.0 / f64::from(EXTENT);
+    let lon = |x: f64| x / n * 360.0 - 180.0;
+    let lat = |y: f64| {
+        ((1.0 - 2.0 * y / n) * std::f64::consts::PI)
+            .sinh()
+            .atan()
+            .to_degrees()
+    };
+    let west = lon(f64::from(x) - margin);
+    let east = lon(f64::from(x) + 1.0 + margin);
+    let south = lat(f64::from(y) + 1.0 + margin);
+    let north = lat(f64::from(y) - margin);
+    let mut coverage = Coverage::Outside;
+    for &(w, s, e, n) in EUROPE {
+        if west >= w && south >= s && east <= e && north <= n {
+            return Coverage::Europe;
+        }
+        if west <= e && east >= w && south <= n && north >= s {
+            coverage = Coverage::Mixed;
+        }
+    }
+    coverage
+}
+
 fn use_original_shapes(z: u8) -> bool {
     z <= LOCAL_RAIL_V2_CACHE_MAX_ZOOM
 }
@@ -343,10 +391,19 @@ WHERE s.allowed_spatial_query AND ({predicate}) AND NOT s.rail_segmented
 // Use one aggregate over both feature kinds so there is exactly one "data"
 // layer and a shared protobuf dictionary. All existing public properties
 // remain available; slimming the schema requires a separate client migration.
-fn native_overview_sql(mode: Mode, z: u8) -> String {
+fn native_overview_sql(mode: Mode, z: u8, mixed: bool) -> String {
     debug_assert!(z <= NATIVE_MVT_MAX_ZOOM && use_original_shapes(z));
     let segments = segment_sql_with_geometry(mode, z, true);
-    let originals = original_sql_with_geometry(mode, true);
+    let mut originals = original_sql_with_geometry(mode, true);
+    // Keep cross-border lines intact. The box containment check only reads
+    // bounding boxes and runs before simplification and reprojection.
+    if mixed {
+        for &(west, south, east, north) in EUROPE {
+            originals.push_str(&format!(
+                " AND NOT (s.linestring @ ST_MakeEnvelope({west},{south},{east},{north},4326))"
+            ));
+        }
+    }
     format!(
         r#"
 WITH segments AS (
@@ -388,13 +445,31 @@ async fn encode_native_overview(
     y: u32,
     simplification: f64,
 ) -> Result<Vec<u8>, sqlx::Error> {
-    let bytes = sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(native_overview_sql(mode, z)))
-        .bind(i32::from(z))
-        .bind(x as i32)
-        .bind(y as i32)
-        .bind(simplification)
-        .fetch_one(conn)
-        .await?;
+    let coverage = overview_coverage(z, x, y);
+    let bytes = if coverage == Coverage::Europe {
+        let predicate = mode.predicate("s");
+        let sql = super::postgis_download::rail_segments_query(
+            z,
+            x,
+            y,
+            "use_for_map",
+            predicate.trim_start_matches("s."),
+        );
+        // The shared query embeds coordinates. Avoid caching a statement per tile.
+        sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(sql))
+            .persistent(false)
+            .fetch_one(conn)
+            .await?
+    } else {
+        let sql = native_overview_sql(mode, z, coverage == Coverage::Mixed);
+        sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(sql))
+            .bind(i32::from(z))
+            .bind(x as i32)
+            .bind(y as i32)
+            .bind(simplification)
+            .fetch_one(conn)
+            .await?
+    };
     // ST_AsMVT emits no bytes for an empty result; preserve our existing
     // explicit empty data layer for clients and cached empty tiles.
     Ok(if bytes.is_empty() {
@@ -668,13 +743,30 @@ mod tests {
     }
 
     #[test]
+    fn european_overviews_require_full_buffered_coverage() {
+        assert_eq!(overview_coverage(5, 15, 11), Coverage::Europe); // Western Europe
+        assert_eq!(overview_coverage(11, 1037, 704), Coverage::Europe); // Paris
+        assert_eq!(overview_coverage(12, 2074, 1408), Coverage::Outside);
+        assert_eq!(overview_coverage(0, 0, 0), Coverage::Mixed);
+        assert_eq!(overview_coverage(5, 15, 12), Coverage::Mixed); // Spain and Morocco
+        assert_eq!(overview_coverage(5, 5, 12), Coverage::Outside); // California
+        assert_eq!(overview_coverage(5, 28, 12), Coverage::Outside); // Japan
+        assert!(!original_sql(Mode::Rail).contains("ST_MakeEnvelope"));
+    }
+
+    #[test]
     fn native_overview_uses_one_aggregate_and_preserves_fallback() {
         assert_eq!(NATIVE_MVT_MAX_ZOOM, 11);
         for mode in [Mode::Rail, Mode::Local] {
             for z in [0, 3, 6, 9, 10, 11] {
-                let sql = native_overview_sql(mode, z);
+                assert!(!native_overview_sql(mode, z, false).contains("ST_MakeEnvelope"));
+                let sql = native_overview_sql(mode, z, true);
                 assert_eq!(sql.matches("ST_AsMVT(q,").count(), 1);
                 assert!(sql.contains("UNION ALL"));
+                assert_eq!(
+                    sql.matches("s.linestring @ ST_MakeEnvelope").count(),
+                    EUROPE.len()
+                );
                 assert!(sql.contains("gtfs.rail_map_corridors"));
                 assert!(sql.contains("gtfs.shapes"));
                 assert!(sql.contains("NOT s.rail_segmented"));
