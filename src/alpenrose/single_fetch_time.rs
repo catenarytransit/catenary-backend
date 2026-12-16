@@ -653,7 +653,6 @@ pub async fn single_fetch_time(
                                     custom_rt_feeds::marta::fetch_marta_data(
                                         realtime_feed_cache.clone(),
                                         &feed_id,
-                                        &client,
                                         converter.as_ref(),
                                         &assignment,
                                     )
