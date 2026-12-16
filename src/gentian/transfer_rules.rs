@@ -8,14 +8,30 @@ use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{LocationIdx, StationTransferRule, TimetableOwned};
 use fallible_iterator::FallibleIterator;
 use postgres::{Client, types::ToSql};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
 pub struct TransferRules {
     rules: BTreeMap<(u32, u32), StationTransferRule>,
+    exemptions: Option<HashSet<(usize, usize)>>,
 }
 
 impl TransferRules {
+    pub(super) fn collect_exemptions(&mut self, enabled: bool) {
+        self.exemptions = enabled.then(HashSet::new);
+    }
+
+    pub(super) fn take_exemptions(&mut self) -> HashSet<(usize, usize)> {
+        let mut pairs = self.exemptions.take().unwrap_or_default();
+        pairs.retain(|&(from, to)| {
+            !self
+                .rules
+                .get(&(from as u32, to as u32))
+                .is_some_and(|r| r.prohibited())
+        });
+        pairs
+    }
+
     pub fn insert(
         &mut self,
         from: LocationIdx,
@@ -24,6 +40,11 @@ impl TransferRules {
         min_seconds: Option<u32>,
     ) {
         let key = (from.0, to.0);
+        if kind != 3 {
+            if let Some(pairs) = &mut self.exemptions {
+                pairs.insert((from.idx(), to.idx()));
+            }
+        }
         if kind == 3 {
             self.rules.insert(
                 key,
@@ -74,6 +95,7 @@ fn locations_for(
 pub fn load(
     client: &mut Client,
     source: &ChateauSource,
+    source_id: i32,
     lookup: &HashMap<String, LocationIdx>,
     tt: &mut TimetableOwned,
     rules: &mut TransferRules,
@@ -86,12 +108,12 @@ pub fn load(
         }
     }
 
-    let params: [&(dyn ToSql + Sync); 2] = [&source.onestop_feed_id, &source.attempt_id];
+    let params: [&(dyn ToSql + Sync); 1] = [&source_id];
     let mut rows = client.query_raw(
         "SELECT from_stop_id,to_stop_id,transfer_type,min_transfer_seconds,
                 from_route_id,to_route_id,from_trip_id,to_trip_id
-         FROM gtfs.transfers
-         WHERE onestop_feed_id=$1 AND attempt_id=$2",
+         FROM gtfs.source_transfers
+         WHERE source_id=$1",
         params,
     )?;
     let mut scoped = 0u64;
@@ -157,6 +179,19 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exemptions_include_recommendations_without_minimums_but_not_prohibitions() {
+        let mut p = TransferRules::default();
+        p.collect_exemptions(true);
+        p.insert(LocationIdx(1), LocationIdx(2), 0, None);
+        p.insert(LocationIdx(2), LocationIdx(3), 2, Some(500));
+        p.insert(LocationIdx(2), LocationIdx(3), 3, None);
+        let pairs = p.take_exemptions();
+        assert!(pairs.contains(&(1, 2)));
+        assert!(!pairs.contains(&(2, 1)));
+        assert!(!pairs.contains(&(2, 3)));
+    }
+
     #[test]
     fn transfer_restrictions_are_directed_and_prohibitions_win() {
         let mut p = TransferRules::default();

@@ -6,13 +6,13 @@ use catenary::EtcdConnectionIps;
 use catenary::models::IpToGeoAddr;
 use catenary::postgis_to_diesel::diesel_multi_polygon_to_geo;
 use catenary::postgres_tools::{CatenaryPostgresPool, make_async_pool};
-use chrono::Datelike;
 use compact_str::CompactString;
 use diesel::SelectableHelper;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use geojson::{Feature, GeoJson, JsonValue};
 use itertools::Itertools;
+use jiff::civil::{Date, Weekday};
 use ordered_float::Pow;
 use serde::Deserialize;
 use serde::Serialize;
@@ -70,14 +70,13 @@ pub async fn block_api(
 
     //query trips compressed using the block id and chateau idx
 
-    let trips: Vec<catenary::models::CompressedTrip> =
-        catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
-            .filter(catenary::schema::gtfs::trips_compressed::dsl::block_id.eq(&query.block_id))
-            .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
-            .select(catenary::models::CompressedTrip::as_select())
-            .load(conn)
-            .await
-            .unwrap();
+    let trips: Vec<catenary::models::CompressedTrip> = catenary::models::CompressedTrip::query()
+        .filter(catenary::schema::gtfs::trips_compressed::dsl::block_id.eq(&query.block_id))
+        .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
+        .select(catenary::models::CompressedTrip::as_select())
+        .load(conn)
+        .await
+        .unwrap();
 
     if trips.len() == 0 {
         return HttpResponse::NotFound().body("No trips found for block");
@@ -123,7 +122,7 @@ pub async fn block_api(
         .filter(|x| x.is_numeric())
         .collect::<String>();
 
-    let naive_date = chrono::NaiveDate::parse_from_str(&naive_date, "%Y%m%d");
+    let naive_date = Date::strptime("%Y%m%d", &naive_date);
 
     if naive_date.is_err() {
         return HttpResponse::BadRequest().body("Invalid date format");
@@ -133,7 +132,8 @@ pub async fn block_api(
 
     //get tz
 
-    let tz = catenary_time::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
+    let tz =
+        catenary::time_compat::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
 
     //sort itin rows into a HashMap of vecs
 
@@ -226,11 +226,11 @@ pub async fn block_api(
             .map(|(key, group)| (key, group.collect()))
             .collect();
 
-    let reference_midnight = naive_date
-        .and_time(chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap())
-        - chrono::Duration::hours(12);
-
-    let reference_midnight = reference_midnight.and_local_timezone(tz).unwrap();
+    let reference_midnight = tz
+        .jiff()
+        .to_ambiguous_timestamp(naive_date.at(0, 0, 0, 0))
+        .unambiguous()
+        .unwrap();
 
     let mut trips_in_block: Vec<TripInBlock> = vec![];
 
@@ -243,37 +243,37 @@ pub async fn block_api(
             for cal in calendars {
                 if cal.gtfs_start_date <= naive_date && cal.gtfs_end_date >= naive_date {
                     match naive_date.weekday() {
-                        chrono::Weekday::Mon => {
+                        Weekday::Monday => {
                             if cal.monday {
                                 is_active = true;
                             }
                         }
-                        chrono::Weekday::Tue => {
+                        Weekday::Tuesday => {
                             if cal.tuesday {
                                 is_active = true;
                             }
                         }
-                        chrono::Weekday::Wed => {
+                        Weekday::Wednesday => {
                             if cal.wednesday {
                                 is_active = true;
                             }
                         }
-                        chrono::Weekday::Thu => {
+                        Weekday::Thursday => {
                             if cal.thursday {
                                 is_active = true;
                             }
                         }
-                        chrono::Weekday::Fri => {
+                        Weekday::Friday => {
                             if cal.friday {
                                 is_active = true;
                             }
                         }
-                        chrono::Weekday::Sat => {
+                        Weekday::Saturday => {
                             if cal.saturday {
                                 is_active = true;
                             }
                         }
-                        chrono::Weekday::Sun => {
+                        Weekday::Sunday => {
                             if cal.sunday {
                                 is_active = true;
                             }
@@ -307,7 +307,7 @@ pub async fn block_api(
             .get(itin_rows[itin_rows.len() - 1].stop_id.as_str())
             .unwrap();
 
-        let start_time = trip.start_time as u64 + reference_midnight.timestamp() as u64;
+        let start_time = trip.start_time as u64 + reference_midnight.as_second() as u64;
 
         let end_time_offset = itin_rows[itin_rows.len() - 1]
             .arrival_time_since_start

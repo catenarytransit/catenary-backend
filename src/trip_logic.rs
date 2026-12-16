@@ -17,7 +17,7 @@ use crate::schema::gtfs::routes as routes_pg_schema;
 use crate::schema::gtfs::stops as stops_pg_schema;
 use crate::schema::gtfs::trips_compressed as trips_compressed_pg_schema;
 use ahash::AHashMap;
-use catenary_time::Tz;
+use catenary::time_compat::Tz;
 use chrono::Datelike;
 use chrono::TimeZone;
 use compact_str::CompactString;
@@ -501,7 +501,7 @@ pub async fn fetch_trip_information(
     }
 
     //ask postgres first
-    let trip_compressed = trips_compressed_pg_schema::dsl::trips_compressed
+    let trip_compressed = crate::models::CompressedTrip::query()
         .filter(trips_compressed_pg_schema::dsl::chateau.eq(&chateau))
         .filter(trips_compressed_pg_schema::dsl::trip_id.eq(&query.trip_id))
         .select(crate::models::CompressedTrip::as_select())
@@ -664,8 +664,10 @@ pub async fn fetch_trip_information(
                                 timezone: stop
                                     .map(|x| {
                                         x.timezone.as_ref().map(|tz_str| {
-                                            catenary_time::Tz::from_str_insensitive(tz_str.as_str())
-                                                .unwrap()
+                                            catenary::time_compat::Tz::from_str_insensitive(
+                                                tz_str.as_str(),
+                                            )
+                                            .unwrap()
                                         })
                                     })
                                     .flatten(),
@@ -733,15 +735,15 @@ pub async fn fetch_trip_information(
                                 agency_id = selected_agency.agency_id.clone();
                                 agency_name = selected_agency.agency_name.clone();
 
-                                catenary_time::Tz::from_str_insensitive(
+                                catenary::time_compat::Tz::from_str_insensitive(
                                     selected_agency.agency_timezone.as_str(),
                                 )
-                                .unwrap_or(catenary_time::UTC)
+                                .unwrap_or(catenary::time_compat::UTC)
                             } else {
-                                catenary_time::UTC
+                                catenary::time_compat::UTC
                             }
                         }
-                        _ => catenary_time::UTC,
+                        _ => catenary::time_compat::UTC,
                     };
 
                     let mut shape_polyline = None;
@@ -824,38 +826,48 @@ pub async fn fetch_trip_information(
     let mut consist: Option<crate::formation_v1::UnifiedConsist> = None;
 
     let trip_compressed = trip_compressed[0].clone();
-
-    let (itin_meta, itin_rows, route, calendar_req, calendar_dates) = futures::join!(
-        itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_meta
-            .filter(itinerary_pattern_meta_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(
-                itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_id
-                    .eq(&trip_compressed.itinerary_pattern_id),
-            )
-            .select(crate::models::ItineraryPatternMeta::as_select())
-            .load(conn),
-        crate::maple_v2_reader::load_trip_rows_scoped(
+    // Diesel 2.4's async query futures hold their connection borrow until
+    // completion. Keep the three existing connections concurrent, but run
+    // multiple queries on any single connection sequentially.
+    let ((itin_meta, calendar_req), itin_rows, (route, calendar_dates)) = futures::join!(
+        async {
+            let itin_meta = itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_meta
+                .filter(itinerary_pattern_meta_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(
+                    itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_id
+                        .eq(&trip_compressed.itinerary_pattern_id),
+                )
+                .select(crate::models::ItineraryPatternMeta::as_select())
+                .load(conn)
+                .await;
+            let calendar_req = calendar_pg_schema::dsl::calendar
+                .filter(calendar_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(calendar_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
+                .select(crate::models::Calendar::as_select())
+                .load(conn)
+                .await;
+            (itin_meta, calendar_req)
+        },
+        crate::maple_v2_reader::load_trip_rows(
             conn2,
             &chateau,
             std::slice::from_ref(&trip_compressed.itinerary_pattern_id),
-            Some(&trip_compressed.onestop_feed_id),
-            Some(&trip_compressed.attempt_id),
         ),
-        routes_pg_schema::dsl::routes
-            .filter(routes_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(routes_pg_schema::dsl::route_id.eq(&trip_compressed.route_id))
-            .select(crate::models::Route::as_select())
-            .load(conn3),
-        calendar_pg_schema::dsl::calendar
-            .filter(calendar_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(calendar_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
-            .select(crate::models::Calendar::as_select())
-            .load(conn),
-        calendar_dates_pg_schema::dsl::calendar_dates
-            .filter(calendar_dates_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(calendar_dates_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
-            .select(crate::models::CalendarDate::as_select())
-            .load(conn),
+        async {
+            let route = routes_pg_schema::dsl::routes
+                .filter(routes_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(routes_pg_schema::dsl::route_id.eq(&trip_compressed.route_id))
+                .select(crate::models::Route::as_select())
+                .load(conn3)
+                .await;
+            let calendar_dates = calendar_dates_pg_schema::dsl::calendar_dates
+                .filter(calendar_dates_pg_schema::dsl::chateau.eq(&chateau))
+                .filter(calendar_dates_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
+                .select(crate::models::CalendarDate::as_select())
+                .load(conn3)
+                .await;
+            (route, calendar_dates)
+        },
     );
 
     if let Some(t) = &mut timer {
@@ -963,7 +975,7 @@ pub async fn fetch_trip_information(
                         .filter(crate::schema::gtfs::shapes::dsl::shape_id.eq(shape_id_to_lookup))
                         .filter(crate::schema::gtfs::shapes::dsl::chateau.eq(&chateau))
                         .select(crate::models::Shape::as_select())
-                        .first(conn)
+                        .first(conn2)
                         .await;
 
                     match shape_query {
@@ -1006,7 +1018,7 @@ pub async fn fetch_trip_information(
         t.add("convert_polyline");
     }
 
-    let tz = catenary_time::Tz::from_str_insensitive(itin_meta.timezone.as_str());
+    let tz = catenary::time_compat::Tz::from_str_insensitive(itin_meta.timezone.as_str());
 
     if let Err(_) = &tz {
         eprintln!("Could not parse timezone {}", itin_meta.timezone.as_str());
@@ -1070,7 +1082,7 @@ pub async fn fetch_trip_information(
     } else {
         // make an array from 7 days in the past to 7 days in the future, chrono naive days
 
-        let now = catenary_time::utc_now();
+        let now = catenary::time_compat::utc_now();
         let now = timezone.from_utc_datetime(&now.naive_utc());
 
         let now_date = now.date_naive();
@@ -1088,7 +1100,9 @@ pub async fn fetch_trip_information(
                 let mut service_active = false;
 
                 for calendar in &calendar_rows {
-                    if calendar.gtfs_start_date <= *date && date <= &(calendar.gtfs_end_date) {
+                    if calendar.gtfs_start_date <= crate::chrono_to_gtfs_date(*date)
+                        && crate::chrono_to_gtfs_date(*date) <= calendar.gtfs_end_date
+                    {
                         service_active = match day_of_week {
                             chrono::Weekday::Mon => calendar.monday,
                             chrono::Weekday::Tue => calendar.tuesday,
@@ -1101,9 +1115,9 @@ pub async fn fetch_trip_information(
                     }
                 }
 
-                let find_calendar_date = calendar_dates
-                    .iter()
-                    .find(|calendar_date| calendar_date.gtfs_date == *date);
+                let find_calendar_date = calendar_dates.iter().find(|calendar_date| {
+                    calendar_date.gtfs_date == crate::chrono_to_gtfs_date(*date)
+                });
 
                 if let Some(find_calendar_date) = find_calendar_date {
                     service_active = match find_calendar_date.exception_type {
@@ -1190,7 +1204,7 @@ pub async fn fetch_trip_information(
             platform_info: None,
             osm_station_id: stop.osm_station_id,
             timezone: match stop.timezone.as_ref() {
-                Some(tz) => match catenary_time::Tz::from_str_insensitive(tz) {
+                Some(tz) => match catenary::time_compat::Tz::from_str_insensitive(tz) {
                     Ok(tz) => Some(tz),
                     Err(_) => None,
                 },
@@ -1678,7 +1692,7 @@ pub async fn fetch_trip_information(
                                                                     };
 
                                                                     let stop_timezone = match &stop {
-                                                                        StopPostgresOrAspen::Postgres(stop) =>stop.timezone.as_ref().map(|pg_timezone| catenary_time::Tz::from_str_insensitive(&pg_timezone).ok()).flatten(),
+                                                                        StopPostgresOrAspen::Postgres(stop) =>stop.timezone.as_ref().map(|pg_timezone| catenary::time_compat::Tz::from_str_insensitive(&pg_timezone).ok()).flatten(),
                                                                         StopPostgresOrAspen::Aspen(_) => {
                                                                             reference_stop.timezone
                                                                         }

@@ -19,12 +19,12 @@ use catenary::schema::gtfs::itinerary_pattern_meta as itinerary_pattern_meta_pg_
 use catenary::schema::gtfs::routes as routes_pg_schema;
 use catenary::schema::gtfs::stops as stops_pg_schema;
 use catenary::schema::gtfs::trips_compressed as trips_compressed_pg_schema;
+use catenary::time_compat::Tz;
 use catenary::trip_logic::{
     GtfsRtRefreshData, QueryTripInformationParams, ResponseForGtfsRtRefresh,
     ResponseForGtfsVehicle, StopTimeIntroduction, StopTimeRefresh, TripIntroductionInformation,
     fetch_trip_information, fetch_trip_rt_update,
 };
-use catenary_time::Tz;
 use chrono::Datelike;
 use chrono::TimeZone;
 use compact_str::CompactString;

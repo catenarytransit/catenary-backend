@@ -12,9 +12,10 @@ use catenary::routing_common::routing_regions::{
     RegionSelection, RoutingRegionsConfig, resolve_with_progress,
 };
 use catenary::routing_common::timetable::{MAX_DAYS, TimetableOwned};
-use chrono::Utc;
 use clap::Parser;
+use jiff::{Timestamp, tz::Offset};
 use postgres::{Client, NoTls};
+mod bus_footpath_pruning;
 mod compile;
 mod external_assembly;
 mod file_sizes;
@@ -77,6 +78,21 @@ struct Args {
     #[arg(long, default_value_t = 1200.0)]
     candidate_meters: f64,
 
+    /// Maximum nominal OSR walking distance (meters) between bus-only stops.
+    /// Omit to retain the existing transfer generation limits.
+    #[arg(long, requires = "build", value_parser = clap::value_parser!(u32).range(1..))]
+    max_bus_transfer_meters: Option<u32>,
+
+    /// Approximate directional bus-only footpath sparsification (may lose Pareto journeys).
+    #[arg(long, requires = "build")]
+    prune_redundant_bus_footpaths: bool,
+
+    /// Maximum simultaneous OSR matches/searches and closure searches.
+    /// 1 is the serial low-memory fallback; higher counts trade search scratch
+    /// for throughput. The native graph and completed columns are not replicated.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=32))]
+    transfer_workers: u32,
+
     /// Maximum in-memory schedule buffer for sorting and route assembly.
     /// This does not cap stop indexes, final timetable columns or OSR memory.
     #[arg(long, default_value_t = 64)]
@@ -94,6 +110,10 @@ struct Args {
     /// Inspect source IDs embedded in a compiled binary, including coach sources.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["region", "sources", "build", "list_chateaux", "list_timetable_sizes", "output"])]
     inspect_timetable: Option<PathBuf>,
+
+    /// Include incoming and outgoing footpaths for exact stop names (repeatable).
+    #[arg(long, requires = "inspect_timetable", value_name = "STOP_NAME")]
+    inspect_footpaths_at: Vec<String>,
 
     /// Print the actual file size of every configured region timetable.
     /// Does not require a database connection.
@@ -125,7 +145,7 @@ fn excluded_chateau(chateau: &str) -> bool {
 }
 
 /// Inspect the actual compiled sources, not the region resolver output.
-fn inspect_timetable(path: &Path) -> Result<()> {
+fn inspect_timetable(path: &Path, stop_names: &[String]) -> Result<()> {
     use catenary::routing_common::timetable_mmap::MappedTimetable;
     let mapped = MappedTimetable::open(path)?;
     let tt = mapped.view()?;
@@ -140,15 +160,60 @@ fn inspect_timetable(path: &Path) -> Result<()> {
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "path": path.display().to_string(),
-            "source_count": tt.sources().len(),
-            "route_count": tt.route_transport_ranges().len(),
-            "sources": sources,
-        }))?
-    );
+    let mut result = serde_json::json!({
+        "path": path.display().to_string(),
+        "source_count": tt.sources().len(),
+        "route_count": tt.route_transport_ranges().len(),
+        "sources": sources,
+    });
+    if !stop_names.is_empty() {
+        use catenary::routing_common::timetable::LocationIdx;
+        let wanted = stop_names
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>();
+        let describe = |i: usize| {
+            serde_json::json!({
+                "index": i,
+                "name": tt.get_string(tt.location_name()[i]),
+                "id": tt.get_string(tt.location_id()[i]),
+                "source": tt.location_source()[i].idx(),
+                "location_type": tt.location_type()[i],
+                "parent": if tt.location_parent()[i] == LocationIdx::INVALID {
+                    None
+                } else {
+                    tt.get_string(tt.location_id()[tt.location_parent()[i].idx()])
+                },
+            })
+        };
+        let mut rows = Vec::new();
+        for (i, &name) in tt.location_name().iter().enumerate() {
+            let Some(name) = tt.get_string(name) else {
+                continue;
+            };
+            if !wanted.contains(&name.to_lowercase()) {
+                continue;
+            }
+            let loc = LocationIdx(u32::try_from(i)?);
+            let edges = |paths: &[catenary::routing_common::timetable::PackedFootpath]| {
+                paths
+                    .iter()
+                    .map(|edge| {
+                        serde_json::json!({
+                            "stop": describe(edge.target().idx()), "seconds": edge.seconds(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            rows.push(serde_json::json!({
+                "stop": describe(i),
+                "outgoing": edges(tt.footpaths_from(loc)),
+                "incoming": edges(tt.footpaths_to(loc)),
+            }));
+        }
+        result["footpaths"] = serde_json::json!(rows);
+    }
+    println!("{}", serde_json::to_string_pretty(&result)?);
     validate_routing_sources(&tt)
 }
 
@@ -212,12 +277,14 @@ fn main() -> Result<()> {
     }
 
     if let Some(path) = args.precompute_routing_index.as_deref() {
-        let output = catenary::routing_common::routing_index::build_for_timetable(path)?;
+        let path = catenary::routing_common::timetable_mmap::resolve_published(path)?;
+        let output = catenary::routing_common::routing_index::build_for_timetable(&path)?;
         println!("Published precomputed routing index {}", output.display());
         return Ok(());
     }
     if let Some(path) = args.inspect_timetable.as_deref() {
-        return inspect_timetable(path);
+        let path = catenary::routing_common::timetable_mmap::resolve_published(path)?;
+        return inspect_timetable(&path, &args.inspect_footpaths_at);
     }
     if args.list_timetable_sizes {
         let config = RoutingRegionsConfig::load(&args.regions_config)?;
@@ -284,21 +351,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let utc_day_today = i32::try_from(catenary_time::utc_now().timestamp().div_euclid(86_400))
+    let utc_day_today = i32::try_from(Timestamp::now().as_second().div_euclid(86_400))
         .context("current UTC day exceeds i32 range")?;
     let (first_utc_day, day_count) =
         resolve_horizon(args.first_utc_day, args.day_count, utc_day_today)?;
-    let start = chrono::DateTime::<Utc>::from_timestamp(i64::from(first_utc_day) * 86_400, 0)
+    let start = Timestamp::from_second(i64::from(first_utc_day) * 86_400)
         .context("invalid start of timetable horizon")?;
-    let last = chrono::DateTime::<Utc>::from_timestamp(
-        (i64::from(first_utc_day) + i64::from(day_count) - 1) * 86_400,
-        0,
-    )
-    .context("invalid end of timetable horizon")?;
+    let last =
+        Timestamp::from_second((i64::from(first_utc_day) + i64::from(day_count) - 1) * 86_400)
+            .context("invalid end of timetable horizon")?;
     eprintln!(
         "Gentian timetable horizon: {} through {} ({} UTC days)",
-        start.date_naive(),
-        last.date_naive(),
+        Offset::UTC.to_datetime(start).date(),
+        Offset::UTC.to_datetime(last).date(),
         day_count
     );
 
@@ -333,9 +398,16 @@ fn main() -> Result<()> {
             osr_dir,
             args.max_seconds,
             args.candidate_meters,
+            args.max_bus_transfer_meters,
             &output,
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
+            args.prune_redundant_bus_footpaths,
+            (args.transfer_workers as usize).min(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1),
+            ),
         )?;
         return file_sizes::print_published(&selection.id, &output);
     }
@@ -399,6 +471,8 @@ mod tests {
                     chateau: (*chateau).into(),
                     onestop_feed_id: format!("feed-{chateau}"),
                     attempt_id: "attempt".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 })
                 .collect(),
         };
@@ -443,11 +517,15 @@ mod tests {
                     chateau: "other".into(),
                     onestop_feed_id: "f-flixbus~us".into(),
                     attempt_id: "a".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 },
                 ChateauSource {
                     chateau: "other".into(),
                     onestop_feed_id: "regular".into(),
                     attempt_id: "a".into(),
+                    service_start_date: None,
+                    service_end_date: None,
                 },
             ],
         };
@@ -483,6 +561,21 @@ mod tests {
         assert!(resolve_horizon(None, Some(MAX_DAYS as u32 + 1), 20748).is_err());
         assert!(resolve_horizon(None, None, i32::MIN).is_err());
         assert!(resolve_horizon(Some(i32::MAX), Some(2), 20748).is_err());
+    }
+
+    #[test]
+    fn bus_transfer_distance_is_opt_in_and_positive() {
+        let base = ["gentian", "--region", "europe", "--build"];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(args.max_bus_transfer_meters, None);
+        let args =
+            Args::try_parse_from(base.into_iter().chain(["--max-bus-transfer-meters", "500"]))
+                .unwrap();
+        assert_eq!(args.max_bus_transfer_meters, Some(500));
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--max-bus-transfer-meters", "0"]),)
+                .is_err()
+        );
     }
 
     #[test]

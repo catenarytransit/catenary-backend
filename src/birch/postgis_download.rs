@@ -261,8 +261,8 @@ pub async fn shapes_intercity_rail(
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
 
-    if z < 4 {
-        return HttpResponse::BadRequest().body("Zoom level too low");
+    if z < 4 || !valid_rail_tile(z, x, y) {
+        return HttpResponse::BadRequest().body("Invalid intercity rail tile");
     }
 
     let eligible_for_cache_hit = z <= 11;
@@ -298,13 +298,7 @@ pub async fn shapes_intercity_rail(
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
 
-    let query_str = build_shapes_query(
-        z,
-        x,
-        y,
-        simplification_threshold,
-        "route_type = 2",
-    );
+    let query_str = build_shapes_query(z, x, y, simplification_threshold, "route_type = 2");
 
     // println!("Performing query \n {}", query_str);
 
@@ -315,7 +309,8 @@ pub async fn shapes_intercity_rail(
         _ => 1000,
     };
 
-    match sqlx::query(query_str.as_str())
+    // SQL is generated from numeric tile coordinates and internal, allowlisted predicates.
+    match sqlx::query(sqlx::AssertSqlSafe(query_str))
         .fetch_one(sqlx_pool_ref)
         .await
     {
@@ -337,7 +332,7 @@ pub async fn shapes_intercity_rail(
                         z,
                         category_clone,
                         mvt_bytes_clone,
-                        catenary_time::utc_now(),
+                        jiff::Timestamp::now(),
                     )
                     .await;
                     if let Err(err) = insert_tile {
@@ -516,7 +511,7 @@ pub async fn shapes_coach_meta(req: HttpRequest) -> impl Responder {
         get_shapes_fields(),
         String::from("shapes_coach"),
         vec![String::from(
-            "https://birch.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
+            "https://birchcoachtiles.catenarymaps.org/shapes_coach/{z}/{x}/{y}",
         )],
         None,
         Some(15),
@@ -543,7 +538,7 @@ pub async fn coach_stops_meta(req: HttpRequest) -> impl Responder {
         get_stops_fields(),
         String::from("coachstops"),
         vec![String::from(
-            "https://birch_stops_tiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
+            "https://birchcoachtiles.catenarymaps.org/coachstops/{z}/{x}/{y}",
         )],
         None,
         Some(15),
@@ -726,7 +721,11 @@ async fn fetch_mvt(
     query_str: String,
     max_age: u32,
 ) -> HttpResponse {
-    match sqlx::query(query_str.as_str()).fetch_one(sqlx_pool).await {
+    // Tile SQL is generated from numeric coordinates and allowlisted predicates.
+    match sqlx::query(sqlx::AssertSqlSafe(query_str))
+        .fetch_one(sqlx_pool)
+        .await
+    {
         Ok(mvt_result) => {
             let mvt_bytes: Vec<u8> = mvt_result.get(0);
 
@@ -799,6 +798,39 @@ fn build_shapes_query(
     simplification_threshold: f32,
     where_clause: &str,
 ) -> String {
+    // Preserve the legacy rail tile contract for corridor-only National Rail.
+    // Other feeds keep their original shapes at every zoom.
+    let national_rail = if matches!(
+        where_clause,
+        "route_type = 2" | "route_type IN (0,1,5,7,12)"
+    ) && super::rail_mvt::intersects_great_britain(z, x, y)
+    {
+        let (geom, filter) = if z <= 11 {
+            let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
+            (
+                lod.to_owned(),
+                format!("{lod} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
+            )
+        } else {
+            (
+                "ST_Transform(linestring,3857)".to_owned(),
+                format!(
+                    "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+                ),
+            )
+        };
+        format!(
+            "UNION ALL
+             SELECT onestop_feed_id, segment_id AS shape_id, color, routes,
+                    route_type, route_label, text_color, chateau, stop_to_stop_generated,
+                    ST_AsMVTGeom({geom}, ST_TileEnvelope({z},{x},{y}),4096,64,true) AS geom
+             FROM gtfs.rail_map_corridors
+             WHERE allowed_spatial_query AND use_for_map AND ({where_clause})
+               AND onestop_feed_id = 'f-networkrail' AND {filter}"
+        )
+    } else {
+        String::new()
+    };
     format!("
     SELECT
     ST_AsMVT(q, 'data', 4096, 'geom')
@@ -819,6 +851,7 @@ FROM (
         gtfs.shapes
     WHERE
         (linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)) AND allowed_spatial_query = true AND ({where_clause})
+    {national_rail}
 ) q", z = z, x = x, y= y, simplification_threshold = simplification_threshold, where_clause = where_clause)
 }
 
@@ -1043,7 +1076,6 @@ FROM (
     )
 }
 
-
 #[derive(Deserialize)]
 pub struct RailSegmentOptions {
     // map = named routes plus anonymous operator groups; operator = all routes
@@ -1056,7 +1088,9 @@ fn rail_segment_predicate(options: &RailSegmentOptions) -> Option<(&'static str,
     let scope = match options.scope.as_deref().unwrap_or("map") {
         "map" => "use_for_map",
         "route" => "scope = 'route'",
-        "operator" => "scope = 'operator'",
+        "operator" => {
+            "(scope = 'operator' OR (scope = 'operator_map' AND onestop_feed_id IN ('f-u-nl','f-sncb')))"
+        }
         _ => return None,
     };
     let mode = match options.mode.as_deref().unwrap_or("all") {
@@ -1074,40 +1108,60 @@ fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
 
 fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
     let simplification = tile_width_degrees_from_z(z) * 0.001;
-    format!(r#"
+    let (geometry, filter) = if z <= 11 {
+        let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
+        (
+            geom.to_owned(),
+            format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
+        )
+    } else {
+        (
+            format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"),
+            format!(
+                "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+            ),
+        )
+    };
+    format!(
+        r#"
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
-           route_id, agency_id, scope, group_id, routes, route_type,
+           route_id, agency_id, scope, group_id, array_to_json(routes)::text AS routes, route_members::text AS route_members, route_type,
            route_label, color, text_color, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
-           ST_AsMVTGeom(ST_Transform(ST_Simplify(linestring, {simplification}), 3857),
+           ST_AsMVTGeom({geometry},
                ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
-    FROM gtfs.rail_shape_segments
+    FROM gtfs.rail_map_corridors
     WHERE allowed_spatial_query AND ({scope}) AND ({mode})
-      AND linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
+      AND {filter}
 ) q
-"#)
+"#
+    )
 }
 
 fn unprocessed_rail_shapes_query(z: u8, x: u32, y: u32, mode: &str) -> String {
     let simplification = tile_width_degrees_from_z(z) * 0.001;
     let mode = if mode == "route_type IN (0,1,2,5,7,12)" {
         "(route_type = 2 OR route_type IN (0,1,5,7,12))"
-    } else { mode };
-    format!(r#"
+    } else {
+        mode
+    };
+    format!(
+        r#"
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT raw.onestop_feed_id, raw.chateau, raw.shape_id, raw.route_type,
            raw.color, raw.text_color, raw.route_label, raw.stop_to_stop_generated,
-           raw.routes,
+           array_to_json(raw.routes)::text AS routes,
            ST_AsMVTGeom(ST_Transform(ST_Simplify(raw.linestring, {simplification}), 3857),
                ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
     FROM gtfs.shapes raw
     WHERE raw.allowed_spatial_query AND NOT raw.rail_segmented AND ({mode})
       AND raw.linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)
 ) q
-"#)
+"#
+    )
 }
 
 #[actix_web::get("/rail_shape_segments/{z}/{x}/{y}")]
@@ -1116,12 +1170,19 @@ pub async fn rail_shape_segments_tile(
     path: web::Path<(u8, u32, u32)>,
     options: web::Query<RailSegmentOptions>,
 ) -> HttpResponse {
-    let (z,x,y) = path.into_inner();
-    let Some((scope,mode)) = rail_segment_predicate(&options) else {
+    let (z, x, y) = path.into_inner();
+    let Some((scope, mode)) = rail_segment_predicate(&options) else {
         return HttpResponse::BadRequest().body("Invalid scope or mode");
     };
-    if !valid_rail_tile(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile"); }
-    fetch_mvt(pool.as_ref().as_ref(), rail_segments_query(z,x,y,scope,mode), 300).await
+    if !valid_rail_tile(z, x, y) {
+        return HttpResponse::BadRequest().body("Invalid tile");
+    }
+    fetch_mvt(
+        pool.as_ref().as_ref(),
+        rail_segments_query(z, x, y, scope, mode),
+        300,
+    )
+    .await
 }
 
 #[actix_web::get("/rail_shapes_unprocessed/{z}/{x}/{y}")]
@@ -1130,68 +1191,157 @@ pub async fn rail_shapes_unprocessed_tile(
     path: web::Path<(u8, u32, u32)>,
     options: web::Query<RailSegmentOptions>,
 ) -> HttpResponse {
-    let (z,x,y) = path.into_inner();
-    let Some((_,mode)) = rail_segment_predicate(&options) else {
+    let (z, x, y) = path.into_inner();
+    let Some((_, mode)) = rail_segment_predicate(&options) else {
         return HttpResponse::BadRequest().body("Invalid mode");
     };
-    if options.scope.as_deref().is_some_and(|s| s != "map") || !valid_rail_tile(z,x,y) {
+    if options.scope.as_deref().is_some_and(|s| s != "map") || !valid_rail_tile(z, x, y) {
         return HttpResponse::BadRequest().body("Invalid tile or scope");
     }
-    fetch_mvt(pool.as_ref().as_ref(), unprocessed_rail_shapes_query(z,x,y,mode), 300).await
+    fetch_mvt(
+        pool.as_ref().as_ref(),
+        unprocessed_rail_shapes_query(z, x, y, mode),
+        300,
+    )
+    .await
 }
 
 #[actix_web::get("/rail_shape_segments")]
 pub async fn rail_shape_segments_meta() -> impl Responder {
     let mut fields = get_shapes_fields();
-    for field in ["segment_id","route_id","agency_id","scope","group_id","from_station_id",
-        "to_station_id","from_node_id","to_node_id","source_shape_id"] {
+    for field in [
+        "segment_id",
+        "route_id",
+        "agency_id",
+        "scope",
+        "group_id",
+        "from_station_id",
+        "to_station_id",
+        "from_node_id",
+        "to_node_id",
+        "source_shape_id",
+    ] {
         fields.insert(field.to_owned(), "text".to_owned());
     }
+    fields.insert("route_members".to_owned(), "text".to_owned());
     fields.insert("length_m".to_owned(), "double precision".to_owned());
-    serve_tilejson(fields, "rail_shape_segments".into(), vec![
-        "https://birch.catenarymaps.org/rail_shape_segments/{z}/{x}/{y}".into()
-    ], Some(0), Some(11), 300)
+    serve_tilejson(
+        fields,
+        "rail_shape_segments".into(),
+        vec!["https://birchrailsegments.catenarymaps.org/rail_shape_segments/{z}/{x}/{y}".into()],
+        Some(0),
+        Some(11),
+        300,
+    )
 }
 
 #[actix_web::get("/rail_shapes_unprocessed")]
 pub async fn rail_shapes_unprocessed_meta() -> impl Responder {
-    serve_tilejson(get_shapes_fields(), "rail_shapes_unprocessed".into(), vec![
-        "https://birch.catenarymaps.org/rail_shapes_unprocessed/{z}/{x}/{y}".into()
-    ], Some(0), Some(11), 300)
+    serve_tilejson(
+        get_shapes_fields(),
+        "rail_shapes_unprocessed".into(),
+        vec!["https://birch.catenarymaps.org/rail_shapes_unprocessed/{z}/{x}/{y}".into()],
+        Some(0),
+        Some(11),
+        300,
+    )
 }
 
 #[cfg(test)]
 mod rail_segment_api_tests {
     use super::*;
+
+    #[actix_web::test]
+    async fn unified_rail_tilejson_advertises_four_tile_hosts() {
+        for name in ["shapes_intercity_rail_v2", "shapes_local_rail_v2"] {
+            let response = unified_rail_meta(name);
+            assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+            let body = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            let tilejson: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let expected: Vec<String> = [
+                "birchrailsegments",
+                "birchrailsegments1",
+                "birchrailsegments2",
+                "birchrailsegments3",
+            ]
+            .iter()
+            .map(|host| format!("https://{host}.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"))
+            .collect();
+            assert_eq!(tilejson["tiles"], serde_json::json!(expected));
+        }
+    }
+
+    #[test]
+    fn legacy_intercity_tiles_include_national_rail_only_in_gb() {
+        let gb = build_shapes_query(12, 2046, 1362, 0.00001, "route_type = 2");
+        assert!(gb.contains("UNION ALL"));
+        assert!(gb.contains("onestop_feed_id = 'f-networkrail'"));
+        assert!(gb.contains("ST_Transform(linestring,3857)"));
+        let paris = build_shapes_query(12, 2074, 1409, 0.00001, "route_type = 2");
+        assert!(!paris.contains("rail_map_corridors"));
+        let metro = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (0,1,5,7,12)");
+        assert!(metro.contains("rail_map_corridors"));
+        assert!(metro.contains("onestop_feed_id = 'f-networkrail'"));
+        let bus = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (3,11)");
+        assert!(!bus.contains("rail_map_corridors"));
+    }
     #[test]
     fn tile_bounds_and_allowlisted_filters() {
-        assert!(valid_rail_tile(11,2047,2047));
-        assert!(!valid_rail_tile(11,2048,0));
-        assert!(!valid_rail_tile(255,0,0));
-        assert!(rail_segment_predicate(&RailSegmentOptions { scope: Some("invalid".into()), mode: None }).is_none());
+        assert!(valid_rail_tile(11, 2047, 2047));
+        assert!(!valid_rail_tile(11, 2048, 0));
+        assert!(!valid_rail_tile(255, 0, 0));
+        assert!(
+            rail_segment_predicate(&RailSegmentOptions {
+                scope: Some("invalid".into()),
+                mode: None
+            })
+            .is_none()
+        );
     }
     #[test]
     fn fallback_uses_materialized_coverage_without_joins() {
-        for mode in ["route_type = 2", "route_type IN (0,1,5,7,12)", "route_type IN (0,1,2,5,7,12)"] {
-            let sql = unprocessed_rail_shapes_query(11,0,0,mode);
-            for predicate in ["raw.allowed_spatial_query", "NOT raw.rail_segmented", "raw.routes", "raw.linestring &&"] {
+        for mode in [
+            "route_type = 2",
+            "route_type IN (0,1,5,7,12)",
+            "route_type IN (0,1,2,5,7,12)",
+        ] {
+            let sql = unprocessed_rail_shapes_query(11, 0, 0, mode);
+            for predicate in [
+                "raw.allowed_spatial_query",
+                "NOT raw.rail_segmented",
+                "raw.routes",
+                "raw.linestring &&",
+            ] {
                 assert!(sql.contains(predicate));
             }
-            for forbidden in ["JOIN", "NOT EXISTS", "unnest", "rail_shape_segments"] {
+            for forbidden in [
+                "JOIN",
+                "NOT EXISTS",
+                "unnest",
+                "rail_map_corridors",
+                "rail_shape_segments",
+            ] {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
-    }}
+    }
+}
 
 async fn unified_rail_tile(
-    pool: &sqlx::PgPool, path: web::Path<(u8,u32,u32)>, mode: super::rail_mvt::Mode,
+    pool: &sqlx::PgPool,
+    path: web::Path<(u8, u32, u32)>,
+    mode: super::rail_mvt::Mode,
 ) -> HttpResponse {
-    let (z,x,y) = path.into_inner();
-    if !valid_rail_tile(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile"); }
-    match super::rail_mvt::build_tile(pool,z,x,y,mode).await {
+    let (z, x, y) = path.into_inner();
+    if !valid_rail_tile(z, x, y) {
+        return HttpResponse::BadRequest().body("Invalid tile");
+    }
+    match super::rail_mvt::build_tile(pool, z, x, y, mode).await {
         Ok(bytes) => HttpResponse::Ok()
-            .insert_header(("Content-Type","application/x-protobuf"))
-            .insert_header(("Cache-Control","max-age=300, public"))
+            .insert_header(("Content-Type", "application/x-protobuf"))
+            .insert_header(("Cache-Control", "max-age=300, public"))
             .body(bytes),
         Err(err) => {
             log::warn!("unified rail tile {z}/{x}/{y}: {err}");
@@ -1202,27 +1352,59 @@ async fn unified_rail_tile(
 
 fn unified_rail_meta(name: &str) -> HttpResponse {
     let mut fields = get_shapes_fields();
-    fields.insert("routes".into(),"text".into());
-    for field in ["geometry_type","segment_id","route_id","agency_id","scope","group_id",
-        "from_station_id","to_station_id","from_node_id","to_node_id","source_shape_id"] {
-        fields.insert(field.into(),"text".into());
+    fields.insert("routes".into(), "text".into());
+    fields.insert("route_members".into(), "text".into());
+    for field in [
+        "geometry_type",
+        "segment_id",
+        "route_id",
+        "agency_id",
+        "scope",
+        "group_id",
+        "from_station_id",
+        "to_station_id",
+        "from_node_id",
+        "to_node_id",
+        "source_shape_id",
+    ] {
+        fields.insert(field.into(), "text".into());
     }
-    fields.insert("length_m".into(),"double precision".into());
-    serve_tilejson(fields,name.into(),vec![format!(
-        "https://birch.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"
-    )],Some(0),Some(15),300)
+    fields.insert("length_m".into(), "double precision".into());
+    serve_tilejson(
+        fields,
+        name.into(),
+        vec![
+            format!("https://birchrailsegments.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+            format!("https://birchrailsegments1.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+            format!("https://birchrailsegments2.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+            format!("https://birchrailsegments3.catenarymaps.org/{name}/{{z}}/{{x}}/{{y}}"),
+        ],
+        Some(0),
+        Some(15),
+        300,
+    )
 }
 
 #[actix_web::get("/shapes_intercity_rail_v2/{z}/{x}/{y}")]
-pub async fn shapes_intercity_rail_v2_tile(pool: web::Data<Arc<sqlx::PgPool>>, path: web::Path<(u8,u32,u32)>) -> HttpResponse {
-    unified_rail_tile(pool.as_ref().as_ref(),path,super::rail_mvt::Mode::Rail).await
+pub async fn shapes_intercity_rail_v2_tile(
+    pool: web::Data<Arc<sqlx::PgPool>>,
+    path: web::Path<(u8, u32, u32)>,
+) -> HttpResponse {
+    unified_rail_tile(pool.as_ref().as_ref(), path, super::rail_mvt::Mode::Rail).await
 }
 #[actix_web::get("/shapes_intercity_rail_v2")]
-pub async fn shapes_intercity_rail_v2_meta() -> HttpResponse { unified_rail_meta("shapes_intercity_rail_v2") }
+pub async fn shapes_intercity_rail_v2_meta() -> HttpResponse {
+    unified_rail_meta("shapes_intercity_rail_v2")
+}
 
 #[actix_web::get("/shapes_local_rail_v2/{z}/{x}/{y}")]
-pub async fn shapes_local_rail_v2_tile(pool: web::Data<Arc<sqlx::PgPool>>, path: web::Path<(u8,u32,u32)>) -> HttpResponse {
-    unified_rail_tile(pool.as_ref().as_ref(),path,super::rail_mvt::Mode::Local).await
+pub async fn shapes_local_rail_v2_tile(
+    pool: web::Data<Arc<sqlx::PgPool>>,
+    path: web::Path<(u8, u32, u32)>,
+) -> HttpResponse {
+    unified_rail_tile(pool.as_ref().as_ref(), path, super::rail_mvt::Mode::Local).await
 }
 #[actix_web::get("/shapes_local_rail_v2")]
-pub async fn shapes_local_rail_v2_meta() -> HttpResponse { unified_rail_meta("shapes_local_rail_v2") }
+pub async fn shapes_local_rail_v2_meta() -> HttpResponse {
+    unified_rail_meta("shapes_local_rail_v2")
+}

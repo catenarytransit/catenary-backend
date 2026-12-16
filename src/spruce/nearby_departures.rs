@@ -482,16 +482,17 @@ async fn fetch_chateau_intermediate(
 
         if !stops_to_check.is_empty() {
             let mut conn = pool.get().await.unwrap();
-            let direction_rows: Vec<catenary::models::DirectionPatternRow> =
-                catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                    .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
-                    .filter(
-                        catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stops_to_check),
-                    )
-                    .select(catenary::models::DirectionPatternRow::as_select())
-                    .load(&mut conn)
-                    .await
-                    .unwrap_or_default();
+            let direction_rows = catenary::departures_shared::load_departure_direction_rows(
+                &mut conn,
+                &chateau,
+                None,
+                Some(&stops_to_check),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Spruce nearest directions failed for {chateau}: {e}");
+                Vec::new()
+            });
 
             let mut best_stops: HashMap<(String, Option<i16>), (f64, String)> = HashMap::new();
             for row in direction_rows {
@@ -517,14 +518,17 @@ async fn fetch_chateau_intermediate(
 
     // 3. Optimized Fetch Pipeline (The "OSM-ification")
     let mut dir_conn = pool.get().await.unwrap();
-    let direction_rows_list: Vec<catenary::models::DirectionPatternRow> =
-        catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-            .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau.clone()))
-            .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&final_stop_ids))
-            .select(catenary::models::DirectionPatternRow::as_select())
-            .load(&mut dir_conn)
-            .await
-            .unwrap_or_default();
+    let direction_rows_list = catenary::departures_shared::load_departure_direction_rows(
+        &mut dir_conn,
+        &chateau,
+        None,
+        Some(&final_stop_ids),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        eprintln!("Spruce stop directions failed for {chateau}: {e}");
+        Vec::new()
+    });
 
     if direction_rows_list.is_empty() {
         return None;
@@ -655,7 +659,7 @@ async fn fetch_chateau_intermediate(
     let trips_compressed_raw: Vec<catenary::models::CompressedTrip> = {
         let chateau_clone_trips = chateau.clone();
         let mut conn = pool.get().await.unwrap();
-        catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+        catenary::models::CompressedTrip::query()
             .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_clone_trips))
             .filter(catenary::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
             .select(catenary::models::CompressedTrip::as_select())
@@ -827,7 +831,8 @@ async fn fetch_chateau_intermediate(
         let t_to_find_schedule_for = catenary::TripToFindScheduleFor {
             trip_id: trip.trip_id.clone(),
             chateau: chateau.clone(),
-            timezone: catenary_time::Tz::from_str(timezone_str).unwrap_or(catenary_time::UTC),
+            timezone: catenary::time_compat::Tz::from_str(timezone_str)
+                .unwrap_or(catenary::time_compat::UTC),
             time_since_start_of_service_date: chrono::TimeDelta::new(time_since_start.into(), 0)
                 .unwrap(),
             frequency: freq_converted.clone(),
@@ -870,7 +875,7 @@ async fn fetch_chateau_intermediate(
                     let t = ValidTripSet {
                         chateau_id: chateau.clone(),
                         trip_id: CompactString::from(trip.trip_id.as_str()),
-                        timezone: catenary_time::Tz::from_str(timezone_str).ok(),
+                        timezone: catenary::time_compat::Tz::from_str(timezone_str).ok(),
                         frequencies: freq_converted.clone(),
                         trip_service_date: date.0,
                         itinerary_options: Arc::new(itin_options.clone()),

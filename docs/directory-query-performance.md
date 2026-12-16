@@ -1,8 +1,9 @@
 # Directory route query performance
 
 The November 2026 incident showed ten agency slug lookups and six route-list
-queries active concurrently, some for more than four minutes. Birch's SQLx pool
-has sixteen connections shared by directory and tile requests. The OCTA literal
+queries active concurrently, some for more than four minutes. At the time, Birch's SQLx pool
+had sixteen connections shared by directory and tile requests. The directory
+API now runs as an independent process with its own PostgreSQL connection pool. The OCTA literal
 query completed in 4.13 ms, but its plan recalculated feed agency counts 56 times.
 That observation identifies a scaling risk, not a complete reproduction of the
 production incident or proof of its sole cause.
@@ -40,7 +41,7 @@ DIRECTORY_TEST_DATABASE_URL=postgres://localhost/directory_test \
 ```
 
 Tests create and remove a uniquely named schema and execute the same SQL files
-included in Birch. They cover attempt/chateau isolation, single-agency fallback,
+included in the Directory service. They cover attempt/chateau isolation, single-agency fallback,
 multiple memberships, retained physical copies, slug preference, and missing
 agencies. The large-feed case has 11,178 routes and 458 agencies and asserts that
 feed counts execute exactly once under both forced custom and generic plans.
@@ -49,7 +50,7 @@ there is no machine-dependent latency assertion.
 
 ## Deployment verification
 
-After restarting Birch with this change, compare directory latency on affected
+After deploying the Directory service and routing /directory/ traffic to it, compare directory latency on affected
 large agencies, active directory statements, and tile latency. Obtain actual
 plans for the affected agency values if requests remain slow. Cached application
 plans, traffic volume, and system resource contention remain possible contributors.

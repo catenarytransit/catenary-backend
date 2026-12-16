@@ -16,13 +16,112 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Direction rows used by public departure readers, independent of ingestion provenance.
+#[derive(Debug, Clone, QueryableByName)]
+pub struct DepartureDirectionRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub chateau: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub direction_pattern_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub stop_id: String,
+    #[diesel(sql_type = diesel::sql_types::Oid)]
+    pub stop_sequence: u32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub arrival_time_since_start: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub departure_time_since_start: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    pub interpolated_time_since_start: Option<i32>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::SmallInt>)]
+    pub stop_headsign_idx: Option<i16>,
+}
+
+#[derive(QueryableByName)]
+struct DirectionRelation {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    legacy_table: bool,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    compact_ready: bool,
+}
+const DIRECTION_RELATION_SQL: &str = r#"
+SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class
+               WHERE oid=to_regclass('gtfs.direction_pattern') AND relkind IN ('r','p')) AS legacy_table,
+       (EXISTS (SELECT 1 FROM pg_catalog.pg_class
+                WHERE oid=to_regclass('gtfs.direction_pattern') AND relkind='v')
+        AND EXISTS (SELECT 1 FROM pg_catalog.pg_class
+                    WHERE oid=to_regclass('gtfs.direction_pattern_compact') AND relkind IN ('r','p'))) AS compact_ready
+"#;
+
+fn direction_rows_sql(compact: bool, patterns: bool, stops: bool) -> String {
+    let table = if compact {
+        "gtfs.direction_pattern_compact"
+    } else {
+        "gtfs.direction_pattern"
+    };
+    let pattern_filter = if patterns {
+        "direction_pattern_id = ANY($2::text[])"
+    } else {
+        "$2::text[] IS NULL"
+    };
+    let stop_filter = if stops {
+        "stop_id = ANY($3::text[])"
+    } else {
+        "$3::text[] IS NULL"
+    };
+    format!(
+        "SELECT chateau, direction_pattern_id, stop_id, stop_sequence, \
+             arrival_time_since_start, departure_time_since_start, interpolated_time_since_start, stop_headsign_idx \
+             FROM {table} WHERE chateau=$1 AND {pattern_filter} AND {stop_filter}"
+    )
+}
+
+/// Select only the active physical direction table, never a compatibility view.
+/// A compact candidate is not active until the legacy name has been switched.
+pub async fn load_departure_direction_rows(
+    conn: &mut diesel_async::AsyncPgConnection,
+    chateau: &str,
+    patterns: Option<&[String]>,
+    stops: Option<&[String]>,
+) -> diesel::QueryResult<Vec<DepartureDirectionRow>> {
+    use diesel::sql_types::{Array, Nullable, Text};
+    if (patterns.is_none() && stops.is_none())
+        || patterns.is_some_and(|ids| ids.is_empty())
+        || stops.is_some_and(|ids| ids.is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let relation: DirectionRelation = diesel::sql_query(DIRECTION_RELATION_SQL)
+        .get_result(conn)
+        .await?;
+    let compact = if relation.legacy_table {
+        false
+    } else if relation.compact_ready {
+        true
+    } else {
+        return Err(diesel::result::Error::QueryBuilderError(
+            std::io::Error::other("No active physical direction_pattern table").into(),
+        ));
+    };
+    diesel::sql_query(direction_rows_sql(
+        compact,
+        patterns.is_some(),
+        stops.is_some(),
+    ))
+    .bind::<Text, _>(chateau)
+    .bind::<Nullable<Array<Text>>, _>(patterns)
+    .bind::<Nullable<Array<Text>>, _>(stops)
+    .load(conn)
+    .await
+}
+
 pub type StopDataResult = (
     String,                                                    // chateau_id
     BTreeMap<String, Vec<crate::models::ItineraryPatternRow>>, // itins_btreemap
     BTreeMap<String, crate::models::ItineraryPatternMeta>,     // itin_meta_btreemap
     BTreeMap<String, crate::models::DirectionPatternMeta>,     // direction_meta_btreemap
     BTreeMap<String, crate::models::CompressedTrip>,           // trip_compressed_btreemap
-    BTreeMap<String, Vec<crate::models::DirectionPatternRow>>, // direction_rows_for_chateau
+    BTreeMap<String, Vec<DepartureDirectionRow>>,              // direction_rows_for_chateau
     BTreeMap<String, crate::models::Route>,                    // routes_btreemap
     BTreeMap<String, crate::models::Agency>,                   // agencies_btreemap
     BTreeMap<EcoString, String>,                               // shape_polyline_for_chateau
@@ -238,16 +337,17 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            crate::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(crate::schema::gtfs::direction_pattern::chateau.eq(chateau_id_clone_rows))
-                .filter(
-                    crate::schema::gtfs::direction_pattern::direction_pattern_id
-                        .eq_any(&direction_ids_clone2),
-                )
-                .select(crate::models::DirectionPatternRow::as_select())
-                .load::<crate::models::DirectionPatternRow>(&mut conn)
-                .await
-                .unwrap_or_default()
+            load_departure_direction_rows(
+                &mut conn,
+                &chateau_id_clone_rows,
+                Some(&direction_ids_clone2),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Departure direction rows failed for {chateau_id_clone_rows}: {e}");
+                Vec::new()
+            })
         };
 
         let routes_task = async {
@@ -332,8 +432,7 @@ pub async fn fetch_stop_data_for_chateau(
             shape_polyline_for_chateau.insert(db_shape.shape_id.clone().into(), shape_polyline);
         }
 
-        let mut direction_rows_for_chateau =
-            BTreeMap::<String, Vec<crate::models::DirectionPatternRow>>::new();
+        let mut direction_rows_for_chateau = BTreeMap::<String, Vec<DepartureDirectionRow>>::new();
         for direction_row in direction_rows {
             let entry = direction_rows_for_chateau
                 .entry(direction_row.direction_pattern_id.clone())
@@ -480,7 +579,7 @@ pub async fn fetch_stop_data_for_chateau(
 
                 async move {
                     let mut conn = pool.get().await.unwrap();
-                    let mut query = crate::schema::gtfs::trips_compressed::dsl::trips_compressed
+                    let mut query = crate::models::CompressedTrip::query()
                         .into_boxed()
                         .filter(crate::schema::gtfs::trips_compressed::chateau.eq(chateau))
                         .filter(
@@ -512,7 +611,7 @@ pub async fn fetch_stop_data_for_chateau(
             results.into_iter().flatten().collect::<Vec<_>>()
         } else {
             let mut conn2 = pool_for_schedule.get().await.unwrap();
-            let mut query = crate::schema::gtfs::trips_compressed::dsl::trips_compressed
+            let mut query = crate::models::CompressedTrip::query()
                 .into_boxed()
                 .filter(
                     crate::schema::gtfs::trips_compressed::chateau.eq(chateau_id_clone2.clone()),
@@ -632,11 +731,11 @@ pub struct ValidTripSet {
     pub frequencies: Option<Vec<gtfs_structures::Frequency>>,
     pub trip_service_date: NaiveDate,
     pub itinerary_options: Arc<Vec<ItinOption>>,
-    pub reference_start_of_service_date: chrono::DateTime<catenary_time::Tz>,
+    pub reference_start_of_service_date: chrono::DateTime<catenary::time_compat::Tz>,
     pub itinerary_pattern_id: String,
     pub direction_pattern_id: String,
     pub route_id: CompactString,
-    pub timezone: Option<catenary_time::Tz>,
+    pub timezone: Option<catenary::time_compat::Tz>,
     pub trip_start_time: u32,
     pub trip_short_name: Option<CompactString>,
     pub service_id: CompactString,
@@ -817,13 +916,36 @@ mod stop_itinerary_query_tests {
     use super::*;
 
     #[test]
+    fn direction_reads_use_physical_tables_without_source_provenance() {
+        for compact in [false, true] {
+            for (patterns, stops) in [(true, false), (false, true), (true, true)] {
+                let sql = direction_rows_sql(compact, patterns, stops);
+                assert!(sql.contains(if compact {
+                    "FROM gtfs.direction_pattern_compact WHERE"
+                } else {
+                    "FROM gtfs.direction_pattern WHERE"
+                }));
+                assert!(!sql.contains("source_id"));
+                assert!(!sql.contains("source_registry"));
+                assert!(!sql.contains("source_direction_pattern"));
+            }
+        }
+    }
+
+    #[test]
     fn stop_first_query_uses_complete_metadata_keys() {
         for name in ["stop_rows", "pattern_keys", "metadata"] {
             assert!(STOP_ITINERARY_SQL.contains(&format!("{name} AS MATERIALIZED")));
         }
         assert!(STOP_ITINERARY_SQL.contains("ip.stop_id = ANY($2)"));
-        assert!(STOP_ITINERARY_SQL.contains("im.onestop_feed_id = k.onestop_feed_id"));
-        assert!(STOP_ITINERARY_SQL.contains("im.attempt_id = k.attempt_id"));
+        assert!(STOP_ITINERARY_SQL.contains("FROM gtfs.itinerary_pattern ip"));
+        assert!(STOP_ITINERARY_SQL.contains("FROM gtfs.itinerary_pattern_meta im"));
+        assert!(
+            STOP_ITINERARY_SQL
+                .contains("USING (onestop_feed_id, attempt_id, itinerary_pattern_id)")
+        );
+        assert!(!STOP_ITINERARY_SQL.contains("source_registry"));
+        assert!(!STOP_ITINERARY_SQL.contains("source_itinerary_pattern"));
         assert!(STOP_ITINERARY_SQL.contains("im.itinerary_pattern_id = k.itinerary_pattern_id"));
         assert!(STOP_ITINERARY_SQL.contains("OFFSET 0"));
         assert!(!STOP_ITINERARY_SQL.contains("im.trip_ids"));

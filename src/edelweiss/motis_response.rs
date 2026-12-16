@@ -13,7 +13,7 @@ use catenary::routing_common::{
     timetable::{Clasz, RouteIdx, TransportIdx, ZeroCopyTimetable},
 };
 use chrono::{TimeZone, Utc};
-use postgres::{Client, NoTls};
+use postgres::{Client, NoTls, Statement};
 use prost::Message;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -21,112 +21,133 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+// Keep the indexed chateau/trip lookup independent of the join planner.
+// Public metadata reads the numeric trip row without a registry lookup.
 const METADATA_SQL: &str = r#"
-WITH wanted AS MATERIALIZED (
-    SELECT * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
-        AS w(feed, attempt, trip, route_id)
-), trip_candidates AS MATERIALIZED (
-    -- Parameterized chateau + GTFS ID probes match the existing composite index.
-    SELECT tc.onestop_feed_id, tc.attempt_id, tc.trip_id, tc.route_id,
-           tc.trip_short_name, tc.itinerary_pattern_id, tc.direction_id,
-           tc.start_time, tc.has_frequencies, tc.frequencies,
-           ti.production AND ti.ingestion_successfully_finished
-               AND NOT ti.ingesting_in_progress AND NOT ti.ingestion_errored
-               AND NOT ti.deleted AS usable,
-           ti.ingest_end_unix_time_ms
-    FROM gtfs.trips_compressed tc
-    LEFT JOIN gtfs.ingested_static ti
-        ON ti.onestop_feed_id = tc.onestop_feed_id AND ti.attempt_id = tc.attempt_id
-    WHERE tc.chateau = $1 AND tc.trip_id = ANY($4::text[])
-), selected_trips AS MATERIALIZED (
-    SELECT wanted.*, t.onestop_feed_id AS trip_feed, t.attempt_id AS trip_attempt,
-           t.route_id AS trip_route, t.trip_short_name, t.itinerary_pattern_id,
-           t.direction_id, t.start_time, t.has_frequencies, t.frequencies
-    FROM wanted
+SELECT trip_id, route_id, trip_short_name,
+       itinerary_pattern_id, direction_id, start_time::bigint, has_frequencies, frequencies
+FROM gtfs.trips_compressed t
+WHERE chateau = $1 AND trip_id = ANY($2::text[])
+"#;
+const METADATA_ROUTE_SQL: &str = r#"
+SELECT route_id, short_name, long_name, agency_id, color, text_color, route_type
+FROM gtfs.routes
+WHERE chateau = $1 AND route_id = ANY($2::text[])
+"#;
+const METADATA_AGENCY_SQL: &str = r#"
+SELECT agency_id, agency_name, agency_url
+FROM gtfs.agencies
+WHERE chateau = $1 AND agency_id = ANY($2::text[])
+"#;
+const METADATA_PATTERN_SQL: &str = r#"
+SELECT itinerary_pattern_id, trip_headsign, timezone, shape_id, direction_pattern_id
+FROM gtfs.itinerary_pattern_meta
+WHERE chateau = $1 AND itinerary_pattern_id = ANY($2::text[])
+"#;
+const METADATA_DIRECTION_SQL: &str = r#"
+SELECT direction_pattern_id, gtfs_shape_id
+FROM gtfs.direction_pattern_meta
+WHERE chateau = $1 AND direction_pattern_id = ANY($2::text[])
+"#;
+const METADATA_COLOR_SQL: &str = r#"
+SELECT shape_id, color, text_color
+FROM gtfs.shapes
+WHERE chateau = $1 AND shape_id = ANY($2::text[])
+"#;
+const METADATA_TIMING_SQL: &str = r#"
+WITH pattern_keys AS MATERIALIZED (
+    -- Resolve the existing physical storage key from the chateau's pattern
+    -- metadata, not from the trip or source registry.
+    SELECT DISTINCT ON (m.itinerary_pattern_id)
+           m.onestop_feed_id AS trip_feed, m.attempt_id AS trip_attempt,
+           m.itinerary_pattern_id
+    FROM gtfs.itinerary_pattern_meta m
+    WHERE m.chateau = $1 AND m.itinerary_pattern_id = ANY($2::text[])
+    ORDER BY m.itinerary_pattern_id, m.onestop_feed_id, m.attempt_id
+), pattern_storage AS MATERIALIZED (
+    SELECT k.*, v.structure_id, v.payload, v.byte_width,
+           v.exception_indices, v.exception_departures
+    FROM pattern_keys k
     LEFT JOIN LATERAL (
-        SELECT tc.* FROM trip_candidates tc WHERE tc.trip_id = wanted.trip
-        -- Feed is a collision tie-breaker, never a required lookup key.
-        ORDER BY (tc.onestop_feed_id = wanted.feed) DESC,
-                 (tc.route_id = NULLIF(wanted.route_id, '')) DESC NULLS LAST,
-                 tc.usable DESC NULLS LAST,
-                 tc.ingest_end_unix_time_ms DESC NULLS LAST,
-                 tc.attempt_id DESC, tc.onestop_feed_id
+        SELECT v.structure_id, v.payload, v.byte_width,
+               v.exception_indices, v.exception_departures
+        FROM gtfs.maple_v2_trip_major v
+        WHERE v.onestop_feed_id = k.trip_feed
+          AND v.attempt_id = k.trip_attempt
+          AND v.itinerary_pattern_id = k.itinerary_pattern_id
         LIMIT 1
-    ) t ON TRUE
-), route_candidates AS MATERIALIZED (
-    SELECT rr.onestop_feed_id, rr.attempt_id, rr.route_id, rr.short_name,
-           rr.long_name, rr.agency_id, rr.color, rr.text_color, rr.route_type,
-           ri.production AND ri.ingestion_successfully_finished
-               AND NOT ri.ingesting_in_progress AND NOT ri.ingestion_errored
-               AND NOT ri.deleted AS usable,
-           ri.ingest_end_unix_time_ms
-    FROM gtfs.routes rr
-    LEFT JOIN gtfs.ingested_static ri
-        ON ri.onestop_feed_id = rr.onestop_feed_id AND ri.attempt_id = rr.attempt_id
-    WHERE rr.chateau = $1
-      AND rr.route_id IN (
-          SELECT COALESCE(NULLIF(route_id, ''), trip_route) FROM selected_trips
-      )
+    ) v ON TRUE
+), structure_keys AS MATERIALIZED (
+    -- Many timing patterns share the same physical stop sequence.
+    SELECT DISTINCT trip_feed, trip_attempt, structure_id
+    FROM pattern_storage WHERE structure_id IS NOT NULL
+), structure_details AS MATERIALIZED (
+    SELECT k.*, s.stop_sequences, s.first_index
+    FROM structure_keys k
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(array_agg(u.gtfs_stop_sequence ORDER BY u.stop_index),
+                        ARRAY[]::bigint[]) AS stop_sequences,
+               min(u.stop_index) AS first_index
+        FROM gtfs.maple_v2_stop_unified u
+        WHERE u.onestop_feed_id = k.trip_feed
+          AND u.attempt_id = k.trip_attempt
+          AND u.structure_id = k.structure_id
+    ) s
+), legacy_keys AS MATERIALIZED (
+    SELECT trip_feed, trip_attempt, itinerary_pattern_id
+    FROM pattern_storage WHERE structure_id IS NULL
+), pattern_details AS MATERIALIZED (
+    SELECT v.trip_feed, v.trip_attempt, v.itinerary_pattern_id,
+           s.stop_sequences,
+           CASE WHEN s.first_index IS NULL THEN NULL
+                WHEN array_position(v.exception_indices, s.first_index) IS NULL
+                THEN gtfs.maple_v2_primary(v.payload, v.byte_width, s.first_index)
+                ELSE v.exception_departures[array_position(v.exception_indices, s.first_index)]
+           END AS first_departure_offset
+    FROM pattern_storage v
+    JOIN structure_details s USING (trip_feed, trip_attempt, structure_id)
+    UNION ALL
+    SELECT k.*, p.stop_sequences, p.first_departure_offset
+    FROM legacy_keys k
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(array_agg(r.gtfs_stop_sequence::bigint ORDER BY r.stop_sequence),
+                        ARRAY[]::bigint[]) AS stop_sequences,
+               (array_agg(r.departure_time_since_start ORDER BY r.stop_sequence))[1]
+                   AS first_departure_offset
+        FROM gtfs.itinerary_pattern r
+        WHERE r.onestop_feed_id = k.trip_feed
+          AND r.attempt_id = k.trip_attempt
+          AND r.itinerary_pattern_id = k.itinerary_pattern_id
+    ) p
 )
-SELECT t.feed, t.attempt, t.trip,
-       COALESCE(NULLIF(t.route_id, ''), t.trip_route, ''),
-       r.short_name, r.long_name, t.trip_short_name, m.trip_headsign,
-       r.agency_id, a.agency_name, a.agency_url, r.color, r.text_color,
-       r.route_type, t.direction_id,
-       CASE WHEN $6::boolean THEN
-           COALESCE(ST_AsGeoJSON(s.linestring, 6), ST_AsGeoJSON(ds.linestring, 6))
-       END,
-       s.color, s.text_color, ds.color, ds.text_color,
-       m.timezone, t.start_time::bigint, t.has_frequencies, t.frequencies,
-       ARRAY(SELECT p.gtfs_stop_sequence::bigint FROM gtfs.itinerary_pattern_gentian p
-             WHERE p.onestop_feed_id = t.trip_feed AND p.attempt_id = t.trip_attempt
-               AND p.itinerary_pattern_id = t.itinerary_pattern_id ORDER BY p.stop_sequence),
-       (SELECT p.departure_time_since_start FROM gtfs.itinerary_pattern_gentian p
-        WHERE p.onestop_feed_id = t.trip_feed AND p.attempt_id = t.trip_attempt
-          AND p.itinerary_pattern_id = t.itinerary_pattern_id ORDER BY p.stop_sequence LIMIT 1)
-FROM selected_trips t
--- Preserve route fallback when the timetable trip has been rotated out.
-LEFT JOIN LATERAL (
-    SELECT rr.* FROM route_candidates rr
-    WHERE rr.route_id = COALESCE(NULLIF(t.route_id, ''), t.trip_route)
-    ORDER BY (rr.onestop_feed_id = COALESCE(t.trip_feed, t.feed)) DESC,
-             rr.usable DESC NULLS LAST,
-             rr.ingest_end_unix_time_ms DESC NULLS LAST,
-             (rr.attempt_id = t.trip_attempt) DESC NULLS LAST,
-             rr.attempt_id DESC, rr.onestop_feed_id
-    LIMIT 1
-) r ON TRUE
--- Once selected, keep pattern/shape provenance exact. These joins use the
--- existing (feed, attempt, GTFS ID) primary keys; ID-only joins are ambiguous.
-LEFT JOIN gtfs.itinerary_pattern_meta m
-       ON m.onestop_feed_id = t.trip_feed
-      AND m.attempt_id = t.trip_attempt
-      AND m.itinerary_pattern_id = t.itinerary_pattern_id
-LEFT JOIN gtfs.shapes s
-       ON s.onestop_feed_id = m.onestop_feed_id
-      AND s.attempt_id = m.attempt_id AND s.shape_id = m.shape_id
-LEFT JOIN gtfs.direction_pattern_meta d
-       ON d.onestop_feed_id = m.onestop_feed_id
-      AND d.attempt_id = m.attempt_id
-      AND d.direction_pattern_id = m.direction_pattern_id
-LEFT JOIN gtfs.shapes ds
-       ON ds.onestop_feed_id = d.onestop_feed_id
-      AND ds.attempt_id = d.attempt_id AND ds.shape_id = d.gtfs_shape_id
-LEFT JOIN LATERAL (
-    SELECT aa.agency_name, aa.agency_url
-    FROM gtfs.agencies aa
-    LEFT JOIN gtfs.ingested_static ai
-        ON ai.onestop_feed_id = aa.static_onestop_id AND ai.attempt_id = aa.attempt_id
-    WHERE aa.chateau = $1 AND aa.agency_id = r.agency_id
-      -- Agency IDs are local to a feed. Use the selected route's provenance.
-      AND aa.static_onestop_id = r.onestop_feed_id
-    ORDER BY (aa.attempt_id = r.attempt_id) DESC NULLS LAST,
-             (ai.production AND ai.ingestion_successfully_finished
-              AND NOT ai.ingesting_in_progress AND NOT ai.ingestion_errored
-              AND NOT ai.deleted) DESC NULLS LAST,
-             ai.ingest_end_unix_time_ms DESC NULLS LAST, aa.attempt_id DESC
-    LIMIT 1
-) a ON TRUE
+SELECT itinerary_pattern_id, stop_sequences, first_departure_offset
+FROM pattern_details
+"#;
+const METADATA_SHAPE_SQL: &str = r#"
+WITH pairs AS MATERIALIZED (
+    SELECT DISTINCT * FROM unnest($2::text[], $3::text[]) AS k(primary_id, fallback_id)
+), shape_keys AS MATERIALIZED (
+    SELECT primary_id AS id FROM pairs WHERE primary_id IS NOT NULL
+    UNION
+    SELECT fallback_id AS id FROM pairs WHERE fallback_id IS NOT NULL
+), shape_rows AS MATERIALIZED (
+    SELECT k.id, s.color, s.text_color, s.linestring
+    FROM shape_keys k
+    LEFT JOIN LATERAL (
+        WITH candidates AS MATERIALIZED (
+            SELECT s.color, s.text_color, s.linestring FROM gtfs.shapes s
+            WHERE s.chateau = $1 AND s.shape_id = k.id
+        )
+        SELECT * FROM candidates LIMIT 1
+    ) s ON TRUE
+), geometry_keys AS MATERIALIZED (
+    SELECT DISTINCT CASE WHEN s.linestring IS NOT NULL THEN p.primary_id ELSE p.fallback_id END AS id
+    FROM pairs p LEFT JOIN shape_rows s ON s.id = p.primary_id
+    WHERE $4::boolean
+)
+SELECT s.id, s.color, s.text_color,
+       CASE WHEN $4::boolean AND g.id IS NOT NULL THEN ST_AsGeoJSON(s.linestring, 6) END
+FROM shape_rows s LEFT JOIN geometry_keys g ON g.id = s.id
 "#;
 
 #[derive(Clone, Default)]
@@ -229,7 +250,11 @@ fn metadata(
     journeys: &[Journey],
     database_url: Option<&str>,
     detailed: bool,
+    include_timing: bool,
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
+    let Some(url) = database_url else {
+        return Ok(BTreeMap::new());
+    };
     let mut keys = BTreeMap::new();
     for journey in journeys {
         for leg in &journey.legs {
@@ -243,9 +268,6 @@ fn metadata(
     if keys.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let Some(url) = database_url else {
-        return Ok(BTreeMap::new());
-    };
     let groups = group_metadata_keys(keys.into_values());
     static WORKERS: OnceLock<std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
         OnceLock::new();
@@ -258,12 +280,17 @@ fn metadata(
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("creating metadata workers: {e}"))?;
+    let queued_at = Instant::now();
     let batches: Result<Vec<_>> = pool.install(|| {
         groups
             .par_iter()
             .map(|(chateau, keys)| {
-                metadata_for_chateau(url, chateau, keys, detailed)
-                    .with_context(|| format!("loading metadata for chateau {chateau}"))
+                (if include_timing {
+                    metadata_for_chateau(url, chateau, keys, detailed, queued_at)
+                } else {
+                    metadata_for_chateau_mode(url, chateau, keys, detailed, false, queued_at)
+                })
+                .with_context(|| format!("loading metadata for chateau {chateau}"))
             })
             .collect()
     });
@@ -283,69 +310,255 @@ fn metadata_for_chateau(
     chateau: &str,
     keys: &[TripKey],
     detailed: bool,
+    queued_at: Instant,
 ) -> Result<BTreeMap<(String, String, String), TripInfo>> {
-    let feeds: Vec<_> = keys.iter().map(|k| k.feed.as_str()).collect();
-    // Compiled attempts identify response legs; they never filter DB metadata.
-    let attempts: Vec<_> = keys.iter().map(|k| k.attempt.as_str()).collect();
-    let trips: Vec<_> = keys.iter().map(|k| k.trip.as_str()).collect();
-    let routes: Vec<_> = keys.iter().map(|k| k.route.as_str()).collect();
-    let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
-    let rows = db.query(
-        METADATA_SQL,
-        &[&chateau, &feeds, &attempts, &trips, &routes, &detailed],
-    )?;
-    let mut result = BTreeMap::new();
-    for row in rows {
-        let shape_geojson: Option<String> = row.get(15);
-        let shape = shape_geojson
-            .as_deref()
-            .and_then(parse_linestring)
-            .unwrap_or_default();
-        let id: String = row.get(2);
-        let feed: String = row.get(0);
-        let attempt: String = row.get(1);
-        let route_color: Option<String> = row.get(11);
-        let route_text_color: Option<String> = row.get(12);
-        let shape_color: Option<String> = row.get(16);
-        let shape_text_color: Option<String> = row.get(17);
-        let direction_color: Option<String> = row.get(18);
-        let direction_text_color: Option<String> = row.get(19);
-        result.insert(
-            (feed, attempt, id.clone()),
-            TripInfo {
-                chateau: None, // populated authoritatively from timetable trip source
-                id,
-                route_id: row.get(3),
-                short_name: row.get(4),
-                long_name: row.get(5),
-                trip_short_name: row.get(6),
-                headsign: row.get(7),
-                agency_id: row.get(8),
-                agency_name: row.get(9),
-                agency_url: row.get(10),
-                route_color: first_normalized_color(&[
-                    route_color.as_deref(),
-                    shape_color.as_deref(),
-                    direction_color.as_deref(),
-                ]),
-                route_text_color: first_normalized_color(&[
-                    route_text_color.as_deref(),
-                    shape_text_color.as_deref(),
-                    direction_text_color.as_deref(),
-                ]),
-                route_type: row.get(13),
-                direction_id: row.get(14),
-                shape,
-                timezone: row.get(20),
-                start_time: row.get(21),
-                has_frequencies: row.get::<_, Option<bool>>(22).unwrap_or(false),
-                frequencies: row.get(23),
-                stop_sequences: row.get(24),
-                first_departure_offset: row.get(25),
-            },
-        );
+    metadata_for_chateau_mode(url, chateau, keys, detailed, true, queued_at)
+}
+
+// A direct prepared SELECT per table, never one query per trip. Duplicate
+// public IDs retain the previous unspecified first-match policy within chateau.
+fn public_rows(
+    tx: &mut postgres::Transaction<'_>,
+    statement: &Statement,
+    chateau: &str,
+    ids: &std::collections::BTreeSet<String>,
+) -> Result<HashMap<String, postgres::Row>> {
+    let mut result = HashMap::with_capacity(ids.len());
+    if !ids.is_empty() {
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        for row in tx.query(statement, &[&chateau, &ids])? {
+            result.entry(row.get::<_, String>(0)).or_insert(row);
+        }
     }
     Ok(result)
+}
+
+fn optional_column<T: postgres::types::FromSqlOwned>(
+    row: Option<&postgres::Row>,
+    column: usize,
+) -> Option<T> {
+    row.and_then(|r| r.get::<_, Option<T>>(column))
+}
+
+fn selected_route(key: &TripKey, trip: Option<&postgres::Row>) -> String {
+    if key.route.is_empty() {
+        optional_column(trip, 1).unwrap_or_default()
+    } else {
+        key.route.clone()
+    }
+}
+
+fn needs_shape_colors(route: Option<&postgres::Row>) -> bool {
+    [4, 5].into_iter().any(|column| {
+        optional_column::<String>(route, column)
+            .as_deref()
+            .and_then(normalize_color)
+            .is_none()
+    })
+}
+
+fn metadata_for_chateau_mode(
+    url: &str,
+    chateau: &str,
+    keys: &[TripKey],
+    detailed: bool,
+    include_timing: bool,
+    queued_at: Instant,
+) -> Result<BTreeMap<(String, String, String), TripInfo>> {
+    use std::collections::BTreeSet;
+    let started = Instant::now();
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // Reuse only database connections and plans, not data. Keep concurrency
+    // bounded by the existing metadata pool.
+    thread_local! {
+        static CONNECTION: std::cell::RefCell<Option<(String, Client, [Statement; 8])>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CONNECTION.with(|slot| -> Result<_> {
+        let mut cached = slot.borrow_mut();
+        let connecting = Instant::now();
+        if !cached.as_ref().is_some_and(|(key, db, _)| key == url && !db.is_closed()) {
+            *cached = None;
+            let mut db = Client::connect(url, NoTls).context("connecting to metadata database")?;
+            db.batch_execute("SET jit = off; SET plan_cache_mode = force_generic_plan;")
+                .context("configuring metadata query planner")?;
+            let statements = [
+                db.prepare(METADATA_SQL)?,
+                db.prepare(METADATA_ROUTE_SQL)?,
+                db.prepare(METADATA_AGENCY_SQL)?,
+                db.prepare(METADATA_PATTERN_SQL)?,
+                db.prepare(METADATA_DIRECTION_SQL)?,
+                db.prepare(METADATA_COLOR_SQL)?,
+                db.prepare(METADATA_TIMING_SQL)?,
+                db.prepare(METADATA_SHAPE_SQL)?,
+            ];
+            *cached = Some((url.to_owned(), db, statements));
+        }
+        let connect_ms = connecting.elapsed().as_secs_f64() * 1000.0;
+        let (result, public_ms, timing_ms, shape_ms, decode_ms) = {
+            let (_, db, statements) = cached.as_mut().unwrap();
+            let fetched = (|| -> Result<_> {
+                let public_start = Instant::now();
+                let mut tx = db.build_transaction()
+                    .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()?;
+                let trip_ids = keys.iter().map(|k| k.trip.clone()).collect::<BTreeSet<_>>();
+                let trips = public_rows(&mut tx, &statements[0], chateau, &trip_ids)
+                    .context("trips")?;
+                let route_ids = keys.iter()
+                    .map(|k| selected_route(k, trips.get(&k.trip)))
+                    .filter(|id| !id.is_empty()).collect::<BTreeSet<_>>();
+                let routes = public_rows(&mut tx, &statements[1], chateau, &route_ids)
+                    .context("routes")?;
+                let agency_ids = routes.values()
+                    .filter_map(|r| r.get::<_, Option<String>>(3)).collect::<BTreeSet<_>>();
+                let agencies = public_rows(&mut tx, &statements[2], chateau, &agency_ids)
+                    .context("agencies")?;
+                let pattern_ids = trips.values()
+                    .filter_map(|r| r.get::<_, Option<String>>(3)).collect::<BTreeSet<_>>();
+                let patterns = public_rows(&mut tx, &statements[3], chateau, &pattern_ids)
+                    .context("itinerary metadata")?;
+
+                // For the first snapshot (and any non-detailed response), skip
+                // direction and shape reads whenever both route colours are
+                // already valid. Fetch fallback colours otherwise, even on WS.
+                let shape_patterns = keys.iter().filter_map(|key| {
+                    let trip = trips.get(&key.trip);
+                    let route = routes.get(&selected_route(key, trip));
+                    if !detailed && !needs_shape_colors(route) {
+                        return None;
+                    }
+                    let id: String = optional_column(trip, 3)?;
+                    patterns.get(&id)
+                }).collect::<Vec<_>>();
+                let direction_ids = shape_patterns.iter()
+                    .filter_map(|r| r.get::<_, Option<String>>(4)).collect::<BTreeSet<_>>();
+                let directions = public_rows(&mut tx, &statements[4], chateau, &direction_ids)
+                    .context("direction metadata")?;
+                let public_ms = public_start.elapsed().as_secs_f64() * 1000.0;
+
+                let shape_start = Instant::now();
+                let shape_pairs: BTreeSet<(Option<String>, Option<String>)> = shape_patterns.iter()
+                    .map(|pattern| {
+                        let direction_id: Option<String> = pattern.get(4);
+                        let direction = direction_id.as_ref().and_then(|id| directions.get(id));
+                        (pattern.get::<_, Option<String>>(3), optional_column(direction, 1))
+                    })
+                    .filter(|pair| pair.0.is_some() || pair.1.is_some())
+                    .collect();
+                type ShapeMetadata = (Option<String>, Option<String>, Option<Vec<[f64; 2]>>);
+                let mut shapes: HashMap<String, ShapeMetadata> = HashMap::new();
+                if detailed && !shape_pairs.is_empty() {
+                    let primary: Vec<_> = shape_pairs.iter().map(|p| p.0.as_deref()).collect();
+                    let fallback: Vec<_> = shape_pairs.iter().map(|p| p.1.as_deref()).collect();
+                    // Keep the existing geometry-selection query: it avoids
+                    // serializing a redundant direction fallback geometry.
+                    for row in tx.query(&statements[7], &[&chateau, &primary, &fallback, &true])? {
+                        let geometry: Option<String> = row.get(3);
+                        shapes.insert(row.get(0), (
+                            row.get(1), row.get(2),
+                            geometry.map(|s| parse_linestring(&s).unwrap_or_default()),
+                        ));
+                    }
+                } else if !shape_pairs.is_empty() {
+                    let ids = shape_pairs.iter().flat_map(|p| [p.0.as_ref(), p.1.as_ref()])
+                        .flatten().cloned().collect::<BTreeSet<_>>();
+                    for (id, row) in public_rows(&mut tx, &statements[5], chateau, &ids)? {
+                        shapes.insert(id, (row.get(1), row.get(2), None));
+                    }
+                }
+                let shape_ms = shape_start.elapsed().as_secs_f64() * 1000.0;
+
+                // First snapshot needs display metadata, not stop sequence,
+                // service-instance reconstruction or timing payloads.
+                let timing_start = Instant::now();
+                let mut timing_by_pattern = HashMap::<String, (Vec<i64>, Option<i32>)>::new();
+                if include_timing && !pattern_ids.is_empty() {
+                    let ids: Vec<_> = pattern_ids.iter().map(String::as_str).collect();
+                    for row in tx.query(&statements[6], &[&chateau, &ids])? {
+                        timing_by_pattern.insert(row.get(0), (row.get(1), row.get(2)));
+                    }
+                }
+                tx.commit()?;
+                let timing_ms = timing_start.elapsed().as_secs_f64() * 1000.0;
+
+                let decoding = Instant::now();
+                let mut result = BTreeMap::new();
+                for key in keys {
+                    let trip = trips.get(&key.trip);
+                    let route_id = selected_route(key, trip);
+                    let route = routes.get(&route_id);
+                    let agency_id: Option<String> = optional_column(route, 3);
+                    let agency = agency_id.as_ref().and_then(|id| agencies.get(id));
+                    let pattern_id: Option<String> = optional_column(trip, 3);
+                    let pattern = pattern_id.as_ref().and_then(|id| patterns.get(id));
+                    let direction_id: Option<String> = optional_column(pattern, 4);
+                    let direction = direction_id.as_ref().and_then(|id| directions.get(id));
+                    let primary_id: Option<String> = optional_column(pattern, 3);
+                    let fallback_id: Option<String> = optional_column(direction, 1);
+                    let primary = primary_id.as_ref().and_then(|id| shapes.get(id));
+                    let fallback = fallback_id.as_ref().and_then(|id| shapes.get(id));
+                    let color: Option<String> = optional_column(route, 4);
+                    let text_color: Option<String> = optional_column(route, 5);
+                    let shape = primary.and_then(|s| s.2.as_ref())
+                        .or_else(|| fallback.and_then(|s| s.2.as_ref()))
+                        .cloned().unwrap_or_default();
+                    let (stop_sequences, first_departure_offset) = pattern_id.as_ref()
+                        .and_then(|k| timing_by_pattern.get(k)).cloned().unwrap_or_default();
+                    result.insert((key.feed.clone(), key.attempt.clone(), key.trip.clone()), TripInfo {
+                        chateau: None,
+                        id: key.trip.clone(),
+                        route_id,
+                        short_name: optional_column(route, 1),
+                        long_name: optional_column(route, 2),
+                        trip_short_name: optional_column(trip, 2),
+                        headsign: optional_column(pattern, 1),
+                        agency_id,
+                        agency_name: optional_column(agency, 1),
+                        agency_url: optional_column(agency, 2),
+                        route_color: first_normalized_color(&[
+                            color.as_deref(), primary.and_then(|s| s.0.as_deref()),
+                            fallback.and_then(|s| s.0.as_deref()),
+                        ]),
+                        route_text_color: first_normalized_color(&[
+                            text_color.as_deref(), primary.and_then(|s| s.1.as_deref()),
+                            fallback.and_then(|s| s.1.as_deref()),
+                        ]),
+                        route_type: optional_column(route, 6),
+                        direction_id: optional_column(trip, 4),
+                        shape,
+                        timezone: optional_column(pattern, 2),
+                        start_time: optional_column(trip, 5),
+                        has_frequencies: optional_column(trip, 6).unwrap_or(false),
+                        frequencies: optional_column(trip, 7),
+                        stop_sequences,
+                        first_departure_offset,
+                    });
+                }
+                let decode_ms = decoding.elapsed().as_secs_f64() * 1000.0;
+                Ok((result, public_ms, timing_ms, shape_ms, decode_ms))
+            })();
+            match fetched {
+                Ok(result) => result,
+                Err(e) => {
+                    *cached = None;
+                    return Err(e);
+                }
+            }
+        };
+        let queue_ms = started.duration_since(queued_at).as_secs_f64() * 1000.0;
+        let query_ms = public_ms + timing_ms + shape_ms;
+        if queue_ms + connect_ms + query_ms + decode_ms >= 100.0 {
+            eprintln!(
+                "Edelweiss slow metadata: chateau={chateau} trips={} detailed={detailed} include_timing={include_timing} queue_ms={queue_ms:.1} connect_ms={connect_ms:.1} query_ms={query_ms:.1} public_ms={public_ms:.1} timing_ms={timing_ms:.1} shape_ms={shape_ms:.1} decode_ms={decode_ms:.1}",
+                keys.len()
+            );
+        }
+        Ok(result)
+    })
 }
 
 /// Accept only valid GTFS hex colours; return canonical CSS colours for clients.
@@ -745,7 +958,7 @@ fn transit_mode(route_type: Option<i16>, compiled_class: Option<u8>) -> &'static
 /// Recover the GTFS service date using its noon-minus-12-hours anchor.
 /// A UTC timetable day is the day of the first departure, not the service date.
 fn trip_instance(meta: &TripInfo, first_departure: i64) -> Option<(String, String)> {
-    let tz = catenary_time::Tz::from_str_insensitive(meta.timezone.as_deref()?).ok()?;
+    let tz = catenary::time_compat::Tz::from_str_insensitive(meta.timezone.as_deref()?).ok()?;
     let offset = i64::from(meta.first_departure_offset?);
     let starts: Box<dyn Iterator<Item = i64>> = if meta.has_frequencies {
         let data = catenary::gtfs_schedule_protobuf::GtfsFrequenciesProto::decode(
@@ -1133,6 +1346,7 @@ pub fn build(
     osr: &NativeOsr,
     database_url: Option<&str>,
     detailed: bool,
+    include_timing: bool,
     access_mode: &str,
     egress_mode: &str,
     direct_mode: &str,
@@ -1140,7 +1354,7 @@ pub fn build(
     cycling_speed: f32,
 ) -> Result<(Value, f64)> {
     let metadata_start = Instant::now();
-    let info = metadata(tt, index, journeys, database_url, detailed)?;
+    let info = metadata(tt, index, journeys, database_url, detailed, include_timing)?;
     let metadata_ms = metadata_start.elapsed().as_secs_f64() * 1000.0;
     let mut itineraries = Vec::new();
     let mut direct = Vec::new();
@@ -1491,13 +1705,33 @@ mod tests {
 
     #[test]
     fn metadata_lookups_do_not_filter_on_compiled_attempts() {
-        assert!(METADATA_SQL.contains("AS w(feed, attempt, trip, route_id)"));
-        assert!(!METADATA_SQL.contains("= wanted.attempt"));
-        assert!(METADATA_SQL.contains("tc.trip_id = wanted.trip"));
-        assert!(METADATA_SQL.contains("rr.route_id = COALESCE"));
-        assert!(!METADATA_SQL.contains("tc.onestop_feed_id = wanted.feed\n"));
-        // One selected trip, route and agency per ride even with many import attempts.
-        assert_eq!(METADATA_SQL.matches("LIMIT 1").count(), 4);
+        for (sql, id) in [
+            (METADATA_SQL, "trip_id"),
+            (METADATA_ROUTE_SQL, "route_id"),
+            (METADATA_AGENCY_SQL, "agency_id"),
+            (METADATA_PATTERN_SQL, "itinerary_pattern_id"),
+            (METADATA_DIRECTION_SQL, "direction_pattern_id"),
+            (METADATA_COLOR_SQL, "shape_id"),
+        ] {
+            assert!(sql.contains(&format!("WHERE chateau = $1 AND {id} = ANY")));
+            assert!(!sql.contains(" JOIN "));
+            assert!(!sql.contains("MATERIALIZED"));
+            assert!(!sql.contains("attempt_id ="));
+            if sql == METADATA_SQL {
+                assert!(sql.contains("FROM gtfs.trips_compressed t"));
+                assert!(sql.contains("SELECT trip_id, route_id"));
+                assert!(!sql.contains("source_id"));
+                assert!(!sql.contains("source_registry"));
+                assert!(!sql.contains("source_trips_compressed"));
+            } else {
+                assert!(!sql.contains("source_"));
+            }
+        }
+        assert!(!METADATA_COLOR_SQL.contains("linestring"));
+        assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_trip_major"));
+        assert!(METADATA_TIMING_SQL.contains("FROM gtfs.maple_v2_stop_unified"));
+        assert!(METADATA_TIMING_SQL.contains("FROM pattern_storage WHERE structure_id IS NULL"));
+        assert!(METADATA_SHAPE_SQL.contains("s.chateau = $1 AND s.shape_id = k.id"));
     }
 
     #[test]

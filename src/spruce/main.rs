@@ -116,6 +116,9 @@ fn record_ws_message(
 pub struct SubscribeMapV2Params {
     pub categories: Vec<String>,
     pub bounds_input: BoundsInputV3,
+    /// Opt in to incremental route metadata on map_update messages.
+    #[serde(default)]
+    pub include_route_metadata: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -123,6 +126,9 @@ pub struct MapViewportUpdate {
     pub chateaus: Vec<String>,
     pub categories: Vec<String>,
     pub bounds_input: BoundsInputV3,
+    /// Opt in to incremental route metadata on map_update messages.
+    #[serde(default)]
+    pub include_route_metadata: bool,
 }
 
 #[derive(Serialize)]
@@ -208,7 +214,7 @@ async fn index_live(
 async fn index_root() -> HttpResponse {
     HttpResponse::Ok().body(format!(
         "Hello World from Catenary Spruce! {}",
-        catenary_time::utc_now().to_rfc3339()
+        catenary::time_compat::utc_now().to_rfc3339()
     ))
 }
 
@@ -319,9 +325,14 @@ async fn main() -> std::io::Result<()> {
         let addr = BulkFetchCoordinator::start_in_arbiter(&arbiter.handle(), {
             let aspen_chateau_cache = aspen_chateau_cache.clone();
             let aspen_client_manager = aspen_client_manager.clone();
+            let postgres_pool = pool.clone();
 
             move |_| {
-                BulkFetchCoordinator::new(aspen_chateau_cache.clone(), aspen_client_manager.clone())
+                BulkFetchCoordinator::new(
+                    aspen_chateau_cache.clone(),
+                    aspen_client_manager.clone(),
+                    postgres_pool.clone(),
+                )
             }
         });
 

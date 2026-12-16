@@ -7,6 +7,7 @@ mod motis_response;
 mod pagination;
 mod realtime_sync;
 mod route_v2;
+mod snapshot_worker;
 mod startup;
 mod websocket;
 
@@ -41,6 +42,9 @@ struct Args {
     listen: String,
     #[arg(long)]
     query: Option<PathBuf>,
+    /// Read benchmark requests as JSONL from stdin, reusing loaded timetables and OSR.
+    #[arg(long, conflicts_with_all = ["query", "realtime_probe_file"])]
+    benchmark_stdin: bool,
     /// Write per-phase query timings as JSON; only available with --query.
     #[arg(long, requires = "query")]
     query_timings: Option<PathBuf>,
@@ -185,12 +189,61 @@ struct QueryTimings {
     raptor_ms: f64,
     metadata_ms: f64,
     // Includes metadata plus OSR geometry reconstruction and JSON assembly.
+    // Provisional rendering can overlap raptor_ms; do not sum these durations.
     response_build_ms: f64,
+    // Post-search wait for in-flight provisional work.
+    snapshot_drain_ms: f64,
     query_total_ms: f64,
+}
+
+/// Keep both numeric measures on the same event: independently aggregated
+/// DogStatsD distributions cannot recover the per-query distance/latency pair.
+#[derive(Serialize)]
+struct RoutingLatencySample<'a> {
+    event: &'static str,
+    service: &'static str,
+    region: &'a str,
+    country: &'a str,
+    transport: &'static str,
+    stage: &'static str,
+    phase: &'a str,
+    distance_km: f64,
+    latency_ms: f64,
+    arrive_by: bool,
+    has_result: bool,
+}
+
+impl RoutingLatencySample<'_> {
+    fn emit(&self) {
+        use std::io::Write;
+        // One JSON line for the existing Agent log collection. Telemetry I/O
+        // failures must not fail a routing request.
+        if let Ok(line) = serde_json::to_string(self) {
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
+        }
+    }
 }
 
 fn milliseconds(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Empty snapshots do not count, and subsequent replacement/final snapshots
+/// must not record the same logical query twice.
+fn first_result_latency(seen: &mut bool, has_result: bool, start: Instant) -> Option<f64> {
+    if *seen || !has_result {
+        return None;
+    }
+    *seen = true;
+    Some(milliseconds(start))
+}
+
+fn response_has_result(response: &serde_json::Value) -> bool {
+    ["itineraries", "direct"].iter().any(|field| {
+        response[*field]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    })
 }
 
 /// Include the same measurements emitted by --query-timings in the HTTP
@@ -343,6 +396,31 @@ fn should_emit_routing_metrics(headers: &actix_web::http::header::HeaderMap) -> 
     !catenary::observability::is_synthetics_request(headers)
 }
 
+/// First snapshots include presentation metadata; only timing and detailed geometry wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponsePhase {
+    Provisional,
+    Final,
+}
+
+impl ResponsePhase {
+    fn pending(self) -> bool {
+        self == Self::Provisional
+    }
+
+    fn database_url(self, url: Option<&str>) -> Option<&str> {
+        url
+    }
+
+    fn include_timing(self) -> bool {
+        !self.pending()
+    }
+
+    fn detailed(self, requested: bool) -> bool {
+        !self.pending() && requested
+    }
+}
+
 fn run_query_observed(
     router: &Router,
     mut request: Request,
@@ -353,7 +431,7 @@ fn run_query_observed(
     emit_routing_metrics: bool,
     country: &str,
     cancelled: &AtomicBool,
-    observer: &mut dyn FnMut(serde_json::Value) -> Result<()>,
+    observer: &mut (dyn FnMut(serde_json::Value) -> Result<()> + Send),
     v2: bool,
 ) -> Result<(serde_json::Value, QueryTimings)> {
     let query_start = Instant::now();
@@ -462,6 +540,27 @@ fn run_query_observed(
     let phase = Instant::now();
     let selection = router.select(request.from, request.to)?;
     timings.selection_ms = milliseconds(phase);
+    // select() has already validated the original endpoints, not snapped stops.
+    let distance_km = origin.haversine_distance_meters(destination) / 1000.0;
+    let transport = if streaming { "websocket" } else { "http" };
+    let log_latency = |stage: &'static str, phase: &str, latency_ms: f64, has_result: bool| {
+        if emit_routing_metrics && catenary::observability::enabled() {
+            RoutingLatencySample {
+                event: "routing_latency",
+                service: "edelweiss",
+                region: &selection.transit_region,
+                country,
+                transport,
+                stage,
+                phase,
+                distance_km,
+                latency_ms,
+                arrive_by,
+                has_result,
+            }
+            .emit();
+        }
+    };
     if emit_routing_metrics {
         catenary::observability::count(
             "routing.queries",
@@ -609,9 +708,8 @@ fn run_query_observed(
     let deadline = route_started + Duration::from_secs(u64::from(options.timeout_seconds));
     let paged = request.page.number_of_results_before.is_some()
         || request.page.number_of_results_after.is_some();
-    // Enrich only new/changed journeys, with one cache shared by partial and
-    // final responses. Snapshot transport never forces repeated OSR geometry
-    // or PostgreSQL metadata work for an unchanged itinerary.
+    // The renderer owns request-local journey reuse and counters. Provisional
+    // calls run on the separate snapshot pool, never inside a RAPTOR sweep.
     let timetable = router.timetable_for(&selection.transit_region)?;
     let index = router.metadata_for(&selection.transit_region)?;
     let platform = router.platform_metadata_for(&selection.transit_region)?;
@@ -622,12 +720,21 @@ fn run_query_observed(
     // Count each distinct GTFS source once per logical query, even when the
     // client receives progressive WS results and cancels before completion.
     let mut counted_chateaus = HashSet::<String>::new();
-    let mut render = |journeys: &[Journey], stats: &RaptorStats| -> Result<serde_json::Value> {
+    let mut render = |journeys: &[Journey],
+                      stats: &RaptorStats,
+                      phase: ResponsePhase|
+     -> Result<serde_json::Value> {
         anyhow::ensure!(
             !cancelled.load(Ordering::Relaxed),
             "routing request cancelled"
         );
         let start = Instant::now();
+        let mut snapshot_metadata_ms = 0.0;
+        if !phase.pending() {
+            // Provisional entries do not contain final enrichment.
+            cache.clear();
+            template = None;
+        }
         let ids = journeys
             .iter()
             .map(pagination::journey_id)
@@ -650,8 +757,9 @@ fn run_query_observed(
                 &selection.origin_osr_region,
                 &selection.destination_osr_region,
                 osr,
-                url,
-                detailed_legs,
+                phase.database_url(url),
+                phase.detailed(detailed_legs),
+                phase.include_timing(),
                 access_mode.name(),
                 egress_mode.name(),
                 access_mode.name(),
@@ -659,6 +767,7 @@ fn run_query_observed(
                 cycling_speed,
             )?;
             metadata_total += metadata_ms;
+            snapshot_metadata_ms = metadata_ms;
             let mut response = response;
             if v2 {
                 route_v2::enrich(
@@ -698,10 +807,12 @@ fn run_query_observed(
         cache.retain(|id, _| ids.contains(id));
         let (before, after) = pagination::cursors(journeys, &key)?;
         response["requestId"] = serde_json::json!(request_id);
+        response["enrichmentPending"] = serde_json::json!(phase.pending());
         response["previousPageCursor"] = serde_json::json!(before);
         response["nextPageCursor"] = serde_json::json!(after);
         response["debugOutput"] = serde_json::json!({
             "raptor":stats, "timetableView":request.timetable_view, "arriveBy":arrive_by,
+            "snapshotMetadataMs":snapshot_metadata_ms,
             "routingEngine":if realtime_snapshot.is_some() { "nigiri-raptor-pong-realtime-v1" }
                 else if request.timetable_view { "nigiri-raptor-labels-pong-v5" } else { "point-raptor" },
             "realtimeSnapshotRevision":realtime_snapshot.as_ref().map(|rt| rt.publication_seq),
@@ -727,168 +838,265 @@ fn run_query_observed(
         rendering_total += milliseconds(start);
         Ok(response)
     };
-    let mut completed = Vec::<Journey>::new();
-    let mut side_stats = serde_json::Map::new();
-    let mut last_snapshot = Vec::<String>::new();
-    let mut publish = |journeys: &[Journey], stats: &RaptorStats| -> Result<()> {
-        if !streaming {
-            return Ok(());
-        }
-        let ids = journeys
-            .iter()
-            .map(pagination::journey_id)
-            .collect::<Result<Vec<_>>>()?;
-        if ids != last_snapshot {
-            observer(render(journeys, stats)?)?;
-            last_snapshot = ids;
-        }
-        Ok(())
-    };
-    let mut final_stats = RaptorStats::default();
-    if request.timetable_view {
-        // Each side gets a fresh RAPTOR state. Shared deadline and fair slices
-        // prevent one side from consuming the other side's entire budget.
-        let mut sides = if paged {
-            let mut result = Vec::new();
-            if let Some(n) = request.page.number_of_results_after.filter(|&n| n > 0) {
-                result.push((Side::After, request_time, n));
-            }
-            if let Some(n) = request.page.number_of_results_before.filter(|&n| n > 0) {
-                let time = if arrive_by {
-                    request_time
-                } else {
-                    request_time
-                        .checked_sub(1)
-                        .context("before timestamp overflow")?
-                };
-                result.push((Side::Before, time, n));
-            }
-            result
-        } else {
-            vec![(
-                if arrive_by { Side::Before } else { Side::After },
-                request_time,
-                options.min_itineraries,
-            )]
-        };
-        if arrive_by {
-            sides.reverse();
-        }
-        let total_sides = sides.len();
-        for (i, &(side, time, count)) in sides.iter().enumerate() {
-            anyhow::ensure!(
-                !cancelled.load(Ordering::Relaxed),
-                "routing request cancelled"
-            );
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                final_stats.profile_budget_exhausted = true;
-                break;
-            }
-            let control = PongControl {
-                deadline: Some(Instant::now() + remaining / (total_sides - i) as u32),
-                cancelled: Some(cancelled),
-                continue_until_budget: streaming,
-                emit_updates: streaming,
-                require_reconstructed_count: paged,
-                realtime: realtime_snapshot.clone(),
-            };
-            let side_options = ProfileOptions {
-                min_itineraries: count,
-                // A one-second seed window avoids waiting for a broad profile
-                // interval before fulfilling a count-based scrolling request.
-                search_window_seconds: if paged {
-                    1
-                } else {
-                    options.search_window_seconds
-                },
-                ..options
-            };
-            let reverse = side == Side::Before;
-            let merge = |part: &[Journey]| -> Result<Vec<Journey>> {
-                let mut combined = completed.clone();
-                combined.extend(if paged {
-                    pagination::select_page(part, side, time, count)
-                } else {
-                    part.to_vec()
-                });
-                let mut seen = HashSet::new();
-                let mut unique = Vec::new();
-                let mut has_direct = false;
-                for journey in combined {
-                    if journey.boardings == 0 {
-                        if has_direct {
-                            continue;
-                        }
-                        has_direct = true;
-                    }
-                    if seen.insert(pagination::journey_id(&journey)?) {
-                        unique.push(journey);
-                    }
-                }
-                catenary::routing_common::profile_search::sort_journeys_for_response(
-                    &mut unique,
-                    arrive_by,
+    // Emit immediately, rather than waiting for query completion: clients may
+    // cancel after receiving their first useful snapshot.
+    let record_first = |seen: &mut bool, has_result: bool, start: Instant, phase: &str| {
+        if emit_routing_metrics {
+            if let Some(ms) = first_result_latency(seen, has_result, start) {
+                catenary::observability::distribution(
+                    "routing.first_result_ms",
+                    ms,
+                    &[
+                        ("region", &selection.transit_region),
+                        ("phase", phase),
+                        ("country", country),
+                        ("transport", transport),
+                    ],
                 );
-                Ok(unique)
-            };
-            let routing = router.route_profile_observed_filtered(
-                selection.clone(),
-                time,
-                from.clone(),
-                to.clone(),
-                direct,
-                reverse,
-                side_options,
-                allowed_modes,
-                &control,
-                &mut |part, stats| publish(&merge(part)?, stats),
-            )?;
-            let merged = merge(&routing.journeys)?;
-            completed = merged;
-            final_stats.profile_budget_exhausted |= routing.raptor_stats.profile_budget_exhausted;
-            side_stats.insert(
-                if reverse { "before" } else { "after" }.into(),
-                serde_json::to_value(&routing.raptor_stats)?,
+                log_latency("first_result", phase, ms, true);
+            }
+        }
+    };
+    let mut first_response_seen = false;
+    let search = |submit: &mut dyn FnMut((Vec<Journey>, RaptorStats))| -> Result<_> {
+        let mut first_raptor_seen = false;
+        let mut completed = Vec::<Journey>::new();
+        let mut side_stats = serde_json::Map::new();
+        let mut last_snapshot = Vec::<String>::new();
+        let mut publish = |journeys: &[Journey], stats: &RaptorStats| -> Result<()> {
+            record_first(
+                &mut first_raptor_seen,
+                !journeys.is_empty(),
+                route_started,
+                "raptor",
             );
-            let exhausted = final_stats.profile_budget_exhausted;
+            if !streaming {
+                return Ok(());
+            }
+            let ids = journeys
+                .iter()
+                .map(pagination::journey_id)
+                .collect::<Result<Vec<_>>>()?;
+            if ids != last_snapshot {
+                // Only hand off the bounded, reconstructed page and counters.
+                // No SQL, rendering, or socket backpressure on the search thread.
+                submit((journeys.to_vec(), stats.clone()));
+                last_snapshot = ids;
+            }
+            Ok(())
+        };
+        let mut final_stats = RaptorStats::default();
+        if request.timetable_view {
+            // Each side gets a fresh RAPTOR state. Shared deadline and fair slices
+            // prevent one side from consuming the other side's entire budget.
+            let mut sides = if paged {
+                let mut result = Vec::new();
+                if let Some(n) = request.page.number_of_results_after.filter(|&n| n > 0) {
+                    result.push((Side::After, request_time, n));
+                }
+                if let Some(n) = request.page.number_of_results_before.filter(|&n| n > 0) {
+                    let time = if arrive_by {
+                        request_time
+                    } else {
+                        request_time
+                            .checked_sub(1)
+                            .context("before timestamp overflow")?
+                    };
+                    result.push((Side::Before, time, n));
+                }
+                result
+            } else {
+                vec![(
+                    if arrive_by { Side::Before } else { Side::After },
+                    request_time,
+                    options.min_itineraries,
+                )]
+            };
+            if arrive_by {
+                sides.reverse();
+            }
+            let total_sides = sides.len();
+            for (i, &(side, time, count)) in sides.iter().enumerate() {
+                anyhow::ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "routing request cancelled"
+                );
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    final_stats.profile_budget_exhausted = true;
+                    break;
+                }
+                let control = PongControl {
+                    deadline: Some(Instant::now() + remaining / (total_sides - i) as u32),
+                    cancelled: Some(cancelled),
+                    // A streaming page has the same count contract as HTTP.
+                    // Do not keep scanning just because the wall budget remains.
+                    continue_until_budget: false,
+                    emit_updates: streaming,
+                    emit_first_result: emit_routing_metrics,
+                    require_reconstructed_count: paged,
+                    realtime: realtime_snapshot.clone(),
+                };
+                let side_options = ProfileOptions {
+                    min_itineraries: count,
+                    // A one-second seed window avoids waiting for a broad profile
+                    // interval before fulfilling a count-based scrolling request.
+                    search_window_seconds: if paged {
+                        1
+                    } else {
+                        options.search_window_seconds
+                    },
+                    ..options
+                };
+                let reverse = side == Side::Before;
+                let merge = |part: &[Journey]| -> Result<Vec<Journey>> {
+                    let mut combined = completed.clone();
+                    combined.extend(if paged {
+                        pagination::select_page(part, side, time, count)
+                    } else {
+                        part.to_vec()
+                    });
+                    let mut seen = HashSet::new();
+                    let mut unique = Vec::new();
+                    let mut has_direct = false;
+                    for journey in combined {
+                        if journey.boardings == 0 {
+                            if has_direct {
+                                continue;
+                            }
+                            has_direct = true;
+                        }
+                        if seen.insert(pagination::journey_id(&journey)?) {
+                            unique.push(journey);
+                        }
+                    }
+                    catenary::routing_common::profile_search::sort_journeys_for_response(
+                        &mut unique,
+                        arrive_by,
+                    );
+                    Ok(unique)
+                };
+                let routing = router.route_profile_observed_filtered(
+                    selection.clone(),
+                    time,
+                    from.clone(),
+                    to.clone(),
+                    direct,
+                    reverse,
+                    side_options,
+                    allowed_modes,
+                    pedestrian_speed,
+                    &control,
+                    &mut |part, stats| publish(&merge(part)?, stats),
+                )?;
+                let merged = merge(&routing.journeys)?;
+                completed = merged;
+                final_stats.profile_budget_exhausted |=
+                    routing.raptor_stats.profile_budget_exhausted;
+                side_stats.insert(
+                    if reverse { "before" } else { "after" }.into(),
+                    serde_json::to_value(&routing.raptor_stats)?,
+                );
+                let exhausted = final_stats.profile_budget_exhausted;
+                final_stats = routing.raptor_stats;
+                final_stats.profile_budget_exhausted |= exhausted;
+                publish(&completed, &final_stats)?;
+            }
+        } else {
+            let routing = if arrive_by {
+                router.route_arrive_by_with_access_filtered(
+                    selection.clone(),
+                    request_time,
+                    from,
+                    to,
+                    direct,
+                    allowed_modes,
+                    pedestrian_speed,
+                )?
+            } else {
+                router.route_with_access_filtered(
+                    selection.clone(),
+                    request_time,
+                    from,
+                    to,
+                    direct,
+                    allowed_modes,
+                    pedestrian_speed,
+                )?
+            };
+            completed = routing.journeys;
             final_stats = routing.raptor_stats;
-            final_stats.profile_budget_exhausted |= exhausted;
             publish(&completed, &final_stats)?;
         }
+        drop(publish);
+        Ok((
+            completed,
+            final_stats,
+            side_stats,
+            milliseconds(route_started),
+        ))
+    };
+    // The scope keeps borrowed timetable, OSR and realtime data alive, but
+    // only joins once searching finishes. HTTP and CLI need no provisional work.
+    let ((completed, final_stats, side_stats, search_ms), snapshot_stats) = if streaming {
+        snapshot_worker::run(
+            &mut |(journeys, stats): (Vec<Journey>, RaptorStats)| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let response = render(&journeys, &stats, ResponsePhase::Provisional)?;
+                // Replacement/cancellation can occur during blocking SQL.
+                if !cancelled.load(Ordering::Relaxed) {
+                    let has_result = response_has_result(&response);
+                    observer(response)?;
+                    if !cancelled.load(Ordering::Relaxed) {
+                        record_first(
+                            &mut first_response_seen,
+                            has_result,
+                            query_start,
+                            "query_total",
+                        );
+                    }
+                }
+                Ok(())
+            },
+            search,
+        )?
     } else {
-        let routing = if arrive_by {
-            router.route_arrive_by_with_access_filtered(
-                selection.clone(),
-                request_time,
-                from,
-                to,
-                direct,
-                allowed_modes,
-            )?
-        } else {
-            router.route_with_access_filtered(
-                selection.clone(),
-                request_time,
-                from,
-                to,
-                direct,
-                allowed_modes,
-            )?
-        };
-        completed = routing.journeys;
-        final_stats = routing.raptor_stats;
-    }
-    drop(publish);
-    let mut response = render(&completed, &final_stats)?;
+        (search(&mut |_| {})?, snapshot_worker::Stats::default())
+    };
+    // All provisional work is joined: no snapshot can race the final render.
+    // Complete the deferred timing and requested geometry for the final page.
+    let mut response = render(&completed, &final_stats, ResponsePhase::Final)?;
     drop(render);
+    if !cancelled.load(Ordering::Relaxed) {
+        record_first(
+            &mut first_response_seen,
+            response_has_result(&response),
+            query_start,
+            "query_total",
+        );
+    }
     response["debugOutput"]["pages"] = serde_json::Value::Object(side_stats);
-    timings.raptor_ms = milliseconds(route_started) - rendering_total;
+    response["debugOutput"]["snapshotCoalesced"] = serde_json::json!(snapshot_stats.coalesced);
+    response["debugOutput"]["snapshotDiscardedAtFinish"] =
+        serde_json::json!(snapshot_stats.discarded_at_finish);
+    response["debugOutput"]["snapshotWorkerFailed"] = serde_json::json!(snapshot_stats.failed);
+    timings.raptor_ms = search_ms;
+    timings.snapshot_drain_ms = snapshot_stats.drain_ms;
     timings.metadata_ms = metadata_total;
     timings.response_build_ms = rendering_total;
     timings.query_total_ms = milliseconds(query_start);
     attach_query_timings(&mut response, &timings);
     if emit_routing_metrics {
+        let has_result = response_has_result(&response);
+        log_latency("complete", "raptor", timings.raptor_ms, has_result);
+        log_latency(
+            "complete",
+            "query_total",
+            timings.query_total_ms,
+            has_result,
+        );
         for (phase, ms) in [
             ("selection", timings.selection_ms),
             ("access", timings.access_ms),
@@ -898,6 +1106,7 @@ fn run_query_observed(
             ("raptor", timings.raptor_ms),
             ("metadata", timings.metadata_ms),
             ("response_build", timings.response_build_ms),
+            ("snapshot_drain", timings.snapshot_drain_ms),
             ("query_total", timings.query_total_ms),
         ] {
             catenary::observability::distribution(
@@ -1216,6 +1425,36 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
+    if args.benchmark_stdin {
+        // Offline, sequential worker using exactly the normal CLI query kernel.
+        web::block(move || -> Result<()> {
+            use std::io::{BufRead, Write};
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            writeln!(output, "{}", serde_json::json!({"ready": true}))?;
+            output.flush()?;
+            for line in stdin.lock().lines() {
+                let line = line?;
+                let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
+                    let request: Request = serde_json::from_str(&line)?;
+                    run_query(&router, request, database_url.as_deref(), &osr)
+                })();
+                let record = match result {
+                    Ok((response, timings)) => serde_json::json!({
+                        "response": response, "timings": timings,
+                    }),
+                    Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+                };
+                writeln!(output, "{record}")?;
+                output.flush()?;
+            }
+            Ok(())
+        })
+        .await
+        .context("benchmark CLI worker failed")??;
+        return Ok(());
+    }
     if let Some(path) = args.query {
         let timing_output = args.query_timings.clone();
         let request: Request = serde_json::from_slice(
@@ -1421,6 +1660,64 @@ mod tests {
     }
 
     #[test]
+    fn provisional_snapshots_include_presentation_metadata_but_defer_timing_and_geometry() {
+        let url = Some("postgresql://example.invalid/db");
+        assert!(ResponsePhase::Provisional.pending());
+        assert_eq!(ResponsePhase::Provisional.database_url(url), url);
+        assert!(!ResponsePhase::Provisional.include_timing());
+        assert!(ResponsePhase::Final.include_timing());
+        assert!(!ResponsePhase::Provisional.detailed(true));
+        assert!(!ResponsePhase::Final.pending());
+        assert_eq!(ResponsePhase::Final.database_url(url), url);
+        assert_eq!(ResponsePhase::Final.database_url(None), None);
+        assert!(ResponsePhase::Final.detailed(true));
+        assert!(!ResponsePhase::Final.detailed(false));
+    }
+
+    #[test]
+    fn routing_latency_sample_keeps_numeric_distance_and_latency_together() {
+        let sample = RoutingLatencySample {
+            event: "routing_latency",
+            service: "edelweiss",
+            region: "europe",
+            country: "CH",
+            transport: "websocket",
+            stage: "first_result",
+            phase: "raptor",
+            distance_km: 12.5,
+            latency_ms: 45.75,
+            arrive_by: false,
+            has_result: true,
+        };
+        let json = serde_json::to_value(sample).unwrap();
+        assert_eq!(json["distance_km"].as_f64(), Some(12.5));
+        assert_eq!(json["latency_ms"].as_f64(), Some(45.75));
+        assert_eq!(json["stage"], "first_result");
+        assert_eq!(json["phase"], "raptor");
+        assert_eq!(json["has_result"], true);
+        for field in ["from", "to", "lat", "lon", "request_id", "requestId"] {
+            assert!(json.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn first_result_metrics_ignore_empty_and_record_once_including_direct() {
+        let start = Instant::now();
+        let mut seen = false;
+        let empty = serde_json::json!({"itineraries": [], "direct": []});
+        let direct = serde_json::json!({"itineraries": [], "direct": [{}]});
+        let transit = serde_json::json!({"itineraries": [{}], "direct": []});
+        assert!(first_result_latency(&mut seen, response_has_result(&empty), start).is_none());
+        assert!(first_result_latency(&mut seen, response_has_result(&direct), start).is_some());
+        assert!(first_result_latency(&mut seen, response_has_result(&transit), start).is_none());
+        let mut another_query = false;
+        assert!(
+            first_result_latency(&mut another_query, response_has_result(&transit), start)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn query_timings_are_included_in_response_without_erasing_raptor_diagnostics() {
         let timings = QueryTimings {
             selection_ms: 1.0,
@@ -1431,6 +1728,7 @@ mod tests {
             raptor_ms: 625.0,
             metadata_ms: 8.0,
             response_build_ms: 20.0,
+            snapshot_drain_ms: 3.0,
             query_total_ms: 740.0,
         };
         let mut response = serde_json::json!({
@@ -1451,6 +1749,7 @@ mod tests {
             serde_json::to_value(&timings).unwrap()
         );
         assert_eq!(response["debugOutput"]["timings"]["raptor_ms"], 625.0);
+        assert_eq!(response["debugOutput"]["timings"]["snapshot_drain_ms"], 3.0);
         assert_eq!(
             response["debugOutput"]["timings"]["osr_parallel_wall_ms"],
             100.0

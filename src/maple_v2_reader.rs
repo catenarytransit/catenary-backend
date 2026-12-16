@@ -228,10 +228,9 @@ fn from_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> QueryR
         .map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))
 }
 
-// The stable view chooses unified columns for ready attempts and falls
-// back for old writers. A later contract migration can remove the fallback
-// in SQL without requiring another application rebuild. Preserve the stop
-// lookup anchor and include child stops even if spatial querying is disabled.
+// The unified stop table is the physical store after the November 28
+// retirement migration. Start from the indexed chateau/stop lookup, then
+// use the unified stop_id/feed/attempt index directly. No registry views.
 const STOP_SQL: &str = r#"
 WITH stop_keys AS MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, gtfs_id
@@ -241,7 +240,7 @@ WITH stop_keys AS MATERIALIZED (
 SELECT c.*
 FROM stop_keys k
 CROSS JOIN LATERAL (
-    SELECT c.* FROM gtfs.maple_v2_stop_columns_reader c
+    SELECT c.* FROM gtfs.maple_v2_stop_unified c
     WHERE c.stop_id = k.gtfs_id
       AND c.onestop_feed_id = k.onestop_feed_id
       AND c.attempt_id = k.attempt_id
@@ -253,9 +252,12 @@ const TRIP_STOPS_SQL: &str = r#"
 SELECT s.*
 FROM unnest($1::text[],$2::text[],$3::text[]) AS k(onestop_feed_id,attempt_id,structure_id)
 CROSS JOIN LATERAL (
-    SELECT s.* FROM gtfs.maple_v2_stop_metadata_reader s
+    SELECT s.onestop_feed_id, s.attempt_id, s.structure_id, s.stop_index,
+           s.stop_id, s.gtfs_stop_sequence, s.metadata
+    FROM gtfs.maple_v2_stop_unified s
     WHERE s.onestop_feed_id = k.onestop_feed_id
-      AND s.attempt_id = k.attempt_id AND s.structure_id = k.structure_id
+      AND s.attempt_id = k.attempt_id
+      AND s.structure_id = k.structure_id
     OFFSET 0
 ) s
 "#;
@@ -309,28 +311,36 @@ CROSS JOIN LATERAL (
 ) m
 "#;
 
-// Nearby already knows its direction patterns. Read their metadata once per
-// native stop batch using the (chateau, direction_pattern_id) index, rather
-// than probing the metadata heap for each timing variant. The explicit
-// boolean test keeps route membership as a hashed subplan (rather than
-// pulling up a correlated EXISTS into a repeated feed-wide route scan).
-// The caller intersects the result with the complete timing mapping keys
-// from the same repeatable-read snapshot.
+// Read the requested direction metadata from its physical index. Deduplicate
+// exact route keys before indexed route probes: neither a registry join nor a
+// chateau-wide route hash belongs on this hot path. The caller intersects the
+// result with the exact timing mapping keys in the same read-only snapshot.
 const NEARBY_DIRECTION_METADATA_SQL: &str = r#"
-SELECT im.onestop_feed_id, im.attempt_id, im.itinerary_pattern_id,
-       im.chateau, ARRAY[]::text[] AS trip_ids, im.trip_headsign,
-       im.trip_headsign_translations, im.shape_id, im.timezone,
-       im.route_id, im.direction_pattern_id, im.row_count
-FROM gtfs.itinerary_pattern_meta im
-WHERE im.chateau = $1
-  AND im.direction_pattern_id = ANY($2::text[])
-  AND ($3::text[] IS NULL OR im.route_id = ANY($3))
-  AND ((im.onestop_feed_id, im.attempt_id, im.route_id) IN (
-      SELECT r.onestop_feed_id, r.attempt_id, r.route_id
-      FROM gtfs.routes r
-      WHERE r.chateau = $1 AND r.route_type <> 200
-        AND (r.route_type <> ALL(ARRAY[0,1,3]::smallint[]) OR r.route_id <> ALL($4::text[]))
-  )) IS TRUE
+WITH candidates AS MATERIALIZED (
+    SELECT im.onestop_feed_id, im.attempt_id, im.itinerary_pattern_id,
+           im.chateau, ARRAY[]::text[] AS trip_ids, im.trip_headsign,
+           im.trip_headsign_translations, im.shape_id, im.timezone,
+           im.route_id, im.direction_pattern_id, im.row_count
+    FROM gtfs.itinerary_pattern_meta im
+    WHERE im.chateau = $1
+      AND im.direction_pattern_id = ANY($2::text[])
+      AND ($3::text[] IS NULL OR im.route_id = ANY($3))
+), route_keys AS MATERIALIZED (
+    SELECT DISTINCT onestop_feed_id, attempt_id, route_id FROM candidates
+), eligible_routes AS MATERIALIZED (
+    SELECT k.*
+    FROM route_keys k
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM gtfs.routes r
+        WHERE r.onestop_feed_id = k.onestop_feed_id
+          AND r.attempt_id = k.attempt_id AND r.route_id = k.route_id
+          AND r.chateau = $1 AND r.route_type <> 200
+          AND (r.route_type <> ALL(ARRAY[0,1,3]::smallint[]) OR r.route_id <> ALL($4::text[]))
+        LIMIT 1
+    ) r
+)
+SELECT c.* FROM candidates c
+JOIN eligible_routes USING (onestop_feed_id, attempt_id, route_id)
 "#;
 
 const LOOKUP_BATCH_SIZE: usize = 512;
@@ -380,31 +390,29 @@ pub async fn load_v2_stops(
     conn.build_transaction()
         .repeatable_read()
         .read_only()
-        .run::<_, diesel::result::Error, _>(|conn| {
-            Box::pin(async move {
-                diesel::sql_query("SET LOCAL statement_timeout = '10s'")
+        .run::<_, diesel::result::Error, _>(async move |conn| {
+            diesel::sql_query("SET LOCAL statement_timeout = '10s'")
+                .execute(conn)
+                .await?;
+            // These indexed, short-lived nearby queries do not benefit
+            // from compiling a fresh high-cost plan for every request.
+            // Keep this setting local to the native nearby transaction.
+            if nearby && directions.is_some() {
+                diesel::sql_query("SET LOCAL jit = off")
                     .execute(conn)
                     .await?;
-                // These indexed, short-lived nearby queries do not benefit
-                // from compiling a fresh high-cost plan for every request.
-                // Keep this setting local to the native nearby transaction.
-                if nearby && directions.is_some() {
-                    diesel::sql_query("SET LOCAL jit = off")
-                        .execute(conn)
-                        .await?;
-                }
-                load_v2_stops_inner(
-                    conn,
-                    chateau,
-                    stops,
-                    patterns,
-                    directions,
-                    routes,
-                    excluded_local,
-                    nearby,
-                )
-                .await
-            })
+            }
+            load_v2_stops_inner(
+                conn,
+                chateau,
+                stops,
+                patterns,
+                directions,
+                routes,
+                excluded_local,
+                nearby,
+            )
+            .await
         })
         .await
 }
@@ -617,7 +625,8 @@ const TRIP_SQL: &str = r#"
 SELECT t.* FROM gtfs.itinerary_pattern_meta m
 CROSS JOIN LATERAL (
     SELECT t.* FROM gtfs.maple_v2_trip_major t
-    WHERE t.onestop_feed_id=m.onestop_feed_id AND t.attempt_id=m.attempt_id
+    WHERE t.onestop_feed_id=m.onestop_feed_id
+      AND t.attempt_id=m.attempt_id
       AND t.itinerary_pattern_id=m.itinerary_pattern_id OFFSET 0
 ) t
 WHERE m.chateau=$1 AND m.itinerary_pattern_id=ANY($2)
@@ -730,21 +739,38 @@ mod tests {
     use super::*;
     #[test]
     fn staged_queries_keep_composite_index_anchors() {
-        assert!(STOP_SQL.contains("gtfs.maple_v2_stop_columns_reader"));
+        for sql in [
+            STOP_SQL,
+            TRIP_STOPS_SQL,
+            TIMING_KEYS_SQL,
+            METADATA_SQL,
+            NEARBY_DIRECTION_METADATA_SQL,
+            TRIP_SQL,
+        ] {
+            assert!(!sql.contains("gtfs.source_"));
+            assert!(!sql.contains("_reader"));
+        }
+        assert!(STOP_SQL.contains("gtfs.maple_v2_stop_unified"));
         assert!(STOP_SQL.contains("c.stop_id = k.gtfs_id"));
         assert!(STOP_SQL.contains("c.onestop_feed_id = k.onestop_feed_id"));
         assert!(STOP_SQL.contains("c.attempt_id = k.attempt_id"));
         assert_eq!(STOP_SQL.matches("OFFSET 0").count(), 1);
         assert!(!STOP_SQL.contains("maple_v2_trip_major"));
         assert!(!STOP_SQL.contains("jsonb_agg"));
-        assert!(TRIP_STOPS_SQL.contains("gtfs.maple_v2_stop_metadata_reader"));
-        assert!(TRIP_STOPS_SQL.contains("s.onestop_feed_id = k.onestop_feed_id"));
-        assert!(TRIP_STOPS_SQL.contains("s.attempt_id = k.attempt_id"));
+        assert!(TRIP_STOPS_SQL.contains("gtfs.maple_v2_stop_unified"));
         assert!(TRIP_STOPS_SQL.contains("s.structure_id = k.structure_id"));
+        assert!(!TRIP_STOPS_SQL.contains("payload"));
         assert!(TIMING_KEYS_SQL.contains("t.structure_id = k.structure_id"));
+        assert!(TIMING_KEYS_SQL.contains("t.onestop_feed_id = k.onestop_feed_id"));
+        assert!(TIMING_KEYS_SQL.contains("t.attempt_id = k.attempt_id"));
         assert!(!TIMING_KEYS_SQL.contains("payload"));
         assert!(METADATA_SQL.contains("im.itinerary_pattern_id = k.itinerary_pattern_id"));
+        assert!(METADATA_SQL.contains("im.onestop_feed_id = k.onestop_feed_id"));
         assert!(METADATA_SQL.contains("im.attempt_id = k.attempt_id"));
+        assert!(METADATA_SQL.contains("r.onestop_feed_id = im.onestop_feed_id"));
+        assert!(METADATA_SQL.contains("r.attempt_id = im.attempt_id"));
+        assert!(TRIP_SQL.contains("t.onestop_feed_id=m.onestop_feed_id"));
+        assert!(TRIP_SQL.contains("t.attempt_id=m.attempt_id"));
         assert!(METADATA_SQL.contains("ARRAY[]::text[] AS trip_ids"));
         assert!(METADATA_SQL.contains("r.route_type <> 200"));
         assert!(!METADATA_SQL.contains("jsonb_agg"));
@@ -752,23 +778,16 @@ mod tests {
 
     #[test]
     fn nearby_metadata_uses_direction_index_and_complete_route_keys() {
-        assert!(
-            NEARBY_DIRECTION_METADATA_SQL.contains("im.direction_pattern_id = ANY($2::text[])")
-        );
-        assert!(
-            NEARBY_DIRECTION_METADATA_SQL
-                .contains("(im.onestop_feed_id, im.attempt_id, im.route_id) IN")
-        );
-        assert!(
-            NEARBY_DIRECTION_METADATA_SQL
-                .contains("SELECT r.onestop_feed_id, r.attempt_id, r.route_id")
-        );
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains(")) IS TRUE"));
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.route_type <> 200"));
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("r.route_id <> ALL($4::text[])"));
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("im.route_id = ANY($3)"));
-        assert!(NEARBY_DIRECTION_METADATA_SQL.contains("ARRAY[]::text[] AS trip_ids"));
-        assert!(!NEARBY_DIRECTION_METADATA_SQL.contains("CROSS JOIN LATERAL"));
+        let sql = NEARBY_DIRECTION_METADATA_SQL;
+        assert!(sql.contains("im.direction_pattern_id = ANY($2::text[])"));
+        assert!(sql.contains("route_keys AS MATERIALIZED"));
+        assert!(sql.contains("r.onestop_feed_id = k.onestop_feed_id"));
+        assert!(sql.contains("r.attempt_id = k.attempt_id"));
+        assert!(sql.contains("r.route_type <> 200"));
+        assert!(sql.contains("r.route_id <> ALL($4::text[])"));
+        assert!(sql.contains("im.route_id = ANY($3)"));
+        assert!(sql.contains("ARRAY[]::text[] AS trip_ids"));
+        assert!(sql.contains("CROSS JOIN LATERAL"));
     }
 
     // Exercise the actual SQL constants against isolated PostgreSQL temp
@@ -810,6 +829,7 @@ mod tests {
                 ('f','a','missing-route','c','missing','d'),
                 ('f','a','foreign-route','c','foreign','d'),
                 ('f','a','wrong-chateau','other-c','rail','d');
+
         "#).unwrap();
 
         let keys: Vec<Key> = vec![

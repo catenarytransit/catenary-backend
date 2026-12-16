@@ -7,7 +7,6 @@ use catenary::schema::gtfs::{in_progress_static_ingests, ingested_static, shapes
 use diesel::dsl::exists;
 use diesel::prelude::*;
 use diesel::sql_types::Text;
-use diesel_async::scoped_futures::ScopedFutureExt;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::error::Error;
 
@@ -86,7 +85,9 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
         .select(IngestedStatic::as_select())
         .load::<IngestedStatic>(&mut conn)
         .await?;
-    let today = catenary_time::utc_now().naive_utc().date();
+    let today = jiff::tz::Offset::UTC
+        .to_datetime(jiff::Timestamp::now())
+        .date();
     let Some(plan) = assign_production_tables::successful_cleanup_plan(feed_id, &attempts, today)
     else {
         println!("Skipping {feed_id}: no completed production schedule or assignment pending");
@@ -109,11 +110,13 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
     let mut retired = 0;
     for obsolete in &plan.obsolete_attempts {
         if diesel::select(exists(
-            catenary::schema::gtfs::rail_shape_segments::table
-                .filter(catenary::schema::gtfs::rail_shape_segments::onestop_feed_id.eq(feed_id))
-                .filter(catenary::schema::gtfs::rail_shape_segments::attempt_id.eq(obsolete))
-                .filter(catenary::schema::gtfs::rail_shape_segments::allowed_spatial_query.eq(true)),
-        )).get_result::<bool>(&mut conn).await?
+            catenary::schema::gtfs::rail_map_corridors::table
+                .filter(catenary::schema::gtfs::rail_map_corridors::onestop_feed_id.eq(feed_id))
+                .filter(catenary::schema::gtfs::rail_map_corridors::attempt_id.eq(obsolete))
+                .filter(catenary::schema::gtfs::rail_map_corridors::allowed_spatial_query.eq(true)),
+        ))
+        .get_result::<bool>(&mut conn)
+        .await?
             || has_active_stops(&mut conn, feed_id, obsolete).await?
             || diesel::select(exists(
                 shapes::table
@@ -137,13 +140,10 @@ async fn cleanup_feed(feed_id: &str, dry_run: bool) -> Result<usize, CleanupErro
             let obsolete = obsolete.as_str();
             // Recheck and lock both ingestion records, then delete atomically
             // on the same session holding the advisory lock.
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                async move {
-                    require_completed_production(conn, feed_id, current).await?;
-                    require_completed_production(conn, feed_id, obsolete).await?;
-                    cleanup::delete_attempt_objects_on_connection(conn, feed_id, obsolete).await
-                }
-                .scope_boxed()
+            conn.transaction::<_, diesel::result::Error, _>(async move |conn| {
+                require_completed_production(conn, feed_id, current).await?;
+                require_completed_production(conn, feed_id, obsolete).await?;
+                cleanup::delete_attempt_objects_on_connection(conn, feed_id, obsolete).await
             })
             .await?;
         }

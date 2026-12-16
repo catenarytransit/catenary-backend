@@ -26,6 +26,13 @@ pub struct Coordinates {
     pub lon: f64,
 }
 
+impl Coordinates {
+    /// Great-circle distance between valid geographic coordinates, in meters.
+    pub fn haversine_distance_meters(self, other: Self) -> f64 {
+        haversine_meters(self.lat, self.lon, other.lat, other.lon)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RouterSettings {
     pub data_dir: PathBuf,
@@ -67,6 +74,8 @@ pub struct TransitRegion {
     geometry: Vec<geo::Geometry<f64>>,
     countries: Vec<String>,
     pub timetable: MappedTimetable,
+    /// Pinned generation path, also used by realtime identity loading.
+    pub timetable_path: PathBuf,
     /// Immutable, region-wide RAM realtime snapshot. A query pins one Arc
     /// before RAPTOR/PONG scanning; replacement cannot change its view.
     pub realtime: RwLock<Option<Arc<RegionRealtimeSnapshot>>>,
@@ -364,7 +373,8 @@ impl Router {
             for piece in pieces {
                 geometries.extend(polygon_geometries(GeoJson::from_str(&piece.to_string())?)?);
             }
-            let path = regions.timetable_path(routing_config, &region.id, None)?;
+            let configured_path = regions.timetable_path(routing_config, &region.id, None)?;
+            let path = crate::routing_common::timetable_mmap::resolve_published(&configured_path)?;
             eprintln!(
                 "Edelweiss startup: region {}: geometry loaded in {:.3}s; mapping and validating timetable {}",
                 region.id,
@@ -488,6 +498,7 @@ impl Router {
                 geometry: geometries,
                 countries: region.countries.clone(),
                 timetable,
+                timetable_path: path,
                 realtime: RwLock::new(None),
                 metadata,
                 lower_bound_topology,
@@ -651,6 +662,7 @@ impl Router {
             egress,
             direct_walk_seconds,
             u16::MAX,
+            1.2,
         )
     }
 
@@ -662,8 +674,11 @@ impl Router {
         egress: Vec<WalkingEndpoint>,
         direct_walk_seconds: Option<u32>,
         allowed_modes: u16,
+        pedestrian_speed: f32,
     ) -> Result<RoutingResponse> {
-        let tt = self.timetable_for(&selection.transit_region)?;
+        let tt = self
+            .timetable_for(&selection.transit_region)?
+            .with_pedestrian_speed(pedestrian_speed);
         let (journeys, raptor_stats) = raptor_query::route_with_stats(
             &tt,
             &Query {
@@ -730,6 +745,7 @@ impl Router {
             arrive_by,
             options,
             u16::MAX,
+            1.2,
             control,
             observer,
         )
@@ -745,10 +761,13 @@ impl Router {
         arrive_by: bool,
         options: ProfileOptions,
         allowed_modes: u16,
+        pedestrian_speed: f32,
         control: &pong::PongControl<'_>,
         observer: &mut pong::PongObserver<'_>,
     ) -> Result<RoutingResponse> {
-        let tt = self.timetable_for(&selection.transit_region)?;
+        let tt = self
+            .timetable_for(&selection.transit_region)?
+            .with_pedestrian_speed(pedestrian_speed);
         let precomputed = self
             .transit
             .iter()
@@ -795,6 +814,7 @@ impl Router {
             egress,
             direct_walk_seconds,
             u16::MAX,
+            1.2,
         )
     }
 
@@ -806,8 +826,11 @@ impl Router {
         egress: Vec<WalkingEndpoint>,
         direct_walk_seconds: Option<u32>,
         allowed_modes: u16,
+        pedestrian_speed: f32,
     ) -> Result<RoutingResponse> {
-        let tt = self.timetable_for(&selection.transit_region)?;
+        let tt = self
+            .timetable_for(&selection.transit_region)?
+            .with_pedestrian_speed(pedestrian_speed);
         let (journeys, raptor_stats) = raptor_arrive_by::route_arrive_by_with_stats(
             &tt,
             &Query {
@@ -887,6 +910,33 @@ mod tests {
 
     fn rectangle(west: f64, south: f64, east: f64, north: f64) -> geo::Geometry<f64> {
         geo::Geometry::Polygon(geo::Rect::new((west, south), (east, north)).to_polygon())
+    }
+
+    #[test]
+    fn haversine_distance_handles_coincident_antimeridian_and_antipodal_points() {
+        let origin = Coordinates { lat: 0.0, lon: 0.0 };
+        let one_degree = Coordinates { lat: 0.0, lon: 1.0 };
+        assert_eq!(origin.haversine_distance_meters(origin), 0.0);
+        let distance = origin.haversine_distance_meters(one_degree);
+        assert!((distance - 111_194.9266).abs() < 0.01);
+        assert!((distance - one_degree.haversine_distance_meters(origin)).abs() < 0.01);
+        let west = Coordinates {
+            lat: 0.0,
+            lon: -179.5,
+        };
+        let east = Coordinates {
+            lat: 0.0,
+            lon: 179.5,
+        };
+        assert!((west.haversine_distance_meters(east) - distance).abs() < 0.01);
+        let antipode = Coordinates {
+            lat: 0.0,
+            lon: 180.0,
+        };
+        assert!(
+            (origin.haversine_distance_meters(antipode) - std::f64::consts::PI * 6_371_000.0).abs()
+                < 0.01
+        );
     }
 
     #[test]

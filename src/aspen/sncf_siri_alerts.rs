@@ -75,12 +75,13 @@ pub async fn fetch_alerts(
     let matching_trips = if query_train_numbers.is_empty() {
         Vec::new()
     } else {
-        catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+        catenary::models::CompressedTrip::query()
             .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq("sncf"))
             .filter(
                 catenary::schema::gtfs::trips_compressed::dsl::trip_short_name
                     .eq_any(&query_train_numbers),
             )
+            .select(catenary::models::CompressedTrip::as_select())
             .load::<catenary::models::CompressedTrip>(conn)
             .await?
     };

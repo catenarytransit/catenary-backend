@@ -1,0 +1,2 @@
+# CREATE/DROP INDEX CONCURRENTLY must not run inside a transaction.
+run_in_transaction = false

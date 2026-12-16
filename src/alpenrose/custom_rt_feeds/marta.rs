@@ -8,7 +8,6 @@ pub async fn fetch_marta_data(
         catenary::etcd_cache::EtcdCache<catenary::RealtimeFeedMetadataEtcd>,
     >,
     feed_id: &str,
-    client: &reqwest::Client,
     converter: &marta_gtfs_rt::MartaGtfsRt,
     assignment: &RealtimeFeedFetch,
 ) {
@@ -42,39 +41,35 @@ pub async fn fetch_marta_data(
         return;
     };
 
-    // Fetch with Alpenrose's client so API-key selection and network policy stay centralized,
-    // then hand the decoded rows to marta-gtfs-rt's stateful matcher/converter.
-    let response = match client
-        .get(marta_gtfs_rt::MARTA_RAIL_REALTIME_URL)
-        .query(&[("apiKey", api_key.as_str())])
-        .send()
+    // The converter takes reqwest 0.12, while Alpenrose uses 0.13 elsewhere.
+    static CLIENT: tokio::sync::OnceCell<reqwest_marta::Client> = tokio::sync::OnceCell::const_new();
+    let client = match CLIENT
+        .get_or_try_init(|| async {
+            reqwest_marta::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+        })
         .await
     {
-        Ok(response) => response,
+        Ok(client) => client,
         Err(e) => {
-            eprintln!("{}: failed to fetch MARTA realtime data: {}", feed_id, e);
+            eprintln!("{feed_id}: failed to build MARTA client: {e}");
             return;
         }
     };
 
-    let http_status = response.status().as_u16();
-    if !response.status().is_success() {
-        eprintln!(
-            "{}: MARTA realtime endpoint returned HTTP {}",
-            feed_id, http_status
-        );
-        return;
-    }
-
-    let rows = match response.json::<Vec<marta_gtfs_rt::MartaTrainRow>>().await {
-        Ok(rows) => rows,
+    // fetch joins arrivals with rail consists. Offline process_rows skips that lookup.
+    let realtime = match converter.fetch(client, api_key.as_str()).await {
+        Ok(realtime) => realtime,
         Err(e) => {
-            eprintln!("{}: failed to decode MARTA realtime JSON: {}", feed_id, e);
+            eprintln!("{feed_id}: failed to fetch MARTA realtime data: {e}");
             return;
         }
     };
 
-    let realtime = converter.process_rows(rows);
+    // The converter returns decoded feeds on success without exposing the HTTP status.
+    let http_status = reqwest_marta::StatusCode::OK.as_u16();
     let aspen_client =
         match catenary::aspen::lib::spawn_aspen_client_from_ip(&worker_metadata.socket).await {
             Ok(client) => client,

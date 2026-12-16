@@ -2,7 +2,6 @@
 // Catenary Transit Initiatives
 // Attribution cannot be removed
 
-use chrono::Utc;
 use compact_str::CompactString;
 use diesel::pg::Pg;
 use diesel::prelude::*;
@@ -85,12 +84,11 @@ pub struct ItineraryPatternMeta {
     pub row_count: i32,
 }
 
-#[derive(Queryable, Selectable, Insertable, Clone, Serialize, Deserialize, Debug)]
+// Public trip row: chateau and public IDs are sufficient for readers.
+#[derive(Queryable, Selectable, Clone, Serialize, Deserialize, Debug)]
 #[diesel(table_name = crate::schema::gtfs::trips_compressed)]
 pub struct CompressedTrip {
-    pub onestop_feed_id: String,
     pub trip_id: String,
-    pub attempt_id: String,
     pub service_id: CompactString,
     pub trip_short_name: Option<CompactString>,
     pub direction_id: Option<bool>,
@@ -105,9 +103,40 @@ pub struct CompressedTrip {
     pub start_time: u32,
 }
 
+impl CompressedTrip {
+    /// Read only the physical trip table; no source registry lookup.
+    pub fn query() -> crate::schema::gtfs::trips_compressed::table {
+        crate::schema::gtfs::trips_compressed::table
+    }
+}
+
+#[cfg(test)]
+mod compressed_trip_read_tests {
+    use super::*;
+    #[test]
+    fn public_trip_projection_has_no_ingestion_provenance() {
+        use crate::schema::gtfs::trips_compressed as t;
+        let query = CompressedTrip::query()
+            .filter(t::chateau.eq("test"))
+            .filter(t::trip_id.eq("trip"))
+            .select(CompressedTrip::as_select());
+        let sql = diesel::debug_query::<Pg, _>(&query).to_string();
+        assert!(sql.contains("\"gtfs\".\"trips_compressed\""));
+        for forbidden in [
+            "source_registry",
+            "source_id",
+            "onestop_feed_id",
+            "attempt_id",
+            " JOIN ",
+        ] {
+            assert!(!sql.contains(forbidden), "{sql}");
+        }
+    }
+}
+
 #[derive(Queryable, Selectable, Insertable, Clone)]
-#[diesel(table_name = crate::schema::gtfs::rail_shape_segments)]
-pub struct RailShapeSegment {
+#[diesel(table_name = crate::schema::gtfs::rail_map_corridors)]
+pub struct RailMapCorridor {
     pub onestop_feed_id: String,
     pub attempt_id: String,
     pub chateau: String,
@@ -118,6 +147,8 @@ pub struct RailShapeSegment {
     pub agency_id: Option<String>,
     pub route_type: i16,
     pub routes: Vec<Option<String>>,
+    pub route_members: serde_json::Value,
+    pub source_shape_ids: Vec<Option<String>>,
     pub route_label: Option<String>,
     pub color: Option<String>,
     pub text_color: Option<String>,
@@ -250,8 +281,8 @@ pub struct IngestedStatic {
     pub ingestion_errored: bool,
     pub production: bool,
     pub deleted: bool,
-    pub feed_expiration_date: Option<chrono::NaiveDate>,
-    pub feed_start_date: Option<chrono::NaiveDate>,
+    pub feed_expiration_date: Option<jiff::civil::Date>,
+    pub feed_start_date: Option<jiff::civil::Date>,
     pub ingestion_version: i32,
     pub default_lang: Option<String>,
     pub languages_avaliable: Vec<Option<String>>,
@@ -279,7 +310,7 @@ pub struct BasicVehicleHistory {
     pub vehicle_label: String,
     pub trip_id: String,
     pub block_id: Option<String>,
-    pub operation_date: chrono::NaiveDate,
+    pub operation_date: jiff::civil::Date,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone, Serialize, Deserialize)]
@@ -401,8 +432,8 @@ pub struct Calendar {
     pub friday: bool,
     pub saturday: bool,
     pub sunday: bool,
-    pub gtfs_start_date: chrono::NaiveDate,
-    pub gtfs_end_date: chrono::NaiveDate,
+    pub gtfs_start_date: jiff::civil::Date,
+    pub gtfs_end_date: jiff::civil::Date,
     pub chateau: String,
 }
 
@@ -413,7 +444,7 @@ pub struct CalendarDate {
     pub onestop_feed_id: String,
     pub attempt_id: String,
     pub service_id: String,
-    pub gtfs_date: chrono::NaiveDate,
+    pub gtfs_date: jiff::civil::Date,
     /// 1 = added
     /// 2 = removed
     pub exception_type: i16,
@@ -427,8 +458,8 @@ pub struct FeedInfo {
     pub feed_publisher_name: String,
     pub feed_publisher_url: String,
     pub feed_lang: String,
-    pub feed_start_date: Option<chrono::NaiveDate>,
-    pub feed_end_date: Option<chrono::NaiveDate>,
+    pub feed_start_date: Option<jiff::civil::Date>,
+    pub feed_end_date: Option<jiff::civil::Date>,
     pub feed_version: Option<String>,
     pub chateau: String,
     pub default_lang: Option<String>,
@@ -532,7 +563,7 @@ pub struct TileStorage {
     pub x: i32,
     pub y: i32,
     pub mvt_data: Vec<u8>,
-    pub added_time: chrono::DateTime<chrono::Utc>,
+    pub added_time: jiff::Timestamp,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone, Serialize, Deserialize)]
@@ -579,7 +610,7 @@ pub struct OsmStationImport {
     pub import_id: i32,
     pub file_name: String,
     pub file_hash: String,
-    pub imported_at: chrono::DateTime<chrono::Utc>,
+    pub imported_at: jiff::Timestamp,
     pub station_count: i32,
 }
 
@@ -664,8 +695,8 @@ pub struct OsmStationRankedInsert {
 #[diesel(table_name = crate::schema::gtfs::osm_stations_ranking_runs)]
 pub struct OsmStationsRankingRunInsert {
     pub run_id: i32,
-    pub time_start: chrono::DateTime<chrono::Utc>,
-    pub time_end: Option<chrono::DateTime<chrono::Utc>>,
+    pub time_start: jiff::Timestamp,
+    pub time_end: Option<jiff::Timestamp>,
     pub allowed_spatial_query: bool,
 }
 

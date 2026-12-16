@@ -17,17 +17,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub type StopDataResult = (
-    String,                                                       // chateau_id
-    BTreeMap<String, Vec<catenary::models::ItineraryPatternRow>>, // itins_btreemap
-    BTreeMap<String, catenary::models::ItineraryPatternMeta>,     // itin_meta_btreemap
-    BTreeMap<String, catenary::models::DirectionPatternMeta>,     // direction_meta_btreemap
-    BTreeMap<String, catenary::models::CompressedTrip>,           // trip_compressed_btreemap
-    BTreeMap<String, Vec<catenary::models::DirectionPatternRow>>, // direction_rows_for_chateau
-    BTreeMap<String, catenary::models::Route>,                    // routes_btreemap
-    BTreeMap<String, catenary::models::Agency>,                   // agencies_btreemap
-    BTreeMap<EcoString, String>,                                  // shape_polyline_for_chateau
-    Vec<catenary::models::Calendar>,                              // calendar
-    Vec<catenary::models::CalendarDate>,                          // calendar_dates
+    String,                                                                    // chateau_id
+    BTreeMap<String, Vec<catenary::models::ItineraryPatternRow>>,              // itins_btreemap
+    BTreeMap<String, catenary::models::ItineraryPatternMeta>,                  // itin_meta_btreemap
+    BTreeMap<String, catenary::models::DirectionPatternMeta>, // direction_meta_btreemap
+    BTreeMap<String, catenary::models::CompressedTrip>,       // trip_compressed_btreemap
+    BTreeMap<String, Vec<catenary::departures_shared::DepartureDirectionRow>>, // direction_rows_for_chateau
+    BTreeMap<String, catenary::models::Route>,                                 // routes_btreemap
+    BTreeMap<String, catenary::models::Agency>,                                // agencies_btreemap
+    BTreeMap<EcoString, String>,         // shape_polyline_for_chateau
+    Vec<catenary::models::Calendar>,     // calendar
+    Vec<catenary::models::CalendarDate>, // calendar_dates
 );
 
 pub async fn fetch_stop_data_for_chateau(
@@ -64,14 +64,22 @@ pub async fn fetch_stop_data_for_chateau(
         // Case B: Infer directions from stops (V2 Logic)
         // We fetch direction_pattern for these stops to see what directions serve them.
         let distinct_directions: Vec<String> =
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id.clone()))
-                .filter(catenary::schema::gtfs::direction_pattern::stop_id.eq_any(&stop_ids))
-                .select(catenary::schema::gtfs::direction_pattern::direction_pattern_id)
-                .distinct()
-                .load::<String>(&mut conn)
-                .await
-                .unwrap_or_default();
+            catenary::departures_shared::load_departure_direction_rows(
+                &mut conn,
+                &chateau_id,
+                None,
+                Some(&stop_ids),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Spruce directions failed for {chateau_id}: {e}");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|row| row.direction_pattern_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
         if distinct_directions.is_empty() {
             return (
@@ -212,18 +220,17 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_rows_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern::dsl::direction_pattern
-                .filter(
-                    catenary::schema::gtfs::direction_pattern::chateau.eq(chateau_id_clone_rows),
-                )
-                .filter(
-                    catenary::schema::gtfs::direction_pattern::direction_pattern_id
-                        .eq_any(&direction_ids_clone2),
-                )
-                .select(catenary::models::DirectionPatternRow::as_select())
-                .load::<catenary::models::DirectionPatternRow>(&mut conn)
-                .await
-                .unwrap_or_default()
+            catenary::departures_shared::load_departure_direction_rows(
+                &mut conn,
+                &chateau_id_clone_rows,
+                Some(&direction_ids_clone2),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("Spruce direction rows failed for {chateau_id_clone_rows}: {e}");
+                Vec::new()
+            })
         };
 
         let routes_task = async {
@@ -309,7 +316,7 @@ pub async fn fetch_stop_data_for_chateau(
         }
 
         let mut direction_rows_for_chateau =
-            BTreeMap::<String, Vec<catenary::models::DirectionPatternRow>>::new();
+            BTreeMap::<String, Vec<catenary::departures_shared::DepartureDirectionRow>>::new();
         for direction_row in direction_rows {
             let entry = direction_rows_for_chateau
                 .entry(direction_row.direction_pattern_id.clone())
@@ -457,7 +464,7 @@ pub async fn fetch_stop_data_for_chateau(
 
                 async move {
                     let mut conn = pool.get().await.unwrap();
-                    let mut query = catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+                    let mut query = catenary::models::CompressedTrip::query()
                         .into_boxed()
                         .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau))
                         .filter(
@@ -490,7 +497,7 @@ pub async fn fetch_stop_data_for_chateau(
             results.into_iter().flatten().collect::<Vec<_>>()
         } else {
             let mut conn2 = pool_for_schedule.get().await.unwrap();
-            let mut query = catenary::schema::gtfs::trips_compressed::dsl::trips_compressed
+            let mut query = catenary::models::CompressedTrip::query()
                 .into_boxed()
                 .filter(
                     catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_id_clone2.clone()),
@@ -618,11 +625,11 @@ pub struct ValidTripSet {
     pub frequencies: Option<Vec<gtfs_structures::Frequency>>,
     pub trip_service_date: NaiveDate,
     pub itinerary_options: Arc<Vec<ItinOption>>,
-    pub reference_start_of_service_date: chrono::DateTime<catenary_time::Tz>,
+    pub reference_start_of_service_date: chrono::DateTime<catenary::time_compat::Tz>,
     pub itinerary_pattern_id: String,
     pub direction_pattern_id: String,
     pub route_id: CompactString,
-    pub timezone: Option<catenary_time::Tz>,
+    pub timezone: Option<catenary::time_compat::Tz>,
     pub trip_start_time: u32,
     pub trip_short_name: Option<CompactString>,
     pub service_id: CompactString,

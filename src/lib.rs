@@ -32,6 +32,8 @@
 )]
 #![recursion_limit = "4096"]
 
+extern crate self as catenary;
+
 #[macro_use]
 extern crate diesel_derive_newtype;
 
@@ -42,6 +44,7 @@ pub mod formation_v1;
 pub mod nearby_departures;
 pub mod observability;
 pub mod sbb_formation_types;
+pub mod time_compat;
 #[macro_use]
 extern crate serde;
 
@@ -65,6 +68,7 @@ pub mod postgres_tools;
 pub mod response_size;
 pub mod santa_cruz;
 pub mod schema;
+pub mod source_writers;
 pub mod validate_gtfs_rt;
 pub use crate::aspen::lib::RealtimeFeedMetadataEtcd;
 pub mod custom_alerts;
@@ -501,17 +505,66 @@ pub fn is_null_island(x: f64, y: f64) -> bool {
     x.abs() < 0.1 && y.abs() < 0.1
 }
 
+/// Valid geographic coordinates for static GTFS geometry (longitude, latitude).
+/// Some feeds use (-1, -1) as a missing-coordinate sentinel, with small
+/// perturbations from coordinate processing. Require both axes to match so
+/// valid points on the -1 degree meridian or parallel are not discarded.
+pub fn is_valid_gtfs_coordinate(lon: f64, lat: f64) -> bool {
+    const NEGATIVE_ONE_TOLERANCE: f64 = 0.001;
+    lon.is_finite()
+        && lat.is_finite()
+        && lon.abs() <= 180.0
+        && lat.abs() <= 90.0
+        && !is_null_island(lon, lat)
+        && !((lon + 1.0).abs() <= NEGATIVE_ONE_TOLERANCE
+            && (lat + 1.0).abs() <= NEGATIVE_ONE_TOLERANCE)
+}
+
+#[cfg(test)]
+mod gtfs_coordinate_tests {
+    use super::is_valid_gtfs_coordinate;
+
+    #[test]
+    fn rejects_placeholder_pairs_and_invalid_coordinates() {
+        for (lon, lat) in [
+            (0.0, 0.0),
+            (0.0003, -0.0002),
+            (-1.0, -1.0),
+            (-1.0000975, -0.9996776),
+            (-0.9996776, -1.0000975),
+            (-0.9995, -1.0005),
+            (f64::NAN, 34.0),
+            (0.0, f64::INFINITY),
+            (181.0, 34.0),
+            (1.0, -91.0),
+        ] {
+            assert!(!is_valid_gtfs_coordinate(lon, lat), "{lon}, {lat}");
+        }
+    }
+
+    #[test]
+    fn retains_real_coordinates_on_zero_and_negative_one_axes() {
+        for (lon, lat) in [
+            (0.0, 51.48),
+            (-1.0, 51.0),
+            (36.8, -1.0),
+            (37.0, 0.0),
+            (-1.01, -1.0),
+            (-1.0, -0.99),
+            (-118.25, 34.05),
+        ] {
+            assert!(is_valid_gtfs_coordinate(lon, lat), "{lon}, {lat}");
+        }
+    }
+}
+
 pub fn contains_rail_or_metro_lines(gtfs: &gtfs_structures::Gtfs) -> bool {
     let mut answer = false;
 
     for route in gtfs.routes.values() {
         let is_rail_line = matches!(
-            route.route_type,
-            RouteType::Tramway
-                | RouteType::Subway
-                | RouteType::Rail
-                | RouteType::CableCar
-                | RouteType::Funicular
+            enum_to_int::route_type_to_int(&route.route_type),
+            0 | 1 | 2 | 5 | 7
         );
 
         if is_rail_line {
@@ -573,8 +626,8 @@ pub fn make_calendar_structure_from_pg_single_chateau(
                 id: calendar.service_id.clone(),
                 general_calendar: Some(GeneralCalendar {
                     days: make_weekdays(&calendar),
-                    start_date: calendar.gtfs_start_date,
-                    end_date: calendar.gtfs_end_date,
+                    start_date: gtfs_date_to_chrono(calendar.gtfs_start_date),
+                    end_date: gtfs_date_to_chrono(calendar.gtfs_end_date),
                 }),
                 exceptions: None,
             },
@@ -593,10 +646,13 @@ pub fn make_calendar_structure_from_pg_single_chateau(
                 let mut calendar_unified = oe.get_mut();
 
                 if let Some(entry) = &mut calendar_unified.exceptions {
-                    entry.insert(calendar_date.gtfs_date, exception_number);
+                    entry.insert(
+                        gtfs_date_to_chrono(calendar_date.gtfs_date),
+                        exception_number,
+                    );
                 } else {
                     calendar_unified.exceptions = Some(BTreeMap::from_iter([(
-                        calendar_date.gtfs_date,
+                        gtfs_date_to_chrono(calendar_date.gtfs_date),
                         exception_number,
                     )]));
                 }
@@ -618,7 +674,7 @@ impl CalendarUnified {
             id: x.service_id.clone(),
             general_calendar: None,
             exceptions: Some(std::collections::BTreeMap::from_iter([(
-                x.gtfs_date,
+                gtfs_date_to_chrono(x.gtfs_date),
                 match x.exception_type {
                     1 => gtfs_structures::Exception::Added,
                     2 => gtfs_structures::Exception::Deleted,
@@ -632,7 +688,7 @@ impl CalendarUnified {
 pub struct TripToFindScheduleFor {
     pub trip_id: String,
     pub chateau: String,
-    pub timezone: catenary_time::Tz,
+    pub timezone: catenary::time_compat::Tz,
     pub time_since_start_of_service_date: chrono::Duration,
     pub frequency: Option<Vec<gtfs_structures::Frequency>>,
     pub itinerary_id: String,
@@ -645,7 +701,10 @@ pub fn find_service_ranges(
     input_time: chrono::DateTime<chrono::Utc>,
     back_duration: chrono::Duration,
     forward_duration: chrono::Duration,
-) -> Vec<(chrono::NaiveDate, chrono::DateTime<catenary_time::Tz>)> {
+) -> Vec<(
+    chrono::NaiveDate,
+    chrono::DateTime<catenary::time_compat::Tz>,
+)> {
     let start_chrono = input_time - back_duration;
 
     let additional_lookback = match &trip_instance.frequency {
@@ -701,7 +760,10 @@ pub fn find_service_ranges(
 
             (*nd, starting_time)
         })
-        .collect::<Vec<(chrono::NaiveDate, chrono::DateTime<catenary_time::Tz>)>>();
+        .collect::<Vec<(
+            chrono::NaiveDate,
+            chrono::DateTime<catenary::time_compat::Tz>,
+        )>>();
 
     results
 }
@@ -759,7 +821,7 @@ mod test_calendar {
         let trip_instance = TripToFindScheduleFor {
             trip_id: "11499201".to_string(),
             chateau: "orangecountytransportationauthority".to_string(),
-            timezone: catenary_time::Tz::UTC,
+            timezone: catenary::time_compat::Tz::UTC,
             time_since_start_of_service_date: chrono::Duration::zero(),
             frequency: None,
             itinerary_id: "9936372064990961207".to_string(),
@@ -925,8 +987,8 @@ pub fn make_calendar_structure_from_pg(
                     id: calendar.service_id.clone(),
                     general_calendar: Some(crate::GeneralCalendar {
                         days: make_weekdays(&calendar),
-                        start_date: calendar.gtfs_start_date,
-                        end_date: calendar.gtfs_end_date,
+                        start_date: gtfs_date_to_chrono(calendar.gtfs_start_date),
+                        end_date: gtfs_date_to_chrono(calendar.gtfs_end_date),
                     }),
                     exceptions: None,
                 },
@@ -963,10 +1025,13 @@ pub fn make_calendar_structure_from_pg(
                         let mut calendar_unified = oe.get_mut();
 
                         if let Some(entry) = &mut calendar_unified.exceptions {
-                            entry.insert(calendar_date.gtfs_date, exception_number);
+                            entry.insert(
+                                gtfs_date_to_chrono(calendar_date.gtfs_date),
+                                exception_number,
+                            );
                         } else {
                             calendar_unified.exceptions = Some(BTreeMap::from_iter([(
-                                calendar_date.gtfs_date,
+                                gtfs_date_to_chrono(calendar_date.gtfs_date),
                                 exception_number,
                             )]));
                         }
@@ -1072,4 +1137,54 @@ pub async fn invalidate_etcd_client(
 ) {
     let mut lock = etcd_reuser.write().await;
     *lock = None;
+}
+
+/// Compatibility conversion for remaining legacy schedule and wire date types.
+pub fn gtfs_date_to_chrono(date: jiff::civil::Date) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(date.year() as i32, date.month() as u32, date.day() as u32)
+        .expect("Jiff civil dates are representable by Chrono")
+}
+
+/// Convert a service date without passing through a timestamp or timezone.
+pub fn chrono_to_gtfs_date(date: chrono::NaiveDate) -> jiff::civil::Date {
+    jiff::civil::Date::new(
+        i16::try_from(date.year()).expect("GTFS service year out of range"),
+        date.month() as i8,
+        date.day() as i8,
+    )
+    .expect("valid GTFS service date")
+}
+
+#[cfg(test)]
+mod gtfs_date_migration_tests {
+    use super::*;
+
+    #[test]
+    fn gtfs_calendar_types_match_conversion_helpers() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let mut gtfs = gtfs_structures::Gtfs::default();
+        let exception = gtfs_structures::CalendarDate {
+            service_id: "added".to_string(),
+            date: chrono_to_gtfs_date(day),
+            exception_type: gtfs_structures::Exception::Added,
+        };
+        assert_eq!(gtfs_date_to_chrono(exception.date), day);
+        gtfs.calendar_dates
+            .insert("added".to_string(), vec![exception]);
+        assert!(
+            gtfs.trip_days("added", chrono_to_gtfs_date(day))
+                .contains(&0)
+        );
+    }
+
+    #[test]
+    fn civil_dates_round_trip_without_timezone_or_day_shift() {
+        for (year, month, day) in [(2024, 2, 29), (2026, 1, 1), (2026, 12, 31)] {
+            let chrono_date = chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
+            assert_eq!(
+                gtfs_date_to_chrono(chrono_to_gtfs_date(chrono_date)),
+                chrono_date
+            );
+        }
+    }
 }

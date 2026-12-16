@@ -756,8 +756,9 @@ async fn fetch_direction_patterns(
                 headsign_or_destination,
                 direction_id,
                 onestop_feed_id,
-                attempt_id
-            FROM gtfs.direction_pattern_meta
+                attempt_id,
+                source_id
+            FROM gtfs.source_direction_pattern_meta
             WHERE chateau = $1 AND route_id = $2
             ORDER BY direction_pattern_id, onestop_feed_id, attempt_id
         )
@@ -770,15 +771,13 @@ async fn fetch_direction_patterns(
             COALESCE(s.displayname, s.name, d.stop_id) AS stop_name,
             s.code AS stop_code
         FROM picked_patterns p
-        JOIN gtfs.direction_pattern d
+        JOIN gtfs.source_direction_pattern d
           ON d.chateau = $1
          AND d.direction_pattern_id = p.direction_pattern_id
-         AND d.onestop_feed_id = p.onestop_feed_id
-         AND d.attempt_id = p.attempt_id
-        LEFT JOIN gtfs.stops s
+         AND d.source_id = p.source_id
+        LEFT JOIN gtfs.source_stops s
           ON s.chateau = d.chateau
-         AND s.onestop_feed_id = d.onestop_feed_id
-         AND s.attempt_id = d.attempt_id
+         AND s.source_id = d.source_id
          AND s.gtfs_id = d.stop_id
         ORDER BY p.direction_pattern_id, d.stop_sequence
         "#,
@@ -845,20 +844,17 @@ async fn fetch_route_connections(
              SELECT DISTINCT
                  d.stop_id AS gtfs_id,
                  d.chateau,
-                 d.onestop_feed_id,
-                 d.attempt_id,
+                 d.source_id,
                  s.point,
                  s.allowed_spatial_query
-             FROM gtfs.direction_pattern_meta p
-             JOIN gtfs.direction_pattern d
+             FROM gtfs.source_direction_pattern_meta p
+             JOIN gtfs.source_direction_pattern d
                ON d.chateau = p.chateau
-              AND d.onestop_feed_id = p.onestop_feed_id
-              AND d.attempt_id = p.attempt_id
+              AND d.source_id = p.source_id
               AND d.direction_pattern_id = p.direction_pattern_id
-             LEFT JOIN gtfs.stops s
+             LEFT JOIN gtfs.source_stops s
                ON s.chateau = d.chateau
-              AND s.onestop_feed_id = d.onestop_feed_id
-              AND s.attempt_id = d.attempt_id
+              AND s.source_id = d.source_id
               AND s.gtfs_id = d.stop_id
              WHERE p.chateau = $1
                AND p.route_id = $3
@@ -870,19 +866,16 @@ async fn fetch_route_connections(
              SELECT DISTINCT
                  b.gtfs_id AS base_stop_id,
                  m.chateau,
-                 m.onestop_feed_id,
-                 m.attempt_id,
+                 m.source_id,
                  m.route_id
              FROM base b
-             JOIN gtfs.direction_pattern d
+             JOIN gtfs.source_direction_pattern d
                ON d.chateau = b.chateau
-              AND d.onestop_feed_id = b.onestop_feed_id
-              AND d.attempt_id = b.attempt_id
+              AND d.source_id = b.source_id
               AND d.stop_id = b.gtfs_id
-             JOIN gtfs.direction_pattern_meta m
+             JOIN gtfs.source_direction_pattern_meta m
                ON m.chateau = d.chateau
-              AND m.onestop_feed_id = d.onestop_feed_id
-              AND m.attempt_id = d.attempt_id
+              AND m.source_id = d.source_id
               AND m.direction_pattern_id = d.direction_pattern_id
              WHERE m.route_id IS NOT NULL
 
@@ -892,11 +885,10 @@ async fn fetch_route_connections(
              SELECT
                  b.gtfs_id AS base_stop_id,
                  nearby.chateau,
-                 nearby.onestop_feed_id,
-                 nearby.attempt_id,
+                 nearby.source_id,
                  unnest(nearby.routes) AS route_id
              FROM base b
-             JOIN gtfs.stops nearby
+             JOIN gtfs.source_stops nearby
                ON b.point IS NOT NULL
               AND b.allowed_spatial_query = TRUE
               AND nearby.allowed_spatial_query = TRUE
@@ -942,14 +934,12 @@ async fn fetch_route_connections(
              a.unified_agency_id,
              r.url_slug_for_unified_agency
          FROM candidate_routes c
-         JOIN gtfs.routes r
+         JOIN gtfs.source_routes r
            ON r.chateau = c.chateau
-          AND r.onestop_feed_id = c.onestop_feed_id
-          AND r.attempt_id = c.attempt_id
+          AND r.source_id = c.source_id
           AND r.route_id = c.route_id
-         LEFT JOIN gtfs.agencies a
-           ON a.static_onestop_id = r.onestop_feed_id
-          AND a.attempt_id = r.attempt_id
+         LEFT JOIN gtfs.source_agencies a
+           ON a.source_id = r.source_id
           AND a.chateau = r.chateau
           AND a.agency_id = r.agency_id
          WHERE NOT (r.chateau = $1 AND r.route_id = $3)

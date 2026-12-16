@@ -276,7 +276,7 @@ pub async fn departures_at_stop(
 
     let mut direction_to_rows_by_chateau: BTreeMap<
         String,
-        BTreeMap<String, Vec<catenary::models::DirectionPatternRow>>,
+        BTreeMap<String, Vec<catenary::departures_shared::DepartureDirectionRow>>,
     > = BTreeMap::new();
 
     let mut routes: BTreeMap<String, BTreeMap<String, catenary::models::Route>> = BTreeMap::new();
@@ -382,8 +382,8 @@ pub async fn departures_at_stop(
 
     //compute new scheduled time for the stop for trip modifications
 
-    let stop_tz =
-        catenary_time::Tz::from_str_insensitive(&stop_tz_txt).unwrap_or(catenary_time::UTC);
+    let stop_tz = catenary::time_compat::Tz::from_str_insensitive(&stop_tz_txt)
+        .unwrap_or(catenary::time_compat::UTC);
 
     // Convert bounds to DateTime in stop tz (start anchor for service search) and UTC for comparisons
     let gt_utc = chrono::DateTime::from_timestamp(greater_than_time as i64, 0).unwrap_or_default();
@@ -630,10 +630,11 @@ pub async fn departures_at_stop(
                 },
             };
 
-            let timezone = match catenary_time::Tz::from_str(itin_for_this_trip.timezone.as_str()) {
-                Ok(tz) => tz,
-                Err(_) => continue,
-            };
+            let timezone =
+                match catenary::time_compat::Tz::from_str(itin_for_this_trip.timezone.as_str()) {
+                    Ok(tz) => tz,
+                    Err(_) => continue,
+                };
 
             let time_delta = match chrono::TimeDelta::new(time_since_start.into(), 0) {
                 Some(td) => td,
@@ -677,7 +678,7 @@ pub async fn departures_at_stop(
                         let t = ValidTripSet {
                             chateau_id: chateau_id.clone(),
                             trip_id: (&trip_compressed.trip_id).into(),
-                            timezone: catenary_time::Tz::from_str(
+                            timezone: catenary::time_compat::Tz::from_str(
                                 itin_for_this_trip.timezone.as_str(),
                             )
                             .ok(),
