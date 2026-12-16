@@ -47,49 +47,6 @@ fn percentile(samples: &mut [u128], p: usize) -> u128 {
     samples[(samples.len() - 1) * p / 100]
 }
 
-// A rolling GTFS snapshot can end inside Gentian's compiled date range.
-// Choose dates from calendar data alone, before timing either implementation.
-fn benchmark_days(tt: &ZeroCopyTimetable<'_>) -> [i64; 7] {
-    let active: Vec<usize> = (0..tt.header().day_count).map(|day| {
-        let day = DayIdx(u16::try_from(day).unwrap());
-        (0..tt.transport_first_dep_offset().len())
-            .filter(|&t| tt.is_transport_active(TransportIdx(t as u32), day))
-            .count()
-    }).collect();
-    let days = select_days(&active);
-    eprintln!("Active transports by day offset: {active:?}, benchmark offsets: {days:?}");
-    days
-}
-
-fn select_days(active: &[usize]) -> [i64; 7] {
-    let peak = active.iter().copied().max().unwrap_or(0);
-    assert!(peak > 0, "no active transports in Swiss timetable");
-    // Avoid sparse service tails. Prefer the original date, then the closest
-    // covered date, breaking ties toward the earlier one.
-    std::array::from_fn(|i| {
-        (0..active.len())
-            .filter(|&day| active[day] >= peak.div_ceil(2))
-            .min_by_key(|&day| day.abs_diff(7 + i))
-            .unwrap() as i64
-    })
-}
-
-#[test]
-fn benchmark_calendar_coverage() {
-    assert_eq!(select_days(&[100; 35]), [7, 8, 9, 10, 11, 12, 13]);
-    let mut active = [0; 35];
-    active[5..9].fill(100);
-    active[9] = 1;
-    assert_eq!(select_days(&active), [7, 8, 8, 8, 8, 8, 8]);
-    assert_eq!(select_days(&[42]), [0; 7]);
-}
-
-#[test]
-#[should_panic(expected = "no active transports")]
-fn benchmark_requires_service() {
-    select_days(&[0; 35]);
-}
-
 #[test]
 #[ignore = "requires a real Gentian timetable"]
 fn departure_ab() {
@@ -103,12 +60,11 @@ fn departure_ab() {
     let base = i64::from(tt.header().first_utc_day) * 86400;
     let mut baseline = Vec::new();
     let mut candidate = Vec::new();
-    let days = benchmark_days(&tt);
     let mut populated = 0;
     for i in 0..1020 {
         // Sample across route-density percentiles, both directions and event kinds.
         let location = served[(i * 7919) % served.len()];
-        let day = days[i % 7];
+        let day = 7 + (i % 7) as i64;
         let from = base + day * 86400 + (i % 24) as i64 * 3600;
         let q = DepartureQuery { from, to: from + if i % 3 == 0 { 86400 } else { 7200 },
             reverse: i % 2 == 0, arrivals: i % 5 == 0, limit: 40 };
@@ -188,12 +144,11 @@ fn nearby_landmark_ab() {
     landmarks.extend(serde_json::from_str::<Vec<Landmark>>(include_str!("../../../benchmarks/swiss_tourist_landmarks.json")).unwrap());
     let base = i64::from(tt.header().first_utc_day) * 86400;
     let mut summaries = std::collections::BTreeMap::<u32, [Vec<u128>; 6]>::new();
-    let days = benchmark_days(&tt);
     let mut populated = 0;
     let mut count = 0;
     for landmark in &landmarks {
         for radius in [500u32, 1500, 5000] {
-            for (day, hour) in [(days[0], 7), (days[2], 12), (days[5], 17)] {
+            for (day, hour) in [(7, 7), (9, 12), (12, 17)] {
                 let from = base + day * 86400 + hour * 3600;
                 let q = DepartureQuery { from, to: from + 7200, reverse: false, arrivals: false, limit: 100 };
                 for round in 0..6 {
@@ -228,7 +183,7 @@ fn nearby_landmark_ab() {
         }
     }
     assert_eq!(count, landmarks.len()*3*3*5);
-    assert!(populated > count / 2, "too few populated nearby queries ({populated}/{count}), offsets {days:?}");
+    assert!(populated > count / 2, "too few populated nearby queries");
     for (radius, samples) in &mut summaries {
         for p in [50,95,99] {
             println!("{}", serde_json::json!({"kind":"nearby_summary","radius_m":radius,"percentile":p,
