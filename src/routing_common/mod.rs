@@ -1,3 +1,5 @@
+pub mod departure_iterator;
+pub mod nearby_departure_index;
 pub mod api;
 pub(crate) mod dial;
 pub mod dijkstra;
