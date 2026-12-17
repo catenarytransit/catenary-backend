@@ -6,6 +6,9 @@ on:
       - 'benchmarks/sncb_*'
       - 'src/maple/gtfs_ingestion_sequence/rail_graph.rs'
   workflow_dispatch:
+concurrency:
+  group: sncb-vertices-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -48,7 +51,22 @@ jobs:
           cargo new --edition 2024 graph
           cp sncb_graph.rs graph/src/main.rs
           printf 'blake3="1"\nrstar="0.12"\nserde_json="1"\n' >> graph/Cargo.toml
-          for variant in main pr; do
+          # Isolate the three changes without modifying the checkout.
+          python3 - <<'PY'
+          from pathlib import Path
+          base, pr = (Path(f"{v}.rs").read_text() for v in ("main", "pr"))
+          def splice(source, donor, fn):
+              marker = "fn " + fn + "("
+              def region(s):
+                  start = s.index(marker)
+                  return s[start:s.index("\n}", start)+2]
+              return source.replace(region(source), region(donor))
+          Path("projection.rs").write_text(splice(base, pr, "equivalent"))
+          Path("recovery.rs").write_text(splice(base, pr, "propagate_cuts"))
+          Path("strict.rs").write_text(splice(pr, base, "compact_corridors").replace(
+              "fn compact_with_limit(", "fn unused_limit("))
+          PY
+          for variant in main pr projection recovery strict; do
             src=graph/src/rail_graph.rs
             cp "$variant.rs" "$src"
             # Parameterize the existing limit only in the temporary baseline.
@@ -59,7 +77,16 @@ jobs:
             echo 'pub fn bench_compact(e:Vec<Edge>,cap:usize)->Vec<Edge>{ compact_with_limit(e,2,true,cap) }' >> "$src"
             cargo build --manifest-path graph/Cargo.toml --release
             graph/target/release/graph < input 2> "results/$variant.log" || { tail "results/$variant.log"; exit 1; }
+            echo "Graph variant $variant"
             tail "results/$variant.log"
+            python3 - <<'PY'
+            import json, collections
+            rows = [json.loads(line) for line in open("1024.jsonl")]
+            print("compacted", len(rows), round(sum(r[8] for r in rows)/1000,3),
+                  "km, max vertices", max(len(r[9]) for r in rows),
+                  "length bins <10m, <100m, <1km, >=1km",
+                  sorted(collections.Counter(sum(r[8]>=n for n in (10,100,1000)) for r in rows).items()))
+            PY
             for cap in 1024 4096; do mv "$cap.jsonl" "$variant$cap.jsonl"; done
           done
       - name: Encode and measure rail tiles
