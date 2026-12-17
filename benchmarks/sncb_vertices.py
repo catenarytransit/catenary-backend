@@ -108,10 +108,10 @@ def tiles(db, variant):
                     color,text_color,route_label,routes,2::bigint route_type,false stop_to_stop_generated,
                     'segment'::text geometry_type,route_members,segment_id,agency_id,'operator_map'::text scope,
                     agency_id group_id,from_station_id,to_station_id,from_node_id,to_node_id,source_shape_id,length_m,
-                    ST_CollectionExtract(ST_AsMVTGeom(g,ST_TileEnvelope(%s,x,y),4096,64,true),2) geom
-                    FROM features WHERE g && ST_TileEnvelope(%s,x,y,margin=>64.0/4096)
+                    ST_CollectionExtract(ST_AsMVTGeom(g,ST_TileEnvelope(%s::int,x,y),4096,64,true),2) geom
+                    FROM features WHERE g && ST_TileEnvelope(%s::int,x,y,margin=>64.0/4096)
                     ORDER BY segment_id) q)
-                FROM generate_series(%s,%s) AS t(x),generate_series(%s,%s) AS u(y)""",
+                FROM generate_series(%s::int,%s::int) AS t(x),generate_series(%s::int,%s::int) AS u(y)""",
                 (z,z,x(2.5),x(6.41),y(51.51),y(49.49))).fetchall()
             writer.writerows((z, *row) for row in data)
             totals.append(sum(row[2] or 0 for row in data))
