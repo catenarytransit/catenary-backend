@@ -834,7 +834,6 @@ fn propagate_cuts(
                 }
             }
         }
-        }
     }
     common.retain(|o| !cuts[o.a].is_empty() && !cuts[o.b].is_empty());
     eprintln!(
