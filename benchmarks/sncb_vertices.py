@@ -91,7 +91,7 @@ def tiles(db, variant):
     totals = []
     with (out / (variant + ".csv")).open("w") as f:
         writer = csv.writer(f)
-        writer.writerow(["z", "x", "y", "bytes"])
+        writer.writerow(["z", "x", "y", "bytes", "without_membership", "geometry_only"])
         for z in (6, 8, 9, 10, 11, 12):
             n = 2 ** z
             x = lambda lon: int(n * (lon + 180) / 360)
@@ -103,19 +103,29 @@ def tiles(db, variant):
             db.execute("CREATE INDEX ON features USING gist(g)")
             db.execute("ANALYZE features")
             data = db.execute("""
-                SELECT x,y, (SELECT octet_length(ST_AsMVT(q,'data',4096,'geom')) FROM (
+                SELECT x,y, sizes.* FROM generate_series(%s::int,%s::int) AS t(x),
+                generate_series(%s::int,%s::int) AS u(y)
+                CROSS JOIN LATERAL (
+                  WITH q AS MATERIALIZED (
                     SELECT 'f-sncb'::text onestop_feed_id,'sncb'::text chateau,segment_id shape_id,
                     color,text_color,route_label,routes,2::bigint route_type,false stop_to_stop_generated,
                     'segment'::text geometry_type,route_members,segment_id,agency_id,'operator_map'::text scope,
                     agency_id group_id,from_station_id,to_station_id,from_node_id,to_node_id,source_shape_id,length_m,
                     ST_CollectionExtract(ST_AsMVTGeom(g,ST_TileEnvelope(%s::int,x,y),4096,64,true),2) geom
                     FROM features WHERE g && ST_TileEnvelope(%s::int,x,y,margin=>64.0/4096)
-                    ORDER BY segment_id) q)
-                FROM generate_series(%s::int,%s::int) AS t(x),generate_series(%s::int,%s::int) AS u(y)""",
-                (z,z,x(2.5),x(6.41),y(51.51),y(49.49))).fetchall()
+                    ORDER BY segment_id),
+                  slim AS (SELECT onestop_feed_id,chateau,shape_id,color,text_color,route_label,
+                    route_type,stop_to_stop_generated,geometry_type,segment_id,agency_id,scope,
+                    group_id,from_station_id,to_station_id,from_node_id,to_node_id,source_shape_id,length_m,geom FROM q),
+                  lines AS (SELECT geom FROM q)
+                  SELECT (SELECT octet_length(ST_AsMVT(q,'data',4096,'geom')) FROM q),
+                         (SELECT octet_length(ST_AsMVT(slim,'data',4096,'geom')) FROM slim),
+                         (SELECT octet_length(ST_AsMVT(lines,'data',4096,'geom')) FROM lines)
+                ) sizes""",
+                (x(2.5),x(6.41),y(51.51),y(49.49),z,z)).fetchall()
             writer.writerows((z, *row) for row in data)
             totals.append(sum(row[2] or 0 for row in data))
-            print(variant, z, len(data), totals[-1])
+            print(variant, z, len(data), totals[-1], *(sum(r[i] or 0 for r in data) for i in (3, 4)))
     assert all(totals)
     return [variant, count, round(km, 3), vertices, *totals, sum(totals)], ids
 
