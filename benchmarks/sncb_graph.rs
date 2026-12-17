@@ -4,6 +4,29 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
+fn stats(stage: &str, edges: &[Edge]) {
+    let mut nodes = BTreeMap::new();
+    for e in edges {
+        for node in [&e.from.node, &e.to.node] {
+            nodes.entry(node).or_insert_with(Vec::new).push(e);
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for group in nodes.values() {
+        let key = match group.as_slice() {
+            [_] => "terminal",
+            [a,b] if std::ptr::eq(*a,*b) => "loop",
+            [a,b] if a.opaque || b.opaque || a.generated || b.generated => "excluded",
+            [a,b] if a.routes != b.routes => "different_routes",
+            [_,_] => "eligible_before_endpoint_check",
+            _ => "degree_3_plus",
+        };
+        *counts.entry(key).or_insert(0usize) += 1;
+    }
+    println!("{stage} edges={} km={:.3} nodes={counts:?}", edges.len(),
+             edges.iter().map(Edge::length).sum::<f64>() / 1000.);
+}
+
 fn main() {
     let mut groups: BTreeMap<String, BTreeMap<String, Vec<Edge>>> = BTreeMap::new();
     let mut rows = std::io::stdin().lock().lines();
@@ -33,12 +56,17 @@ fn main() {
     eprintln!("skipped_routes={skipped}");
     let mut display = vec![];
     for (agency, names) in groups {
+        println!("route stage edges={} km={:.3}", names.values().map(Vec::len).sum::<usize>(),
+                 names.values().flatten().map(Edge::length).sum::<f64>() / 1000.);
         let mut combined = vec![];
         for (name, edges) in names {
             if name.is_empty() { combined.extend(edges); }
             else { combined.extend(consolidate_routes(edges, corridor_tolerance(2))); }
         }
-        display.push((agency, consolidate_routes(combined, corridor_tolerance(2))));
+        stats("short name", &combined);
+        let operator = consolidate_routes(combined, corridor_tolerance(2));
+        stats("operator", &operator);
+        display.push((agency, operator));
     }
     for cap in [1024,4096] {
         let mut out = std::io::BufWriter::new(std::fs::File::create(format!("{cap}.jsonl")).unwrap());
