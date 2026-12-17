@@ -80,13 +80,13 @@ jobs:
             echo "Graph variant $variant"
             tail "results/$variant.log"
             python3 - <<'PY'
-            import json, collections
-            rows = [json.loads(line) for line in open("1024.jsonl")]
-            print("compacted", len(rows), round(sum(r[8] for r in rows)/1000,3),
+          import json, collections
+          rows = [json.loads(line) for line in open("1024.jsonl")]
+          print("compacted", len(rows), round(sum(r[8] for r in rows)/1000,3),
                   "km, max vertices", max(len(r[9]) for r in rows),
                   "length bins <10m, <100m, <1km, >=1km",
                   sorted(collections.Counter(sum(r[8]>=n for n in (10,100,1000)) for r in rows).items()))
-            PY
+          PY
             for cap in 1024 4096; do mv "$cap.jsonl" "$variant$cap.jsonl"; done
           done
       - name: Encode and measure rail tiles
