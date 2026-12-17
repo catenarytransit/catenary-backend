@@ -14,15 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - name: Test Maple geometry and compare rail compaction caps
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           dir="$RUNNER_TEMP/rail-graph"
           cargo new --lib --edition 2024 "$dir"
-          cp src/maple/gtfs_ingestion_sequence/rail_graph.rs "$dir/src/lib.rs"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/src/maple/gtfs_ingestion_sequence/rail_graph.rs?ref=$GITHUB_SHA" > "$dir/src/lib.rs"
+          grep -q 'fn benchmark_rail_vertex_caps' "$dir/src/lib.rs"
           cd "$dir"
           printf 'rstar = "0.12"\nblake3 = "1"\n' >> Cargo.toml
           cargo test --release -- --nocapture --test-threads=1
