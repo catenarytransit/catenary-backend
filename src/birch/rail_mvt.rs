@@ -48,10 +48,7 @@ enum Coverage {
     Outside,
 }
 
-fn overview_coverage(z: u8, x: u32, y: u32) -> Coverage {
-    if z > NATIVE_MVT_MAX_ZOOM {
-        return Coverage::Outside;
-    }
+fn tile_coverage(z: u8, x: u32, y: u32) -> Coverage {
     let n = 2_f64.powi(i32::from(z));
     let margin = 64.0 / f64::from(EXTENT);
     let lon = |x: f64| x / n * 360.0 - 180.0;
@@ -388,6 +385,34 @@ WHERE s.allowed_spatial_query AND ({predicate}) AND NOT s.rail_segmented
     )
 }
 
+fn exclude_european_originals(originals: &mut String) {
+    // Keep cross-border lines intact. The box containment check only reads
+    // bounding boxes and runs before simplification and reprojection.
+    for &(west, south, east, north) in EUROPE {
+        originals.push_str(&format!(
+            " AND NOT (s.linestring @ ST_MakeEnvelope({west},{south},{east},{north},4326))"
+        ));
+    }
+}
+
+fn detail_original_sql(mode: Mode, z: u8, x: u32, y: u32) -> Option<String> {
+    if !use_original_shapes(z) {
+        return None;
+    }
+    match mode {
+        Mode::Local => Some(original_sql(mode)),
+        Mode::Rail => match tile_coverage(z, x, y) {
+            Coverage::Europe => None,
+            Coverage::Outside => Some(original_sql(mode)),
+            Coverage::Mixed => {
+                let mut sql = original_sql(mode);
+                exclude_european_originals(&mut sql);
+                Some(sql)
+            }
+        },
+    }
+}
+
 // Use one aggregate over both feature kinds so there is exactly one "data"
 // layer and a shared protobuf dictionary. All existing public properties
 // remain available; slimming the schema requires a separate client migration.
@@ -395,14 +420,8 @@ fn native_overview_sql(mode: Mode, z: u8, mixed: bool) -> String {
     debug_assert!(z <= NATIVE_MVT_MAX_ZOOM && use_original_shapes(z));
     let segments = segment_sql_with_geometry(mode, z, true);
     let mut originals = original_sql_with_geometry(mode, true);
-    // Keep cross-border lines intact. The box containment check only reads
-    // bounding boxes and runs before simplification and reprojection.
     if mixed {
-        for &(west, south, east, north) in EUROPE {
-            originals.push_str(&format!(
-                " AND NOT (s.linestring @ ST_MakeEnvelope({west},{south},{east},{north},4326))"
-            ));
-        }
+        exclude_european_originals(&mut originals);
     }
     format!(
         r#"
@@ -445,7 +464,7 @@ async fn encode_native_overview(
     y: u32,
     simplification: f64,
 ) -> Result<Vec<u8>, sqlx::Error> {
-    let coverage = overview_coverage(z, x, y);
+    let coverage = tile_coverage(z, x, y);
     let bytes = if coverage == Coverage::Europe {
         let predicate = mode.predicate("s");
         let sql = super::postgis_download::rail_segments_query(
@@ -587,8 +606,7 @@ async fn encode_rust_tile(
             encode_row(&mut encoder, row, true)?;
         }
     }
-    if use_original_shapes(z) {
-        let sql = original_sql(mode);
+    if let Some(sql) = detail_original_sql(mode, z, x, y) {
         // Only internal mode predicates are interpolated.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(i32::from(z))
@@ -744,14 +762,35 @@ mod tests {
 
     #[test]
     fn european_overviews_require_full_buffered_coverage() {
-        assert_eq!(overview_coverage(5, 15, 11), Coverage::Europe); // Western Europe
-        assert_eq!(overview_coverage(11, 1037, 704), Coverage::Europe); // Paris
-        assert_eq!(overview_coverage(12, 2074, 1408), Coverage::Outside);
-        assert_eq!(overview_coverage(0, 0, 0), Coverage::Mixed);
-        assert_eq!(overview_coverage(5, 15, 12), Coverage::Mixed); // Spain and Morocco
-        assert_eq!(overview_coverage(5, 5, 12), Coverage::Outside); // California
-        assert_eq!(overview_coverage(5, 28, 12), Coverage::Outside); // Japan
+        assert_eq!(tile_coverage(5, 15, 11), Coverage::Europe); // Western Europe
+        assert_eq!(tile_coverage(11, 1037, 704), Coverage::Europe); // Paris
+        assert_eq!(tile_coverage(12, 2074, 1408), Coverage::Europe);
+        assert_eq!(tile_coverage(0, 0, 0), Coverage::Mixed);
+        assert_eq!(tile_coverage(5, 15, 12), Coverage::Mixed); // Spain and Morocco
+        assert_eq!(tile_coverage(5, 5, 12), Coverage::Outside); // California
+        assert_eq!(tile_coverage(5, 28, 12), Coverage::Outside); // Japan
         assert!(!original_sql(Mode::Rail).contains("ST_MakeEnvelope"));
+    }
+
+    #[test]
+    fn european_rail_detail_uses_only_corridors() {
+        for z in 12..=22 {
+            let x = 2074 << (z - 12);
+            let y = 1408 << (z - 12);
+            assert!(detail_original_sql(Mode::Rail, z, x, y).is_none());
+            assert_eq!(detail_original_sql(Mode::Local, z, x, y).is_some(), z == 12);
+        }
+        // California retains the full fallback. The western coverage boundary
+        // at 25 degrees west crosses tile x=1763 at this latitude.
+        assert_eq!(
+            detail_original_sql(Mode::Rail, 12, 650, 1580),
+            Some(original_sql(Mode::Rail))
+        );
+        let mixed = detail_original_sql(Mode::Rail, 12, 1763, 1408).unwrap();
+        assert_eq!(
+            mixed.matches("s.linestring @ ST_MakeEnvelope").count(),
+            EUROPE.len()
+        );
     }
 
     #[test]
