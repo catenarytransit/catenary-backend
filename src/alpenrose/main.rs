@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
     let marta_realtime: Arc<RwLock<Option<Arc<marta_gtfs_rt::MartaGtfsRt>>>> =
         Arc::new(RwLock::new(None));
     let bridgeport_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
-    let via_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
+    let via_gtfs: Arc<RwLock<Option<gtfs_rapide::Gtfs>>> = Arc::new(RwLock::new(None));
     // let cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>> = Arc::new(RwLock::new(None));
     let flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>> = Arc::new(RwLock::new(None));
     let flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>> = Arc::new(RwLock::new(None));
@@ -625,7 +625,7 @@ async fn main() -> Result<(), Box<dyn Error + Sync + Send>> {
                     downloads_started.insert("viarail".to_string());
                     let via_gtfs = via_gtfs.clone();
                     tokio::spawn(async move {
-                        let gtfs = gtfs_structures::GtfsReader::default()
+                        let gtfs = gtfs_rapide::GtfsReader::default()
                             .read_shapes(false)
                             .read_from_url_async(
                                 "https://www.viarail.ca/sites/all/files/gtfs/viarail.zip",

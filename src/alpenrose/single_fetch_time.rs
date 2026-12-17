@@ -110,7 +110,7 @@ pub async fn single_fetch_time(
     marta_realtime: Arc<RwLock<Option<Arc<marta_gtfs_rt::MartaGtfsRt>>>>,
     rtcquebec_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     bridgeport_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
-    via_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
+    via_gtfs: Arc<RwLock<Option<gtfs_rapide::Gtfs>>>,
     // cta_bus_gtfs: Arc<RwLock<Option<gtfs_structures::Gtfs>>>,
     flixbus_us_aggregator: Arc<RwLock<Option<Aggregator>>>,
     flixbus_eu_aggregator: Arc<RwLock<Option<Aggregator>>>,
