@@ -1,4 +1,4 @@
-//! Nigiri-shaped static timetable data model; Catenary wire version 6.
+//! Nigiri-shaped static timetable data model; Catenary wire version 7.
 //! Unlike Nigiri's minute-based wire representation, every duration is in seconds.
 //! This is NOT binary compatible with Cista's serializer.
 //! Compiler and RAPTOR algorithms are deliberately deferred.
@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use std::fmt;
 
 pub const MAGIC: u32 = 0x4341_544E;
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const MAX_DAYS: usize = 512;
 pub const TIMETABLE_OFFSET_DAYS: i32 = 5;
 pub const DEFAULT_TRANSFER_SECONDS: u32 = 120;
@@ -235,6 +235,15 @@ pub struct TripTransportRange {
     pub transport: TransportIdx,
     pub stop_from: u16,
     pub stop_to: u16,
+}
+/// Original operating days of a trip-to-transport association whose
+/// transport has been merged. Sorted by range index; absent means the
+/// association owns the entire transport calendar.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct TripCalendarOverride {
+    pub range: u32,
+    pub days: BitfieldIdx,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -706,6 +715,7 @@ columns! {
     transport_initial_day_offset: u8,
     trip_transport_offsets: u32,
     trip_transport_ranges: TripTransportRange,
+    trip_calendar_overrides: TripCalendarOverride,
     transport_to_trip_section_offsets: u32,
     transport_to_trip_section: MergedTripsIdx,
     merged_trip_offsets: u32,
@@ -1255,6 +1265,22 @@ impl ZeroCopyTimetable<'_> {
                 return Err(FormatError::Index);
             }
         }
+        let overrides = self.trip_calendar_overrides();
+        if overrides.windows(2).any(|w| w[0].range >= w[1].range) {
+            return Err(FormatError::Index);
+        }
+        for entry in overrides {
+            let Some(range) = self.trip_transport_ranges().get(entry.range as usize) else {
+                return Err(FormatError::Index);
+            };
+            let Some(days) = self.bitfields().get(entry.days.idx()) else {
+                return Err(FormatError::Index);
+            };
+            let combined = &self.bitfields()[self.transport_traffic_days()[range.transport.idx()].idx()];
+            if days.words.iter().zip(combined.words).any(|(&a, b)| a & !b != 0) {
+                return Err(FormatError::Index);
+            }
+        }
         for trip in self.merged_trips() {
             if trip.idx() >= trips {
                 return Err(FormatError::Index);
@@ -1314,6 +1340,15 @@ impl ZeroCopyTimetable<'_> {
             .position(|r| r.source == src && self.get_string(r.id) == Some(id))
             .and_then(|x| u32::try_from(x).ok())
             .map(RouteIdIdx)
+    }
+    pub fn trip_range_days(&self, range: usize) -> Option<&TrafficDays> {
+        let transport = self.trip_transport_ranges().get(range)?.transport;
+        let overrides = self.trip_calendar_overrides();
+        let days = match overrides.binary_search_by_key(&range, |o| o.range as usize) {
+            Ok(i) => overrides[i].days,
+            Err(_) => *self.transport_traffic_days().get(transport.idx())?,
+        };
+        self.bitfields().get(days.idx())
     }
     pub fn is_transport_active(&self, t: TransportIdx, day: DayIdx) -> bool {
         self.transport_traffic_days()

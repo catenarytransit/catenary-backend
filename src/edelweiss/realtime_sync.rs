@@ -364,7 +364,7 @@ impl RealtimeSources {
                             continue;
                         }
                     };
-                    let Some(row) = catalog.transports.get(original.transport.idx()) else {
+                    let Some(service_id_index) = catalog.service_id_index_for_trip(original.transport, original.trip) else {
                         continue;
                     };
                     let Ok(update_index_u32) = u32::try_from(update_index) else {
@@ -375,7 +375,7 @@ impl RealtimeSources {
                             region_index,
                             source,
                             update_index: update_index_u32,
-                            service_id_index: row.service_id,
+                            service_id_index,
                             original,
                         },
                         action,
