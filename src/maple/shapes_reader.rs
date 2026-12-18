@@ -59,8 +59,24 @@ pub struct MmapShapeReader {
     col_idx_dist: Option<usize>,
 }
 
+pub fn shape_id_prefix(chateau: &str, feed_id: &str) -> String {
+    if chateau == "deutschland" {
+        // Length framing keeps feed boundaries unambiguous even for IDs containing ':'.
+        format!("de:{}:{feed_id}:", feed_id.len())
+    } else {
+        String::new()
+    }
+}
+
 impl MmapShapeReader {
     pub fn new(path: PathBuf) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::with_prefix(path, "")
+    }
+
+    pub fn with_prefix(
+        path: PathBuf,
+        prefix: &str,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let file = File::open(&path).context("Failed to open shapes.txt")?;
 
         // Use a separate handle for the one-time index scan. Do not mmap the full file; scanning a
@@ -111,9 +127,9 @@ impl MmapShapeReader {
             }
 
             if current_shape_id.as_slice() != shape_id_bytes {
-                let shape_id = String::from_utf8_lossy(&current_shape_id).into_owned();
+                let shape_id = String::from_utf8_lossy(&current_shape_id);
                 index.insert(
-                    shape_id.into_boxed_str(),
+                    format!("{prefix}{shape_id}").into_boxed_str(),
                     ShapeRange {
                         start: current_start,
                         end: record_start,
@@ -127,9 +143,9 @@ impl MmapShapeReader {
         }
 
         if !current_shape_id.is_empty() {
-            let shape_id = String::from_utf8_lossy(&current_shape_id).into_owned();
+            let shape_id = String::from_utf8_lossy(&current_shape_id);
             index.insert(
-                shape_id.into_boxed_str(),
+                format!("{prefix}{shape_id}").into_boxed_str(),
                 ShapeRange {
                     start: current_start,
                     end: file.metadata()?.len(),
@@ -266,6 +282,17 @@ mod tests {
         let mixed = reader.get_shape("mixed").unwrap();
         let invalid = reader.get_shape("invalid").unwrap();
         drop(reader);
+
+        assert_eq!(shape_id_prefix("other", "f-he"), "");
+        for (feed, other) in [("f-he", "f-by"), ("f-by", "f-he")] {
+            let prefix = shape_id_prefix("deutschland", feed);
+            let reader = MmapShapeReader::with_prefix(path.clone(), &prefix).unwrap();
+            assert!(reader.get_shape("mixed").is_none());
+            let wrong = shape_id_prefix("deutschland", other);
+            assert!(reader.get_shape(&format!("{wrong}mixed")).is_none());
+            assert_eq!(reader.get_shape(&format!("{prefix}mixed")).unwrap().len(), 2);
+            assert!(reader.get_shape(&format!("{prefix}invalid")).unwrap().is_empty());
+        }
         std::fs::remove_file(path).unwrap();
 
         assert_eq!(mixed.len(), 2);
