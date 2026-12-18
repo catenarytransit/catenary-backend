@@ -35,3 +35,22 @@ ingest all feeds
 
 delete everything in feed before ingest
 `DELETE_BEFORE_INGEST=true`
+
+### Singapore LTA train schedules
+
+The Atlas feed `f-w21z-lta~trains` uses DataMall's authenticated
+`GTFSScheduleTrain` endpoint. Set `LTA_API_KEY` in Maple's environment
+(e.g. its service environment file). The key is used only to retrieve the
+signed ZIP URL; Maple downloads and validates that archive before the normal
+hash/ingestion workflow. Girolle does not fetch this feed.
+
+Install `pfaedle` and place the Singapore OSM extract at
+`./singapore.osm.pbf` relative to Maple's working directory. To ingest only
+this feed, with the usual Maple configuration and key already set:
+
+```bash
+ONLY_FEED_ID='f-w21z-lta~trains' ./target/release/maple
+```
+
+If the key is absent or the download fails, Maple reports a failed download
+for this feed without ingesting the metadata response.
