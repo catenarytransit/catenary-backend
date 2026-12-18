@@ -21,6 +21,11 @@ de_username = ""
 de_password = ""
 nsw_api_key = ""
 
+# Shared Singapore LTA DataMall key for Maple (static) and Alpenrose (realtime).
+# LTA_API_KEY overrides this value. Do not commit real credentials.
+[lta]
+# api_key = ""
+
 [aspen]
 etcd_urls = ["localhost:2379"]
 channels = 4
