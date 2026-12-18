@@ -24,6 +24,8 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::RwLock;
 
+mod lta_realtime;
+
 lazy_static! {
     static ref CUSTOM_FEEDS: HashSet<&'static str> = HashSet::from_iter([
         "f-amtrak~rt",
@@ -218,7 +220,12 @@ pub async fn single_fetch_time(
                 async move {
                     let start = Instant::now();
 
-                    let fetch_interval_ms = assignment.fetch_interval_ms.unwrap_or(1_000);
+                    let is_lta = feed_id == lta_realtime::FEED_ID;
+                    let mut fetch_interval_ms = assignment.fetch_interval_ms.unwrap_or(1_000);
+                    if is_lta {
+                        // Both disruption datasets require two HTTP requests per poll.
+                        fetch_interval_ms = fetch_interval_ms.max(30_000);
+                    }
 
                     if let Some(last_fetch) = last_fetch_per_feed.get(&feed_id.clone()) {
                         let duration_since_last_fetch = last_fetch.elapsed().as_millis();
@@ -261,7 +268,12 @@ pub async fn single_fetch_time(
 
                     last_fetch_per_feed.insert(feed_id.clone(), Instant::now());
 
-                    let use_proxy = match last_429_elapsed {
+                    if is_lta && catenary::catenaryconfig::config().lta.api_key().is_none() {
+                        eprintln!("Skipping {feed_id}: configure LTA_API_KEY or [lta].api_key");
+                        return;
+                    }
+
+                    let use_proxy = !is_lta && match last_429_elapsed {
                         Some(duration) => {
                             duration <= Duration::from_secs(300) && assignment.passwords.is_none()
                         }
@@ -347,9 +359,20 @@ pub async fn single_fetch_time(
                     //run all requests concurrently
                     let vehicle_positions_future =
                         run_optional_req(vehicle_positions_request, client_for_v_req.clone(), timeout_duration, !use_proxy);
-                    let trip_updates_future =
-                        run_optional_req(trip_updates_request, client_for_t_req.clone(), timeout_duration, !use_proxy);
-                    let alerts_future = run_optional_req(alerts_request, client_for_a_req.clone(), timeout_duration, !use_proxy);
+                    let trip_updates_future = async {
+                        if is_lta {
+                            lta_realtime::fetch(&assignment, UrlType::TripUpdates).await
+                        } else {
+                            run_optional_req(trip_updates_request, client_for_t_req.clone(), timeout_duration, !use_proxy).await
+                        }
+                    };
+                    let alerts_future = async {
+                        if is_lta {
+                            lta_realtime::fetch(&assignment, UrlType::Alerts).await
+                        } else {
+                            run_optional_req(alerts_request, client_for_a_req.clone(), timeout_duration, !use_proxy).await
+                        }
+                    };
 
                     // println!("{}: Fetching data", feed_id);
                     let (vehicle_positions_data, trip_updates_data, alerts_data) = futures::join!(
@@ -950,6 +973,10 @@ pub fn make_reqwest_for_url(
     assignment: &RealtimeFeedFetch,
     client: reqwest::Client,
 ) -> Option<reqwest::Request> {
+    // LTA needs a two-stage authenticated download, not the generic direct-URL path.
+    if assignment.feed_id == lta_realtime::FEED_ID {
+        return None;
+    }
     let url = match url_type {
         UrlType::VehiclePositions => assignment.realtime_vehicle_positions.as_ref(),
         UrlType::TripUpdates => assignment.realtime_trip_updates.as_ref(),

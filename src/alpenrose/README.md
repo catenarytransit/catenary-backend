@@ -43,3 +43,27 @@ assignment data is type `RealtimeFeedFetch`
 A query for all prefixes of `/alpenrose_assignments/WORKER_ID/` can be performed to identify the tasks
 
 Cleanup of `/alpenrose_assignments` is not required because of leases
+
+## Singapore LTA train realtime
+
+The Atlas feed `f-w21z-lta~trains~rt` is polled by Alpenrose and sent to
+Aspen through the normal realtime pipeline. Set the same `LTA_API_KEY`
+environment variable as Maple or configure:
+
+```toml
+[lta]
+api_key = "YOUR_LTA_KEY"
+```
+
+The environment variable takes precedence. Configure every Alpenrose worker
+that can receive this feed. Do not commit the real key.
+
+The DataMall metadata endpoints provide temporary links to GTFS-RT protobuf
+files. The AccountKey is sent only to DataMall; the signed URL is downloaded
+without it. Service alerts use the documented
+`GTFSRealTimeTrainServiceAlerts` endpoint and trip updates use
+`GTFSRealtimeTrainTripUpdates`. Both are disruption-related datasets;
+neither provides continuous live vehicle positions. Polls are at least
+30 seconds apart (or the assigned interval if longer).
+
+See the [DataMall API guide](https://datamall.lta.gov.sg/content/dam/datamall/datasets/LTA_DataMall_API_User_Guide.pdf), sections 2.32–2.33.
