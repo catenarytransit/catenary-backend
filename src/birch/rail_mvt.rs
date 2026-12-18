@@ -40,7 +40,7 @@ const EUROPE: &[(f64, f64, f64, f64)] = &[
     (-25.0, 47.0, 46.0, 72.0),
 ];
 
-fn corridor_tile(mode: Mode, z: u8, x: u32, y: u32) -> bool {
+pub(super) fn corridor_tile(mode: Mode, z: u8, x: u32, y: u32) -> bool {
     let n = 2_f64.powi(i32::from(z));
     let margin = 64.0 / f64::from(EXTENT);
     let lon = |x: f64| x / n * 360.0 - 180.0;
@@ -305,8 +305,9 @@ impl Mode {
 }
 
 // Keep selection and clipping identical for the native and Rust encoders.
-fn segment_sql(mode: Mode, z: u8) -> String {
-    segment_sql_with_geometry(mode, z, false)
+fn segment_sql(mode: Mode, z: u8, x: u32, y: u32) -> String {
+    let defer = matches!(mode, Mode::Rail) && (z <= NATIVE_MVT_MAX_ZOOM || corridor_tile(mode, z, x, y));
+    segment_sql_with_geometry(mode, z, false, defer)
 }
 
 fn geometry_wrapper(native: bool) -> (&'static str, &'static str) {
@@ -317,7 +318,14 @@ fn geometry_wrapper(native: bool) -> (&'static str, &'static str) {
     }
 }
 
-fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool) -> String {
+fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool, defer: bool) -> String {
+    // Null the large fields before transferring detail rows to Birch.
+    let memberships = if defer {
+        "CASE WHEN s.scope <> 'operator_map' THEN s.routes END AS routes,
+         CASE WHEN s.scope <> 'operator_map' THEN s.route_members::text END AS route_members"
+    } else {
+        "s.routes, s.route_members::text AS route_members"
+    };
     let (prefix, suffix) = geometry_wrapper(native);
     let predicate = mode.predicate("s");
     let (geom, spatial_filter) = if z <= 11 {
@@ -338,8 +346,8 @@ fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool) -> String {
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
        s.segment_id, s.route_id, s.agency_id, s.scope, s.group_id,
        s.from_station_id, s.to_station_id, s.from_node_id, s.to_node_id,
-       s.source_shape_id, s.length_m, s.routes, s.route_type, s.color,
-       s.text_color, s.route_label, s.stop_to_stop_generated, s.route_members::text AS route_members,
+       s.source_shape_id, s.length_m, {memberships}, s.route_type, s.color,
+       s.text_color, s.route_label, s.stop_to_stop_generated,
        {prefix}ST_CollectionExtract(ST_AsMVTGeom(
            {geom},
            ST_TileEnvelope($1,$2,$3), 4096, 64, true), 2){suffix} AS geom
@@ -384,7 +392,7 @@ fn detail_original_sql(mode: Mode, z: u8, x: u32, y: u32) -> Option<String> {
 // remain available; slimming the schema requires a separate client migration.
 fn native_overview_sql(mode: Mode, z: u8) -> String {
     debug_assert!(z <= NATIVE_MVT_MAX_ZOOM && use_original_shapes(z));
-    let segments = segment_sql_with_geometry(mode, z, true);
+    let segments = segment_sql_with_geometry(mode, z, true, matches!(mode, Mode::Rail));
     let originals = original_sql_with_geometry(mode, true);
     format!(
         r#"
@@ -397,7 +405,7 @@ WITH segments AS (
 SELECT coalesce(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, shape_id, color, text_color, route_label,
-           array_to_json(array_remove(coalesce(routes, ARRAY[]::text[]), NULL))::text AS routes,
+           CASE WHEN routes IS NOT NULL THEN array_to_json(array_remove(routes, NULL))::text END AS routes,
            route_type::bigint AS route_type, stop_to_stop_generated,
            'segment'::text AS geometry_type, route_members, segment_id,
            route_id, agency_id, scope, group_id, from_station_id, to_station_id,
@@ -486,16 +494,18 @@ fn encode_row(
             props.push((key, Property::Text(v)));
         }
     }
-    let routes = row
-        .try_get::<Option<Vec<Option<String>>>, _>("routes")?
-        .unwrap_or_default()
+    let inline = row.try_get::<Option<Vec<Option<String>>>, _>("routes")?;
+    let has_routes = inline.is_some() || !segment;
+    let routes = inline.unwrap_or_default()
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    props.push((
-        "routes",
-        Property::Text(serde_json::to_string(&routes).expect("string array")),
-    ));
+    if has_routes {
+        props.push((
+            "routes",
+            Property::Text(serde_json::to_string(&routes).expect("string array")),
+        ));
+    }
     props.push((
         "route_type",
         Property::Int(i64::from(row.try_get::<i16, _>("route_type")?)),
@@ -556,7 +566,7 @@ async fn encode_rust_tile(
 ) -> Result<Vec<u8>, sqlx::Error> {
     let mut encoder = Encoder::default();
     {
-        let sql = segment_sql(mode, z);
+        let sql = segment_sql(mode, z, x, y);
         // Only the internal Mode predicate is interpolated; tile values are bound.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(i32::from(z))
@@ -709,15 +719,15 @@ mod tests {
     fn corridor_detail_is_worldwide_and_full_resolution() {
         for mode in [Mode::Rail, Mode::Local] {
             for z in [12, 13, 14, 15, 22] {
-                let sql = segment_sql(mode, z);
+                let sql = segment_sql(mode, z, 0, 0);
                 assert!(sql.contains("gtfs.rail_map_corridors"));
                 assert!(sql.contains("ST_Transform(s.linestring,3857)"));
                 assert!(sql.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
                 assert!(!sql.contains("f-networkrail"));
                 assert!(!sql.contains("geom_z11"));
             }
-            assert!(segment_sql(mode, 9).contains("s.geom_z9"));
-            assert!(segment_sql(mode, 11).contains("s.geom_z11"));
+            assert!(segment_sql(mode, 9, 0, 0).contains("s.geom_z9"));
+            assert!(segment_sql(mode, 11, 0, 0).contains("s.geom_z11"));
         }
         assert!(!intersects_great_britain(255, 0, 0));
     }
@@ -776,6 +786,28 @@ mod tests {
     }
 
     #[test]
+    fn operator_rail_defers_membership_in_europe_and_worldwide_overviews() {
+        let mixed = native_overview_sql(Mode::Rail, 9);
+        assert_eq!(mixed.matches("CASE WHEN s.scope <> 'operator_map'").count(), 2);
+        for z in 12..=22 {
+            let x = 2074 << (z - 12);
+            let y = 1408 << (z - 12);
+            let marker = "CASE WHEN s.scope <> 'operator_map'";
+            assert_eq!(segment_sql(Mode::Rail, z, x, y).matches(marker).count(), 2);
+            assert!(!segment_sql(Mode::Local, z, x, y).contains(marker));
+            assert!(!segment_sql(Mode::Rail, z, 650 << (z - 12), 1580 << (z - 12)).contains(marker));
+        }
+        assert!(mixed.contains("array_to_json(clean_routes)"));
+        for (z, mode, slim) in [(11, Mode::Rail, true), (12, Mode::Rail, false), (9, Mode::Local, false)] {
+            let predicate = mode.predicate("s");
+            let sql = super::super::postgis_download::rail_segments_query(
+                z, 0, 0, "use_for_map", predicate.trim_start_matches("s."),
+            );
+            assert_eq!(sql.matches("CASE WHEN scope <> 'operator_map'").count(), if slim { 2 } else { 0 });
+        }
+    }
+
+    #[test]
     fn raw_fallback_and_cache_zoom_boundaries() {
         for z in 0..=22 {
             assert_eq!(use_original_shapes(z), z <= 12);
@@ -790,7 +822,7 @@ mod tests {
                 assert!(!sql.contains(forbidden), "{sql}");
             }
         }
-        assert!(segment_sql(Mode::Local, 9).contains("IN (0,1,5,7,12)"));
-        assert!(segment_sql(Mode::Rail, 13).contains("s.route_type = 2"));
+        assert!(segment_sql(Mode::Local, 9, 0, 0).contains("IN (0,1,5,7,12)"));
+        assert!(segment_sql(Mode::Rail, 13, 0, 0).contains("s.route_type = 2"));
     }
 }

@@ -1128,12 +1128,19 @@ pub(super) fn rail_segments_query(
             ),
         )
     };
+    let defer = z <= 11 || super::rail_mvt::corridor_tile(super::rail_mvt::Mode::Rail, z, x, y);
+    let memberships = if defer && scope == "use_for_map" && mode != "route_type IN (0,1,5,7,12)" {
+        "CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN array_to_json(routes)::text END AS routes,
+         CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN route_members::text END AS route_members"
+    } else {
+        "array_to_json(routes)::text AS routes, route_members::text AS route_members"
+    };
     format!(
         r#"
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
-           'segment'::text AS geometry_type, route_id, agency_id, scope, group_id, array_to_json(routes)::text AS routes, route_members::text AS route_members, route_type,
+           'segment'::text AS geometry_type, route_id, agency_id, scope, group_id, {memberships}, route_type,
            route_label, color, text_color, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
            ST_AsMVTGeom({geometry},
