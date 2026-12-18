@@ -3,6 +3,7 @@ pub(crate) mod dial;
 pub mod dijkstra;
 pub mod extract;
 pub mod feed_policy;
+pub mod filtra;
 pub mod graph_loader;
 pub mod lookup;
 pub mod metadata_index;
@@ -42,3 +43,9 @@ pub(crate) mod transport_index;
 
 pub mod native_osr;
 pub mod osr_graph_identity;
+
+pub mod pruning_experiment;
+
+pub(crate) mod filtra_ranges;
+pub mod filtra_sidecar;
+pub(crate) mod precomputed_pruning;

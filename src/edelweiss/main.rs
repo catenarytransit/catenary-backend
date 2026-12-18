@@ -446,6 +446,18 @@ fn run_query_observed(
     observer: &mut (dyn FnMut(serde_json::Value) -> Result<()> + Send),
     v2: bool,
 ) -> Result<(serde_json::Value, QueryTimings)> {
+    // Install one scope for HTTP, streaming, pagination, CLI and production
+    // benchmark requests. Explicit experiment controls retain their own scope.
+    use catenary::routing_common::pruning_experiment as pruning;
+    if !pruning::config().active {
+        let filtra = request.timetable_view
+            && std::env::var("EDELWEISS_ENABLE_FILTRA").as_deref() != Ok("0");
+        let config = pruning::Config::production(request.pedestrian_speed.unwrap_or(1.2), filtra)?;
+        return pruning::scoped(config, || run_query_observed(
+            router, request, url, osr, streaming, emit_chateau_metrics,
+            emit_routing_metrics, country, cancelled, observer, v2,
+        ));
+    }
     let query_start = Instant::now();
     request.page.validate()?;
     let key = query_key(&request)?;
@@ -1409,6 +1421,18 @@ async fn main() -> Result<()> {
             }
         }
     }
+    // Only persisted standalone views are prepared in production.
+    if !args.benchmark_stdin && args.realtime_probe_file.is_none()
+        && std::env::var("EDELWEISS_ENABLE_FILTRA").as_deref() != Ok("0")
+    {
+        let max_views = match std::env::var("EDELWEISS_FILTRA_MAX_VIEWS") {
+            Ok(value) => value.parse::<usize>().context("invalid EDELWEISS_FILTRA_MAX_VIEWS")?,
+            Err(std::env::VarError::NotPresent) => 3,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(max_views <= 16, "EDELWEISS_FILTRA_MAX_VIEWS must be 0..=16");
+        router.prepare_production_filtra(max_views)?;
+    }
     // Every startup scan/check is complete. Advise once before CLI queries or
     // HTTP traffic can fault the useful working set back in.
     advise_startup_mappings(&router, &osr, mmap_advice);
@@ -1440,18 +1464,43 @@ async fn main() -> Result<()> {
     }
     if args.benchmark_stdin {
         // Offline, sequential worker using exactly the normal CLI query kernel.
+        // Persisted FILTRA views are loaded when present; without them the
+        // worker behaves as before.
         web::block(move || -> Result<()> {
             use std::io::{BufRead, Write};
+            let preparation = router.prepare_production_filtra(16)?;
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
-            writeln!(output, "{}", serde_json::json!({"ready": true}))?;
+            writeln!(output, "{}", serde_json::json!({
+                "ready": true,
+                "precomputed_preparation": preparation,
+            }))?;
             output.flush()?;
             for line in stdin.lock().lines() {
                 let line = line?;
                 let result = (|| -> Result<(serde_json::Value, QueryTimings)> {
-                    let request: Request = serde_json::from_str(&line)?;
-                    run_query(&router, request, database_url.as_deref(), &osr)
+                    let value: serde_json::Value = serde_json::from_str(&line)?;
+                    // Optional A/B switch for FILTRA benchmarks: "main" runs
+                    // the unpruned graph at the same transfer speed.
+                    let variant = value
+                        .get("benchmarkPruningVariant")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let request: Request = serde_json::from_value(value)?;
+                    match variant {
+                        Some(variant) if variant != "parametric-filtra" => {
+                            let config = catenary::routing_common::pruning_experiment::Config::parse(
+                                &variant,
+                                f64::from(request.pedestrian_speed.unwrap_or(1.2)),
+                            )?;
+                            catenary::routing_common::pruning_experiment::scoped(config, || {
+                                run_query(&router, request, database_url.as_deref(), &osr)
+                            })
+                        }
+                        // Production HTTP/CLI transfer-speed scope.
+                        _ => run_query(&router, request, database_url.as_deref(), &osr),
+                    }
                 })();
                 let record = match result {
                     Ok((response, timings)) => serde_json::json!({

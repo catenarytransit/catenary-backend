@@ -266,6 +266,7 @@ fn next_active_column(mask: &[u64], start: usize, reverse: bool) -> Option<usize
 }
 
 pub(crate) struct TransportIndex {
+    pub(crate) precomputed_pruning: std::sync::OnceLock<crate::routing_common::precomputed_pruning::Precomputed>,
     pub(crate) routes: Vec<Vec<TransportChain>>,
     occurrence_offsets: Vec<usize>,
     occurrences: Vec<RouteOccurrence>,
@@ -327,6 +328,7 @@ impl TransportIndex {
             routes,
             occurrence_offsets: offsets,
             occurrences,
+            precomputed_pruning: std::sync::OnceLock::new(),
         }
     }
 

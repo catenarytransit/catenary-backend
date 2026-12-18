@@ -360,7 +360,7 @@ fn best_transfer(
         }
         for fp in tt.footpaths_from(stop.location()) {
             stats.edges_examined += 1;
-            let walking = fp.seconds();
+            let walking = fp.query_seconds();
             // The timetable validates ascending walk durations. Even the
             // latest possible departure cannot use this or any longer edge.
             if i64::from(walking) > latest_departure - arrival {
