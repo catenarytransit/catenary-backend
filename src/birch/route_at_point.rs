@@ -213,3 +213,71 @@ mod tests {
         }
     }
 }
+
+#[derive(Deserialize, Serialize)]
+pub struct SegmentKey {
+    onestop_feed_id: String,
+    chateau: String,
+    group_id: String,
+    segment_id: String,
+}
+
+// Never match an adjacent track or a different operator with identical geometry.
+// The tile supplies the key. Only currently visible display rows may answer.
+#[actix_web::post("/rail_segment_routes")]
+pub async fn rail_segment_routes(
+    keys: web::Json<Vec<SegmentKey>>,
+    pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
+) -> HttpResponse {
+    if keys.is_empty() || keys.len() > 64 || keys.iter().any(|k| {
+        k.segment_id.len() != 64 || !k.segment_id.bytes().all(|c| c.is_ascii_hexdigit())
+            || k.chateau.is_empty() || k.onestop_feed_id.is_empty()
+            || [&k.chateau, &k.group_id, &k.onestop_feed_id].iter().any(|s| s.len() > 1024)
+    }) {
+        return HttpResponse::BadRequest().finish();
+    }
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
+    if sqlx::query("SET LOCAL statement_timeout = '1500ms'")
+        .execute(&mut *tx).await.is_err()
+    {
+        return HttpResponse::ServiceUnavailable().finish();
+    }
+    let result = sqlx::query_scalar::<_, String>(r#"
+        WITH requested AS (
+            SELECT DISTINCT * FROM jsonb_to_recordset($1::jsonb)
+                AS k(onestop_feed_id text, chateau text, group_id text, segment_id text)
+        ), hits AS (
+            SELECT DISTINCT ON (s.chateau, m.route_id)
+                   s.chateau, m.route_id,
+                   COALESCE(NULLIF(m.short_name,''), NULLIF(m.long_name,''),
+                            NULLIF(m.route_label,''), m.route_id) AS name,
+                   COALESCE(m.color, s.color) AS color,
+                   COALESCE(m.text_color, s.text_color) AS text_color
+            FROM requested k
+            JOIN gtfs.rail_map_corridors s USING (onestop_feed_id, chateau, group_id, segment_id)
+            CROSS JOIN LATERAL jsonb_to_recordset(
+                CASE WHEN jsonb_typeof(s.route_members::jsonb) = 'array'
+                           AND s.route_members::jsonb <> '[]'::jsonb THEN s.route_members::jsonb
+                     ELSE (SELECT jsonb_agg(jsonb_build_object('route_id', id))
+                           FROM unnest(s.routes) AS ids(id)) END
+            ) AS m(route_id text, short_name text, long_name text, route_label text,
+                   color text, text_color text)
+            WHERE s.allowed_spatial_query AND s.use_for_map AND s.scope = 'operator_map'
+              AND s.route_type = 2 AND m.route_id <> ''
+            ORDER BY s.chateau, m.route_id, s.segment_id
+        )
+        SELECT COALESCE(json_agg(hits ORDER BY chateau, name, route_id), '[]'::json)::text FROM hits
+    "#)
+    .bind(serde_json::to_string(&keys.into_inner()).expect("string keys"))
+    .fetch_one(&mut *tx).await;
+    match result {
+        Ok(json) => HttpResponse::Ok().content_type("application/json").body(json),
+        Err(err) => {
+            log::warn!("rail segment lookup failed: {err}");
+            HttpResponse::ServiceUnavailable().finish()
+        }
+    }
+}
