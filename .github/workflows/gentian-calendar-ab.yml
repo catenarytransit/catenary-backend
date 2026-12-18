@@ -83,7 +83,7 @@ jobs:
           cp target/release/gentian benchmark-bin/candidate-gentian
           cargo test --release --bin gentian -- merge_disjoint_days_preserves_original_trip_ids_and_realtime_matching
           cargo test --release --bin gentian -- calendar_anchors_are_reused_only_for_matching_service_and_timezone
-          cargo test --manifest-path tools/raptor-check/Cargo.toml --release --lib
+          cargo test --manifest-path tools/raptor-check/Cargo.toml --target-dir "$PWD/tools/raptor-check/target" --release --lib
           # Use the same benchmark harness on both codebases. Only the accessor
           # differs: V6 has no alias calendars, so use the transport calendar.
           cp tools/raptor-check/src/{calendar_ab,swiss_ab}.rs "$base/tools/raptor-check/src/"
@@ -91,11 +91,18 @@ jobs:
           sed -i 's/let days = tt.trip_range_days(i).unwrap(); \/\/ BASELINE_COMPAT/let days = \&tt.bitfields()[tt.transport_traffic_days()[t.idx()].idx()];/' "$base/tools/raptor-check/src/calendar_ab.rs"
           sed -i '/MASK_BASELINE_COMPAT/c\        retained_mask_bytes += dense_bytes;' "$base/tools/raptor-check/src/calendar_ab.rs"
           build_test() {
-            cargo test --release --manifest-path "$1/tools/raptor-check/Cargo.toml" --lib --no-run --message-format=json |
+            # Both worktrees have the same crate name/version; sharing a target
+            # directory can make Cargo reuse the other revision's test binary.
+            cargo test --release --manifest-path "$1/tools/raptor-check/Cargo.toml" \
+              --target-dir "$1/tools/raptor-check/target" --lib --no-run --message-format=json |
               python3 -c 'import json,sys; a=[x["executable"] for l in sys.stdin if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test")]; assert len(a)==1,a; print(a[0])'
           }
           cp "$(build_test "$base")" benchmark-bin/baseline-test
           cp "$(build_test "$PWD")" benchmark-bin/candidate-test
+          if cmp -s benchmark-bin/baseline-test benchmark-bin/candidate-test; then
+            echo "::error::Baseline and candidate benchmark readers are identical; expected distinct timetable versions"
+            exit 1
+          fi
       - name: Import one shared Swiss dataset
         run: |
           set -euo pipefail
