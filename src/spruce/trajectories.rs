@@ -19,6 +19,7 @@ pub const ALLOWED_CHATEAUX: &[&str] = &[
     "nederland",
     "danmark",
     "san-francisco-bay-area",
+    "singapore~landtransportauthority",
 ];
 
 fn trajectory_route_allowed(chateau_id: &str, route_id: Option<&str>) -> bool {
