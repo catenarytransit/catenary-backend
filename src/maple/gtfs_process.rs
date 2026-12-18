@@ -2428,6 +2428,19 @@ pub async fn gtfs_process_feed(
         start_optimization_timer.elapsed()
     );
 
+    // Independent German feeds can reuse pfaedle IDs. Apply the same namespace
+    // before reduction and when indexing shapes.txt so all consumers agree.
+    let shape_prefix = shape_id_prefix(chateau_id, feed_id);
+    if !shape_prefix.is_empty() {
+        for trip in gtfs.trips.values_mut() {
+            if let Some(id) = &mut trip.shape_id {
+                if !id.is_empty() {
+                    id.insert_str(0, &shape_prefix);
+                }
+            }
+        }
+    }
+
     let start_reduction_timer = Instant::now();
     let reduction = maple_syrup::reduce(&gtfs, feed_id)?;
     println!(
@@ -2623,7 +2636,10 @@ pub async fn gtfs_process_feed(
 
     let gtfs_shapes_minimised = match std::path::Path::new(&shapes_txt_path).exists() {
         true => {
-            let reader = MmapShapeReader::new(Path::new(&shapes_txt_path).to_path_buf());
+            let reader = MmapShapeReader::with_prefix(
+                Path::new(&shapes_txt_path).to_path_buf(),
+                &shape_prefix,
+            );
             reader.ok()
         }
         false => None,
