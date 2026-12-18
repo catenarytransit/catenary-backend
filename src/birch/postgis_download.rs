@@ -1128,9 +1128,10 @@ pub(super) fn rail_segments_query(
             ),
         )
     };
-    let memberships = if z <= 11 && scope == "use_for_map" && mode == "route_type = 2" {
-        "CASE WHEN scope <> 'operator_map' THEN array_to_json(routes)::text END AS routes,
-         CASE WHEN scope <> 'operator_map' THEN route_members::text END AS route_members"
+    let defer = z <= 11 || super::rail_mvt::corridor_tile(super::rail_mvt::Mode::Rail, z, x, y);
+    let memberships = if defer && scope == "use_for_map" && mode != "route_type IN (0,1,5,7,12)" {
+        "CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN array_to_json(routes)::text END AS routes,
+         CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN route_members::text END AS route_members"
     } else {
         "array_to_json(routes)::text AS routes, route_members::text AS route_members"
     };
