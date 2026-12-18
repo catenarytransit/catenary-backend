@@ -39,9 +39,9 @@ use diesel::ExpressionMethods;
 use diesel::QueryDsl;
 use diesel_async::RunQueryDsl;
 use geo::BoundingRect;
-use gtfs_structures::ContinuousPickupDropOff;
-use gtfs_structures::FeedInfo;
-use gtfs_structures::Gtfs;
+use gtfs_rapide::ContinuousPickupDropOff;
+use gtfs_rapide::FeedInfo;
+use gtfs_rapide::Gtfs;
 use gtfs_translations::TranslationResult;
 use gtfs_translations::translation_csv_text_to_translations;
 use itertools::Itertools;
@@ -486,7 +486,7 @@ fn remove_invalid_pathways_rows(gtfs_path: &str) -> Result<usize, Box<dyn Error 
             continue;
         }
 
-        let pathway = match record.deserialize::<gtfs_structures::RawPathway>(Some(&headers)) {
+        let pathway = match record.deserialize::<gtfs_rapide::RawPathway>(Some(&headers)) {
             Ok(pathway) => pathway,
             Err(_) => {
                 removed += 1;
@@ -505,10 +505,10 @@ fn remove_invalid_pathways_rows(gtfs_path: &str) -> Result<usize, Box<dyn Error 
             && pathway
                 .min_width
                 .map_or(true, |value| value.is_finite() && value > 0.0)
-            && !(matches!(pathway.mode, gtfs_structures::PathwayMode::ExitGate)
+            && !(matches!(pathway.mode, gtfs_rapide::PathwayMode::ExitGate)
                 && matches!(
                     pathway.is_bidirectional,
-                    gtfs_structures::PathwayDirectionType::Bidirectional
+                    gtfs_rapide::PathwayDirectionType::Bidirectional
                 ));
 
         if fields_are_valid && seen_pathway_ids.insert(pathway.id) {
@@ -1428,11 +1428,12 @@ pub async fn gtfs_process_feed(
 
     println!("starting GTFS read for feed {}", feed_id);
 
-    let mut gtfs = gtfs_structures::GtfsReader::default()
+    // The mmap reader handles shapes later. National Rail's shapes.txt can exceed 9 GB.
+    let mut gtfs = gtfs_rapide::GtfsReader::default()
         .read_shapes(false)
         .read_stop_times(false)
         .read(path.as_str())
-        .context("Failed to read GTFS via gtfs_structures")?;
+        .context("Failed to read GTFS via gtfs_rapide")?;
 
     // Normalize invalid geometry before StopTime clones share the stop Arcs.
     // Keep stop IDs and schedule references intact; a valid parent station can
@@ -1487,7 +1488,7 @@ pub async fn gtfs_process_feed(
                     continue;
                 }
                 let target = bogestra_route_type(route.short_name.as_deref());
-                if target == gtfs_structures::RouteType::Tramway {
+                if target == gtfs_rapide::RouteType::Tramway {
                     trams += 1;
                 } else {
                     buses += 1;
@@ -1502,7 +1503,7 @@ pub async fn gtfs_process_feed(
             gtfs
         }
         "f-dr5-nj~transit~rail~no~realtime" => {
-            let route_types = vec![gtfs_structures::RouteType::Tramway];
+            let route_types = vec![gtfs_rapide::RouteType::Tramway];
 
             let gtfs = include_only_route_types(gtfs, route_types, true);
 
@@ -1511,7 +1512,7 @@ pub async fn gtfs_process_feed(
             gtfs
         }
         "f-dr5-nj~transit~bus" => {
-            let route_types = vec![gtfs_structures::RouteType::Bus];
+            let route_types = vec![gtfs_rapide::RouteType::Bus];
 
             let gtfs = include_only_route_types(gtfs, route_types, true);
 
@@ -1838,7 +1839,7 @@ pub async fn gtfs_process_feed(
             for route in gtfs.routes.values_mut() {
                 if route.id.starts_with("CM:") {
                     //fix route type for commute.org, incorrectly marked as route type 2 (Metro)
-                    route.route_type = gtfs_structures::RouteType::Bus;
+                    route.route_type = gtfs_rapide::RouteType::Bus;
                 }
             }
 
@@ -1893,22 +1894,22 @@ pub async fn gtfs_process_feed(
                     match long_name {
                         "Northlander Northbound" => {
                             route.short_name = Some("Northlander".to_string());
-                            route.route_type = gtfs_structures::RouteType::Rail;
+                            route.route_type = gtfs_rapide::RouteType::Rail;
                             is_rail = true;
                         }
                         "Northlander Southbound" => {
                             route.short_name = Some("Northlander".to_string());
-                            route.route_type = gtfs_structures::RouteType::Rail;
+                            route.route_type = gtfs_rapide::RouteType::Rail;
                             is_rail = true;
                         }
                         "Moosonee - Cochrane" => {
                             route.short_name = Some("Polar Bear Express".to_string());
-                            route.route_type = gtfs_structures::RouteType::Rail;
+                            route.route_type = gtfs_rapide::RouteType::Rail;
                             is_rail = true;
                         }
                         "Cochrane - Moosonee" => {
                             route.short_name = Some("Polar Bear Express".to_string());
-                            route.route_type = gtfs_structures::RouteType::Rail;
+                            route.route_type = gtfs_rapide::RouteType::Rail;
                             is_rail = true;
                         }
                         _ => {}
@@ -1917,8 +1918,8 @@ pub async fn gtfs_process_feed(
 
                 if !is_rail {
                     route.short_name = Some(format!("ONTC {}", route.id));
-                    route.route_type = gtfs_structures::RouteType::Extended(
-                        gtfs_structures::ExtendedRouteType::Coach,
+                    route.route_type = gtfs_rapide::RouteType::Extended(
+                        gtfs_rapide::ExtendedRouteType::Coach,
                     );
                 }
             }
@@ -1941,7 +1942,7 @@ pub async fn gtfs_process_feed(
             gtfs
         }
         "f-hongkong~justusewheels" => {
-            let route_types = vec![gtfs_structures::RouteType::Subway];
+            let route_types = vec![gtfs_rapide::RouteType::Subway];
 
             let gtfs = include_only_route_types(gtfs, route_types, true);
 
@@ -2034,7 +2035,7 @@ pub async fn gtfs_process_feed(
 
             let mut cut_route_ids: HashSet<String> = HashSet::new();
 
-            let mut gtfs_routes_new: HashMap<String, gtfs_structures::Route> = HashMap::new();
+            let mut gtfs_routes_new: HashMap<String, gtfs_rapide::Route> = HashMap::new();
 
             for (route_id, route) in gtfs.routes.iter() {
                 if route_id.contains("-") {
@@ -3480,13 +3481,13 @@ pub async fn gtfs_process_feed(
     Ok(gtfs_summary)
 }
 
-pub fn pickup_dropoff_to_i16(x: &gtfs_structures::PickupDropOffType) -> i16 {
+pub fn pickup_dropoff_to_i16(x: &gtfs_rapide::PickupDropOffType) -> i16 {
     match x {
-        gtfs_structures::PickupDropOffType::Regular => 0,
-        gtfs_structures::PickupDropOffType::NotAvailable => 1,
-        gtfs_structures::PickupDropOffType::ArrangeByPhone => 2,
-        gtfs_structures::PickupDropOffType::CoordinateWithDriver => 3,
-        gtfs_structures::PickupDropOffType::Unknown(x) => *x,
+        gtfs_rapide::PickupDropOffType::Regular => 0,
+        gtfs_rapide::PickupDropOffType::NotAvailable => 1,
+        gtfs_rapide::PickupDropOffType::ArrangeByPhone => 2,
+        gtfs_rapide::PickupDropOffType::CoordinateWithDriver => 3,
+        gtfs_rapide::PickupDropOffType::Unknown(x) => *x,
     }
 }
 
@@ -3579,11 +3580,11 @@ pub(crate) fn faster_stop_time_reader_injection(
     gtfs: Gtfs,
     stop_times_path: &Path,
 ) -> Result<Gtfs, Box<dyn std::error::Error + Sync + Send>> {
-    // The gtfs_structures library reader uses excess memory
+    // Keep Maple’s HH:MM normalization while streaming stop times separately.
 
     // This implementation uses less memory because we assume that stop times are typically grouped by trip_id, and when the trip id section ends, we can flush our buffer directly into the GTFS struct so we aren't repeatedly storing the entry.
 
-    // Decoding can happen using gtfs_structures::RawStopTime, and we onvert to gtfs_structures::StopTime ourselves.
+    // Decoding can happen using gtfs_rapide::RawStopTime, and we onvert to gtfs_rapide::StopTime ourselves.
 
     let mut gtfs = gtfs;
 
@@ -3600,7 +3601,7 @@ pub(crate) fn faster_stop_time_reader_injection(
 
     let mut current_trip_id: String = String::new();
 
-    let mut stop_times_buffer: Vec<gtfs_structures::StopTime> = Vec::with_capacity(1024);
+    let mut stop_times_buffer: Vec<gtfs_rapide::StopTime> = Vec::with_capacity(1024);
     let mut normalized_time_fields = 0usize;
 
     for result in rdr.records() {
@@ -3619,7 +3620,7 @@ pub(crate) fn faster_stop_time_reader_injection(
         }
 
         let record = csv::StringRecord::from(fields);
-        let stop_time_gtfs_raw: gtfs_structures::RawStopTime =
+        let stop_time_gtfs_raw: gtfs_rapide::RawStopTime =
             record.deserialize(Some(&headers))?;
 
         //check if we have transitioned to a new trip_id
@@ -3651,7 +3652,7 @@ pub(crate) fn faster_stop_time_reader_injection(
         //convert to StopTime and add to buffer
 
         if let Some(stop) = gtfs.stops.get(stop_time_gtfs_raw.stop_id.as_str()) {
-            let stop_time = gtfs_structures::StopTime::from(stop_time_gtfs_raw, stop.clone());
+            let stop_time = gtfs_rapide::StopTime::from(stop_time_gtfs_raw, stop.clone());
 
             stop_times_buffer.push(stop_time);
         }
@@ -3699,21 +3700,21 @@ fn is_bogestra_bus_agency(
 
 // The BOGESTRA Bus agency also carries tram and Stadtbahn services.
 // Keep these GTFS route_type 0; normalize the other services to bus (3).
-fn bogestra_route_type(short_name: Option<&str>) -> gtfs_structures::RouteType {
+fn bogestra_route_type(short_name: Option<&str>) -> gtfs_rapide::RouteType {
     const TRAMS: [&str; 11] = [
         "107", "301", "302", "305", "306", "308", "309", "310", "316", "318", "U35",
     ];
     if short_name.is_some_and(|name| TRAMS.contains(&name.trim())) {
-        gtfs_structures::RouteType::Tramway
+        gtfs_rapide::RouteType::Tramway
     } else {
-        gtfs_structures::RouteType::Bus
+        gtfs_rapide::RouteType::Bus
     }
 }
 
 #[cfg(test)]
 mod bogestra_route_type_tests {
     use super::{bogestra_route_type, is_bogestra_bus_agency};
-    use gtfs_structures::RouteType;
+    use gtfs_rapide::RouteType;
     use std::collections::HashSet;
 
     #[test]

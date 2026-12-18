@@ -116,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!("Loading {}", path);
-    let gtfs_reader = gtfs_structures::GtfsReader::default().trim_fields(true);
+    let gtfs_reader = gtfs_rapide::GtfsReader::default().trim_fields(true);
 
     let gtfs = gtfs_reader
         .read_from_path(&new_unzipped_dir)

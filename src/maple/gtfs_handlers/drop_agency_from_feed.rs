@@ -1,4 +1,4 @@
-use gtfs_structures::Gtfs;
+use gtfs_rapide::Gtfs;
 
 fn drop_agencies(
     gtfs: Gtfs,

@@ -1,8 +1,8 @@
-use gtfs_structures::BikesAllowedType;
-use gtfs_structures::ContinuousPickupDropOff;
-use gtfs_structures::LocationType;
-use gtfs_structures::RouteType;
-use gtfs_structures::TimepointType;
+use gtfs_rapide::BikesAllowedType;
+use gtfs_rapide::ContinuousPickupDropOff;
+use gtfs_rapide::LocationType;
+use gtfs_rapide::RouteType;
+use gtfs_rapide::TimepointType;
 
 pub fn location_type_conversion(input: &LocationType) -> i16 {
     match input {
@@ -30,12 +30,12 @@ pub fn route_type_to_int(input: &RouteType) -> i16 {
     }
 }
 
-pub fn availability_to_int(input: &gtfs_structures::Availability) -> i16 {
+pub fn availability_to_int(input: &gtfs_rapide::Availability) -> i16 {
     match input {
-        gtfs_structures::Availability::Available => 1,
-        gtfs_structures::Availability::NotAvailable => 2,
-        gtfs_structures::Availability::Unknown(unknown) => *unknown,
-        gtfs_structures::Availability::InformationNotAvailable => 0,
+        gtfs_rapide::Availability::Available => 1,
+        gtfs_rapide::Availability::NotAvailable => 2,
+        gtfs_rapide::Availability::Unknown(unknown) => *unknown,
+        gtfs_rapide::Availability::InformationNotAvailable => 0,
     }
 }
 
@@ -46,13 +46,13 @@ pub fn timepoint_to_bool(timepoint: &TimepointType) -> bool {
     }
 }
 
-pub fn pickup_dropoff_to_i16(x: &gtfs_structures::PickupDropOffType) -> i16 {
+pub fn pickup_dropoff_to_i16(x: &gtfs_rapide::PickupDropOffType) -> i16 {
     match x {
-        gtfs_structures::PickupDropOffType::Regular => 0,
-        gtfs_structures::PickupDropOffType::NotAvailable => 1,
-        gtfs_structures::PickupDropOffType::ArrangeByPhone => 2,
-        gtfs_structures::PickupDropOffType::CoordinateWithDriver => 3,
-        gtfs_structures::PickupDropOffType::Unknown(x) => *x,
+        gtfs_rapide::PickupDropOffType::Regular => 0,
+        gtfs_rapide::PickupDropOffType::NotAvailable => 1,
+        gtfs_rapide::PickupDropOffType::ArrangeByPhone => 2,
+        gtfs_rapide::PickupDropOffType::CoordinateWithDriver => 3,
+        gtfs_rapide::PickupDropOffType::Unknown(x) => *x,
     }
 }
 
@@ -96,7 +96,7 @@ fn legacy_route_code(code: i16) -> i16 {
 #[cfg(test)]
 mod gtfs_052_tests {
     use super::*;
-    use gtfs_structures::ExtendedRouteType;
+    use gtfs_rapide::ExtendedRouteType;
 
     #[test]
     fn extended_modes_keep_existing_routing_codes() {

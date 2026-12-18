@@ -83,7 +83,7 @@ use chrono::Datelike;
 use chrono::NaiveDate;
 use fasthash::MetroHasher;
 use gtfs_realtime::{FeedEntity, FeedMessage};
-use gtfs_structures::RouteType;
+use gtfs_rapide::RouteType;
 use schema::gtfs::trip_frequencies::start_time;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -248,11 +248,11 @@ pub fn decompress_zlib(input: &[u8]) -> Vec<u8> {
 }
 
 pub mod gtfs_schedule_protobuf {
-    use gtfs_structures::ExactTimes;
+    use gtfs_rapide::ExactTimes;
 
     include!(concat!(env!("OUT_DIR"), "/gtfs_schedule_protobuf.rs"));
 
-    fn frequency_to_protobuf(frequency: &gtfs_structures::Frequency) -> GtfsFrequencyProto {
+    fn frequency_to_protobuf(frequency: &gtfs_rapide::Frequency) -> GtfsFrequencyProto {
         GtfsFrequencyProto {
             start_time: frequency.start_time,
             end_time: frequency.end_time,
@@ -265,8 +265,8 @@ pub mod gtfs_schedule_protobuf {
         }
     }
 
-    fn protobuf_to_frequency(frequency: &GtfsFrequencyProto) -> gtfs_structures::Frequency {
-        gtfs_structures::Frequency {
+    fn protobuf_to_frequency(frequency: &GtfsFrequencyProto) -> gtfs_rapide::Frequency {
+        gtfs_rapide::Frequency {
             start_time: frequency.start_time,
             end_time: frequency.end_time,
             headway_secs: frequency.headway_secs,
@@ -280,7 +280,7 @@ pub mod gtfs_schedule_protobuf {
     }
 
     pub fn frequencies_to_protobuf(
-        frequencies: &Vec<gtfs_structures::Frequency>,
+        frequencies: &Vec<gtfs_rapide::Frequency>,
     ) -> GtfsFrequenciesProto {
         let frequencies: Vec<GtfsFrequencyProto> =
             frequencies.iter().map(frequency_to_protobuf).collect();
@@ -290,7 +290,7 @@ pub mod gtfs_schedule_protobuf {
 
     pub fn protobuf_to_frequencies(
         frequencies: &GtfsFrequenciesProto,
-    ) -> Vec<gtfs_structures::Frequency> {
+    ) -> Vec<gtfs_rapide::Frequency> {
         frequencies
             .frequencies
             .iter()
@@ -558,7 +558,7 @@ mod gtfs_coordinate_tests {
     }
 }
 
-pub fn contains_rail_or_metro_lines(gtfs: &gtfs_structures::Gtfs) -> bool {
+pub fn contains_rail_or_metro_lines(gtfs: &gtfs_rapide::Gtfs) -> bool {
     let mut answer = false;
 
     for route in gtfs.routes.values() {
@@ -588,7 +588,7 @@ pub struct CalendarUnified {
     pub id: String,
     pub general_calendar: Option<GeneralCalendar>,
     pub exceptions:
-        Option<std::collections::BTreeMap<chrono::NaiveDate, gtfs_structures::Exception>>,
+        Option<std::collections::BTreeMap<chrono::NaiveDate, gtfs_rapide::Exception>>,
 }
 
 // Kyler Chin
@@ -636,8 +636,8 @@ pub fn make_calendar_structure_from_pg_single_chateau(
 
     for calendar_date in services_calendar_dates_lookup_queries_to_perform {
         let exception_number = match calendar_date.exception_type {
-            1 => gtfs_structures::Exception::Added,
-            2 => gtfs_structures::Exception::Deleted,
+            1 => gtfs_rapide::Exception::Added,
+            2 => gtfs_rapide::Exception::Deleted,
             _ => panic!("WHAT IS THIS!!!!!!"),
         };
 
@@ -676,8 +676,8 @@ impl CalendarUnified {
             exceptions: Some(std::collections::BTreeMap::from_iter([(
                 gtfs_date_to_chrono(x.gtfs_date),
                 match x.exception_type {
-                    1 => gtfs_structures::Exception::Added,
-                    2 => gtfs_structures::Exception::Deleted,
+                    1 => gtfs_rapide::Exception::Added,
+                    2 => gtfs_rapide::Exception::Deleted,
                     _ => panic!("WHAT IS THIS!!!!!!"),
                 },
             )])),
@@ -690,7 +690,7 @@ pub struct TripToFindScheduleFor {
     pub chateau: String,
     pub timezone: catenary::time_compat::Tz,
     pub time_since_start_of_service_date: chrono::Duration,
-    pub frequency: Option<Vec<gtfs_structures::Frequency>>,
+    pub frequency: Option<Vec<gtfs_rapide::Frequency>>,
     pub itinerary_id: String,
     pub direction_id: String,
 }
@@ -785,10 +785,10 @@ pub fn datetime_in_service(service: &CalendarUnified, input_date: chrono::NaiveD
     if let Some(exceptions) = &service.exceptions {
         if let Some(exception) = exceptions.get(&input_date) {
             match exception {
-                gtfs_structures::Exception::Added => {
+                gtfs_rapide::Exception::Added => {
                     answer = true;
                 }
-                gtfs_structures::Exception::Deleted => {
+                gtfs_rapide::Exception::Deleted => {
                     answer = false;
                 }
             }
@@ -1015,8 +1015,8 @@ pub fn make_calendar_structure_from_pg(
 
             for calendar_date in calendar_date_group {
                 let exception_number = match calendar_date.exception_type {
-                    1 => gtfs_structures::Exception::Added,
-                    2 => gtfs_structures::Exception::Deleted,
+                    1 => gtfs_rapide::Exception::Added,
+                    2 => gtfs_rapide::Exception::Deleted,
                     _ => panic!("WHAT IS THIS!!!!!!"),
                 };
 
@@ -1162,11 +1162,11 @@ mod gtfs_date_migration_tests {
     #[test]
     fn gtfs_calendar_types_match_conversion_helpers() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
-        let mut gtfs = gtfs_structures::Gtfs::default();
-        let exception = gtfs_structures::CalendarDate {
+        let mut gtfs = gtfs_rapide::Gtfs::default();
+        let exception = gtfs_rapide::CalendarDate {
             service_id: "added".to_string(),
             date: chrono_to_gtfs_date(day),
-            exception_type: gtfs_structures::Exception::Added,
+            exception_type: gtfs_rapide::Exception::Added,
         };
         assert_eq!(gtfs_date_to_chrono(exception.date), day);
         gtfs.calendar_dates

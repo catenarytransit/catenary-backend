@@ -14,7 +14,7 @@ fn push_unique_string(vec: &mut Vec<String>, value: &str) {
 }
 
 pub fn make_hashmap_stops_to_route_types_and_ids(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
 ) -> (HashMap<String, Vec<i16>>, HashMap<String, Vec<String>>) {
     let mut stop_to_route_types: HashMap<String, Vec<i16>> =
         HashMap::with_capacity(gtfs.stops.len());
@@ -50,7 +50,7 @@ pub fn make_hashmap_stops_to_route_types_and_ids(
 }
 
 pub fn make_hashmaps_of_children_stop_info(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
 ) -> HashMap<String, Vec<String>> {
     let mut stop_id_to_children_ids: HashMap<String, Vec<String>> = HashMap::new();
 
