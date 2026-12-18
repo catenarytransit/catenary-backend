@@ -20,7 +20,7 @@ pub fn fix_background_colour_rgb(background: Option<RGB<u8>>) -> RGB<u8> {
 pub fn fix_background_colour_rgb_feed_route(
     feed_id: &str,
     background: Option<RGB<u8>>,
-    route: &gtfs_structures::Route,
+    route: &gtfs_rapide::Route,
 ) -> RGB<u8> {
     match feed_id {
         "f-bus~dft~gov~uk~greater~london" => match &route.short_name {
@@ -337,8 +337,8 @@ fn delfi_colours() -> &'static HashMap<(&'static str, &'static str), (RGB<u8>, R
 
 fn delfi_route_colours(
     feed_id: &str,
-    gtfs: &gtfs_structures::Gtfs,
-    route: &gtfs_structures::Route,
+    gtfs: &gtfs_rapide::Gtfs,
+    route: &gtfs_rapide::Route,
 ) -> Option<(RGB<u8>, RGB<u8>)> {
     if !is_de_delfi_feed(feed_id) {
         return None;
@@ -370,8 +370,8 @@ fn delfi_route_colours(
 /// feed-specific and missing/white/black fallbacks.
 pub fn corrected_route_colours(
     feed_id: &str,
-    gtfs: &gtfs_structures::Gtfs,
-    route: &gtfs_structures::Route,
+    gtfs: &gtfs_rapide::Gtfs,
+    route: &gtfs_rapide::Route,
 ) -> (RGB<u8>, RGB<u8>) {
     if let Some(colours) = delfi_route_colours(feed_id, gtfs, route) {
         return colours;

@@ -1,6 +1,6 @@
 //! Declarative Maple GTFS coach classification. Loaded per ingest, not compiled in.
 use anyhow::{Context, Result};
-use gtfs_structures::{ExtendedRouteType, Gtfs, RouteType};
+use gtfs_rapide::{ExtendedRouteType, Gtfs, RouteType};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

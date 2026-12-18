@@ -1,5 +1,5 @@
 use ahash::{AHashMap, AHashSet};
-use gtfs_structures::{Calendar, CalendarDate, Exception, Gtfs};
+use gtfs_rapide::{Calendar, CalendarDate, Exception, Gtfs};
 use jiff::civil::{Date, Weekday};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};

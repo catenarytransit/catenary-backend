@@ -1,4 +1,4 @@
-use gtfs_structures::Gtfs;
+use gtfs_rapide::Gtfs;
 use std::collections::{BTreeSet, HashMap};
 
 pub fn remove_agencies(gtfs: Gtfs, to_delete_agencies: &Vec<String>) -> Gtfs {

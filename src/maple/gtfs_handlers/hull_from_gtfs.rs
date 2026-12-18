@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 use super::ocean_exclusions::open_ocean_exclusions;
 use catenary::hull::chi_shape;
 
-pub fn hull_from_gtfs(gtfs: &gtfs_structures::Gtfs, feed_id: &str) -> Option<Polygon> {
+pub fn hull_from_gtfs(gtfs: &gtfs_rapide::Gtfs, feed_id: &str) -> Option<Polygon> {
     let exclusions = open_ocean_exclusions();
 
     let bus_only = gtfs

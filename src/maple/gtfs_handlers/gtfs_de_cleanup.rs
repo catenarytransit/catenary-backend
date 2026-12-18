@@ -1,4 +1,4 @@
-use gtfs_structures::Gtfs;
+use gtfs_rapide::Gtfs;
 use std::collections::{BTreeSet, HashMap};
 
 pub fn gtfs_de_cleanup(gtfs: Gtfs) -> Gtfs {

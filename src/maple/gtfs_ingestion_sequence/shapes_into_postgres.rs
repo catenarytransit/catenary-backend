@@ -17,7 +17,7 @@ use catenary::postgres_tools::CatenaryPostgresPool;
 use itertools::Itertools;
 
 pub async fn shapes_into_postgres(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
     shape_to_color_lookup: &HashMap<std::string::String, RGB<u8>>,
     shape_to_text_color_lookup: &HashMap<std::string::String, RGB<u8>>,
     feed_id: &str,

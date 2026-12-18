@@ -585,7 +585,7 @@ impl CountryIndex {
 
     pub fn spatial_metadata_for_gtfs(
         &self,
-        gtfs: &gtfs_structures::Gtfs,
+        gtfs: &gtfs_rapide::Gtfs,
         stop_ids_to_route_ids: &HashMap<String, Vec<String>>,
     ) -> HashMap<String, AgencySpatialMetadata> {
         let mut metadata_by_agency: HashMap<String, SpatialAccumulator> = gtfs

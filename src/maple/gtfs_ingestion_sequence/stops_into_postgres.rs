@@ -8,7 +8,7 @@ use catenary::postgres_tools::CatenaryPostgresPool;
 use crossbeam;
 use diesel_async::RunQueryDsl;
 use elasticsearch::http::request::JsonBody;
-use gtfs_structures::LocationType;
+use gtfs_rapide::LocationType;
 use gtfs_translations::TranslatableField;
 use gtfs_translations::TranslationKey;
 use gtfs_translations::TranslationLookup;
@@ -41,7 +41,7 @@ fn push_unique_i16(vec: &mut Vec<i16>, value: i16) {
 }
 
 pub async fn stops_into_postgres_and_elastic(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
     feed_id: &str,
     arc_conn_pool: Arc<CatenaryPostgresPool>,
     chateau_id: &str,
