@@ -4,7 +4,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 pub async fn calendar_into_postgres(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
     feed_id: &str,
     arc_conn_pool: Arc<CatenaryPostgresPool>,
     chateau_id: &str,
@@ -56,8 +56,8 @@ pub async fn calendar_into_postgres(
                 gtfs_date: date.date,
                 chateau: chateau_id.to_string(),
                 exception_type: match date.exception_type {
-                    gtfs_structures::Exception::Added => 1,
-                    gtfs_structures::Exception::Deleted => 2,
+                    gtfs_rapide::Exception::Added => 1,
+                    gtfs_rapide::Exception::Deleted => 2,
                 },
                 attempt_id: attempt_id.to_string(),
             };

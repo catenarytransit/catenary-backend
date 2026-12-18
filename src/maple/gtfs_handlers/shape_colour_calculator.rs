@@ -9,7 +9,7 @@ pub struct ShapeToColourResponse {
     pub route_ids_to_shape_ids: HashMap<String, HashSet<String>>,
 }
 
-pub fn shape_to_colour(feed_id: &str, gtfs: &gtfs_structures::Gtfs) -> ShapeToColourResponse {
+pub fn shape_to_colour(feed_id: &str, gtfs: &gtfs_rapide::Gtfs) -> ShapeToColourResponse {
     let mut shape_to_color_lookup: HashMap<String, RGB<u8>> = HashMap::new();
     let mut shape_to_text_color_lookup: HashMap<String, RGB<u8>> = HashMap::new();
     let mut shape_id_to_route_ids_lookup: HashMap<String, HashSet<String>> = HashMap::new();

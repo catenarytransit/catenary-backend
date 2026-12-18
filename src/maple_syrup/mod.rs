@@ -5,7 +5,7 @@ use crate::enum_to_int::*;
 use ahash::AHashMap;
 use ahash::AHashSet;
 use compact_str::CompactString;
-use gtfs_structures::DirectionType;
+use gtfs_rapide::DirectionType;
 use itertools::Itertools;
 use lazy_static::lazy_static;
 use std::collections::hash_map::Entry::Occupied;
@@ -76,7 +76,7 @@ pub struct TripUnderItinerary {
     pub wheelchair_accessible: i16,
     pub block_id: Option<String>,
     pub bikes_allowed: i16,
-    pub frequencies: Vec<gtfs_structures::Frequency>,
+    pub frequencies: Vec<gtfs_rapide::Frequency>,
     pub trip_short_name: Option<CompactString>,
     pub route_id: String,
 }
@@ -90,7 +90,7 @@ pub struct ResponseFromReduce {
     pub direction_pattern_id_to_itineraries: AHashMap<u64, AHashSet<u64>>,
 }
 
-pub fn reduce(gtfs: &gtfs_structures::Gtfs, feed_id: &str) -> anyhow::Result<ResponseFromReduce> {
+pub fn reduce(gtfs: &gtfs_rapide::Gtfs, feed_id: &str) -> anyhow::Result<ResponseFromReduce> {
     let mut ids = PatternIds::new(feed_id);
     // Short names are grouping hints, not unique identities.
     // Compute prefixes once; never assign them by route enumeration order.
@@ -346,7 +346,7 @@ pub fn reduce(gtfs: &gtfs_structures::Gtfs, feed_id: &str) -> anyhow::Result<Res
                     .routes
                     .get(&trip.route_id)
                     .map(|route| route.route_type)
-                    .unwrap_or(gtfs_structures::RouteType::Bus),
+                    .unwrap_or(gtfs_rapide::RouteType::Bus),
             ),
         };
 
@@ -831,7 +831,7 @@ mod chronological_compression_tests {
 #[cfg(test)]
 mod pickup_drop_off_tests {
     use super::reduce;
-    use gtfs_structures::{Gtfs, PickupDropOffType, Stop, StopTime, Trip};
+    use gtfs_rapide::{Gtfs, PickupDropOffType, Stop, StopTime, Trip};
     use std::sync::Arc;
 
     fn trip(id: &str, start: u32) -> Trip {

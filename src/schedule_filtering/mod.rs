@@ -1,5 +1,5 @@
 use ahash::AHashMap;
-use gtfs_structures::*;
+use gtfs_rapide::*;
 use jiff::civil::{Date, Weekday};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub fn include_only_route_types(
     gtfs: Gtfs,
-    route_types: Vec<gtfs_structures::RouteType>,
+    route_types: Vec<gtfs_rapide::RouteType>,
     delete_shapes_and_stops: bool,
 ) -> Gtfs {
     let mut gtfs = gtfs;
@@ -240,12 +240,12 @@ mod tests {
 
     #[tokio::test]
     async fn filter_ttc() {
-        let gtfs = gtfs_structures::Gtfs::from_url_async("https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/7795b45e-e65a-4465-81fc-c36b9dfff169/resource/cfb6b2b8-6191-41e3-bda1-b175c51148cb/download/TTC%20Routes%20and%20Schedules%20Data.zip").await.unwrap();
+        let gtfs = gtfs_rapide::Gtfs::from_url_async("https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/7795b45e-e65a-4465-81fc-c36b9dfff169/resource/cfb6b2b8-6191-41e3-bda1-b175c51148cb/download/TTC%20Routes%20and%20Schedules%20Data.zip").await.unwrap();
 
         println!("starts with");
         gtfs.print_stats();
 
-        let gtfs = include_only_route_types(gtfs, vec![gtfs_structures::RouteType::Subway], true);
+        let gtfs = include_only_route_types(gtfs, vec![gtfs_rapide::RouteType::Subway], true);
 
         println!("ends with");
         gtfs.print_stats();
@@ -257,7 +257,7 @@ mod tests {
             .to_datetime(jiff::Timestamp::now())
             .date();
 
-        let gtfs = gtfs_structures::Gtfs::from_url_async(
+        let gtfs = gtfs_rapide::Gtfs::from_url_async(
             "https://content.amtrak.com/content/gtfs/GTFS.zip",
         )
         .await
