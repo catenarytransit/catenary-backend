@@ -1128,12 +1128,18 @@ pub(super) fn rail_segments_query(
             ),
         )
     };
+    let memberships = if z <= 11 && scope == "use_for_map" && mode == "route_type = 2" {
+        "CASE WHEN scope <> 'operator_map' THEN array_to_json(routes)::text END AS routes,
+         CASE WHEN scope <> 'operator_map' THEN route_members::text END AS route_members"
+    } else {
+        "array_to_json(routes)::text AS routes, route_members::text AS route_members"
+    };
     format!(
         r#"
 SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
-           'segment'::text AS geometry_type, route_id, agency_id, scope, group_id, array_to_json(routes)::text AS routes, route_members::text AS route_members, route_type,
+           'segment'::text AS geometry_type, route_id, agency_id, scope, group_id, {memberships}, route_type,
            route_label, color, text_color, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
            ST_AsMVTGeom({geometry},
