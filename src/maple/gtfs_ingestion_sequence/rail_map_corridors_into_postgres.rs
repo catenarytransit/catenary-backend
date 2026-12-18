@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-fn canonical_station(gtfs: &gtfs_structures::Gtfs, id: &str) -> String {
+fn canonical_station(gtfs: &gtfs_rapide::Gtfs, id: &str) -> String {
     let mut current = id.to_owned();
     let mut visited = BTreeSet::new();
     while visited.insert(current.clone()) {
@@ -33,13 +33,13 @@ fn canonical_station(gtfs: &gtfs_structures::Gtfs, id: &str) -> String {
     visited.into_iter().min().unwrap_or_else(|| id.to_owned())
 }
 
-fn stop_point(gtfs: &gtfs_structures::Gtfs, id: &str) -> Option<[f64; 2]> {
+fn stop_point(gtfs: &gtfs_rapide::Gtfs, id: &str) -> Option<[f64; 2]> {
     let s = gtfs.stops.get(id)?;
     let p = [s.longitude?, s.latitude?];
     catenary::is_valid_gtfs_coordinate(p[0], p[1]).then_some(p)
 }
 
-fn stations(gtfs: &gtfs_structures::Gtfs, pattern: &DirectionPattern) -> Option<Vec<Station>> {
+fn stations(gtfs: &gtfs_rapide::Gtfs, pattern: &DirectionPattern) -> Option<Vec<Station>> {
     let mut out: Vec<Station> = Vec::new();
     for stop in &pattern.stop_sequence {
         let id = canonical_station(gtfs, stop.as_str());
@@ -67,7 +67,7 @@ fn combine_national_rail_route(feed_id: &str, agency_id: &str, route_id: &str) -
             .is_some_and(|rest| rest.starts_with('_'))
 }
 
-fn operator_id(gtfs: &gtfs_structures::Gtfs, route: &gtfs_structures::Route) -> Option<String> {
+fn operator_id(gtfs: &gtfs_rapide::Gtfs, route: &gtfs_rapide::Route) -> Option<String> {
     route.agency_id.clone().or_else(|| {
         if gtfs.agencies.len() == 1 {
             Some(gtfs.agencies[0].id.clone().unwrap_or_default())
@@ -143,7 +143,7 @@ fn nonempty_name(name: Option<&str>) -> Option<&str> {
     name.map(str::trim).filter(|name| !name.is_empty())
 }
 
-fn label(route: &gtfs_structures::Route) -> String {
+fn label(route: &gtfs_rapide::Route) -> String {
     rename_route_string(
         nonempty_name(route.short_name.as_deref())
             .or_else(|| nonempty_name(route.long_name.as_deref()))
@@ -183,8 +183,8 @@ fn shared_map_label<'a>(
 }
 
 fn route_edges(
-    gtfs: &gtfs_structures::Gtfs,
-    route: &gtfs_structures::Route,
+    gtfs: &gtfs_rapide::Gtfs,
+    route: &gtfs_rapide::Route,
     patterns: &[&DirectionPattern],
     reader: Option<&MmapShapeReader>,
     feed_id: &str,
@@ -240,7 +240,7 @@ struct Writer<'a> {
     feed: &'a str,
     attempt: &'a str,
     chateau: &'a str,
-    gtfs: &'a gtfs_structures::Gtfs,
+    gtfs: &'a gtfs_rapide::Gtfs,
 }
 
 impl Writer<'_> {
@@ -361,7 +361,7 @@ async fn insert_rows(
 }
 
 pub async fn write_rail_map_corridors(
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
     patterns: &HashMap<String, Vec<&DirectionPattern>>,
     reader: Option<&MmapShapeReader>,
     pool: Arc<CatenaryPostgresPool>,
@@ -378,7 +378,7 @@ pub async fn write_rail_map_corridors(
     };
     let mut conn = pool.get().await?;
     let source_id = catenary::source_writers::require(&mut conn, feed_id, attempt_id).await?;
-    let mut grouped: BTreeMap<Group, Vec<&gtfs_structures::Route>> = BTreeMap::new();
+    let mut grouped: BTreeMap<Group, Vec<&gtfs_rapide::Route>> = BTreeMap::new();
     let mut independent = Vec::new();
     for route in gtfs.routes.values() {
         let rt = catenary::enum_to_int::route_type_to_int(&route.route_type);

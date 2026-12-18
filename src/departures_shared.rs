@@ -728,7 +728,7 @@ pub struct ItinOption {
 pub struct ValidTripSet {
     pub chateau_id: String,
     pub trip_id: CompactString,
-    pub frequencies: Option<Vec<gtfs_structures::Frequency>>,
+    pub frequencies: Option<Vec<gtfs_rapide::Frequency>>,
     pub trip_service_date: NaiveDate,
     pub itinerary_options: Arc<Vec<ItinOption>>,
     pub reference_start_of_service_date: chrono::DateTime<catenary::time_compat::Tz>,
