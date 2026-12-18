@@ -5,7 +5,7 @@ use catenary::routing_common::realtime_identity::GtfsIdentityBuilder;
 use catenary::routing_common::routing_regions::ChateauSource;
 use catenary::routing_common::timetable::{
     BitfieldIdx, Clasz, Coordinate, Delta, LocationIdx, PackedStop, Range, RouteIdx,
-    TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripIdx, TripTransportRange,
+    TimetableOwned, TimingProfileIdx, TrafficDays, TransportIdx, TripCalendarOverride, TripIdx, TripTransportRange,
 };
 use catenary::time_compat::Tz;
 use fallible_iterator::FallibleIterator;
@@ -14,6 +14,7 @@ use postgres::{Client, Row, types::ToSql};
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -736,42 +737,81 @@ fn assemble_batch(
                 };
                 profiles.push(profile);
             }
+            // Candidate groups are restricted to this bounded external-sort batch,
+            // route, source, FIFO chain and exact departure. Never merge overlapping
+            // calendars: identical simultaneous trips may be independent vehicles.
+            let mut groups: Vec<(Vec<usize>, TrafficDays)> = Vec::new();
+            let mut candidates: HashMap<_, Vec<usize>> = HashMap::new();
+            for (i, (schedule, &profile)) in chain.iter().zip(&profiles).enumerate() {
+                let key = (
+                    schedule.first_second, profile.0, schedule.route_type,
+                    schedule.timezone_name.as_str(), schedule.gtfs_first_departure_seconds,
+                    schedule.stop_sequences.as_slice(),
+                );
+                let matching = candidates.entry(key).or_default();
+                let target = matching.iter().copied().find(|&g| {
+                    groups[g].1.words.iter().zip(schedule.days.words).all(|(&a, b)| a & b == 0)
+                });
+                if let Some(g) = target {
+                    groups[g].0.push(i);
+                    groups[g].1.or_assign(&schedule.days);
+                } else {
+                    matching.push(groups.len());
+                    groups.push((vec![i], schedule.days));
+                }
+            }
             let mut union = TrafficDays::default();
-            for (schedule, profile) in chain.iter().zip(profiles) {
-                tt.transport_timing_profile.push(profile);
-                let idx = intern_days(tt, days_index, schedule.days)?;
-                union.or_assign(&schedule.days);
+            let transport_count = groups.len();
+            for (members, days) in groups {
+                let representative = &chain[members[0]];
+                tt.transport_timing_profile.push(profiles[members[0]]);
+                let idx = intern_days(tt, days_index, days)?;
+                union.or_assign(&days);
                 let transport = TransportIdx(as_u32(tt.transport_route.len())?);
                 tt.transport_route.push(route);
                 tt.transport_traffic_days.push(idx);
                 tt.transport_first_dep_offset
-                    .push(Delta::from_seconds(schedule.first_second)?);
+                    .push(Delta::from_seconds(representative.first_second)?);
                 tt.transport_initial_day_offset.push(0);
                 identities.push(
-                    &schedule.timezone_name,
-                    &schedule.service_id,
-                    schedule.gtfs_first_departure_seconds,
-                    &schedule.stop_sequences,
+                    &representative.timezone_name,
+                    &representative.service_id,
+                    representative.gtfs_first_departure_seconds,
+                    &representative.stop_sequences,
                 )?;
-                let trip_idx = TripIdx(as_u32(tt.trip_public_route_ids.len())?);
-                tt.trip_public_route_ids.push(public_route_id);
-                tt.add_trip_id(
-                    catenary::routing_common::timetable::SourceIdx(source),
-                    trip_idx,
-                    &schedule.trip_id,
-                )?;
-                tt.trip_transport_ranges.push(TripTransportRange {
-                    transport,
-                    stop_from: 0,
-                    stop_to: u16::try_from(locations.len())?,
-                });
-                tt.trip_transport_offsets
-                    .push(as_u32(tt.trip_transport_ranges.len())?);
+                let merged = members.len() > 1;
+                for i in members {
+                    let schedule = &chain[i];
+                    let trip_idx = TripIdx(as_u32(tt.trip_public_route_ids.len())?);
+                    tt.trip_public_route_ids.push(public_route_id);
+                    tt.add_trip_id(
+                        catenary::routing_common::timetable::SourceIdx(source),
+                        trip_idx,
+                        &schedule.trip_id,
+                    )?;
+                    if merged {
+                        let days = intern_days(tt, days_index, schedule.days)?;
+                        tt.trip_calendar_overrides.push(TripCalendarOverride {
+                            range: as_u32(tt.trip_transport_ranges.len())?,
+                            days,
+                        });
+                        if schedule.service_id != representative.service_id {
+                            identities.add_trip_service_override(trip_idx, &schedule.service_id)?;
+                        }
+                    }
+                    tt.trip_transport_ranges.push(TripTransportRange {
+                        transport,
+                        stop_from: 0,
+                        stop_to: u16::try_from(locations.len())?,
+                    });
+                    tt.trip_transport_offsets
+                        .push(as_u32(tt.trip_transport_ranges.len())?);
+                }
                 tt.transport_to_trip_section_offsets
                     .push(as_u32(tt.transport_to_trip_section.len())?);
             }
             ensure!(
-                tt.transport_route.len() == first + chain.len(),
+                tt.transport_route.len() == first + transport_count,
                 "transport indexing error"
             );
             tt.route_transport_ranges.push(Range {
@@ -923,13 +963,16 @@ enum TripDepartures {
 
 struct PreparedTrip<'a> {
     pattern: &'a Pattern,
-    anchors: Vec<i64>,
+    anchors: Arc<[i64]>,
     departures: TripDepartures,
 }
 
-/// Validate trip-local GTFS data before writing any schedules. Only errors from
-/// this function are treated as bad input; PostgreSQL and ScheduleRuns errors
-/// must still stop the compilation rather than silently dropping output.
+// Scoped to a single source/horizon. Bound retention even for feeds with
+// one distinct service ID per trip. Arc avoids copying dates for each trip.
+type CalendarCache = HashMap<(String, Tz), Arc<[i64]>>;
+const MAX_CACHED_CALENDARS: usize = 4096;
+
+/// Validate trip-local GTFS data before writing any schedules.
 fn prepare_trip<'a>(
     trip_id: &str,
     itinerary: &str,
@@ -939,6 +982,7 @@ fn prepare_trip<'a>(
     frequency_blob: Option<&[u8]>,
     patterns: &'a HashMap<String, Pattern>,
     calendars: &HashMap<String, Calendar>,
+    calendar_cache: &mut CalendarCache,
     stop_lookup: &HashMap<String, LocationIdx>,
     first_utc_day: i32,
     day_count: u32,
@@ -957,8 +1001,19 @@ fn prepare_trip<'a>(
     let calendar = calendars
         .get(service)
         .with_context(|| format!("trip {trip_id} has unknown service {service}"))?;
-    let anchors = service_utc_anchors(calendar, pattern.timezone, first_utc_day, day_count)
-        .with_context(|| format!("trip {trip_id} has invalid service calendar {service}"))?;
+    let key = (service.to_owned(), pattern.timezone);
+    let anchors = if let Some(anchors) = calendar_cache.get(&key) {
+        Arc::clone(anchors)
+    } else {
+        let anchors: Arc<[i64]> = service_utc_anchors(calendar, pattern.timezone, first_utc_day, day_count)
+            .with_context(|| format!("trip {trip_id} has invalid service calendar {service}"))?
+            .into();
+        if calendar_cache.len() >= MAX_CACHED_CALENDARS {
+            calendar_cache.clear();
+        }
+        calendar_cache.insert(key, Arc::clone(&anchors));
+        anchors
+    };
     let departures = if has_frequencies {
         let blob = frequency_blob.with_context(|| {
             format!("trip {trip_id} is marked as frequency-based without frequency data")
@@ -1003,6 +1058,7 @@ fn compile_source(
     super::transfer_rules::load(client, source, source_id, &lookup, tt, transfer_rules)?;
     source_stage(source, "calendars");
     let calendars = load_calendars(client, source, source_id)?;
+    let mut calendar_cache = CalendarCache::new();
     source_stage(source, "routes");
     let mut route_types = HashMap::new();
     query_source(
@@ -1141,6 +1197,7 @@ fn compile_source(
                 frequency_blob.as_deref(),
                 &patterns,
                 &calendars,
+                &mut calendar_cache,
                 &lookup,
                 tt.first_utc_day,
                 tt.day_count,
@@ -1934,6 +1991,7 @@ mod tests {
                 blob,
                 &patterns,
                 &calendars,
+                &mut CalendarCache::new(),
                 &lookup,
                 unix_day(date),
                 2,
@@ -1957,6 +2015,7 @@ mod tests {
             None,
             &patterns,
             &calendars,
+            &mut CalendarCache::new(),
             &lookup,
             unix_day(date),
             2,
@@ -2118,6 +2177,76 @@ mod tests {
     }
 
     #[test]
+    fn merge_disjoint_days_preserves_original_trip_ids_and_realtime_matching() {
+        use catenary::routing_common::{
+            metadata_index::MetadataIndex,
+            realtime_identity::RealtimeGtfsResolver,
+            realtime_source::RoutingTripUpdate,
+            timetable::{SourceIdx, ZeroCopyTimetable},
+        };
+        use chrono::NaiveDate;
+        let root = std::env::temp_dir().join(format!("gentian-merge-{}", uuid::Uuid::new_v4()));
+        let first = Date::new(2026, 11, 1).unwrap();
+        let mut tt = TimetableOwned::empty(unix_day(first), 3);
+        tt.add_source("chateau", "feed", "attempt").unwrap();
+        let stops = ["a", "b"].map(|id| Stop {
+            id: id.into(), name: id.into(), lat: 33.6, lon: -117.8, parent: None, kind: 0,
+        });
+        let lookup = add_locations(&mut tt, 0, &stops).unwrap();
+        tt.footpaths_out_offsets.extend([0, 0]);
+        tt.footpaths_in_offsets.extend([0, 0]);
+        let mut runs = ScheduleRuns::new(&root, 1).unwrap();
+        for (trip, service, day) in [("a", "s1", 0), ("b", "s2", 1), ("c", "s3", 0)] {
+            let mut days = TrafficDays::default();
+            days.set(day, true).unwrap();
+            runs.push(Schedule {
+                trip_id: trip.into(), source: 0, route_id: "R".into(), route_type: 3,
+                service_id: service.into(), timezone_name: "UTC".into(),
+                gtfs_first_departure_seconds: 3600, first_second: 3600, days,
+                locations: vec![lookup["a"], lookup["b"]],
+                stop_sequences: vec![10, 30],
+                events: vec![Event { stop: lookup["a"], arrival: 0, departure: 0 },
+                             Event { stop: lookup["b"], arrival: 600, departure: 600 }],
+            }).unwrap();
+        }
+        let identities = assemble_routes(&mut tt, runs, None).unwrap();
+        assert_eq!(tt.transport_route.len(), 2);
+        assert_eq!(tt.trip_ids.len(), 3);
+        assert_eq!(tt.trip_calendar_overrides.len(), 2);
+        let bytes = tt.encode().unwrap();
+        let view = ZeroCopyTimetable::new(&bytes).unwrap();
+        let catalog = identities.finish(&view).unwrap();
+        catalog.validate(&view).unwrap();
+        let index = MetadataIndex::build(&view).unwrap();
+        let trip_a = view.trip_by_source_id(SourceIdx(0), "a").unwrap();
+        let trip_b = view.trip_by_source_id(SourceIdx(0), "b").unwrap();
+        let trip_c = view.trip_by_source_id(SourceIdx(0), "c").unwrap();
+        let transport_of = |trip: TripIdx| view.trip_transport_ranges()[view.trip_transport_offsets()[trip.idx()] as usize].transport;
+        let merged = transport_of(trip_a);
+        assert_eq!(merged, transport_of(trip_b));
+        assert_ne!(merged, transport_of(trip_c)); // overlapping day stays independent
+        assert_eq!(index.trip_for_transport_on_day(&view, merged.0, 0), Some(trip_a.idx()));
+        assert_eq!(index.trip_for_transport_on_day(&view, merged.0, 1), Some(trip_b.idx()));
+        assert_eq!(index.trip_for_transport_on_day(&view, merged.0, 2), None);
+        let update = |id: &str, day: u32| RoutingTripUpdate {
+            update_id: id.into(), trip_id: Some(id.into()), route_id: Some("R".into()),
+            service_date: NaiveDate::from_ymd_opt(2026, 11, day),
+            start_time: Some("01:00:00".into()), schedule_relationship: None,
+            delay_seconds: Some(0), stops: vec![],
+        };
+        let updates = [update("a", 1), update("a", 2), update("b", 2), update("b", 1)];
+        let resolver = RealtimeGtfsResolver::new(&view, &catalog, SourceIdx(0), &updates).unwrap();
+        for (valid, invalid, trip, service) in [(0, 1, trip_a, "s1"), (2, 3, trip_b, "s2")] {
+            let instance = resolver.instance(SourceIdx(0), &updates[valid]).unwrap();
+            assert_eq!(instance.transport, merged);
+            assert_eq!(instance.trip, trip);
+            assert_eq!(catalog.service_ids[catalog.service_id_index_for_trip(merged, trip).unwrap() as usize], service);
+            assert!(resolver.instance(SourceIdx(0), &updates[invalid]).is_err());
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn equal_patterns_share_storage_across_external_batches() {
         use catenary::routing_common::timetable::ZeroCopyTimetable;
         let root = std::env::temp_dir().join(format!("gentian-profiles-{}", uuid::Uuid::new_v4()));
@@ -2182,6 +2311,25 @@ mod tests {
         );
         assert!(view.transport_timing_profile().iter().all(|p| p.0 == 0));
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn calendar_anchors_are_reused_only_for_matching_service_and_timezone() {
+        let date = Date::new(2026, 11, 1).unwrap();
+        let calendars = HashMap::from([("service".to_owned(), single_date_calendar(date))]);
+        let mut cache = CalendarCache::new();
+        let patterns = HashMap::from([
+            ("utc".to_owned(), sample_frequency_pattern("UTC", 0)),
+            ("pacific".to_owned(), sample_frequency_pattern("America/Los_Angeles", 0)),
+        ]);
+        let lookup = HashMap::from([("a".to_owned(), LocationIdx(0)), ("b".to_owned(), LocationIdx(1))]);
+        let mut prepare = |pattern| prepare_trip("t", pattern, "service", 3600, false, None,
+            &patterns, &calendars, &mut cache, &lookup, unix_day(date), 3).unwrap().anchors;
+        let first = prepare("utc");
+        let second = prepare("utc");
+        let other_timezone = prepare("pacific");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_ne!(first, other_timezone);
     }
 
     fn sample_frequency_pattern(timezone: &str, first_stop_dwell: i32) -> Pattern {
