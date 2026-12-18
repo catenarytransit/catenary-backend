@@ -32,7 +32,7 @@ pub const ALLOWED_CHATEAUX: &[&str] = &[
     "busÉireann",
     "nederland",
     "san-francisco-bay-area",
-    "lta~trains",
+    "singapore~landtransportauthority",
 ];
 
 const LONG_BBOX_DISTANCE_METERS: f64 = 10_000.0;
