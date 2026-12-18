@@ -770,6 +770,10 @@ pub async fn gtfs_process_feed(
             )
             .await?;
         }
+        crate::lta_schedule::FEED_ID => {
+            execute_pfaedle_brosi(path.as_str(), "./singapore.osm.pbf", None, true, true)
+                .await?;
+        }
         "f-ktmb" => {
             let stops_txt_path = format!("{}/{}/stops.txt", gtfs_unzipped_path, feed_id);
 

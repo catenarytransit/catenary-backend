@@ -74,6 +74,7 @@ mod feed_lock;
 mod gtfs_handlers;
 mod gtfs_ingestion_sequence;
 mod gtfs_process;
+mod lta_schedule;
 mod successful_cleanup;
 //mod large_gtfs_insertion;
 pub mod osm_station_matching;
