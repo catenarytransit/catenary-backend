@@ -249,6 +249,7 @@ fn requires_authentication(feed_id: &str, url: &str) -> bool {
         "f-u05-tcl~systral",
         "f-gtfs~de",
         "f-dr5-nj~transit~rail",
+        crate::lta_schedule::FEED_ID,
         // "f-sr-jadrolinija",
         // "f-srcz-pulapromet",
         // "f-u243-autotrolej",
@@ -327,6 +328,7 @@ async fn try_wget_fallback(url: &str, feed_id: &str) -> Option<bytes::Bytes> {
 pub enum DownloadResult {
     Response(reqwest::Response),
     WgetBytes(bytes::Bytes),
+    ValidatedBytes(bytes::Bytes, reqwest::StatusCode),
 }
 
 async fn try_to_download(
@@ -682,7 +684,7 @@ pub async fn download_return_eligible_feeds(
                             
                                         use catenary::schema::gtfs::static_download_attempts::dsl as sda_dsl;
             
-                            if use_girolle {
+                            if use_girolle && staticfeed.feed_id != crate::lta_schedule::FEED_ID {
                                 if let Some(girolle_for_this_feed) = girolle_for_this_feed {
 
                                     if let Some(hash_girolle) = &girolle_for_this_feed.seahash {
@@ -738,12 +740,18 @@ pub async fn download_return_eligible_feeds(
 
                             println!("Attempting Download of {}", parse_url);
 
-                            let response = try_to_download(
-                                &staticfeed.feed_id,
-                                &client,
-                                &staticfeed.url,
-                                &parse_url,
-                            ).await;            
+                            let response = if staticfeed.feed_id == crate::lta_schedule::FEED_ID {
+                                crate::lta_schedule::download()
+                                    .await
+                                    .map(|(bytes, status)| DownloadResult::ValidatedBytes(bytes, status))
+                            } else {
+                                try_to_download(
+                                    &staticfeed.feed_id,
+                                    &client,
+                                    &staticfeed.url,
+                                    &parse_url,
+                                ).await.map_err(|error| format!("{error:?}"))
+                            };            
 
                             let duration = start.elapsed();
                             let duration_ms = duration.as_millis();
@@ -776,6 +784,10 @@ pub async fn download_return_eligible_feeds(
                                                 println!("Failed to download {}/{} [{:.2}%]: {} responding with {}, took {:.3}s\nURL: {}",download_progress, total_feeds_to_download, (*download_progress as f32/total_feeds_to_download as f32) * 100.0, &staticfeed.clone().feed_id, response.status().as_str(), duration_ms as f32 / 1000.0, &staticfeed.url);
                                                 return answer;
                                             }
+                                        }
+                                        DownloadResult::ValidatedBytes(bytes, status) => {
+                                            answer.http_response_code = Some(status.as_str().to_string());
+                                            Ok(bytes)
                                         }
                                         DownloadResult::WgetBytes(bytes) => {
                                             answer.http_response_code = Some("wget".to_string());
@@ -1174,7 +1186,7 @@ mod tests {
         let response = try_to_download("f-genentech", &client, url, &parsed_url).await;
 
         match response {
-            Ok(resp) => {
+            Ok(DownloadResult::Response(resp)) => {
                 println!("Response status: {}", resp.status());
                 assert!(resp.status().is_success());
                 let bytes = resp.bytes().await;
@@ -1182,6 +1194,9 @@ mod tests {
                 let len = bytes.unwrap().len();
                 println!("Downloaded {} bytes", len);
                 assert!(len > 1000);
+            }
+            Ok(DownloadResult::WgetBytes(bytes) | DownloadResult::ValidatedBytes(bytes, _)) => {
+                assert!(bytes.len() > 1000);
             }
             Err(e) => {
                 panic!("Download failed: {:?}", e);
