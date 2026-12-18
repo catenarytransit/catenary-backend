@@ -56,6 +56,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         .feed_hashmap
         .iter()
         .filter(|(string, feed)| feed.urls.static_current.is_some())
+        // This endpoint returns authenticated JSON, not the GTFS ZIP itself.
+        // Maple resolves the signed download link using LTA_API_KEY.
+        .filter(|(_, feed)| feed.id != "f-w21z-lta~trains")
         .filter(|(_, feed)| {
             !feed
                 .urls
