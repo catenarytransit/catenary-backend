@@ -397,9 +397,12 @@ WITH segments AS (
 SELECT coalesce(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
 FROM (
     SELECT onestop_feed_id, chateau, shape_id, color, text_color, route_label,
-           array_to_json(array_remove(coalesce(routes, ARRAY[]::text[]), NULL))::text AS routes,
+           CASE WHEN route_type <> 2 OR scope <> 'operator_map'
+                THEN array_to_json(array_remove(coalesce(routes, ARRAY[]::text[]), NULL))::text END AS routes,
            route_type::bigint AS route_type, stop_to_stop_generated,
-           'segment'::text AS geometry_type, route_members, segment_id,
+           'segment'::text AS geometry_type,
+           CASE WHEN route_type <> 2 OR scope <> 'operator_map' THEN route_members END AS route_members,
+           segment_id,
            route_id, agency_id, scope, group_id, from_station_id, to_station_id,
            from_node_id, to_node_id, source_shape_id,
            CASE WHEN length_m > '-Infinity'::float8 AND length_m < 'Infinity'::float8
@@ -772,6 +775,20 @@ mod tests {
                 assert!(sql.contains("route_members"));
                 assert!(sql.contains("array_remove"));
             }
+        }
+    }
+
+    #[test]
+    fn only_operator_rail_overviews_defer_membership() {
+        let mixed = native_overview_sql(Mode::Rail, 9);
+        assert_eq!(mixed.matches("route_type <> 2 OR scope <> 'operator_map'").count(), 2);
+        assert!(mixed.contains("array_to_json(clean_routes)"));
+        for (z, mode, slim) in [(11, Mode::Rail, true), (12, Mode::Rail, false), (9, Mode::Local, false)] {
+            let predicate = mode.predicate("s");
+            let sql = super::super::postgis_download::rail_segments_query(
+                z, 0, 0, "use_for_map", predicate.trim_start_matches("s."),
+            );
+            assert_eq!(sql.matches("CASE WHEN scope <> 'operator_map'").count(), if slim { 2 } else { 0 });
         }
     }
 
