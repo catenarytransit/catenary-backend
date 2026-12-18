@@ -1022,6 +1022,7 @@ async fn main() -> std::io::Result<()> {
             .service(shapes::get_shape)
             .service(shapes::get_shapes)
             .service(route_at_point::routes_at_point)
+            .service(route_at_point::rail_segment_routes)
             .service(proxy_for_watchduty_tiles)
             .service(gtfs_rt_api::gtfs_rt)
             .service(gtfs_rt_api::gtfs_rt_timestamps)
