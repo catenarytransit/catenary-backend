@@ -40,7 +40,8 @@ delete everything in feed before ingest
 
 The Atlas feed `f-w21z-lta~trains` uses DataMall's authenticated
 `GTFSScheduleTrain` endpoint. Set `LTA_API_KEY` in Maple's environment
-(e.g. its service environment file). The key is used only to retrieve the
+(e.g. its service environment file), or set `[lta].api_key` in
+`catenaryconfig.toml`. The environment variable takes precedence. The key is used only to retrieve the
 signed ZIP URL; Maple downloads and validates that archive before the normal
 hash/ingestion workflow. Girolle does not fetch this feed.
 

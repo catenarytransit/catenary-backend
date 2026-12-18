@@ -21,6 +21,8 @@ pub struct CatenaryConfig {
     #[serde(default)]
     pub alpenrose: AlpenroseConfig,
     #[serde(default)]
+    pub lta: LtaConfig,
+    #[serde(default)]
     pub birch: BirchConfig,
     #[serde(default)]
     pub spruce: SpruceConfig,
@@ -144,6 +146,32 @@ pub struct AlpenroseConfig {
     pub platform_endpoints: PlatformEndpointsConfig,
     /// Base URL for Darwin formation data; DARWIN_RT_URL still takes precedence.
     pub darwin_rt_url: Option<String>,
+}
+
+/// Shared DataMall credentials for Maple and Alpenrose.
+#[derive(Clone, Default, Deserialize)]
+pub struct LtaConfig {
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for LtaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LtaConfig")
+            .field("api_key_configured", &self.api_key().is_some())
+            .finish()
+    }
+}
+
+impl LtaConfig {
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty())
+    }
+
+    fn apply_api_key_override(&mut self, value: Option<String>) {
+        if let Some(value) = value {
+            self.api_key = Some(value);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -276,6 +304,7 @@ impl CatenaryConfig {
         self.aspen.apply_env_overrides();
         self.aspenleader.apply_env_overrides();
         self.alpenrose.apply_env_overrides();
+        self.lta.apply_api_key_override(std::env::var("LTA_API_KEY").ok());
         self.birch.apply_env_overrides();
         self.spruce.apply_env_overrides();
         self.ramonda.apply_env_overrides();
@@ -657,5 +686,26 @@ mod journey_notifier_tests {
                 .as_deref(),
             Some("/run/secrets/fcm.json")
         );
+    }
+}
+
+
+#[cfg(test)]
+mod lta_config_tests {
+    use super::*;
+
+    #[test]
+    fn shared_key_from_toml_with_environment_precedence() {
+        let mut config: CatenaryConfig =
+            toml::from_str("[lta]\napi_key = 'test-config-key'").unwrap();
+        assert_eq!(config.lta.api_key(), Some("test-config-key"));
+        config.lta.apply_api_key_override(None);
+        assert_eq!(config.lta.api_key(), Some("test-config-key"));
+        config.lta.apply_api_key_override(Some("test-env-key".into()));
+        assert_eq!(config.lta.api_key(), Some("test-env-key"));
+        assert!(!format!("{:?}", config.lta).contains("test-env-key"));
+        config.lta.apply_api_key_override(Some("  ".into()));
+        assert_eq!(config.lta.api_key(), None);
+        assert_eq!(CatenaryConfig::default().lta.api_key(), None);
     }
 }

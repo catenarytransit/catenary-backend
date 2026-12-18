@@ -52,11 +52,11 @@ fn validate_zip(bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(crate) async fn download() -> Result<(Bytes, StatusCode), String> {
-    let key = std::env::var("LTA_API_KEY").map_err(|_| "LTA_API_KEY is not set")?;
-    if key.trim().is_empty() {
-        return Err("LTA_API_KEY is empty".into());
-    }
-    let mut key = HeaderValue::from_str(&key)
+    let key = catenary::catenaryconfig::config()
+        .lta
+        .api_key()
+        .ok_or("LTA_API_KEY or [lta].api_key must be configured")?;
+    let mut key = HeaderValue::from_str(key)
         .map_err(|_| "LTA_API_KEY is not a valid HTTP header value")?;
     key.set_sensitive(true);
 
