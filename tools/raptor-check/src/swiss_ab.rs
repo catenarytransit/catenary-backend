@@ -26,7 +26,8 @@ fn km(a: (f32, f32), b: (f32, f32)) -> f64 {
 fn swiss_ab() {
     let timetable = std::env::var("SWISS_TIMETABLE").unwrap();
     let out = std::env::var("SWISS_RESULTS").unwrap();
-    let count = 1000usize;
+    let count = std::env::var("SWISS_QUERY_COUNT").ok().map(|s| s.parse::<usize>().unwrap()).unwrap_or(1000);
+    assert!(count > 0 && count % 5 == 0);
     let mapped = MappedTimetable::open_fast(Path::new(&timetable)).unwrap();
     let tt = mapped.view().unwrap();
     let init = Instant::now();

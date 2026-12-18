@@ -189,8 +189,9 @@ fn ride_identity(
     tt: &ZeroCopyTimetable<'_>,
     index: &MetadataIndex,
     transport: u32,
+    day: u16,
 ) -> Option<TripKey> {
-    let trip = index.trip_for_transport(transport)?;
+    let trip = index.trip_for_transport_on_day(tt, transport, day)?;
     let record = tt.trip_ids().get(index.id_record_for_trip(trip)?)?;
     let (chateau, feed, attempt) = tt.source(record.source)?;
     // Look up colours by the timetable's public route identity, even when the
@@ -225,15 +226,16 @@ pub fn journey_chateaus(
         .filter_map(|leg| match leg {
             Leg::Ride {
                 transport,
+                service_day,
                 realtime: Some(rt),
                 ..
             } => realtime
                 .filter(|snapshot| snapshot.publication_seq == rt.publication_seq)
                 .and_then(|snapshot| snapshot.chateaux.get(rt.run.chateau_slot as usize))
                 .map(|shard| shard.chateau.clone())
-                .or_else(|| ride_identity(tt, index, *transport).map(|key| key.chateau)),
-            Leg::Ride { transport, .. } => {
-                ride_identity(tt, index, *transport).map(|key| key.chateau)
+                .or_else(|| ride_identity(tt, index, *transport, *service_day).map(|key| key.chateau)),
+            Leg::Ride { transport, service_day, .. } => {
+                ride_identity(tt, index, *transport, *service_day).map(|key| key.chateau)
             }
             _ => None,
         })
@@ -258,8 +260,8 @@ fn metadata(
     let mut keys = BTreeMap::new();
     for journey in journeys {
         for leg in &journey.legs {
-            if let Leg::Ride { transport, .. } = leg {
-                if let Some(k) = ride_identity(tt, index, *transport) {
+            if let Leg::Ride { transport, service_day, .. } = leg {
+                if let Some(k) = ride_identity(tt, index, *transport, *service_day) {
                     keys.insert((k.feed.clone(), k.attempt.clone(), k.trip.clone()), k);
                 }
             }
@@ -909,8 +911,9 @@ fn trip_info(
     index: &MetadataIndex,
     info: &BTreeMap<(String, String, String), TripInfo>,
     transport: u32,
+    day: u16,
 ) -> TripInfo {
-    trip_info_for_key(info, ride_identity(tt, index, transport))
+    trip_info_for_key(info, ride_identity(tt, index, transport, day))
 }
 
 /// The compiled timetable remains usable when PostgreSQL no longer contains
@@ -919,8 +922,9 @@ fn timetable_route_id<'a>(
     tt: &'a ZeroCopyTimetable<'_>,
     index: &MetadataIndex,
     transport: u32,
+    day: u16,
 ) -> Option<&'a str> {
-    let trip = index.trip_for_transport(transport)?;
+    let trip = index.trip_for_transport_on_day(tt, transport, day)?;
     let route_idx = tt.trip_public_route_ids().get(trip)?;
     let record = tt.route_ids().get(route_idx.idx())?;
     tt.get_string(record.id)
@@ -1068,10 +1072,10 @@ fn realtime_transit_leg(
             .is_some_and(|r| tt.stops_on(*r).len() == stops.len())
     });
     let mut meta = original
-        .map(|o| trip_info(tt, index, info, o.transport))
+        .map(|o| trip_info(tt, index, info, o.transport, o.day))
         .unwrap_or_default();
-    if meta.route_id.is_empty() && original.is_some() {
-        meta.route_id = timetable_route_id(tt, index, *transport)
+    if meta.route_id.is_empty() && let Some(o) = original {
+        meta.route_id = timetable_route_id(tt, index, o.transport, o.day)
             .unwrap_or_default()
             .to_owned();
     }
@@ -1255,9 +1259,9 @@ fn transit_leg(
     else {
         unreachable!()
     };
-    let mut meta = trip_info(tt, index, info, *transport);
+    let mut meta = trip_info(tt, index, info, *transport, *service_day);
     if meta.route_id.is_empty() {
-        meta.route_id = timetable_route_id(tt, index, *transport)
+        meta.route_id = timetable_route_id(tt, index, *transport, *service_day)
             .unwrap_or_default()
             .to_owned();
     }
