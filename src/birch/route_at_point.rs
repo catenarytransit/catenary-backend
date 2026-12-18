@@ -252,8 +252,9 @@ pub async fn rail_segment_routes(
         ), hits AS (
             SELECT DISTINCT ON (s.chateau, m.route_id)
                    s.chateau, m.route_id,
-                   COALESCE(NULLIF(m.short_name,''), NULLIF(m.long_name,''),
-                            NULLIF(m.route_label,''), m.route_id) AS name,
+                   COALESCE(NULLIF(btrim(m.short_name),''), NULLIF(btrim(m.long_name),''),
+                            NULLIF(NULLIF(btrim(m.route_label),''), m.route_id),
+                            'Rail') AS name,
                    COALESCE(m.color, s.color) AS color,
                    COALESCE(m.text_color, s.text_color) AS text_color
             FROM requested k
