@@ -147,7 +147,7 @@ fn label(route: &gtfs_rapide::Route) -> String {
     rename_route_string(
         nonempty_name(route.short_name.as_deref())
             .or_else(|| nonempty_name(route.long_name.as_deref()))
-            .unwrap_or(&route.id)
+            .unwrap_or("Rail")
             .to_owned(),
     )
 }
