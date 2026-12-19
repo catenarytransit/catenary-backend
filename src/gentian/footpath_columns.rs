@@ -51,6 +51,31 @@ pub(super) struct IncomingFootpaths {
 }
 
 impl IncomingFootpaths {
+    pub(super) fn remap(
+        old: &catenary::routing_common::timetable::ZeroCopyTimetable<'_>,
+        mapping: &super::footpath_reuse::LocationMapping,
+        root: &Path,
+    ) -> Result<Self> {
+        use catenary::routing_common::timetable::LocationIdx;
+        let scratch = ScratchDirectory::create(root)?;
+        let path = scratch.0.join("remapped.bin");
+        let mut writer = BufWriter::with_capacity(BUFFER_BYTES, File::create(&path)?);
+        let mut offsets = vec![0];
+        let mut count = 0u32;
+        let mut row = Vec::new();
+        for &i in &mapping.new_to_old {
+            super::footpath_reuse::remap_row(old.footpaths_to(LocationIdx(i as u32)), mapping, &mut row);
+            count = count.checked_add(u32::try_from(row.len())?).context("incoming CSR overflow")?;
+            for &(target, seconds) in &row {
+                writer.write_all(&target.to_le_bytes())?;
+                writer.write_all(&seconds.to_le_bytes())?;
+            }
+            offsets.push(count);
+        }
+        writer.flush()?;
+        Ok(Self { _scratch: scratch, path, offsets, count })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

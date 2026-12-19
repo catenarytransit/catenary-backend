@@ -62,6 +62,29 @@ impl OsrCandidateFile {
         ))
     }
 
+    pub(super) fn remap(
+        old: &catenary::routing_common::timetable::ZeroCopyTimetable<'_>,
+        mapping: &super::footpath_reuse::LocationMapping,
+        tt: &mut catenary::routing_common::timetable::TimetableOwned,
+        root: &Path,
+    ) -> Result<Self> {
+        use catenary::routing_common::timetable::LocationIdx;
+        let (mut file, mut writer) = Self::create(root)?;
+        tt.osr_match_graphs = old.osr_match_graphs().to_vec();
+        tt.osr_location_matches.clear();
+        tt.osr_candidate_offsets = vec![0];
+        for &i in &mapping.new_to_old {
+            tt.osr_location_matches.push(old.osr_location_matches()[i]);
+            let row = old.osr_candidates_for(LocationIdx(i as u32));
+            file.count = file.count.checked_add(u32::try_from(row.len())?)
+                .context("OSR candidate column exceeds u32")?;
+            writer.write_all(bytemuck::cast_slice(row))?;
+            tt.osr_candidate_offsets.push(file.count);
+        }
+        writer.flush()?;
+        Ok(file)
+    }
+
     pub(super) fn section(
         &self,
     ) -> catenary::routing_common::timetable::ExternalTimetableSection<'_> {
@@ -138,6 +161,19 @@ pub(super) struct BusTransferLimit {
 }
 
 impl BusTransferLimit {
+    pub(super) fn hash_reuse_inputs(
+        &self,
+        h: &mut blake3::Hasher,
+        mapping: &super::footpath_reuse::LocationMapping,
+    ) {
+        h.update(&self.seconds.to_le_bytes());
+        for &i in &mapping.old_to_new {
+            h.update(&[self.modes[i]]);
+        }
+        // Rail centers are derived from modes, coordinates and parents.
+        super::footpath_reuse::pairs(h, self.explicit.iter().copied(), mapping);
+    }
+
     pub(super) fn from_timetable(
         tt: &catenary::routing_common::timetable::TimetableOwned,
         meters: u32,

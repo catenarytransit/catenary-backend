@@ -841,6 +841,39 @@ pub(super) struct BusCoverage {
 }
 
 impl BusCoverage {
+    pub(super) fn hash_reuse_inputs(
+        &self,
+        h: &mut blake3::Hasher,
+        mapping: &super::footpath_reuse::LocationMapping,
+    ) {
+        use super::footpath_reuse::{number, pairs};
+        number(h, self.role_count);
+        for &i in &mapping.old_to_new {
+            number(h, mapping.new_to_old[self.group[i] as usize]);
+            h.update(&[
+                u8::from(self.parent[i]),
+                u8::from(self.non_bus[i]),
+                u8::from(self.exceptional[i]),
+            ]);
+            let roles = self.roles(i);
+            number(h, roles.len());
+            for &role in roles {
+                number(h, role as usize);
+            }
+        }
+        pairs(h, self.protected_edges.iter().map(|&(a, b)| (a as usize, b as usize)), mapping);
+        // Keep role IDs as part of the conservative fingerprint. If roles are
+        // renumbered, recompute rather than treating a changed alias graph as equal.
+        number(h, self.aliases.offsets.len());
+        for &offset in &self.aliases.offsets {
+            number(h, offset as usize);
+        }
+        number(h, self.aliases.targets.len());
+        for &target in &self.aliases.targets {
+            number(h, target as usize);
+        }
+    }
+
     fn roles(&self, stop: usize) -> &[u32] {
         &self.roles[self.offsets[stop] as usize..self.offsets[stop + 1] as usize]
     }
