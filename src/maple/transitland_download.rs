@@ -40,6 +40,8 @@ struct StaticFeedToDownload {
 #[derive(Deserialize, Debug)]
 struct TokenResponse {
     access_token: String,
+    id_token: String,
+    token_type: String,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -127,7 +129,7 @@ async fn get_mvo_keycloak_token(
             match resp_data {
                 Ok(token_data) => {
                     println!("Token: {:?}", token_data);
-                    Ok(token_data.access_token)
+                    Ok(token_data.id_token)
                 }
                 Err(e) => {
                     println!("Error parsing token response: {}", e);
