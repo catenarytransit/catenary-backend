@@ -247,6 +247,7 @@ fn requires_authentication(feed_id: &str, url: &str) -> bool {
         "f-Carinthia~Österreich",
         "f-Styria~Österreich",
         "f-Ostösterreich~Österreich",
+        "f-Salzburg~Österreich",
         "f-9qh-omnitrans",
         "f-u05-tcl~systral",
         "f-gtfs~de",
@@ -1007,6 +1008,7 @@ async fn add_auth_headers(
         | "f-Oberösterreich~Österreich"
         | "f-Carinthia~Österreich"
         | "f-Styria~Österreich"
+        | "f-Salzburg~Österreich"
         | "f-Ostösterreich~Österreich" => {
             let client = make_reqwest_client();
 
