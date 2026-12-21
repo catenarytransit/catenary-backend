@@ -54,13 +54,14 @@ pub(crate) const EUROPE_RAIL_RAIL_RS_REPLACE_COLOURS: PfaedleProfile = PfaedlePr
     write_colours: true,
 };
 
-pub(crate) const EUROPE_RAIL_RAIL_SUBWAY_TRAM_BROSI_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile {
-    engine: PfaedleEngine::Brosi,
-    osm_path: "./railonly-europe-latest.osm.pbf",
-    modes: &["rail", "subway", "tram"],
-    drop_shapes: true,
-    write_colours: true,
-};
+pub(crate) const EUROPE_RAIL_RAIL_SUBWAY_TRAM_BROSI_REPLACE_COLOURS: PfaedleProfile =
+    PfaedleProfile {
+        engine: PfaedleEngine::Brosi,
+        osm_path: "./railonly-europe-latest.osm.pbf",
+        modes: &["rail", "subway", "tram"],
+        drop_shapes: true,
+        write_colours: true,
+    };
 
 pub(crate) const EUROPE_RAIL_RAIL_SUBWAY_TRAM_RS_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile {
     engine: PfaedleEngine::Rust,
@@ -94,13 +95,14 @@ pub(crate) const FRANCE_RS_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile {
     write_colours: true,
 };
 
-pub(crate) const GERMANY_BUS_COACH_TROLLEYBUS_FERRY_RS_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile {
-    engine: PfaedleEngine::Rust,
-    osm_path: "./pfaedle-filtered-germany-latest.osm.pbf",
-    modes: &["bus", "coach", "trolleybus", "ferry"],
-    drop_shapes: true,
-    write_colours: true,
-};
+pub(crate) const GERMANY_BUS_COACH_TROLLEYBUS_FERRY_RS_REPLACE_COLOURS: PfaedleProfile =
+    PfaedleProfile {
+        engine: PfaedleEngine::Rust,
+        osm_path: "./pfaedle-filtered-germany-latest.osm.pbf",
+        modes: &["bus", "coach", "trolleybus", "ferry"],
+        drop_shapes: true,
+        write_colours: true,
+    };
 
 pub(crate) const GERMANY_BUS_COACH_TROLLEYBUS_RS_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile {
     engine: PfaedleEngine::Rust,
@@ -198,13 +200,25 @@ pub(crate) const SOUTH_KOREA_RS_REPLACE: PfaedleProfile = PfaedleProfile {
     write_colours: false,
 };
 
-pub(crate) const SWITZERLAND_LOCAL_LOCAL_MODES_BROSI_KEEP_COLOURS: PfaedleProfile = PfaedleProfile {
-    engine: PfaedleEngine::Brosi,
-    osm_path: "./switzerland-gtfs-pfaedle.osm.pbf",
-    modes: &["subway", "metro", "bus", "ferry", "cablecar", "funicular", "coach", "trolley", "monorail", "tram"],
-    drop_shapes: false,
-    write_colours: true,
-};
+pub(crate) const SWITZERLAND_LOCAL_LOCAL_MODES_BROSI_KEEP_COLOURS: PfaedleProfile =
+    PfaedleProfile {
+        engine: PfaedleEngine::Brosi,
+        osm_path: "./switzerland-gtfs-pfaedle.osm.pbf",
+        modes: &[
+            "subway",
+            "metro",
+            "bus",
+            "ferry",
+            "cablecar",
+            "funicular",
+            "coach",
+            "trolley",
+            "monorail",
+            "tram",
+        ],
+        drop_shapes: false,
+        write_colours: true,
+    };
 
 pub(crate) const UKRAINE_RS_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile {
     engine: PfaedleEngine::Rust,

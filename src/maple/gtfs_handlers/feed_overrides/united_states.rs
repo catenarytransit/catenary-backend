@@ -2,8 +2,8 @@
 // Catenary Transit Initiatives
 // Removal of the attribution is not allowed, as covered under the AGPL license
 
-use catenary::schedule_filtering::include_only_route_types;
 use crate::gtfs_handlers::pfaedle::{profiles, run};
+use catenary::schedule_filtering::include_only_route_types;
 use gtfs_rapide::Gtfs;
 use itertools::Itertools;
 use rgb::Rgb;
