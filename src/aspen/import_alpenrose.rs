@@ -2444,13 +2444,14 @@ pub async fn new_rt_data(
                             false => pos_aspenised,
                         };
 
+                        if let Some(trip_id) = pos_aspenised.trip.as_ref().and_then(|t| t.trip_id.as_ref()) {
+                            trip_id_to_vehicle_gtfs_rt_id
+                                .entry(trip_id.clone())
+                                .or_default()
+                                .push(vehicle_entity.id.clone());
+                        }
                         aspenised_vehicle_positions
                             .insert(vehicle_entity.id.clone(), pos_aspenised);
-
-                        trip_id_to_vehicle_gtfs_rt_id
-                            .entry(vehicle_entity.id.clone())
-                            .and_modify(|x| x.push(vehicle_entity.id.clone()))
-                            .or_insert(vec![vehicle_entity.id.clone()]);
 
                         if let Some(trip) = &vehicle_pos.trip {
                             if let Some(route_id) = &trip.route_id {

@@ -34,6 +34,32 @@ pub struct TripsSelectionResponse {
     pub stop_id_to_parent_id: AHashMap<String, String>,
 }
 
+/// Content fingerprints for the published authoritative snapshot, not feed-header timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChateauRealtimeRevision {
+    pub trip_updates: u64,
+    pub vehicle_positions: u64,
+    pub alerts: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum VehicleTrackingQuery {
+    Trip {
+        params: crate::trip_logic::QueryTripInformationParams,
+        vehicle_id: Option<String>,
+    },
+    Vehicle {
+        vehicle_id: Option<String>,
+        gtfs_rt_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrackedVehicle {
+    pub entity_id: String,
+    pub position: AspenisedVehiclePosition,
+}
+
 #[tarpc::service]
 pub trait AspenRpc {
     /// Returns a greeting for name.
@@ -221,6 +247,13 @@ pub trait AspenRpc {
         trip_ids: Vec<String>,
         stop_ids: Vec<String>,
     ) -> Option<crate::departure_realtime::DepartureRealtime>;
+
+    async fn chateau_realtime_revision(chateau_id: String) -> Option<ChateauRealtimeRevision>;
+    /// Results are aligned with queries; empty means no unambiguous current association.
+    async fn get_tracked_vehicles(
+        chateau_id: String,
+        queries: Vec<VehicleTrackingQuery>,
+    ) -> Option<Vec<Vec<TrackedVehicle>>>;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
