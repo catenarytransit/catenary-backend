@@ -1137,6 +1137,74 @@ mod tests {
     }
 
     #[test]
+    fn sparse_rt_calendars_keep_other_days_and_routes_static() {
+        use crate::routing_common::timetable::{DayIdx, TransportIdx};
+
+        let mut owned = timetable(&[(0, 2, 100, 10), (0, 1, 150, 10)], false);
+        // Both transports share the same two-day calendar. Cancel just one
+        // instance: the other route and the other service day remain active.
+        owned.bitfields[1].set(1, true).unwrap();
+        let bytes = owned.encode().unwrap();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let base = 20_000_i64 * 86_400;
+        let empty = rt_region(&tt, false, false);
+        let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 2);
+        builder.cancel_static(TransportIdx(0), DayIdx(0)).unwrap();
+        let cancelled = Arc::new(RegionRealtimeSnapshot::compose(
+            &tt, [4; 32], 2, &BTreeSet::from(["test".to_owned()]),
+            vec![ChateauRealtimeShard {
+                chateau: "test".into(),
+                overlay: Arc::new(builder.finish().unwrap()),
+            }],
+        ).unwrap());
+        assert_eq!(empty.suppressed_count(), 0);
+        assert_eq!(empty.scan_pattern_count(), 0);
+        assert_eq!(cancelled.suppressed_count(), 1);
+        assert_eq!(cancelled.scan_pattern_count(), 0);
+        assert!(cancelled.route_has_suppressions(RouteIdx(0)));
+        assert!(!cancelled.route_has_suppressions(RouteIdx(1)));
+        assert!(cancelled.is_static_suppressed(TransportIdx(0), DayIdx(0)));
+        assert!(!cancelled.is_static_suppressed(TransportIdx(0), DayIdx(1)));
+        assert!(!cancelled.is_static_suppressed(TransportIdx(1), DayIdx(0)));
+        assert!(tt.is_transport_active(TransportIdx(0), DayIdx(0)));
+
+        let topology = LowerBoundTopology::build(&tt);
+        for reverse in [false, true] {
+            for day in [0_i64, 1] {
+                let anchor = base + day * 86_400 + if reverse { 300 } else { 0 };
+                let worst = if reverse { anchor - 300 } else { anchor + 300 };
+                let q = Query {
+                    allowed_modes: u16::MAX,
+                    departure_unix_seconds: anchor,
+                    access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
+                    egress: vec![WalkingEndpoint { stop: LocationIdx(2), seconds: 0 }],
+                    direct_walk_seconds: None,
+                    max_boardings: 1,
+                    max_duration_seconds: 300,
+                };
+                let search = |rt: Option<Arc<RegionRealtimeSnapshot>>| {
+                    let mut state = NigiriRaptor::new_with_realtime(
+                        &tt, &q, reverse, Some(&topology), rt,
+                    ).unwrap();
+                    let points = state.execute_point(&tt, &q, anchor, 1, worst).unwrap();
+                    assert_eq!(state.stats().realtime_ride_candidates, 0);
+                    points.into_iter().map(|p| (p.start_time, p.dest_time, p.boardings))
+                        .collect::<Vec<_>>()
+                };
+                let static_points = search(None);
+                assert!(!static_points.is_empty());
+                assert_eq!(search(Some(Arc::clone(&empty))), static_points);
+                let cancelled_points = search(Some(Arc::clone(&cancelled)));
+                if day == 0 {
+                    assert!(cancelled_points.is_empty());
+                } else {
+                    assert_eq!(cancelled_points, static_points);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn realtime_lower_bounds_preserve_fast_runs_and_ignore_delays() {
         use crate::routing_common::profile_compact::point_lower_bounds;
 
