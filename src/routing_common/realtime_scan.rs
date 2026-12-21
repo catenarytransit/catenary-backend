@@ -6,7 +6,7 @@ use crate::routing_common::realtime_region::{
     RegionRealtimeSnapshot, RegionRtPattern, RegionRtRun,
 };
 use crate::routing_common::timetable::{LocationIdx, ZeroCopyTimetable};
-use std::collections::{BTreeSet, HashSet};
+use crate::routing_common::nigiri_raptor::Marks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RtScanCandidate {
@@ -89,26 +89,59 @@ pub(crate) fn scan_realtime_round_bounded(
     allowed_modes: u16,
     ready_at: impl Fn(usize) -> Option<i64>,
     can_board: impl Fn(usize, i64) -> bool,
-    mut emit: impl FnMut(RtScanCandidate),
+    emit: impl FnMut(RtScanCandidate),
 ) {
-    if marked.is_empty() || !snapshot.is_published() {
+    if marked.is_empty() || !snapshot.is_published() || snapshot.scan_pattern_count() == 0 {
         return;
     }
-    let marked_set = marked.iter().copied().collect::<HashSet<_>>();
-    let mut patterns = BTreeSet::<RegionRtPattern>::new();
+    // Compatibility adapter for callers that provide a slice. Production RAPTOR
+    // calls the bitmap kernel directly with its persistent workspace.
+    let mut station_marks = Marks::new(tt.coordinates().len());
     for &stop in marked {
+        if stop < tt.coordinates().len() {
+            station_marks.set(stop);
+        }
+    }
+    let mut pattern_marks = Marks::new(snapshot.scan_pattern_count());
+    scan_realtime_round_marked(
+        tt, snapshot, &station_marks, &mut pattern_marks, reverse,
+        allowed_modes, ready_at, can_board, emit,
+    );
+}
+
+pub(crate) fn scan_realtime_round_marked(
+    tt: &ZeroCopyTimetable<'_>,
+    snapshot: &RegionRealtimeSnapshot,
+    marked: &Marks,
+    pattern_marks: &mut Marks,
+    reverse: bool,
+    allowed_modes: u16,
+    ready_at: impl Fn(usize) -> Option<i64>,
+    can_board: impl Fn(usize, i64) -> bool,
+    mut emit: impl FnMut(RtScanCandidate),
+) {
+    if !snapshot.is_published() || snapshot.scan_pattern_count() == 0 {
+        return;
+    }
+    pattern_marks.clear();
+    for stop in marked.iter() {
+        // RAPTOR's station bitmap also contains the intermodal destination.
+        if stop >= tt.coordinates().len() {
+            continue;
+        }
         let Some(ready) = ready_at(stop) else {
             continue;
         };
         if ready == if reverse { i64::MIN } else { i64::MAX } {
             continue;
         }
-        for &pattern in snapshot.patterns_at(LocationIdx(stop as u32)) {
-            patterns.insert(pattern);
+        for &id in snapshot.scan_pattern_ids_at(LocationIdx(stop as u32)) {
+            pattern_marks.set(id);
         }
     }
 
-    for pattern in patterns {
+    for id in pattern_marks.iter() {
+        let pattern = snapshot.scan_pattern(id);
         let Some(stops) = snapshot.stops(tt, pattern) else {
             continue;
         };
@@ -151,7 +184,7 @@ pub(crate) fn scan_realtime_round_bounded(
                     }
                     if pos > 0
                         && stop.inbound()
-                        && marked_set.contains(&loc)
+                        && marked.test(loc)
                         && let Some(ready) = ready_at(loc)
                         && ready != i64::MIN
                         && let Some(arrival) = snapshot.run_event_time(handle, pos * 2 - 1)
@@ -186,7 +219,7 @@ pub(crate) fn scan_realtime_round_bounded(
                     if pos + 1 < stops.len()
                         && stop.outbound()
                         && carried.is_none()
-                        && marked_set.contains(&loc)
+                        && marked.test(loc)
                         && let Some(ready) = ready_at(loc)
                         && ready != i64::MAX
                         && let Some(departure) = snapshot.run_event_time(handle, pos * 2)
@@ -211,6 +244,7 @@ mod tests {
     use crate::routing_common::timetable::{
         Coordinate, PackedStop, SourceIdx, StringRef, TimetableOwned,
     };
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     #[test]
@@ -285,6 +319,29 @@ mod tests {
         );
         assert_eq!(candidates[0].departure_unix_seconds, epoch + 100);
         assert_eq!(candidates[0].arrival_unix_seconds, epoch + 200);
+
+        // The production bitmap kernel must scan a shared pattern once even
+        // when multiple marked stops point to it, and reset between rounds.
+        let mut station_marks = Marks::new(4);
+        let mut pattern_marks = Marks::new(rt.scan_pattern_count());
+        station_marks.set(0);
+        station_marks.set(2);
+        prev[2] = epoch + 205;
+        let mut bitmap_candidates = Vec::new();
+        scan_realtime_round_marked(
+            &tt, &rt, &station_marks, &mut pattern_marks, false, u16::MAX,
+            |loc| prev.get(loc).copied(), |_, _| true,
+            |c| bitmap_candidates.push(c),
+        );
+        assert_eq!(bitmap_candidates, candidates);
+        station_marks.clear();
+        bitmap_candidates.clear();
+        scan_realtime_round_marked(
+            &tt, &rt, &station_marks, &mut pattern_marks, false, u16::MAX,
+            |loc| prev.get(loc).copied(), |_, _| true,
+            |c| bitmap_candidates.push(c),
+        );
+        assert!(bitmap_candidates.is_empty());
 
         let mut prev = vec![i64::MIN; 4];
         prev[3] = epoch + 270;
