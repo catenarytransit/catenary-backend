@@ -11,6 +11,23 @@ mod legacy_trips;
 mod trips;
 
 use crate::aspen_dataset::*;
+use crate::aspen::lib::ChateauRealtimeRevision;
+use std::collections::BTreeMap;
+use std::hash::Hasher;
+
+fn content_revision<T: Serialize>(value: &T, fallback: u64) -> u64 {
+    struct HashWriter(std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut writer = HashWriter(Default::default());
+    // Hash normalized content without allocating an expanded serialized snapshot.
+    if serde_json::to_writer(&mut writer, value).is_ok() { writer.0.finish() } else { fallback }
+}
 use ahash::AHashMap;
 use compact_str::CompactString;
 use ecow::EcoString;
@@ -63,6 +80,13 @@ pub struct AspenMetadata {
     pub impacted_trips_alerts: AHashMap<CompactString, Box<[Arc<str>]>>,
     pub trip_id_to_vehicle_gtfs_rt_id: AHashMap<String, Vec<String>>,
     pub last_updated_time_ms: u64,
+    #[serde(skip, default)]
+    pub tracking_revision: Option<ChateauRealtimeRevision>,
+    // Old persisted snapshots may contain the historical entity-keyed index.
+    #[serde(skip, default)]
+    tracking_index: OnceLock<AHashMap<String, Vec<String>>>,
+    #[serde(skip, default)]
+    tracking_descriptor_index: OnceLock<AHashMap<String, Vec<String>>>,
     #[serde(skip, default = "ItineraryPatternInternalCache::new")]
     pub itinerary_pattern_internal_cache: ItineraryPatternInternalCache,
     #[serde(skip, default = "CompressedTripInternalCache::new")]
@@ -92,7 +116,7 @@ impl From<AspenisedData> for CompressedAspenisedData {
             impacted_routes_alerts,
             impacted_stops_alerts,
             impacted_trips_alerts,
-            trip_id_to_vehicle_gtfs_rt_id,
+            mut trip_id_to_vehicle_gtfs_rt_id,
             last_updated_time_ms,
             itinerary_pattern_internal_cache,
             compressed_trip_internal_cache,
@@ -105,6 +129,20 @@ impl From<AspenisedData> for CompressedAspenisedData {
             stop_id_to_parent_id,
             parent_id_to_children_ids,
         } = data;
+        trip_id_to_vehicle_gtfs_rt_id.clear();
+        for (entity, vehicle) in &vehicle_positions {
+            if let Some(trip) = vehicle.trip.as_ref().and_then(|t| t.trip_id.as_ref()) {
+                trip_id_to_vehicle_gtfs_rt_id.entry(trip.clone()).or_default().push(entity.clone());
+            }
+        }
+        let tracking_revision = ChateauRealtimeRevision {
+            trip_updates: content_revision(
+                &trip_updates.iter().map(|(id, update)| (id, (&update.trip, &update.stop_time_update, update.delay, update.timestamp))).collect::<BTreeMap<_, _>>(),
+                last_updated_time_ms,
+            ),
+            vehicle_positions: content_revision(&vehicle_positions.iter().collect::<BTreeMap<_, _>>(), last_updated_time_ms),
+            alerts: content_revision(&aspenised_alerts.iter().collect::<BTreeMap<_, _>>(), last_updated_time_ms),
+        };
         Self::V2(Box::new(AspenSnapshotV2 {
             trips: trip_updates.into(),
             metadata: AspenMetadata {
@@ -121,6 +159,9 @@ impl From<AspenisedData> for CompressedAspenisedData {
                 impacted_trips_alerts,
                 trip_id_to_vehicle_gtfs_rt_id,
                 last_updated_time_ms,
+                tracking_revision: Some(tracking_revision),
+                tracking_index: OnceLock::new(),
+                tracking_descriptor_index: OnceLock::new(),
                 itinerary_pattern_internal_cache,
                 compressed_trip_internal_cache,
                 stop_id_to_stop,
@@ -137,6 +178,48 @@ impl From<AspenisedData> for CompressedAspenisedData {
 }
 
 impl AspenMetadata {
+    pub fn tracking_revision(&self) -> ChateauRealtimeRevision {
+        self.tracking_revision.unwrap_or(ChateauRealtimeRevision {
+            trip_updates: self.last_updated_time_ms,
+            vehicle_positions: self.last_updated_time_ms,
+            alerts: self.last_updated_time_ms,
+        })
+    }
+
+    pub fn tracking_trip_index(&self) -> &AHashMap<String, Vec<String>> {
+        if self.tracking_revision.is_some() {
+            return &self.trip_id_to_vehicle_gtfs_rt_id;
+        }
+        self.tracking_index.get_or_init(|| {
+            let mut index = AHashMap::<String, Vec<String>>::new();
+            for (entity, vehicle) in &self.vehicle_positions {
+                if let Some(trip) = vehicle.trip.as_ref().and_then(|t| t.trip_id.as_ref()) {
+                    index.entry(trip.clone()).or_default().push(entity.clone());
+                }
+            }
+            index
+        })
+    }
+
+    pub fn tracking_descriptor_index(&self) -> &AHashMap<String, Vec<String>> {
+        self.tracking_descriptor_index.get_or_init(|| {
+            let mut index = AHashMap::<String, Vec<String>>::new();
+            for (entity, vehicle) in &self.vehicle_positions {
+                if let Some(descriptor) = &vehicle.vehicle {
+                    if let Some(id) = &descriptor.id {
+                        index.entry(id.clone()).or_default().push(entity.clone());
+                    }
+                    if let Some(label) = &descriptor.label {
+                        if Some(label) != descriptor.id.as_ref() {
+                            index.entry(label.clone()).or_default().push(entity.clone());
+                        }
+                    }
+                }
+            }
+            index
+        })
+    }
+
     fn into_expanded(
         self,
         trip_updates: AHashMap<CompactString, AspenisedTripUpdate>,
@@ -165,6 +248,9 @@ impl AspenMetadata {
             stop_id_to_non_scheduled_trip_ids,
             stop_id_to_parent_id,
             parent_id_to_children_ids,
+            tracking_revision: _,
+            tracking_index: _,
+            tracking_descriptor_index: _,
         } = self;
         AspenisedData {
             trip_updates,
