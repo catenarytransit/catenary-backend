@@ -55,20 +55,20 @@ fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-struct Marks {
+pub(crate) struct Marks {
     blocks: Vec<u64>,
     summary: Vec<u64>,
     count: usize,
 }
 impl Marks {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
             blocks: vec![0; n.div_ceil(64)],
             summary: vec![0; n.div_ceil(4096)],
             count: 0,
         }
     }
-    fn set(&mut self, i: usize) {
+    pub(crate) fn set(&mut self, i: usize) {
         let block = i / 64;
         let bit = 1u64 << (i % 64);
         if self.blocks[block] & bit == 0 {
@@ -77,10 +77,10 @@ impl Marks {
             self.summary[block / 64] |= 1 << (block % 64);
         }
     }
-    fn test(&self, i: usize) -> bool {
+    pub(crate) fn test(&self, i: usize) -> bool {
         self.blocks[i / 64] & (1 << (i % 64)) != 0
     }
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         for (group, summary) in self.summary.iter_mut().enumerate() {
             for bit in set_bits(*summary) {
                 self.blocks[group * 64 + bit] = 0;
@@ -89,7 +89,7 @@ impl Marks {
         }
         self.count = 0;
     }
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.summary
             .iter()
             .enumerate()
@@ -131,6 +131,7 @@ pub(crate) struct NigiriRaptor {
     station_mark_: Marks,
     prev_station_mark_: Marks,
     route_mark_: Marks,
+    rt_pattern_mark_: Marks,
     round_marks_: Vec<Marks>,
     best_mark_: Marks,
     tmp_mark_: Marks,
@@ -237,6 +238,7 @@ impl NigiriRaptor {
             station_mark_: Marks::new(n),
             prev_station_mark_: Marks::new(n),
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
+            rt_pattern_mark_: Marks::new(realtime.as_ref().map_or(0, |rt| rt.scan_pattern_count())),
             round_marks_: (0..=q.max_boardings).map(|_| Marks::new(n)).collect(),
             best_mark_: Marks::new(n),
             tmp_mark_: Marks::new(n),
@@ -467,9 +469,11 @@ impl NigiriRaptor {
             }
             if !any_marked
                 && self.realtime.as_ref().is_none_or(|rt| {
-                    !marked.iter().any(|&stop| {
-                        stop < self.target && !rt.patterns_at(LocationIdx(stop as u32)).is_empty()
-                    })
+                    rt.scan_pattern_count() == 0
+                        || !marked.iter().any(|&stop| {
+                            stop < self.target
+                                && !rt.scan_pattern_ids_at(LocationIdx(stop as u32)).is_empty()
+                        })
                 })
             {
                 break;
@@ -525,7 +529,9 @@ impl NigiriRaptor {
         let Some(snapshot) = self.realtime.as_ref() else {
             return;
         };
-        let marked = self.prev_station_mark_.indices();
+        if snapshot.scan_pattern_count() == 0 {
+            return;
+        }
         let previous = &self.round_times_[k - 1];
         let base = self.base_;
         let reverse = self.reverse;
@@ -547,10 +553,11 @@ impl NigiriRaptor {
                     reverse,
                 )
         };
-        crate::routing_common::realtime_scan::scan_realtime_round_bounded(
+        crate::routing_common::realtime_scan::scan_realtime_round_marked(
             tt,
             snapshot,
-            &marked,
+            &self.prev_station_mark_,
+            &mut self.rt_pattern_mark_,
             reverse,
             self.allowed_modes,
             |loc| {
@@ -634,7 +641,7 @@ impl NigiriRaptor {
                 .map(|b| &b.rows[self.bounds_last_k_ - k][..]),
             transports: &self.transports,
             transfer_sensitive: &self.transfer_sensitive,
-            realtime: self.realtime.as_deref(),
+            realtime: self.realtime.as_deref().filter(|rt| rt.suppressed_count() != 0),
         };
         if !parallel {
             let tmp = &mut self.tmp_;
@@ -904,7 +911,7 @@ impl RouteScan<'_> {
         // Dispatch outside the chain and stop loops.
         match (
             self.reverse,
-            self.realtime.is_some(),
+            self.realtime.is_some_and(|rt| rt.route_has_suppressions(route)),
             self.ping_bounds.is_some(),
         ) {
             (false, false, false) => {

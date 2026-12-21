@@ -16,7 +16,7 @@ use crate::routing_common::realtime_overlay::{
 };
 use crate::routing_common::realtime_status::{RtEventKind, RtRunMetadata, StaticRunStatus};
 use crate::routing_common::timetable::{
-    DayIdx, LocationIdx, PackedStop, SourceIdx, TransportIdx, ZeroCopyTimetable,
+    DayIdx, LocationIdx, PackedStop, RouteIdx, SourceIdx, TrafficDays, TransportIdx, ZeroCopyTimetable,
 };
 
 /// Detect whether the static optimistic graph may need realtime shortcuts.
@@ -68,7 +68,7 @@ fn overlay_may_shortcut(tt: &ZeroCopyTimetable<'_>, overlay: &RealtimeOverlay) -
     })
 }
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// Identifies a realtime pattern within *one pinned region snapshot*.
@@ -93,6 +93,74 @@ pub struct ChateauRealtimeShard {
     pub overlay: Arc<RealtimeOverlay>,
 }
 
+// Sparse calendar overrides. The static calendar remains mmap-backed; a set
+// bit here clears that day from the effective calendar. Allocate only pages
+// containing a suppressed transport and one day mask per affected transport.
+const CALENDAR_PAGE_SIZE: usize = 256;
+const NO_CALENDAR: u32 = u32::MAX;
+
+#[derive(Default)]
+struct SuppressedCalendars {
+    pages: Vec<Option<Box<[u32; CALENDAR_PAGE_SIZE]>>>,
+    days: Vec<TrafficDays>,
+    routes: Vec<bool>,
+    count: usize,
+}
+
+impl SuppressedCalendars {
+    fn build(
+        tt: &ZeroCopyTimetable<'_>,
+        instances: &BTreeSet<StaticInstance>,
+    ) -> Result<Self, RegionSnapshotError> {
+        if instances.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut out = Self {
+            pages: (0..tt.transport_route().len().div_ceil(CALENDAR_PAGE_SIZE))
+                .map(|_| None)
+                .collect(),
+            days: Vec::new(),
+            routes: vec![false; tt.route_transport_ranges().len()],
+            count: instances.len(),
+        };
+        for instance in instances {
+            let transport = instance.transport as usize;
+            let route = tt
+                .transport_route()
+                .get(transport)
+                .ok_or(RegionSnapshotError::InvalidPattern)?;
+            if u32::from(instance.day) >= tt.header().day_count {
+                return Err(RegionSnapshotError::InvalidPattern);
+            }
+            out.routes[route.idx()] = true;
+            let page = out.pages[transport / CALENDAR_PAGE_SIZE]
+                .get_or_insert_with(|| Box::new([NO_CALENDAR; CALENDAR_PAGE_SIZE]));
+            let id = &mut page[transport % CALENDAR_PAGE_SIZE];
+            if *id == NO_CALENDAR {
+                *id = u32::try_from(out.days.len())
+                    .map_err(|_| RegionSnapshotError::InvalidPattern)?;
+                if *id == NO_CALENDAR {
+                    return Err(RegionSnapshotError::InvalidPattern);
+                }
+                out.days.push(TrafficDays::default());
+            }
+            out.days[*id as usize]
+                .set(instance.day as usize, true)
+                .map_err(|_| RegionSnapshotError::InvalidPattern)?;
+        }
+        Ok(out)
+    }
+
+    fn contains(&self, transport: TransportIdx, day: DayIdx) -> bool {
+        let transport = transport.idx();
+        self.pages
+            .get(transport / CALENDAR_PAGE_SIZE)
+            .and_then(Option::as_deref)
+            .and_then(|page| self.days.get(page[transport % CALENDAR_PAGE_SIZE] as usize))
+            .is_some_and(|mask| mask.test(day.idx()))
+    }
+}
+
 /// One consistent view of all available chateau revisions for a static region.
 ///
 /// Revisions are a *vector*, not a single Aspen timestamp. publication_seq
@@ -111,9 +179,11 @@ pub struct RegionRealtimeSnapshot {
     // Built against the region's immutable topology before publication.
     lower_bound_graph: OnceLock<RealtimeLowerBoundGraph>,
     location_patterns: BTreeMap<u32, Vec<RegionRtPattern>>,
-    // Sorted compact union; a persistent BTreeSet would allocate a node
-    // per canceled transport-day instance on every regional revision.
-    suppressed_static: Vec<StaticInstance>,
+    // Dense pattern IDs for reusable query-local marking, with the original
+    // shard-qualified handles retained for reconstruction and metadata.
+    scan_patterns: Vec<RegionRtPattern>,
+    location_scan_patterns: HashMap<u32, Vec<usize>>,
+    suppressed_calendars: SuppressedCalendars,
     cancelled_static: Vec<StaticInstance>,
     /// Sparse O(log RT instances) lookup for saved-trip and OJP detail.
     /// Never build a dense table for every static timetable transport.
@@ -245,6 +315,31 @@ impl RegionRealtimeSnapshot {
             .difference(&observed)
             .cloned()
             .collect::<Vec<_>>();
+        let suppressed_calendars = SuppressedCalendars::build(tt, &suppressed_static)?;
+        // Preserve the old BTreeSet scan order independently of hash ordering.
+        let scan_patterns: Vec<_> = location_patterns
+            .values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let pattern_ids: HashMap<_, _> = scan_patterns
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(id, pattern)| ((pattern.chateau_slot, pattern.pattern), id))
+            .collect();
+        let location_scan_patterns = location_patterns
+            .iter()
+            .map(|(&location, patterns)| {
+                let ids = patterns
+                    .iter()
+                    .map(|p| pattern_ids[&(p.chateau_slot, p.pattern)])
+                    .collect();
+                (location, ids)
+            })
+            .collect();
         Ok(Self {
             timetable_generation,
             event_epoch,
@@ -255,7 +350,9 @@ impl RegionRealtimeSnapshot {
             may_shortcut,
             lower_bound_graph: OnceLock::new(),
             location_patterns,
-            suppressed_static: suppressed_static.into_iter().collect(),
+            scan_patterns,
+            location_scan_patterns,
+            suppressed_calendars,
             cancelled_static: cancelled_static.into_iter().collect(),
             original_instance_runs,
         })
@@ -299,6 +396,29 @@ impl RegionRealtimeSnapshot {
             .get(&location.0)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub(crate) fn scan_pattern_count(&self) -> usize {
+        self.scan_patterns.len()
+    }
+
+    pub(crate) fn scan_pattern_ids_at(&self, location: LocationIdx) -> &[usize] {
+        self.location_scan_patterns
+            .get(&location.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn scan_pattern(&self, id: usize) -> RegionRtPattern {
+        self.scan_patterns[id]
+    }
+
+    pub(crate) fn route_has_suppressions(&self, route: RouteIdx) -> bool {
+        self.suppressed_calendars
+            .routes
+            .get(route.idx())
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn runs_for(&self, pattern: RegionRtPattern) -> impl Iterator<Item = &RtRun> {
@@ -393,7 +513,7 @@ impl RegionRealtimeSnapshot {
         };
         if self.cancelled_static.binary_search(&key).is_ok() {
             StaticRunStatus::Cancelled
-        } else if self.suppressed_static.binary_search(&key).is_ok() {
+        } else if self.is_static_suppressed(transport, day) {
             StaticRunStatus::Replaced
         } else {
             StaticRunStatus::Scheduled
@@ -401,16 +521,11 @@ impl RegionRealtimeSnapshot {
     }
 
     pub fn is_static_suppressed(&self, transport: TransportIdx, day: DayIdx) -> bool {
-        self.suppressed_static
-            .binary_search(&StaticInstance {
-                transport: transport.0,
-                day: day.0,
-            })
-            .is_ok()
+        self.suppressed_calendars.contains(transport, day)
     }
 
     pub fn suppressed_count(&self) -> usize {
-        self.suppressed_static.len()
+        self.suppressed_calendars.count
     }
 
     pub fn run_count(&self) -> usize {
