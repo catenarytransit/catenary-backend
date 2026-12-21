@@ -338,51 +338,26 @@ pub async fn fetch_trip_rt_update(
                 Ok(Some(get_trip)) => {
                     //println!("recieved {} trip options from aspen", get_trip.len());
                     if !get_trip.is_empty() {
-                        let rt_trip_update = match get_trip.len() {
-                            1 => &get_trip[0],
-                            _ => {
-                                println!(
-                                    "Multiple trip updates found for trip id {} {}",
-                                    chateau, query.trip_id
-                                );
-                                let query_start_date_parsed =
-                                    query.start_date.as_ref().and_then(|date_str| {
-                                        chrono::NaiveDate::parse_from_str(date_str, "%Y%m%d")
-                                            .or_else(|_| {
-                                                chrono::NaiveDate::parse_from_str(
-                                                    date_str, "%Y-%m-%d",
-                                                )
-                                            })
-                                            .ok()
-                                    });
-
-                                let find_trip = get_trip.iter().find(|each_update| {
-                                    let start_time_matches =
-                                        match (&query.start_time, &each_update.trip.start_time) {
-                                            (Some(q_time), Some(u_time)) => q_time == u_time,
-                                            (None, _) => true,
-                                            (Some(_), None) => false,
-                                        };
-
-                                    let start_date_matches = match (
-                                        &query_start_date_parsed,
-                                        &each_update.trip.start_date,
-                                    ) {
-                                        (Some(q_date), Some(u_date)) => q_date == u_date,
-                                        (None, _) => true,
-                                        (Some(_), None) => false,
-                                    };
-
-                                    start_time_matches && start_date_matches
-                                });
-
-                                match find_trip {
-                                    Some(find_trip) => find_trip,
-                                    None => &get_trip[0],
-                                }
-                            }
+                        let query_date = query.start_date.as_deref().and_then(|d|
+                            chrono::NaiveDate::parse_from_str(d, "%Y%m%d").or_else(|_| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")).ok());
+                        let mut candidates = get_trip.iter().filter_map(|update| {
+                            let date = update.trip.effective_start_date();
+                            let time = update.trip.effective_start_time();
+                            if (query.start_date.is_some() && query_date.is_none())
+                                || query_date.zip(date).is_some_and(|(a,b)| a != b)
+                                || query.start_time.as_deref().zip(time).is_some_and(|(a,b)| a != b)
+                            { return None; }
+                            let score = u8::from(query_date.is_some() && query_date == date)
+                                + u8::from(query.start_time.is_some() && query.start_time.as_deref() == time);
+                            Some((score, update))
+                        }).collect::<Vec<_>>();
+                        candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+                        let Some((score, rt_trip_update)) = candidates.first().copied() else {
+                            return Ok((ResponseForGtfsRtRefresh { found_data: false, data: None }, Some(socket)));
                         };
-
+                        if candidates.get(1).is_some_and(|(other, _)| *other == score) {
+                            return Ok((ResponseForGtfsRtRefresh { found_data: false, data: None }, Some(socket)));
+                        }
                         //println!(
                         //    "rt data contains {} stop updates",
                         //    rt_trip_update.stop_time_update.len()

@@ -1750,6 +1750,72 @@ impl AspenRpc for AspenServer {
         ()
     }
 
+    async fn chateau_realtime_revision(
+        self,
+        _: context::Context,
+        chateau_id: String,
+    ) -> Option<ChateauRealtimeRevision> {
+        let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
+        Some(guard.get().metadata().tracking_revision())
+    }
+
+    async fn get_tracked_vehicles(
+        self,
+        _: context::Context,
+        chateau_id: String,
+        queries: Vec<VehicleTrackingQuery>,
+    ) -> Option<Vec<Vec<TrackedVehicle>>> {
+        if queries.len() > 256 { return None; }
+        let snapshot = {
+            let guard = self.authoritative_data_store.get_async(&chateau_id).await?;
+            Arc::clone(guard.get())
+        };
+        let metadata = snapshot.metadata();
+        Some(queries.into_iter().map(|query| {
+            let matches_id = |v: &AspenisedVehiclePosition, id: &str| {
+                v.vehicle.as_ref().is_some_and(|d| d.id.as_deref() == Some(id) || d.label.as_deref() == Some(id))
+            };
+            let mut candidates: Vec<TrackedVehicle> = match query {
+                VehicleTrackingQuery::Trip { params, vehicle_id } => {
+                    let date = params.start_date.as_deref().and_then(|d|
+                        chrono::NaiveDate::parse_from_str(d, "%Y%m%d").or_else(|_| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")).ok());
+                    if params.start_date.is_some() && date.is_none() { return Vec::new(); }
+                    let mut matches = Vec::new();
+                    for id in metadata.tracking_trip_index().get(&params.trip_id).into_iter().flatten() {
+                        let Some(v) = metadata.vehicle_positions.get(id) else { continue };
+                        let Some(t) = &v.trip else { continue };
+                        if t.trip_id.as_deref() != Some(params.trip_id.as_str())
+                            || date.zip(t.start_date).is_some_and(|(a,b)| a != b)
+                            || params.start_time.as_deref().zip(t.start_time.as_deref()).is_some_and(|(a,b)| a != b)
+                            || params.route_id.as_deref().zip(t.route_id.as_deref()).is_some_and(|(a,b)| a != b)
+                        { continue; }
+                        let score = u8::from(date.is_some() && date == t.start_date)
+                            + u8::from(params.start_time.is_some() && params.start_time == t.start_time);
+                        let hint = vehicle_id.as_deref().is_some_and(|hint| matches_id(v, hint));
+                        matches.push((score, hint, TrackedVehicle { entity_id: id.clone(), position: v.clone() }));
+                    }
+                    matches.sort_by_key(|(score, hint, _)| std::cmp::Reverse((*score, *hint)));
+                    if matches.len() > 1 && (matches[0].0, matches[0].1) == (matches[1].0, matches[1].1) { Vec::new() }
+                    else { matches.into_iter().take(1).map(|(_,_,v)| v).collect() }
+                }
+                VehicleTrackingQuery::Vehicle { vehicle_id, gtfs_rt_id } => {
+                    // Prefer stable entity lookup; if it disappears, a uniquely matching
+                    // descriptor ID/label can recover an entity-ID change.
+                    let direct = gtfs_rt_id.as_ref().and_then(|id| metadata.vehicle_positions.get(id).map(|v| (id,v)))
+                        .filter(|(entity,v)| vehicle_id.as_deref().is_none_or(|id| id == entity.as_str() || matches_id(v,id)));
+                    if let Some((id,v)) = direct {
+                        vec![TrackedVehicle { entity_id: id.clone(), position: v.clone() }]
+                    } else if let Some(id) = vehicle_id.as_deref() {
+                        metadata.tracking_descriptor_index().get(id).into_iter().flatten().take(2)
+                            .filter_map(|entity| metadata.vehicle_positions.get(entity).map(|v| TrackedVehicle { entity_id: entity.clone(), position: v.clone() })).collect()
+                    } else { Vec::new() }
+                }
+            };
+            if candidates.len() > 1 { candidates.clear(); }
+            candidates
+        }).collect())
+    }
+
     async fn last_updated_time_ms_for_chateau(
         self,
         _context: tarpc::context::Context,
