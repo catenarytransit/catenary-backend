@@ -1,8 +1,14 @@
 //! Process-wide, active-chateau freshness coordination. No vehicle work is
 //! performed while the revision mutex is held.
-use catenary::aspen::lib::{AspenChateauCache, AspenRpcClient, ChateauRealtimeRevision, spawn_aspen_client_from_ip};
 use catenary::aspen::lib::connection_manager::AspenClientManager;
-use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
+use catenary::aspen::lib::{
+    AspenChateauCache, AspenRpcClient, ChateauRealtimeRevision, spawn_aspen_client_from_ip,
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
+};
 use tarpc::context;
 
 type RevisionCache = tokio::sync::Mutex<Option<(Instant, Option<ChateauRealtimeRevision>)>>;
@@ -47,9 +53,16 @@ pub async fn revision(
         }
     }
     let value = tokio::time::timeout(Duration::from_millis(250), async {
-        client(chateau, cache, manager).await?
-            .chateau_realtime_revision(context::current(), chateau.to_owned()).await.ok().flatten()
-    }).await.ok().flatten();
+        client(chateau, cache, manager)
+            .await?
+            .chateau_realtime_revision(context::current(), chateau.to_owned())
+            .await
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
     *state = Some((Instant::now(), value));
     value
 }

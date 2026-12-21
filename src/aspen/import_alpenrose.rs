@@ -2444,7 +2444,9 @@ pub async fn new_rt_data(
                             false => pos_aspenised,
                         };
 
-                        if let Some(trip_id) = pos_aspenised.trip.as_ref().and_then(|t| t.trip_id.as_ref()) {
+                        if let Some(trip_id) =
+                            pos_aspenised.trip.as_ref().and_then(|t| t.trip_id.as_ref())
+                        {
                             trip_id_to_vehicle_gtfs_rt_id
                                 .entry(trip_id.clone())
                                 .or_default()
