@@ -1150,13 +1150,19 @@ mod tests {
         let empty = rt_region(&tt, false, false);
         let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, [4; 32], 2);
         builder.cancel_static(TransportIdx(0), DayIdx(0)).unwrap();
-        let cancelled = Arc::new(RegionRealtimeSnapshot::compose(
-            &tt, [4; 32], 2, &BTreeSet::from(["test".to_owned()]),
-            vec![ChateauRealtimeShard {
-                chateau: "test".into(),
-                overlay: Arc::new(builder.finish().unwrap()),
-            }],
-        ).unwrap());
+        let cancelled = Arc::new(
+            RegionRealtimeSnapshot::compose(
+                &tt,
+                [4; 32],
+                2,
+                &BTreeSet::from(["test".to_owned()]),
+                vec![ChateauRealtimeShard {
+                    chateau: "test".into(),
+                    overlay: Arc::new(builder.finish().unwrap()),
+                }],
+            )
+            .unwrap(),
+        );
         assert_eq!(empty.suppressed_count(), 0);
         assert_eq!(empty.scan_pattern_count(), 0);
         assert_eq!(cancelled.suppressed_count(), 1);
@@ -1176,19 +1182,27 @@ mod tests {
                 let q = Query {
                     allowed_modes: u16::MAX,
                     departure_unix_seconds: anchor,
-                    access: vec![WalkingEndpoint { stop: LocationIdx(0), seconds: 0 }],
-                    egress: vec![WalkingEndpoint { stop: LocationIdx(2), seconds: 0 }],
+                    access: vec![WalkingEndpoint {
+                        stop: LocationIdx(0),
+                        seconds: 0,
+                    }],
+                    egress: vec![WalkingEndpoint {
+                        stop: LocationIdx(2),
+                        seconds: 0,
+                    }],
                     direct_walk_seconds: None,
                     max_boardings: 1,
                     max_duration_seconds: 300,
                 };
                 let search = |rt: Option<Arc<RegionRealtimeSnapshot>>| {
-                    let mut state = NigiriRaptor::new_with_realtime(
-                        &tt, &q, reverse, Some(&topology), rt,
-                    ).unwrap();
+                    let mut state =
+                        NigiriRaptor::new_with_realtime(&tt, &q, reverse, Some(&topology), rt)
+                            .unwrap();
                     let points = state.execute_point(&tt, &q, anchor, 1, worst).unwrap();
                     assert_eq!(state.stats().realtime_ride_candidates, 0);
-                    points.into_iter().map(|p| (p.start_time, p.dest_time, p.boardings))
+                    points
+                        .into_iter()
+                        .map(|p| (p.start_time, p.dest_time, p.boardings))
                         .collect::<Vec<_>>()
                 };
                 let static_points = search(None);

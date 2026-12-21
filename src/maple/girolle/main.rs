@@ -112,8 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
                             data_about_feed.seahash = Some(hash);
                             data_about_feed.byte_size = Some(bytes.len());
 
-                            let gtfs =
-                                gtfs_rapide::Gtfs::from_reader(std::io::Cursor::new(bytes));
+                            let gtfs = gtfs_rapide::Gtfs::from_reader(std::io::Cursor::new(bytes));
 
                             match gtfs {
                                 Ok(_gtfs_data) => {

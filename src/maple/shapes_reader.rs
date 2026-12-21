@@ -73,10 +73,7 @@ impl MmapShapeReader {
         Self::with_prefix(path, "")
     }
 
-    pub fn with_prefix(
-        path: PathBuf,
-        prefix: &str,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+    pub fn with_prefix(path: PathBuf, prefix: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let file = File::open(&path).context("Failed to open shapes.txt")?;
 
         // Use a separate handle for the one-time index scan. Do not mmap the full file; scanning a
@@ -290,8 +287,16 @@ mod tests {
             assert!(reader.get_shape("mixed").is_none());
             let wrong = shape_id_prefix("deutschland", other);
             assert!(reader.get_shape(&format!("{wrong}mixed")).is_none());
-            assert_eq!(reader.get_shape(&format!("{prefix}mixed")).unwrap().len(), 2);
-            assert!(reader.get_shape(&format!("{prefix}invalid")).unwrap().is_empty());
+            assert_eq!(
+                reader.get_shape(&format!("{prefix}mixed")).unwrap().len(),
+                2
+            );
+            assert!(
+                reader
+                    .get_shape(&format!("{prefix}invalid"))
+                    .unwrap()
+                    .is_empty()
+            );
         }
         std::fs::remove_file(path).unwrap();
 

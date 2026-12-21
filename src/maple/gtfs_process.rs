@@ -771,8 +771,7 @@ pub async fn gtfs_process_feed(
             .await?;
         }
         crate::lta_schedule::FEED_ID => {
-            execute_pfaedle_brosi(path.as_str(), "./singapore.osm.pbf", None, true, true)
-                .await?;
+            execute_pfaedle_brosi(path.as_str(), "./singapore.osm.pbf", None, true, true).await?;
         }
         "f-ktmb" => {
             let stops_txt_path = format!("{}/{}/stops.txt", gtfs_unzipped_path, feed_id);
@@ -1922,9 +1921,8 @@ pub async fn gtfs_process_feed(
 
                 if !is_rail {
                     route.short_name = Some(format!("ONTC {}", route.id));
-                    route.route_type = gtfs_rapide::RouteType::Extended(
-                        gtfs_rapide::ExtendedRouteType::Coach,
-                    );
+                    route.route_type =
+                        gtfs_rapide::RouteType::Extended(gtfs_rapide::ExtendedRouteType::Coach);
                 }
             }
 
@@ -3640,8 +3638,7 @@ pub(crate) fn faster_stop_time_reader_injection(
         }
 
         let record = csv::StringRecord::from(fields);
-        let stop_time_gtfs_raw: gtfs_rapide::RawStopTime =
-            record.deserialize(Some(&headers))?;
+        let stop_time_gtfs_raw: gtfs_rapide::RawStopTime = record.deserialize(Some(&headers))?;
 
         //check if we have transitioned to a new trip_id
 

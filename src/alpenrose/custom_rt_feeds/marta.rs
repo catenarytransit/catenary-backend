@@ -42,7 +42,8 @@ pub async fn fetch_marta_data(
     };
 
     // The converter takes reqwest 0.12, while Alpenrose uses 0.13 elsewhere.
-    static CLIENT: tokio::sync::OnceCell<reqwest_marta::Client> = tokio::sync::OnceCell::const_new();
+    static CLIENT: tokio::sync::OnceCell<reqwest_marta::Client> =
+        tokio::sync::OnceCell::const_new();
     let client = match CLIENT
         .get_or_try_init(|| async {
             reqwest_marta::Client::builder()

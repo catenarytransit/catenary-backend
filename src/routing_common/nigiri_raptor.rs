@@ -641,7 +641,10 @@ impl NigiriRaptor {
                 .map(|b| &b.rows[self.bounds_last_k_ - k][..]),
             transports: &self.transports,
             transfer_sensitive: &self.transfer_sensitive,
-            realtime: self.realtime.as_deref().filter(|rt| rt.suppressed_count() != 0),
+            realtime: self
+                .realtime
+                .as_deref()
+                .filter(|rt| rt.suppressed_count() != 0),
         };
         if !parallel {
             let tmp = &mut self.tmp_;
@@ -911,7 +914,8 @@ impl RouteScan<'_> {
         // Dispatch outside the chain and stop loops.
         match (
             self.reverse,
-            self.realtime.is_some_and(|rt| rt.route_has_suppressions(route)),
+            self.realtime
+                .is_some_and(|rt| rt.route_has_suppressions(route)),
             self.ping_bounds.is_some(),
         ) {
             (false, false, false) => {

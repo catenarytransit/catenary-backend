@@ -306,7 +306,8 @@ impl Mode {
 
 // Keep selection and clipping identical for the native and Rust encoders.
 fn segment_sql(mode: Mode, z: u8, x: u32, y: u32) -> String {
-    let defer = matches!(mode, Mode::Rail) && (z <= NATIVE_MVT_MAX_ZOOM || corridor_tile(mode, z, x, y));
+    let defer =
+        matches!(mode, Mode::Rail) && (z <= NATIVE_MVT_MAX_ZOOM || corridor_tile(mode, z, x, y));
     segment_sql_with_geometry(mode, z, false, defer)
 }
 
@@ -496,7 +497,8 @@ fn encode_row(
     }
     let inline = row.try_get::<Option<Vec<Option<String>>>, _>("routes")?;
     let has_routes = inline.is_some() || !segment;
-    let routes = inline.unwrap_or_default()
+    let routes = inline
+        .unwrap_or_default()
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
@@ -788,22 +790,38 @@ mod tests {
     #[test]
     fn operator_rail_defers_membership_in_europe_and_worldwide_overviews() {
         let mixed = native_overview_sql(Mode::Rail, 9);
-        assert_eq!(mixed.matches("CASE WHEN s.scope <> 'operator_map'").count(), 2);
+        assert_eq!(
+            mixed.matches("CASE WHEN s.scope <> 'operator_map'").count(),
+            2
+        );
         for z in 12..=22 {
             let x = 2074 << (z - 12);
             let y = 1408 << (z - 12);
             let marker = "CASE WHEN s.scope <> 'operator_map'";
             assert_eq!(segment_sql(Mode::Rail, z, x, y).matches(marker).count(), 2);
             assert!(!segment_sql(Mode::Local, z, x, y).contains(marker));
-            assert!(!segment_sql(Mode::Rail, z, 650 << (z - 12), 1580 << (z - 12)).contains(marker));
+            assert!(
+                !segment_sql(Mode::Rail, z, 650 << (z - 12), 1580 << (z - 12)).contains(marker)
+            );
         }
         assert!(mixed.contains("array_to_json(clean_routes)"));
-        for (z, mode, slim) in [(11, Mode::Rail, true), (12, Mode::Rail, false), (9, Mode::Local, false)] {
+        for (z, mode, slim) in [
+            (11, Mode::Rail, true),
+            (12, Mode::Rail, false),
+            (9, Mode::Local, false),
+        ] {
             let predicate = mode.predicate("s");
             let sql = super::super::postgis_download::rail_segments_query(
-                z, 0, 0, "use_for_map", predicate.trim_start_matches("s."),
+                z,
+                0,
+                0,
+                "use_for_map",
+                predicate.trim_start_matches("s."),
             );
-            assert_eq!(sql.matches("CASE WHEN scope <> 'operator_map'").count(), if slim { 2 } else { 0 });
+            assert_eq!(
+                sql.matches("CASE WHEN scope <> 'operator_map'").count(),
+                if slim { 2 } else { 0 }
+            );
         }
     }
 

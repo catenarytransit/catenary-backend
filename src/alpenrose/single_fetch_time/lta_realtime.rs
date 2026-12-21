@@ -117,13 +117,18 @@ async fn fetch_protobuf(endpoint: &str, key: &str) -> Result<FeedResponse, Fetch
             body: Ok(Vec::new()),
         });
     }
-    let response = metadata.json::<DownloadLinks>().await
+    let response = metadata
+        .json::<DownloadLinks>()
+        .await
         .map_err(|_| "Invalid LTA realtime metadata JSON")?;
     let signed_url = download_url(response)?;
 
     // The key was set only on the metadata request, not on the client.
     // Do not forward it to the signed storage URL, and do not log that URL.
-    let protobuf = client.get(signed_url).send().await
+    let protobuf = client
+        .get(signed_url)
+        .send()
+        .await
         .map_err(|_| "LTA realtime protobuf download failed")?;
     let status = protobuf.status();
     if status != StatusCode::OK {
@@ -132,7 +137,9 @@ async fn fetch_protobuf(endpoint: &str, key: &str) -> Result<FeedResponse, Fetch
             body: Ok(Vec::new()),
         });
     }
-    let bytes = protobuf.bytes().await
+    let bytes = protobuf
+        .bytes()
+        .await
         .map_err(|_| "Could not read LTA realtime protobuf")?;
     validate_feed(&bytes)?;
     Ok(FeedResponse {
@@ -150,7 +157,9 @@ mod tests {
             feed_id: FEED_ID.into(),
             realtime_vehicle_positions: None,
             realtime_trip_updates: Some(TRIPS_URL.into()),
-            realtime_alerts: Some("https://datamall2.mytransport.sg/ltaodataservice/GTFSRealtimeTrainAlerts".into()),
+            realtime_alerts: Some(
+                "https://datamall2.mytransport.sg/ltaodataservice/GTFSRealtimeTrainAlerts".into(),
+            ),
             key_formats: vec![],
             passwords: None,
             fetch_interval_ms: Some(30_000),
@@ -163,9 +172,10 @@ mod tests {
         assert_eq!(endpoint(&assignment, UrlType::TripUpdates), Some(TRIPS_URL));
         assert_eq!(endpoint(&assignment, UrlType::Alerts), Some(ALERTS_URL));
         assert_eq!(endpoint(&assignment, UrlType::VehiclePositions), None);
-        assert!(super::super::make_reqwest_for_url(
-            UrlType::Alerts, &assignment, Client::new()
-        ).is_none());
+        assert!(
+            super::super::make_reqwest_for_url(UrlType::Alerts, &assignment, Client::new())
+                .is_none()
+        );
         assignment.realtime_alerts = None;
         assert_eq!(endpoint(&assignment, UrlType::Alerts), None);
         assignment.feed_id = "other-feed".into();
@@ -189,7 +199,8 @@ mod tests {
         for name in ["link", "Link"] {
             let response = serde_json::from_value(serde_json::json!({
                 "value": [{(name): "https://example.com/gtfs.pb?signature=test"}]
-            })).unwrap();
+            }))
+            .unwrap();
             assert_eq!(
                 download_url(response).unwrap().as_str(),
                 "https://example.com/gtfs.pb?signature=test"
