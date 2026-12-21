@@ -127,11 +127,10 @@ pub(super) async fn preprocess_files(
         "f-mobigo~côte~dor" => {
             run(path, &profiles::FRANCE_RS_REPLACE_COLOURS).await?;
         }
-        //japan
         "f-ouigo" => {
             run(path, &profiles::EUROPE_RAIL_RS_REPLACE_COLOURS).await?;
         }
-        "f-trenitalia~netex" => {
+        "f-trenitalia~netex" | "f-eyc-cp" => {
             run(path, &profiles::EUROPE_RAIL_RAIL_RS_REPLACE_COLOURS).await?;
         }
         "f-thello" => {
