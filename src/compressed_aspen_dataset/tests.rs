@@ -799,37 +799,93 @@ fn historical_v1_snapshots_decode_and_upgrade_on_borrow() {
     );
 }
 
-
 #[test]
 fn tracking_revisions_separate_arrivals_from_vehicle_assignment() {
     let mut data = empty_dataset();
-    data.trip_updates.insert("trip-update".into(), trip(vec![empty_stop()]));
+    data.trip_updates
+        .insert("trip-update".into(), trip(vec![empty_stop()]));
     let before = data.clone().into_compressed();
     let revision = before.metadata().tracking_revision();
     data.last_updated_time_ms += 1;
     data.trip_updates.get_mut("trip-update").unwrap().last_seen += 1;
-    assert_eq!(data.clone().into_compressed().metadata().tracking_revision(), revision);
-    data.vehicle_positions.insert("entity".into(), AspenisedVehiclePosition {
-        trip: None,
-        vehicle: Some(AspenisedVehicleDescriptor {
-            id: Some("bus".into()), label: Some("8123".into()), license_plate: None, wheelchair_accessible: None,
-        }),
-        position: Some(CatenaryRtVehiclePosition { latitude: 34.0, longitude: -118.0, speed: None, bearing: None, odometer: None }),
-        timestamp: Some(1), route_type: 3, current_stop_sequence: None,
-        current_status: None, congestion_level: None, occupancy_status: None, occupancy_percentage: None, consist: None,
-    });
+    assert_eq!(
+        data.clone()
+            .into_compressed()
+            .metadata()
+            .tracking_revision(),
+        revision
+    );
+    data.vehicle_positions.insert(
+        "entity".into(),
+        AspenisedVehiclePosition {
+            trip: None,
+            vehicle: Some(AspenisedVehicleDescriptor {
+                id: Some("bus".into()),
+                label: Some("8123".into()),
+                license_plate: None,
+                wheelchair_accessible: None,
+            }),
+            position: Some(CatenaryRtVehiclePosition {
+                latitude: 34.0,
+                longitude: -118.0,
+                speed: None,
+                bearing: None,
+                odometer: None,
+            }),
+            timestamp: Some(1),
+            route_type: 3,
+            current_stop_sequence: None,
+            current_status: None,
+            congestion_level: None,
+            occupancy_status: None,
+            occupancy_percentage: None,
+            consist: None,
+        },
+    );
     let deadhead = data.clone().into_compressed();
-    assert_eq!(deadhead.metadata().tracking_revision().trip_updates, revision.trip_updates);
-    assert_ne!(deadhead.metadata().tracking_revision().vehicle_positions, revision.vehicle_positions);
+    assert_eq!(
+        deadhead.metadata().tracking_revision().trip_updates,
+        revision.trip_updates
+    );
+    assert_ne!(
+        deadhead.metadata().tracking_revision().vehicle_positions,
+        revision.vehicle_positions
+    );
     assert!(deadhead.metadata().tracking_trip_index().is_empty());
     data.vehicle_positions.get_mut("entity").unwrap().trip = Some(AspenisedVehicleTripInfo {
-        trip_id: Some("trip".into()), trip_headsign: None, route_id: Some("route".into()),
-        trip_short_name: None, direction_id: None, start_time: Some("25:01:02".into()),
-        start_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 3), schedule_relationship: None, delay: None,
+        trip_id: Some("trip".into()),
+        trip_headsign: None,
+        route_id: Some("route".into()),
+        trip_short_name: None,
+        direction_id: None,
+        start_time: Some("25:01:02".into()),
+        start_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 3),
+        schedule_relationship: None,
+        delay: None,
     });
     let assigned = data.into_compressed();
-    assert_ne!(assigned.metadata().tracking_revision().vehicle_positions, deadhead.metadata().tracking_revision().vehicle_positions);
-    assert_eq!(assigned.metadata().tracking_revision().trip_updates, revision.trip_updates);
-    assert_eq!(assigned.metadata().tracking_trip_index().get("trip").unwrap(), &vec!["entity".to_owned()]);
-    assert_eq!(assigned.metadata().tracking_descriptor_index().get("bus").unwrap(), &vec!["entity".to_owned()]);
+    assert_ne!(
+        assigned.metadata().tracking_revision().vehicle_positions,
+        deadhead.metadata().tracking_revision().vehicle_positions
+    );
+    assert_eq!(
+        assigned.metadata().tracking_revision().trip_updates,
+        revision.trip_updates
+    );
+    assert_eq!(
+        assigned
+            .metadata()
+            .tracking_trip_index()
+            .get("trip")
+            .unwrap(),
+        &vec!["entity".to_owned()]
+    );
+    assert_eq!(
+        assigned
+            .metadata()
+            .tracking_descriptor_index()
+            .get("bus")
+            .unwrap(),
+        &vec!["entity".to_owned()]
+    );
 }

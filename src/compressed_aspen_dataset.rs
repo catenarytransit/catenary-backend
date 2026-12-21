@@ -10,8 +10,8 @@ mod legacy_trips;
 #[path = "compressed_aspen_dataset/trips.rs"]
 mod trips;
 
-use crate::aspen_dataset::*;
 use crate::aspen::lib::ChateauRealtimeRevision;
+use crate::aspen_dataset::*;
 use std::collections::BTreeMap;
 use std::hash::Hasher;
 
@@ -22,11 +22,17 @@ fn content_revision<T: Serialize>(value: &T, fallback: u64) -> u64 {
             self.0.write(bytes);
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     let mut writer = HashWriter(Default::default());
     // Hash normalized content without allocating an expanded serialized snapshot.
-    if serde_json::to_writer(&mut writer, value).is_ok() { writer.0.finish() } else { fallback }
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        writer.0.finish()
+    } else {
+        fallback
+    }
 }
 use ahash::AHashMap;
 use compact_str::CompactString;
@@ -132,16 +138,38 @@ impl From<AspenisedData> for CompressedAspenisedData {
         trip_id_to_vehicle_gtfs_rt_id.clear();
         for (entity, vehicle) in &vehicle_positions {
             if let Some(trip) = vehicle.trip.as_ref().and_then(|t| t.trip_id.as_ref()) {
-                trip_id_to_vehicle_gtfs_rt_id.entry(trip.clone()).or_default().push(entity.clone());
+                trip_id_to_vehicle_gtfs_rt_id
+                    .entry(trip.clone())
+                    .or_default()
+                    .push(entity.clone());
             }
         }
         let tracking_revision = ChateauRealtimeRevision {
             trip_updates: content_revision(
-                &trip_updates.iter().map(|(id, update)| (id, (&update.trip, &update.stop_time_update, update.delay, update.timestamp))).collect::<BTreeMap<_, _>>(),
+                &trip_updates
+                    .iter()
+                    .map(|(id, update)| {
+                        (
+                            id,
+                            (
+                                &update.trip,
+                                &update.stop_time_update,
+                                update.delay,
+                                update.timestamp,
+                            ),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
                 last_updated_time_ms,
             ),
-            vehicle_positions: content_revision(&vehicle_positions.iter().collect::<BTreeMap<_, _>>(), last_updated_time_ms),
-            alerts: content_revision(&aspenised_alerts.iter().collect::<BTreeMap<_, _>>(), last_updated_time_ms),
+            vehicle_positions: content_revision(
+                &vehicle_positions.iter().collect::<BTreeMap<_, _>>(),
+                last_updated_time_ms,
+            ),
+            alerts: content_revision(
+                &aspenised_alerts.iter().collect::<BTreeMap<_, _>>(),
+                last_updated_time_ms,
+            ),
         };
         Self::V2(Box::new(AspenSnapshotV2 {
             trips: trip_updates.into(),
