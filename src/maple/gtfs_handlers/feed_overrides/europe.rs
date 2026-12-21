@@ -160,10 +160,13 @@ pub(super) async fn preprocess_files(
         "f-u0-switzerland" => {
             // 2 passes requried
 
-
             run(path, &profiles::EUROPE_RAIL_RAIL_BROSI_KEEP_COLOURS).await?;
 
-            run(path, &profiles::SWITZERLAND_LOCAL_LOCAL_MODES_BROSI_KEEP_COLOURS).await?;
+            run(
+                path,
+                &profiles::SWITZERLAND_LOCAL_LOCAL_MODES_BROSI_KEEP_COLOURS,
+            )
+            .await?;
         }
         _ => {}
     }

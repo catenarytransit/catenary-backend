@@ -39,7 +39,6 @@ fn is_dft_uk_static_feed(feed_id: &str) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix != "rt")
 }
 
-
 // Filter the extracted CSVs, not the parsed GTFS: Pfaedle reads these files directly.
 fn filter_dft_csv(
     path: &Path,
@@ -168,7 +167,6 @@ fn remove_dft_excluded_agencies(
     );
     Ok(())
 }
-
 
 #[cfg(test)]
 mod dft_uk_static_feed_tests {

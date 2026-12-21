@@ -2,8 +2,8 @@
 // Catenary Transit Initiatives
 // Removal of the attribution is not allowed, as covered under the AGPL license
 
-use catenary::schedule_filtering::include_only_route_types;
 use crate::gtfs_handlers::pfaedle::{profiles, run};
+use catenary::schedule_filtering::include_only_route_types;
 use gtfs_rapide::Gtfs;
 use std::error::Error;
 use std::fs::OpenOptions;
@@ -54,10 +54,7 @@ pub(super) async fn preprocess_files(
     Ok(())
 }
 
-pub(super) fn after_pfaedle(
-    feed_id: &str,
-    path: &str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub(super) fn after_pfaedle(feed_id: &str, path: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     if feed_id == "f-tdx~tw" {
         let files_to_remove = [
             "pathways.txt",
@@ -146,7 +143,6 @@ fn clear_invalid_trips_direction_ids(
     std::fs::rename(temp_path, trips_path)?;
     Ok(cleared)
 }
-
 
 pub(super) fn normalize_gtfs(feed_id: &str, gtfs: Gtfs) -> Gtfs {
     match feed_id {

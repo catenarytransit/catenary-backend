@@ -136,10 +136,19 @@ mod command_tests {
         let command = command.as_std();
         assert_eq!(command.get_program(), "pfaedle");
         assert_eq!(
-            command.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>(),
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
             [
-                "--input", "feed", "--osm-file", "./railonly-europe-latest.osm.pbf",
-                "--inplace", "--write-colors", "--mots", "rail",
+                "--input",
+                "feed",
+                "--osm-file",
+                "./railonly-europe-latest.osm.pbf",
+                "--inplace",
+                "--write-colors",
+                "--mots",
+                "rail",
             ]
         );
     }
@@ -150,24 +159,43 @@ mod command_tests {
         let command = command.as_std();
         assert_eq!(command.get_program(), "pfaedle-rs");
         assert_eq!(
-            command.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>(),
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
             [
-                "--gtfs-dir", "feed", "--osm-file", "./railonly-north-america-latest.osm.pbf",
-                "--wipe-shapes", "--low-priority",
+                "--gtfs-dir",
+                "feed",
+                "--osm-file",
+                "./railonly-north-america-latest.osm.pbf",
+                "--wipe-shapes",
+                "--low-priority",
             ]
         );
     }
 
     #[test]
     fn rust_preserves_mode_order_and_colour_spelling() {
-        let command = command_for("feed", &profiles::GERMANY_BUS_COACH_TROLLEYBUS_FERRY_RS_REPLACE_COLOURS);
+        let command = command_for(
+            "feed",
+            &profiles::GERMANY_BUS_COACH_TROLLEYBUS_FERRY_RS_REPLACE_COLOURS,
+        );
         let command = command.as_std();
         assert_eq!(
-            command.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>(),
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
             [
-                "--gtfs-dir", "feed", "--osm-file", "./pfaedle-filtered-germany-latest.osm.pbf",
-                "--wipe-shapes", "--low-priority", "--write-colours",
-                "--mots", "bus,coach,trolleybus,ferry",
+                "--gtfs-dir",
+                "feed",
+                "--osm-file",
+                "./pfaedle-filtered-germany-latest.osm.pbf",
+                "--wipe-shapes",
+                "--low-priority",
+                "--write-colours",
+                "--mots",
+                "bus,coach,trolleybus,ferry",
             ]
         );
     }

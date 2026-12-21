@@ -24,9 +24,17 @@ pub(super) async fn preprocess_files(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     match feed_id {
         "f-u3-günterangergüterverkehrsgmbh~coomnibusvermietungkg~fritzbeh" => {
-            run(path, &profiles::EUROPE_RAIL_RAIL_SUBWAY_TRAM_RS_REPLACE_COLOURS).await?;
+            run(
+                path,
+                &profiles::EUROPE_RAIL_RAIL_SUBWAY_TRAM_RS_REPLACE_COLOURS,
+            )
+            .await?;
 
-            run(path, &profiles::GERMANY_BUS_COACH_TROLLEYBUS_RS_REPLACE_COLOURS).await?;
+            run(
+                path,
+                &profiles::GERMANY_BUS_COACH_TROLLEYBUS_RS_REPLACE_COLOURS,
+            )
+            .await?;
         }
         "f-gtfs~de"
         | "f-gtfs~de~bayern"
@@ -78,9 +86,17 @@ pub(super) async fn preprocess_files(
                 ],
             )?;
 
-            run(path, &profiles::EUROPE_RAIL_RAIL_SUBWAY_TRAM_BROSI_REPLACE_COLOURS).await?;
+            run(
+                path,
+                &profiles::EUROPE_RAIL_RAIL_SUBWAY_TRAM_BROSI_REPLACE_COLOURS,
+            )
+            .await?;
 
-            run(path, &profiles::GERMANY_BUS_COACH_TROLLEYBUS_FERRY_RS_REPLACE_COLOURS).await?;
+            run(
+                path,
+                &profiles::GERMANY_BUS_COACH_TROLLEYBUS_FERRY_RS_REPLACE_COLOURS,
+            )
+            .await?;
         }
         "f-vvs~de" => {}
         "f-münchner~verkehrsgesellschaft~mvg" => {
@@ -234,7 +250,6 @@ fn normalize_bayern_bus_routes(gtfs_path: &str) -> Result<(), Box<dyn Error + Se
     std::fs::rename(temp_path, routes_path)?;
     Ok(())
 }
-
 
 // GTFS permits missing route agency_id only for a single-agency feed.
 // In a regional multi-agency feed, do not reassign ambiguous routes.

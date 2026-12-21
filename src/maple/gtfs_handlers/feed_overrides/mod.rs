@@ -8,13 +8,13 @@
 use gtfs_rapide::Gtfs;
 use std::error::Error;
 
-mod germany;
-mod united_kingdom;
-mod united_states;
+mod asia;
 mod canada;
 mod europe;
-mod asia;
+mod germany;
 mod oceania;
+mod united_kingdom;
+mod united_states;
 
 pub(crate) async fn preprocess_files(
     feed_id: &str,
