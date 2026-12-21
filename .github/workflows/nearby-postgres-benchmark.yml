@@ -5,6 +5,8 @@ on:
     paths:
       - 'src/nearby_departures.rs'
       - 'src/maple/gtfs_process.rs'
+      - 'src/maple/gtfs_handlers/feed_overrides/**'
+      - 'src/maple/gtfs_handlers/pfaedle/**'
       - 'src/osmstationimport/main.rs'
       - 'benchmarks/nearby_full.py'
       - 'benchmarks/swiss_landmarks.json'
