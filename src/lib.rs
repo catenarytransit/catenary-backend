@@ -82,8 +82,8 @@ use ahash::AHasher;
 use chrono::Datelike;
 use chrono::NaiveDate;
 use fasthash::MetroHasher;
-use gtfs_realtime::{FeedEntity, FeedMessage};
 use gtfs_rapide::RouteType;
+use gtfs_realtime::{FeedEntity, FeedMessage};
 use schema::gtfs::trip_frequencies::start_time;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -587,8 +587,7 @@ pub struct GeneralCalendar {
 pub struct CalendarUnified {
     pub id: String,
     pub general_calendar: Option<GeneralCalendar>,
-    pub exceptions:
-        Option<std::collections::BTreeMap<chrono::NaiveDate, gtfs_rapide::Exception>>,
+    pub exceptions: Option<std::collections::BTreeMap<chrono::NaiveDate, gtfs_rapide::Exception>>,
 }
 
 // Kyler Chin

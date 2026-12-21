@@ -16,7 +16,8 @@ use crate::routing_common::realtime_overlay::{
 };
 use crate::routing_common::realtime_status::{RtEventKind, RtRunMetadata, StaticRunStatus};
 use crate::routing_common::timetable::{
-    DayIdx, LocationIdx, PackedStop, RouteIdx, SourceIdx, TrafficDays, TransportIdx, ZeroCopyTimetable,
+    DayIdx, LocationIdx, PackedStop, RouteIdx, SourceIdx, TrafficDays, TransportIdx,
+    ZeroCopyTimetable,
 };
 
 /// Detect whether the static optimistic graph may need realtime shortcuts.

@@ -229,11 +229,18 @@ pub async fn rail_segment_routes(
     keys: web::Json<Vec<SegmentKey>>,
     pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
 ) -> HttpResponse {
-    if keys.is_empty() || keys.len() > 64 || keys.iter().any(|k| {
-        k.segment_id.len() != 64 || !k.segment_id.bytes().all(|c| c.is_ascii_hexdigit())
-            || k.chateau.is_empty() || k.onestop_feed_id.is_empty()
-            || [&k.chateau, &k.group_id, &k.onestop_feed_id].iter().any(|s| s.len() > 1024)
-    }) {
+    if keys.is_empty()
+        || keys.len() > 64
+        || keys.iter().any(|k| {
+            k.segment_id.len() != 64
+                || !k.segment_id.bytes().all(|c| c.is_ascii_hexdigit())
+                || k.chateau.is_empty()
+                || k.onestop_feed_id.is_empty()
+                || [&k.chateau, &k.group_id, &k.onestop_feed_id]
+                    .iter()
+                    .any(|s| s.len() > 1024)
+        })
+    {
         return HttpResponse::BadRequest().finish();
     }
     let mut tx = match pool.begin().await {
@@ -241,11 +248,14 @@ pub async fn rail_segment_routes(
         Err(_) => return HttpResponse::ServiceUnavailable().finish(),
     };
     if sqlx::query("SET LOCAL statement_timeout = '1500ms'")
-        .execute(&mut *tx).await.is_err()
+        .execute(&mut *tx)
+        .await
+        .is_err()
     {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    let result = sqlx::query_scalar::<_, String>(r#"
+    let result = sqlx::query_scalar::<_, String>(
+        r#"
         WITH requested AS (
             SELECT DISTINCT * FROM jsonb_to_recordset($1::jsonb)
                 AS k(onestop_feed_id text, chateau text, group_id text, segment_id text)
@@ -271,11 +281,15 @@ pub async fn rail_segment_routes(
             ORDER BY s.chateau, m.route_id, s.segment_id
         )
         SELECT COALESCE(json_agg(hits ORDER BY chateau, name, route_id), '[]'::json)::text FROM hits
-    "#)
+    "#,
+    )
     .bind(serde_json::to_string(&keys.into_inner()).expect("string keys"))
-    .fetch_one(&mut *tx).await;
+    .fetch_one(&mut *tx)
+    .await;
     match result {
-        Ok(json) => HttpResponse::Ok().content_type("application/json").body(json),
+        Ok(json) => HttpResponse::Ok()
+            .content_type("application/json")
+            .body(json),
         Err(err) => {
             log::warn!("rail segment lookup failed: {err}");
             HttpResponse::ServiceUnavailable().finish()

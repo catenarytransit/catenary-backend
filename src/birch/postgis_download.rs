@@ -1041,13 +1041,7 @@ fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
     z <= 22 && x < (1u32 << z) && y < (1u32 << z)
 }
 
-pub(super) fn rail_segments_query(
-    z: u8,
-    x: u32,
-    y: u32,
-    scope: &str,
-    mode: &str,
-) -> String {
+pub(super) fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
     let simplification = tile_width_degrees_from_z(z) * 0.001;
     let (geometry, filter) = if z <= 11 {
         let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };

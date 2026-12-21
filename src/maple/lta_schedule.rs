@@ -56,8 +56,8 @@ pub(crate) async fn download() -> Result<(Bytes, StatusCode), String> {
         .lta
         .api_key()
         .ok_or("LTA_API_KEY or [lta].api_key must be configured")?;
-    let mut key = HeaderValue::from_str(key)
-        .map_err(|_| "LTA_API_KEY is not a valid HTTP header value")?;
+    let mut key =
+        HeaderValue::from_str(key).map_err(|_| "LTA_API_KEY is not a valid HTTP header value")?;
     key.set_sensitive(true);
 
     // Do not follow redirects carrying the AccountKey header. Use TLS verification,

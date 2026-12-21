@@ -257,11 +257,10 @@ mod tests {
             .to_datetime(jiff::Timestamp::now())
             .date();
 
-        let gtfs = gtfs_rapide::Gtfs::from_url_async(
-            "https://content.amtrak.com/content/gtfs/GTFS.zip",
-        )
-        .await
-        .unwrap();
+        let gtfs =
+            gtfs_rapide::Gtfs::from_url_async("https://content.amtrak.com/content/gtfs/GTFS.zip")
+                .await
+                .unwrap();
 
         println!("amtk starts with");
         gtfs.print_stats();

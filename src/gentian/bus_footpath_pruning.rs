@@ -494,8 +494,12 @@ impl CoverageBuilder {
         let read_started = Instant::now();
         let scoped_sql = METADATA_SQL.replace("/*chateau*/", "AND chateau=$4");
         let mut metadata = Vec::new();
-        eprintln!("Gentian coverage stage: feed={} attempt={} stage=metadata active_itineraries={}",
-            source.onestop_feed_id, source.attempt_id, ids.len());
+        eprintln!(
+            "Gentian coverage stage: feed={} attempt={} stage=metadata active_itineraries={}",
+            source.onestop_feed_id,
+            source.attempt_id,
+            ids.len()
+        );
         for chunk in ids.chunks(256) {
             let chunk = chunk.to_vec();
             let mut rows = tx.query(
@@ -547,13 +551,24 @@ impl CoverageBuilder {
             }
             let keys = structures.keys().map(String::as_str).collect::<Vec<_>>();
             let is_legacy = sql == LEGACY_STOPS_SQL;
-            eprintln!("Gentian coverage stage: feed={} attempt={} stage={} keys={}",
-                source.onestop_feed_id, source.attempt_id,
-                if is_legacy { "legacy_stops" } else { "v2_stops" }, keys.len());
+            eprintln!(
+                "Gentian coverage stage: feed={} attempt={} stage={} keys={}",
+                source.onestop_feed_id,
+                source.attempt_id,
+                if is_legacy {
+                    "legacy_stops"
+                } else {
+                    "v2_stops"
+                },
+                keys.len()
+            );
             for chunk in keys.chunks(256) {
                 let chunk = chunk.to_vec();
                 let expected = if is_legacy {
-                    chunk.iter().map(|id| structures[*id].iter().next().unwrap().count).collect::<Vec<_>>()
+                    chunk
+                        .iter()
+                        .map(|id| structures[*id].iter().next().unwrap().count)
+                        .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };

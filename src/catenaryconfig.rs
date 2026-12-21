@@ -164,7 +164,10 @@ impl std::fmt::Debug for LtaConfig {
 
 impl LtaConfig {
     pub fn api_key(&self) -> Option<&str> {
-        self.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty())
+        self.api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
     }
 
     fn apply_api_key_override(&mut self, value: Option<String>) {
@@ -304,7 +307,8 @@ impl CatenaryConfig {
         self.aspen.apply_env_overrides();
         self.aspenleader.apply_env_overrides();
         self.alpenrose.apply_env_overrides();
-        self.lta.apply_api_key_override(std::env::var("LTA_API_KEY").ok());
+        self.lta
+            .apply_api_key_override(std::env::var("LTA_API_KEY").ok());
         self.birch.apply_env_overrides();
         self.spruce.apply_env_overrides();
         self.ramonda.apply_env_overrides();
@@ -689,7 +693,6 @@ mod journey_notifier_tests {
     }
 }
 
-
 #[cfg(test)]
 mod lta_config_tests {
     use super::*;
@@ -701,7 +704,9 @@ mod lta_config_tests {
         assert_eq!(config.lta.api_key(), Some("test-config-key"));
         config.lta.apply_api_key_override(None);
         assert_eq!(config.lta.api_key(), Some("test-config-key"));
-        config.lta.apply_api_key_override(Some("test-env-key".into()));
+        config
+            .lta
+            .apply_api_key_override(Some("test-env-key".into()));
         assert_eq!(config.lta.api_key(), Some("test-env-key"));
         assert!(!format!("{:?}", config.lta).contains("test-env-key"));
         config.lta.apply_api_key_override(Some("  ".into()));

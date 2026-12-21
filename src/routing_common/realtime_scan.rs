@@ -2,11 +2,11 @@
 //! Works on a pinned, complete region snapshot; static arrays stay mmap.
 //! Every candidate carries a shard-qualified handle for reconstruction.
 
+use crate::routing_common::nigiri_raptor::Marks;
 use crate::routing_common::realtime_region::{
     RegionRealtimeSnapshot, RegionRtPattern, RegionRtRun,
 };
 use crate::routing_common::timetable::{LocationIdx, ZeroCopyTimetable};
-use crate::routing_common::nigiri_raptor::Marks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RtScanCandidate {
@@ -104,8 +104,15 @@ pub(crate) fn scan_realtime_round_bounded(
     }
     let mut pattern_marks = Marks::new(snapshot.scan_pattern_count());
     scan_realtime_round_marked(
-        tt, snapshot, &station_marks, &mut pattern_marks, reverse,
-        allowed_modes, ready_at, can_board, emit,
+        tt,
+        snapshot,
+        &station_marks,
+        &mut pattern_marks,
+        reverse,
+        allowed_modes,
+        ready_at,
+        can_board,
+        emit,
     );
 }
 
@@ -329,16 +336,28 @@ mod tests {
         prev[2] = epoch + 205;
         let mut bitmap_candidates = Vec::new();
         scan_realtime_round_marked(
-            &tt, &rt, &station_marks, &mut pattern_marks, false, u16::MAX,
-            |loc| prev.get(loc).copied(), |_, _| true,
+            &tt,
+            &rt,
+            &station_marks,
+            &mut pattern_marks,
+            false,
+            u16::MAX,
+            |loc| prev.get(loc).copied(),
+            |_, _| true,
             |c| bitmap_candidates.push(c),
         );
         assert_eq!(bitmap_candidates, candidates);
         station_marks.clear();
         bitmap_candidates.clear();
         scan_realtime_round_marked(
-            &tt, &rt, &station_marks, &mut pattern_marks, false, u16::MAX,
-            |loc| prev.get(loc).copied(), |_, _| true,
+            &tt,
+            &rt,
+            &station_marks,
+            &mut pattern_marks,
+            false,
+            u16::MAX,
+            |loc| prev.get(loc).copied(),
+            |_, _| true,
             |c| bitmap_candidates.push(c),
         );
         assert!(bitmap_candidates.is_empty());

@@ -196,9 +196,14 @@ fn query_source_timings(
         let ids = chunk.iter().map(|id| id.as_str()).collect::<Vec<_>>();
         let expected = chunk.iter().map(|id| counts[*id]).collect::<Vec<_>>();
         let params: [&(dyn ToSql + Sync); 5] = [
-            &source.onestop_feed_id, &source.attempt_id, &ids, &source.chateau, &expected,
+            &source.onestop_feed_id,
+            &source.attempt_id,
+            &ids,
+            &source.chateau,
+            &expected,
         ];
-        let mut rows = client.query_raw(SOURCE_TIMING_SQL, params)
+        let mut rows = client
+            .query_raw(SOURCE_TIMING_SQL, params)
             .context("loading exact source itinerary timings")?;
         while let Some(row) = rows.next()? {
             on_row(row)?;
@@ -1057,35 +1062,30 @@ fn compile_source(
     )?;
     source_stage(source, "itinerary_timings");
     let mut negative_patterns = HashSet::<String>::new();
-    query_source_timings(
-        client,
-        source,
-        &counts,
-        |r| {
-            let id: String = r.get(0);
-            if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
-                return Ok(());
-            }
-            let Some(pattern) = patterns.get_mut(&id) else {
-                invalid_metadata_patterns.insert(id);
-                return Ok(());
-            };
-            let raw_sequence: i64 = r.get(5);
-            let Ok(raw_sequence) = u32::try_from(raw_sequence) else {
-                negative_patterns.insert(id);
-                pattern.stops.clear();
-                pattern.stop_sequences.clear();
-                return Ok(());
-            };
-            if !append_pattern_stop(pattern, r.get(1), r.get(2), r.get(3), r.get(4))? {
-                negative_patterns.insert(id);
-                pattern.stop_sequences.clear();
-            } else {
-                pattern.stop_sequences.push(raw_sequence);
-            }
-            Ok(())
-        },
-    )?;
+    query_source_timings(client, source, &counts, |r| {
+        let id: String = r.get(0);
+        if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
+            return Ok(());
+        }
+        let Some(pattern) = patterns.get_mut(&id) else {
+            invalid_metadata_patterns.insert(id);
+            return Ok(());
+        };
+        let raw_sequence: i64 = r.get(5);
+        let Ok(raw_sequence) = u32::try_from(raw_sequence) else {
+            negative_patterns.insert(id);
+            pattern.stops.clear();
+            pattern.stop_sequences.clear();
+            return Ok(());
+        };
+        if !append_pattern_stop(pattern, r.get(1), r.get(2), r.get(3), r.get(4))? {
+            negative_patterns.insert(id);
+            pattern.stop_sequences.clear();
+        } else {
+            pattern.stop_sequences.push(raw_sequence);
+        }
+        Ok(())
+    })?;
     drop(counts);
     source_stage(source, "validate_patterns");
     let invalid_patterns = invalid_itinerary_patterns(&patterns, &negative_patterns, &lookup);
@@ -1234,8 +1234,12 @@ fn compile_source(
             examples.join(", "),
         );
     }
-    eprintln!("Gentian source complete: feed={} attempt={} elapsed_ms={}",
-        source.onestop_feed_id, source.attempt_id, source_started.elapsed().as_millis());
+    eprintln!(
+        "Gentian source complete: feed={} attempt={} elapsed_ms={}",
+        source.onestop_feed_id,
+        source.attempt_id,
+        source_started.elapsed().as_millis()
+    );
     Ok(())
 }
 
