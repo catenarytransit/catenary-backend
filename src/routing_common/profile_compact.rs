@@ -8,7 +8,7 @@
 //! Accepted predecessor snapshots are immutable, and terminal journey
 //! reconstruction follows the captured boarding/footpath provenance.
 //! Forward profile anchors are evaluated latest-first.
-use crate::routing_common::dial::{Dial, dijkstra};
+use crate::routing_common::dial::{Dial, SparseAdjacency, dijkstra};
 use crate::routing_common::profile_compact_reconstruct::{reconstruct, valid_journey};
 use crate::routing_common::profile_search::StartLabel;
 use crate::routing_common::raptor_query::{
@@ -294,8 +294,8 @@ pub(crate) struct LowerBoundTopology {
 /// service never requires deleting an optimistic edge.
 #[derive(Default)]
 pub(crate) struct RealtimeLowerBoundGraph {
-    forward: HashMap<usize, Vec<(u32, u32)>>,
-    reverse: HashMap<usize, Vec<(u32, u32)>>,
+    forward: SparseAdjacency<(u32, u32)>,
+    reverse: SparseAdjacency<(u32, u32)>,
     edge_count: usize,
 }
 
@@ -357,9 +357,8 @@ impl LowerBoundTopology {
         tt: &ZeroCopyTimetable<'_>,
         snapshot: &RegionRealtimeSnapshot,
     ) -> RealtimeLowerBoundGraph {
-        let mut graph = RealtimeLowerBoundGraph::default();
         if !snapshot.may_shortcut {
-            return graph;
+            return RealtimeLowerBoundGraph::default();
         }
         let mut minima = HashMap::<(usize, usize), u32>::new();
         for shard in &snapshot.chateaux {
@@ -368,6 +367,7 @@ impl LowerBoundTopology {
                 let Some(stops) = overlay.stops(tt, run.pattern) else {
                     continue;
                 };
+                let events = overlay.event_times(run);
                 for (pos, pair) in stops.windows(2).enumerate() {
                     let from = self.stations[pair[0].location().idx()];
                     let to = self.stations[pair[1].location().idx()];
@@ -377,8 +377,8 @@ impl LowerBoundTopology {
                     // Ignore boarding restrictions and dwell: passengers can
                     // stay aboard, and every edge must be optimistic.
                     let seconds = match (
-                        overlay.event_time(run, pos * 2),
-                        overlay.event_time(run, pos * 2 + 1),
+                        events.and_then(|times| times.get(pos * 2)),
+                        events.and_then(|times| times.get(pos * 2 + 1)),
                     ) {
                         (Some(dep), Some(arr)) => {
                             u32::try_from(arr.saturating_sub(dep)).unwrap_or(0)
@@ -392,6 +392,8 @@ impl LowerBoundTopology {
                 }
             }
         }
+        let mut forward = Vec::new();
+        let mut reverse = Vec::new();
         for ((from, to), seconds) in minima {
             let static_edges = self.forward.successors(from);
             if static_edges
@@ -400,22 +402,19 @@ impl LowerBoundTopology {
             {
                 continue;
             }
-            graph
-                .forward
-                .entry(from)
-                .or_default()
-                .push((to as u32, seconds));
-            graph
-                .reverse
-                .entry(to)
-                .or_default()
-                .push((from as u32, seconds));
-            graph.edge_count += 1;
+            forward.push((from, (to as u32, seconds)));
+            reverse.push((to, (from as u32, seconds)));
         }
-        for edges in graph.forward.values_mut().chain(graph.reverse.values_mut()) {
-            edges.sort_unstable();
+        // Sort once at publication. Both directions keep the same optimistic
+        // edges and deterministic per-station order as the former hash maps.
+        forward.sort_unstable();
+        reverse.sort_unstable();
+        let edge_count = forward.len();
+        RealtimeLowerBoundGraph {
+            forward: SparseAdjacency::from_sorted_entries(forward),
+            reverse: SparseAdjacency::from_sorted_entries(reverse),
+            edge_count,
         }
-        graph
     }
 
     pub(crate) fn build(tt: &ZeroCopyTimetable<'_>) -> Self {

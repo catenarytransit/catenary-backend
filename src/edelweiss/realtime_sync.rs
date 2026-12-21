@@ -1371,7 +1371,7 @@ mod tests {
             .unwrap();
         assert!(!withdrawn.is_complete());
         assert_eq!(withdrawn.missing_chateaux, ["chateau-b"]);
-        assert!(withdrawn.patterns_at(LocationIdx(2)).is_empty());
+        assert_eq!(withdrawn.patterns_at(LocationIdx(2)).len(), 0);
         assert_eq!(full.run_count(), 2);
     }
 

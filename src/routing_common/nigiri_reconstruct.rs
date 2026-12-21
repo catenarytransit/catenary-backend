@@ -53,11 +53,13 @@ fn visit_realtime_transports(
         return false;
     }
     let reverse = state.reverse;
-    for &pattern in snapshot.patterns_at(LocationIdx(location as u32)) {
+    for &id in snapshot.scan_pattern_ids_at(LocationIdx(location as u32)) {
+        let id = id as usize;
+        let pattern = snapshot.scan_pattern(id);
         let Some(stops) = snapshot.stops(tt, pattern) else {
             continue;
         };
-        for handle in snapshot.run_handles_for(pattern) {
+        for handle in snapshot.scan_runs(id) {
             if !crate::routing_common::mode_filter::allows_realtime_run(
                 tt,
                 snapshot,
@@ -72,6 +74,9 @@ fn visit_realtime_transports(
             if run.pattern != pattern.pattern {
                 continue;
             }
+            let Some(events) = snapshot.run_event_times(handle) else {
+                continue;
+            };
             for (finish, stop) in stops.iter().enumerate() {
                 if stop.location().idx() != location
                     || !(if reverse {
@@ -83,7 +88,7 @@ fn visit_realtime_transports(
                     continue;
                 }
                 let finish_slot = if reverse { finish * 2 } else { finish * 2 - 1 };
-                let Some(finish_time) = snapshot.run_event_time(handle, finish_slot) else {
+                let Some(finish_time) = events.get(finish_slot) else {
                     continue;
                 };
                 if !finish_matches(finish_time, limit, reverse, exact) {
@@ -109,7 +114,7 @@ fn visit_realtime_transports(
                         continue;
                     }
                     let start_slot = if reverse { start * 2 - 1 } else { start * 2 };
-                    let Some(start_time) = snapshot.run_event_time(handle, start_slot) else {
+                    let Some(start_time) = events.get(start_slot) else {
                         continue;
                     };
                     let ready = state.round_times_[k - 1][entry.location().idx()];

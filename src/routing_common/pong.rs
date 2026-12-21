@@ -787,11 +787,11 @@ fn earliest_alternative(
     if let Some(rt) = snapshot.filter(|s| s.is_published()) {
         let from_patterns: BTreeSet<_> = boarding
             .keys()
-            .flat_map(|&stop| rt.patterns_at(LocationIdx(stop)).iter().copied())
+            .flat_map(|&stop| rt.patterns_at(LocationIdx(stop)))
             .collect();
         let to_patterns: BTreeSet<_> = alighting
             .keys()
-            .flat_map(|&stop| rt.patterns_at(LocationIdx(stop)).iter().copied())
+            .flat_map(|&stop| rt.patterns_at(LocationIdx(stop)))
             .collect();
         'patterns: for &pattern in from_patterns.intersection(&to_patterns) {
             let Some(stops) = rt.stops(tt, pattern) else {
@@ -813,6 +813,9 @@ fn earliest_alternative(
                 if run.pattern != pattern.pattern {
                     continue;
                 }
+                let Some(events) = rt.run_event_times(handle) else {
+                    continue;
+                };
                 let original = run.original;
                 let route = match run.pattern {
                     RtPatternRef::Static(route) => route,
@@ -830,7 +833,7 @@ fn earliest_alternative(
                         if stop.inbound() {
                             if let Some(&egress) = alighting.get(&loc) {
                                 if let (Some(arrival), Some(change)) = (
-                                    rt.run_event_time(handle, pos * 2 - 1),
+                                    events.get(pos * 2 - 1),
                                     change_time(tt, loc, to),
                                 ) {
                                     let score = (
@@ -887,7 +890,7 @@ fn earliest_alternative(
                     let Some(change) = change_time(tt, from, loc) else {
                         continue;
                     };
-                    let Some(departure) = rt.run_event_time(handle, pos * 2) else {
+                    let Some(departure) = events.get(pos * 2) else {
                         continue;
                     };
                     if departure >= from_arrival.saturating_add(i64::from(access.max(change)))
