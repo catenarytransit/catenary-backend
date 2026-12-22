@@ -8,10 +8,17 @@ use catenary::shape_fetcher::{INTERCITY_RAIL_V2_CACHE_MAX_ZOOM, LOCAL_RAIL_V2_CA
 const EXTENT: u32 = 4096;
 // Overview zooms already use projected, precomputed corridor geometry.
 const NATIVE_MVT_MAX_ZOOM: u8 = 11;
+pub const EUROPE_REFRESH_MAX_ZOOM: u8 = 9;
+
+/// Refresh both unified rail modes on affected tiles overlapping European coverage.
+/// Local rail still uses the normal mixed query on partially covered tiles.
+pub fn refresh_on_invalidation(z: u8, x: u32, y: u32) -> bool {
+    z <= EUROPE_REFRESH_MAX_ZOOM && corridor_tile(Mode::Rail, z, x, y)
+}
 
 // Envelope of the supplied Great Britain polygon (WGS84). Include the
 // MVT buffer so that a tile adjacent to the envelope still draws its edges.
-pub(super) fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
+pub fn intersects_great_britain(z: u8, x: u32, y: u32) -> bool {
     if z > 22 || x >= (1u32 << z) || y >= (1u32 << z) {
         return false;
     }
@@ -40,7 +47,7 @@ const EUROPE: &[(f64, f64, f64, f64)] = &[
     (-25.0, 47.0, 46.0, 72.0),
 ];
 
-pub(super) fn corridor_tile(mode: Mode, z: u8, x: u32, y: u32) -> bool {
+pub fn corridor_tile(mode: Mode, z: u8, x: u32, y: u32) -> bool {
     let n = 2_f64.powi(i32::from(z));
     let margin = 64.0 / f64::from(EXTENT);
     let lon = |x: f64| x / n * 360.0 - 180.0;
@@ -278,7 +285,7 @@ fn geometry_commands(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode {
+pub enum Mode {
     Rail,
     Local,
 }
@@ -302,6 +309,47 @@ impl Mode {
             Self::Local => format!("{alias}.route_type IN (0,1,5,7,12)"),
         }
     }
+}
+
+pub fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
+    let simplification = (360.0_f32 / 2u32.pow(u32::from(z) + 1) as f32) * 0.001;
+    let (geometry, filter) = if z <= 11 {
+        let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
+        (
+            geom.to_owned(),
+            format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
+        )
+    } else {
+        (
+            format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"),
+            format!(
+                "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+            ),
+        )
+    };
+    let defer = z <= 11 || corridor_tile(Mode::Rail, z, x, y);
+    let memberships = if defer && scope == "use_for_map" && mode != "route_type IN (0,1,5,7,12)" {
+        "CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN array_to_json(routes)::text END AS routes,
+         CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN route_members::text END AS route_members"
+    } else {
+        "array_to_json(routes)::text AS routes, route_members::text AS route_members"
+    };
+    format!(
+        r#"
+SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
+FROM (
+    SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
+           'segment'::text AS geometry_type, route_id, agency_id, scope, group_id, {memberships}, route_type,
+           route_label, color, text_color, from_station_id, to_station_id,
+           from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
+           ST_AsMVTGeom({geometry},
+               ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
+    FROM gtfs.rail_map_corridors
+    WHERE allowed_spatial_query AND ({scope}) AND ({mode})
+      AND {filter}
+) q
+"#
+    )
 }
 
 // Keep selection and clipping identical for the native and Rust encoders.
@@ -428,6 +476,17 @@ FROM (
     )
 }
 
+fn corridor_overview_sql(mode: Mode, z: u8, x: u32, y: u32) -> String {
+    let predicate = mode.predicate("s");
+    rail_segments_query(
+        z,
+        x,
+        y,
+        "use_for_map",
+        predicate.trim_start_matches("s."),
+    )
+}
+
 async fn encode_native_overview(
     conn: &mut sqlx::PgConnection,
     mode: Mode,
@@ -437,14 +496,7 @@ async fn encode_native_overview(
     simplification: f64,
 ) -> Result<Vec<u8>, sqlx::Error> {
     let bytes = if corridor_tile(mode, z, x, y) {
-        let predicate = mode.predicate("s");
-        let sql = super::postgis_download::rail_segments_query(
-            z,
-            x,
-            y,
-            "use_for_map",
-            predicate.trim_start_matches("s."),
-        );
+        let sql = corridor_overview_sql(mode, z, x, y);
         // The shared query embeds coordinates. Avoid caching a statement per tile.
         sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(sql))
             .persistent(false)
@@ -596,7 +648,7 @@ async fn encode_rust_tile(
     Ok(encoder.finish())
 }
 
-pub(super) async fn build_tile(
+pub async fn build_tile(
     pool: &PgPool,
     z: u8,
     x: u32,
@@ -665,6 +717,56 @@ pub(super) async fn build_tile(
     Ok(bytes)
 }
 
+/// Force regeneration from currently promoted shapes, bypassing the cache read.
+/// A single INSERT ... SELECT replaces the bytes and timestamp atomically,
+/// even for an empty tile. An older Birch snapshot cannot overwrite it.
+pub async fn refresh_overview_tile(
+    conn: &mut diesel_async::AsyncPgConnection,
+    mode: Mode,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<(), diesel::result::Error> {
+    use diesel::sql_types::{Binary, Double, Integer};
+    use diesel_async::RunQueryDsl;
+
+    debug_assert!(refresh_on_invalidation(z, x, y));
+    let corridor_only = corridor_tile(mode, z, x, y);
+    let (query, empty_param) = if corridor_only {
+        (corridor_overview_sql(mode, z, x, y), "$1")
+    } else {
+        (native_overview_sql(mode, z), "$5")
+    };
+    let category = mode.cache_category();
+    let sql = format!(
+        "INSERT INTO gtfs.tile_storage (category,z,x,y,mvt_data,added_time)
+         SELECT {category},{z},{x},{y},
+                COALESCE(NULLIF(({query}), ''::bytea), {empty_param}),
+                statement_timestamp()
+         ON CONFLICT (category,z,x,y) DO UPDATE
+         SET mvt_data = EXCLUDED.mvt_data, added_time = EXCLUDED.added_time
+         WHERE gtfs.tile_storage.added_time <= EXCLUDED.added_time"
+    );
+    let empty = Encoder::default().finish();
+    if corridor_only {
+        diesel::sql_query(sql)
+            .bind::<Binary, _>(empty)
+            .execute(conn)
+            .await?;
+    } else {
+        let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
+        diesel::sql_query(sql)
+            .bind::<Integer, _>(i32::from(z))
+            .bind::<Integer, _>(x as i32)
+            .bind::<Integer, _>(y as i32)
+            .bind::<Double, _>(simplification)
+            .bind::<Binary, _>(empty)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +781,16 @@ mod tests {
         }
         bytes
     }
+    #[test]
+    fn european_refresh_is_inclusive_through_zoom_nine() {
+        assert!(refresh_on_invalidation(0, 0, 0));
+        assert!(refresh_on_invalidation(9, 259, 176)); // Paris
+        assert!(!refresh_on_invalidation(10, 518, 352));
+        assert!(!refresh_on_invalidation(9, 81, 197)); // California
+        assert!(refresh_on_invalidation(5, 15, 12)); // European border
+        assert!(!corridor_tile(Mode::Local, 5, 15, 12));
+    }
+
     #[test]
     fn unified_cache_keys_are_distinct() {
         assert_eq!(Mode::Rail.cache_category(), 5);
@@ -811,7 +923,7 @@ mod tests {
             (9, Mode::Local, false),
         ] {
             let predicate = mode.predicate("s");
-            let sql = super::super::postgis_download::rail_segments_query(
+            let sql = rail_segments_query(
                 z,
                 0,
                 0,

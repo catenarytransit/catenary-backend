@@ -43,7 +43,7 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 mod postgis_download;
-mod rail_mvt;
+use catenary::rail_mvt;
 use postgis_download::*;
 mod alerts;
 use alerts::*;
