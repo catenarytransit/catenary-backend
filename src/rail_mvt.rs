@@ -313,12 +313,26 @@ impl Mode {
     }
 }
 
+/// Additional display-only simplification in projected metres. Keep the stored
+/// LOD column in the spatial predicate so the existing GiST indexes are usable.
+/// Capping the lowest zooms avoids increasingly aggressive straightening.
+pub fn corridor_overview_geometry(z: u8, lod: &str) -> String {
+    let tolerance = match z {
+        0..=5 => 1200,
+        6 => 600,
+        7 => 300,
+        8 => 150,
+        _ => return lod.to_owned(),
+    };
+    format!("ST_Simplify({lod}, {tolerance}, true)")
+}
+
 pub fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
     let simplification = (360.0_f32 / 2u32.pow(u32::from(z) + 1) as f32) * 0.001;
     let (geometry, filter) = if z <= 11 {
         let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
         (
-            geom.to_owned(),
+            corridor_overview_geometry(z, geom),
             format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
         )
     } else {
@@ -382,7 +396,7 @@ fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool, defer: bool) -> St
     let (geom, spatial_filter) = if z <= 11 {
         let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
         (
-            format!("s.{lod}"),
+            corridor_overview_geometry(z, &format!("s.{lod}")),
             format!("s.{lod} && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)"),
         )
     } else {
@@ -878,6 +892,37 @@ mod tests {
         );
         assert!(detail_original_sql(Mode::Rail, 12, 1763, 1408).is_none());
         assert!(detail_original_sql(Mode::Local, 12, 1763, 1408).is_some());
+    }
+
+    #[test]
+    fn low_zoom_corridors_simplify_before_clipping_without_changing_index_filter() {
+        for mode in [Mode::Rail, Mode::Local] {
+            for (z, tolerance) in [
+                (0, 1200),
+                (4, 1200),
+                (5, 1200),
+                (6, 600),
+                (7, 300),
+                (8, 150),
+            ] {
+                let corridor = corridor_overview_sql(mode, z, 0, 0);
+                assert!(corridor.contains(&format!(
+                    "ST_AsMVTGeom(ST_Simplify(geom_z9, {tolerance}, true)"
+                )));
+                assert!(corridor.contains("AND geom_z9 && ST_TileEnvelope"));
+                let mixed = native_overview_sql(mode, z);
+                assert!(mixed.contains(&format!("ST_Simplify(s.geom_z9, {tolerance}, true)")));
+                assert!(mixed.contains("AND s.geom_z9 && ST_TileEnvelope"));
+            }
+            for (z, lod) in [(9, "geom_z9"), (10, "geom_z11"), (11, "geom_z11")] {
+                let corridor = corridor_overview_sql(mode, z, 0, 0);
+                let mixed = native_overview_sql(mode, z);
+                assert!(corridor.contains(&format!("ST_AsMVTGeom({lod},")));
+                assert!(!corridor.contains("ST_Simplify("));
+                assert!(mixed.contains(&format!("s.{lod},")));
+                assert!(!mixed.contains("ST_Simplify(s.geom_z"));
+            }
+        }
     }
 
     #[test]
