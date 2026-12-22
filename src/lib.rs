@@ -75,6 +75,7 @@ pub mod custom_alerts;
 pub mod elasticutils;
 pub mod hashfolder;
 pub mod hull;
+pub mod rail_mvt;
 pub mod routing_common;
 pub mod shape_fetcher;
 pub mod travic_types;

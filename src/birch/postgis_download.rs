@@ -5,6 +5,7 @@ use catenary::map_layer_category::MapLayerCategory;
 use catenary::models::IpToGeoAddr;
 use catenary::postgis_to_diesel::diesel_multi_polygon_to_geo;
 use catenary::postgres_tools::{CatenaryPostgresPool, make_async_pool};
+use catenary::rail_mvt::rail_segments_query;
 use geojson::{Feature, GeoJson, JsonValue};
 use ordered_float::Pow;
 use serde::Deserialize;
@@ -1039,47 +1040,6 @@ fn rail_segment_predicate(options: &RailSegmentOptions) -> Option<(&'static str,
 
 fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
     z <= 22 && x < (1u32 << z) && y < (1u32 << z)
-}
-
-pub(super) fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
-    let simplification = tile_width_degrees_from_z(z) * 0.001;
-    let (geometry, filter) = if z <= 11 {
-        let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
-        (
-            geom.to_owned(),
-            format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
-        )
-    } else {
-        (
-            format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"),
-            format!(
-                "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
-            ),
-        )
-    };
-    let defer = z <= 11 || super::rail_mvt::corridor_tile(super::rail_mvt::Mode::Rail, z, x, y);
-    let memberships = if defer && scope == "use_for_map" && mode != "route_type IN (0,1,5,7,12)" {
-        "CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN array_to_json(routes)::text END AS routes,
-         CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN route_members::text END AS route_members"
-    } else {
-        "array_to_json(routes)::text AS routes, route_members::text AS route_members"
-    };
-    format!(
-        r#"
-SELECT COALESCE(ST_AsMVT(q, 'data', 4096, 'geom'), ''::bytea)
-FROM (
-    SELECT onestop_feed_id, chateau, segment_id AS shape_id, segment_id,
-           'segment'::text AS geometry_type, route_id, agency_id, scope, group_id, {memberships}, route_type,
-           route_label, color, text_color, from_station_id, to_station_id,
-           from_node_id, to_node_id, source_shape_id, length_m, stop_to_stop_generated,
-           ST_AsMVTGeom({geometry},
-               ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
-    FROM gtfs.rail_map_corridors
-    WHERE allowed_spatial_query AND ({scope}) AND ({mode})
-      AND {filter}
-) q
-"#
-    )
 }
 
 fn unprocessed_rail_shapes_query(z: u8, x: u32, y: u32, mode: &str) -> String {
