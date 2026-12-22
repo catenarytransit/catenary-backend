@@ -2,7 +2,9 @@
 pub const LOCAL_RAIL_V2_CACHE_MAX_ZOOM: u8 = 12;
 pub const INTERCITY_RAIL_V2_CACHE_MAX_ZOOM: u8 = 13;
 
+use crate::rail_mvt::{Mode, refresh_on_invalidation, refresh_overview_tile};
 use diesel::prelude::*;
+use diesel::sql_types::{Array, Bool, Integer};
 use diesel_async::RunQueryDsl;
 use slippy_map_tiles::BBox;
 
@@ -61,25 +63,36 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
     let top_y = nw_corner_tile.y().saturating_sub(pad);
     let bottom_y = se_corner_tile.y().saturating_add(pad).min(last);
 
-    /*
-    for tile in bbox.tiles_for_zoom(zoom) {
-        let x = tile.x();
-        let y = tile.y();
+    // Refresh low-zoom European unified tiles before deleting the other keys.
+    // Use the same buffered tile bounds (including wrapped neighbors) as deletion.
+    let mode = match category {
+        Category::IntercityRailV2 => Some(Mode::Rail),
+        Category::LocalRailV2 => Some(Mode::Local),
+        _ => None,
+    };
+    let mut refreshed_keys = Vec::new();
+    if let Some(mode) = mode.filter(|_| zoom <= crate::rail_mvt::EUROPE_REFRESH_MAX_ZOOM) {
+        let mut xs: Vec<u32> = (left_x..=right_x).collect();
+        if buffered && nw_corner_tile.x() == 0 {
+            xs.push(last);
+        }
+        if buffered && se_corner_tile.x() == last {
+            xs.push(0);
+        }
+        xs.sort_unstable();
+        xs.dedup();
+        for x in xs {
+            for y in top_y..=bottom_y {
+                if refresh_on_invalidation(zoom, x, y) {
+                    refresh_overview_tile(conn, mode, zoom, x, y).await?;
+                    // At z <= 9 each coordinate fits in nine bits.
+                    refreshed_keys.push((x * 512 + y) as i32);
+                }
+            }
+        }
+    }
 
-        let delete_from_pg = diesel::delete(
-            crate::schema::gtfs::tile_storage::dsl::tile_storage.filter(
-                crate::schema::gtfs::tile_storage::dsl::x
-                    .eq(x as i32)
-                    .and(crate::schema::gtfs::tile_storage::dsl::y.eq(y as i32))
-                    .and(crate::schema::gtfs::tile_storage::dsl::z.eq(zoom as i16))
-                    .and(crate::schema::gtfs::tile_storage::dsl::category.eq(&tile_category)),
-            ),
-        )
-        .execute(conn)
-        .await?;
-    }*/
-
-    let delete_from_pg = diesel::delete(
+    diesel::delete(
         crate::schema::gtfs::tile_storage::dsl::tile_storage.filter(
             crate::schema::gtfs::tile_storage::dsl::x
                 .ge(left_x as i32)
@@ -101,7 +114,10 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
                 .and(crate::schema::gtfs::tile_storage::dsl::y.le(bottom_y as i32))
                 .and(crate::schema::gtfs::tile_storage::dsl::y.ge(top_y as i32))
                 .and(crate::schema::gtfs::tile_storage::dsl::z.eq(zoom as i16))
-                .and(crate::schema::gtfs::tile_storage::dsl::category.eq(&tile_category)),
+                .and(crate::schema::gtfs::tile_storage::dsl::category.eq(&tile_category))
+                .and(diesel::dsl::sql::<Bool>("NOT ((x * 512 + y) = ANY(")
+                    .bind::<Array<Integer>, _>(refreshed_keys)
+                    .sql("))")),
         ),
     )
     .execute(conn)
