@@ -744,7 +744,7 @@ fn build_shapes_query(
         let (geom, filter) = if z <= 11 {
             let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
             (
-                lod.to_owned(),
+                super::rail_mvt::corridor_overview_geometry(z, lod),
                 format!("{lod} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
             )
         } else {
@@ -1189,6 +1189,16 @@ mod rail_segment_api_tests {
         let bus = build_shapes_query(12, 2046, 1362, 0.00001, "route_type IN (3,11)");
         assert!(!bus.contains("rail_map_corridors"));
     }
+    #[test]
+    fn legacy_gb_corridors_share_low_zoom_simplification() {
+        let z8 = build_shapes_query(8, 127, 85, 0.00001, "route_type = 2");
+        assert!(z8.contains("ST_AsMVTGeom(ST_Simplify(geom_z9, 150, true)"));
+        assert!(z8.contains("AND geom_z9 && ST_TileEnvelope"));
+        let z9 = build_shapes_query(9, 255, 170, 0.00001, "route_type = 2");
+        assert!(z9.contains("ST_AsMVTGeom(geom_z9,"));
+        assert!(!z9.contains("ST_Simplify(geom_z9"));
+    }
+
     #[test]
     fn tile_bounds_and_allowlisted_filters() {
         assert!(valid_rail_tile(11, 2047, 2047));
