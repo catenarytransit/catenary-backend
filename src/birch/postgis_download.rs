@@ -736,20 +736,25 @@ fn build_shapes_query(
 ) -> String {
     // Preserve the legacy rail tile contract for corridor-only National Rail.
     // Other feeds keep their original shapes at every zoom.
-    let is_rail = matches!(
+    let national_rail = if matches!(
         where_clause,
         "route_type = 2" | "route_type IN (0,1,5,7,12)"
-    );
-    let shape_geometry = if is_rail {
-        super::rail_mvt::rail_geometry_sql(z, "linestring")
-    } else {
-        format!("ST_Transform(ST_Simplify(linestring, {simplification_threshold}), 3857)")
-    };
-    let national_rail = if is_rail && super::rail_mvt::intersects_great_britain(z, x, y) {
-        let geom = super::rail_mvt::rail_geometry_sql(z, "linestring");
-        let filter = format!(
-            "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
-        );
+    ) && super::rail_mvt::intersects_great_britain(z, x, y)
+    {
+        let (geom, filter) = if z <= 11 {
+            let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
+            (
+                super::rail_mvt::corridor_overview_geometry(z, lod),
+                format!("{lod} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
+            )
+        } else {
+            (
+                "ST_Transform(linestring,3857)".to_owned(),
+                format!(
+                    "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+                ),
+            )
+        };
         format!(
             "UNION ALL
              SELECT onestop_feed_id, segment_id AS shape_id, color, routes,
@@ -776,14 +781,14 @@ FROM (
         text_color,
         chateau,
         stop_to_stop_generated,
-        ST_AsMVTGeom({shape_geometry},
+        ST_AsMVTGeom(ST_Transform(ST_Simplify(linestring, {simplification_threshold}), 3857),
         ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
     FROM
         gtfs.shapes
     WHERE
         (linestring && ST_Transform(ST_TileEnvelope({z}, {x}, {y}), 4326)) AND allowed_spatial_query = true AND ({where_clause})
     {national_rail}
-) q", z = z, x = x, y= y, shape_geometry = shape_geometry, where_clause = where_clause)
+) q", z = z, x = x, y= y, simplification_threshold = simplification_threshold, where_clause = where_clause)
 }
 
 fn get_osm_stations_fields() -> std::collections::BTreeMap<String, String> {
@@ -1038,7 +1043,7 @@ fn valid_rail_tile(z: u8, x: u32, y: u32) -> bool {
 }
 
 fn unprocessed_rail_shapes_query(z: u8, x: u32, y: u32, mode: &str) -> String {
-    let geometry = super::rail_mvt::rail_geometry_sql(z, "raw.linestring");
+    let simplification = tile_width_degrees_from_z(z) * 0.001;
     let mode = if mode == "route_type IN (0,1,2,5,7,12)" {
         "(route_type = 2 OR route_type IN (0,1,5,7,12))"
     } else {
@@ -1051,7 +1056,7 @@ FROM (
     SELECT raw.onestop_feed_id, raw.chateau, raw.shape_id, raw.route_type,
            raw.color, raw.text_color, raw.route_label, raw.stop_to_stop_generated,
            array_to_json(raw.routes)::text AS routes,
-           ST_AsMVTGeom({geometry},
+           ST_AsMVTGeom(ST_Transform(ST_Simplify(raw.linestring, {simplification}), 3857),
                ST_TileEnvelope({z}, {x}, {y}), 4096, 64, true) AS geom
     FROM gtfs.shapes raw
     WHERE raw.allowed_spatial_query AND NOT raw.rail_segmented AND ({mode})
@@ -1185,28 +1190,20 @@ mod rail_segment_api_tests {
         assert!(!bus.contains("rail_map_corridors"));
     }
     #[test]
-    fn legacy_gb_corridors_and_raw_shapes_share_zoom_simplification() {
-        for (z, x, y, tolerance) in [
-            (8, 127, 85, 150.0),
-            (9, 255, 170, 75.0),
-            (12, 2046, 1362, 9.375),
+    fn legacy_gb_corridors_share_intermediate_lod_simplification() {
+        for (z, x, y, lod, tolerance) in [
+            (8, 127, 85, "geom_z9", 150.0),
+            (10, 511, 340, "geom_z11", 37.5),
         ] {
             let sql = build_shapes_query(z, x, y, 0.00001, "route_type = 2");
-            let geometry =
-                format!("ST_Simplify(ST_Transform(linestring,3857), {tolerance}, true)");
-            assert_eq!(sql.matches(&geometry).count(), 2);
-            assert!(sql.contains("AND linestring && ST_Transform(ST_TileEnvelope"));
-            assert!(!sql.contains("geom_z9"));
-            assert!(!sql.contains("geom_z11"));
-            let raw = unprocessed_rail_shapes_query(z, x, y, "route_type = 2");
-            assert!(raw.contains(&super::super::rail_mvt::rail_geometry_sql(
-                z,
-                "raw.linestring"
-            )));
+            assert!(sql.contains(&format!("ST_AsMVTGeom(ST_Simplify({lod}, {tolerance}, true)")));
+            assert!(sql.contains(&format!("AND {lod} && ST_TileEnvelope")));
         }
-        let bus = build_shapes_query(8, 127, 85, 0.00001, "route_type IN (3,11)");
-        assert!(bus.contains("ST_Transform(ST_Simplify(linestring,"));
-        assert!(!bus.contains("ST_Simplify(ST_Transform(linestring"));
+        for (z, x, y, lod) in [(9, 255, 170, "geom_z9"), (11, 1023, 681, "geom_z11")] {
+            let sql = build_shapes_query(z, x, y, 0.00001, "route_type = 2");
+            assert!(sql.contains(&format!("ST_AsMVTGeom({lod},")));
+            assert!(!sql.contains("ST_Simplify(geom_z"));
+        }
     }
 
     #[test]
