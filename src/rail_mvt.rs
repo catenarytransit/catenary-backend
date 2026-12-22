@@ -8,12 +8,14 @@ use catenary::shape_fetcher::{INTERCITY_RAIL_V2_CACHE_MAX_ZOOM, LOCAL_RAIL_V2_CA
 const EXTENT: u32 = 4096;
 // Overview zooms already use projected, precomputed corridor geometry.
 const NATIVE_MVT_MAX_ZOOM: u8 = 11;
+pub const EUROPE_REFRESH_MIN_ZOOM: u8 = 5;
 pub const EUROPE_REFRESH_MAX_ZOOM: u8 = 9;
 
 /// Refresh both unified rail modes on affected tiles overlapping European coverage.
 /// Local rail still uses the normal mixed query on partially covered tiles.
 pub fn refresh_on_invalidation(z: u8, x: u32, y: u32) -> bool {
-    z <= EUROPE_REFRESH_MAX_ZOOM && corridor_tile(Mode::Rail, z, x, y)
+    (EUROPE_REFRESH_MIN_ZOOM..=EUROPE_REFRESH_MAX_ZOOM).contains(&z)
+        && corridor_tile(Mode::Rail, z, x, y)
 }
 
 // Envelope of the supplied Great Britain polygon (WGS84). Include the
@@ -782,8 +784,10 @@ mod tests {
         bytes
     }
     #[test]
-    fn european_refresh_is_inclusive_through_zoom_nine() {
-        assert!(refresh_on_invalidation(0, 0, 0));
+    fn european_refresh_is_inclusive_from_zoom_five_through_nine() {
+        assert!(!refresh_on_invalidation(0, 0, 0));
+        assert!(!refresh_on_invalidation(4, 7, 5));
+        assert!(refresh_on_invalidation(5, 16, 11));
         assert!(refresh_on_invalidation(9, 259, 176)); // Paris
         assert!(!refresh_on_invalidation(10, 518, 352));
         assert!(!refresh_on_invalidation(9, 81, 197)); // California
