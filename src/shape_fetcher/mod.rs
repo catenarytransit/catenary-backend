@@ -71,7 +71,10 @@ pub async fn delete_tile_storage_for_bbox_and_category_zoom(
         _ => None,
     };
     let mut refreshed_keys = Vec::new();
-    if let Some(mode) = mode.filter(|_| zoom <= crate::rail_mvt::EUROPE_REFRESH_MAX_ZOOM) {
+    if let Some(mode) = mode.filter(|_| {
+        (crate::rail_mvt::EUROPE_REFRESH_MIN_ZOOM..=crate::rail_mvt::EUROPE_REFRESH_MAX_ZOOM)
+            .contains(&zoom)
+    }) {
         let mut xs: Vec<u32> = (left_x..=right_x).collect();
         if buffered && nw_corner_tile.x() == 0 {
             xs.push(last);
