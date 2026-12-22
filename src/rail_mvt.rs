@@ -313,22 +313,25 @@ impl Mode {
     }
 }
 
+/// Display-only tolerance in EPSG:3857 metres, halving with each zoom level.
+/// Keep the lowest zooms capped to avoid excessive straightening.
+pub fn rail_simplification_tolerance(z: u8) -> f64 {
+    1200.0 / 2_f64.powi(i32::from(z.saturating_sub(5)))
+}
+
+/// Simplify the full-resolution source line exactly once in projected space.
+/// Spatial queries must filter on the original indexed linestring, not the
+/// precomputed LOD, which can omit bends retained by this simplification.
+pub fn rail_geometry_sql(z: u8, linestring: &str) -> String {
+    let tolerance = rail_simplification_tolerance(z);
+    format!("ST_Simplify(ST_Transform({linestring},3857), {tolerance}, true)")
+}
+
 pub fn rail_segments_query(z: u8, x: u32, y: u32, scope: &str, mode: &str) -> String {
-    let simplification = (360.0_f32 / 2u32.pow(u32::from(z) + 1) as f32) * 0.001;
-    let (geometry, filter) = if z <= 11 {
-        let geom = if z <= 9 { "geom_z9" } else { "geom_z11" };
-        (
-            geom.to_owned(),
-            format!("{geom} && ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096)"),
-        )
-    } else {
-        (
-            format!("ST_Transform(ST_Simplify(linestring, {simplification}), 3857)"),
-            format!(
-                "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
-            ),
-        )
-    };
+    let geometry = rail_geometry_sql(z, "linestring");
+    let filter = format!(
+        "linestring && ST_Transform(ST_TileEnvelope({z},{x},{y}, margin => 64.0/4096),4326)"
+    );
     let defer = z <= 11 || corridor_tile(Mode::Rail, z, x, y);
     let memberships = if defer && scope == "use_for_map" && mode != "route_type IN (0,1,5,7,12)" {
         "CASE WHEN scope <> 'operator_map' OR route_type <> 2 THEN array_to_json(routes)::text END AS routes,
@@ -379,19 +382,9 @@ fn segment_sql_with_geometry(mode: Mode, z: u8, native: bool, defer: bool) -> St
     };
     let (prefix, suffix) = geometry_wrapper(native);
     let predicate = mode.predicate("s");
-    let (geom, spatial_filter) = if z <= 11 {
-        let lod = if z <= 9 { "geom_z9" } else { "geom_z11" };
-        (
-            format!("s.{lod}"),
-            format!("s.{lod} && ST_TileEnvelope($1,$2,$3, margin => 64.0/4096)"),
-        )
-    } else {
-        (
-            "ST_Transform(s.linestring,3857)".to_owned(),
-            "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)"
-                .to_owned(),
-        )
-    };
+    let geom = rail_geometry_sql(z, "s.linestring");
+    let spatial_filter =
+        "s.linestring && ST_Transform(ST_TileEnvelope($1,$2,$3, margin => 64.0/4096),4326)";
     format!(
         r#"
 SELECT s.onestop_feed_id, s.chateau, s.segment_id AS shape_id,
@@ -422,7 +415,7 @@ SELECT s.onestop_feed_id, s.chateau, s.shape_id,
        s.routes, s.route_type, s.color, s.text_color, s.route_label,
        coalesce(s.stop_to_stop_generated,false) AS stop_to_stop_generated,
        {prefix}ST_CollectionExtract(ST_AsMVTGeom(
-           ST_Transform(ST_Simplify(s.linestring, $4),3857),
+           ST_Simplify(ST_Transform(s.linestring,3857), $4, true),
            ST_TileEnvelope($1,$2,$3),4096,64,true),2){suffix} AS geom
 FROM gtfs.shapes s
 WHERE s.allowed_spatial_query AND ({predicate}) AND NOT s.rail_segmented
@@ -672,7 +665,7 @@ pub async fn build_tile(
             Err(err) => log::warn!("rail v2 tile cache read failed: {err}"),
         }
     }
-    let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
+    let simplification = rail_simplification_tolerance(z);
     // A repeatable-read snapshot avoids a feed promotion occurring between the
     // two independent queries, which would otherwise hide both representations.
     let mut tx = pool.begin().await?;
@@ -756,7 +749,7 @@ pub async fn refresh_overview_tile(
             .execute(conn)
             .await?;
     } else {
-        let simplification = 360.0 / 2_f64.powi(i32::from(z) + 1) * 0.001;
+        let simplification = rail_simplification_tolerance(z);
         diesel::sql_query(sql)
             .bind::<Integer, _>(i32::from(z))
             .bind::<Integer, _>(x as i32)
@@ -834,18 +827,17 @@ mod tests {
         assert_eq!(l.features[1].tags, vec![0, 0]);
     }
     #[test]
-    fn corridor_detail_is_worldwide_and_full_resolution() {
+    fn corridor_detail_is_worldwide_and_simplifies_raw_geometry() {
         for mode in [Mode::Rail, Mode::Local] {
-            for z in [12, 13, 14, 15, 22] {
+            for z in [9, 10, 11, 12, 13, 14, 15, 22] {
                 let sql = segment_sql(mode, z, 0, 0);
                 assert!(sql.contains("gtfs.rail_map_corridors"));
-                assert!(sql.contains("ST_Transform(s.linestring,3857)"));
+                assert!(sql.contains(&rail_geometry_sql(z, "s.linestring")));
                 assert!(sql.contains("s.linestring && ST_Transform(ST_TileEnvelope"));
                 assert!(!sql.contains("f-networkrail"));
+                assert!(!sql.contains("geom_z9"));
                 assert!(!sql.contains("geom_z11"));
             }
-            assert!(segment_sql(mode, 9, 0, 0).contains("s.geom_z9"));
-            assert!(segment_sql(mode, 11, 0, 0).contains("s.geom_z11"));
         }
         assert!(!intersects_great_britain(255, 0, 0));
     }
@@ -881,6 +873,43 @@ mod tests {
     }
 
     #[test]
+    fn corridors_simplify_raw_geometry_at_every_zoom_before_clipping() {
+        for (z, tolerance) in [
+            (0, 1200.0),
+            (5, 1200.0),
+            (6, 600.0),
+            (7, 300.0),
+            (8, 150.0),
+            (9, 75.0),
+            (10, 37.5),
+            (11, 18.75),
+            (12, 9.375),
+            (15, 1.171875),
+        ] {
+            assert_eq!(rail_simplification_tolerance(z), tolerance);
+            for mode in [Mode::Rail, Mode::Local] {
+                let corridor = corridor_overview_sql(mode, z, 0, 0);
+                assert!(corridor.contains(&format!(
+                    "ST_AsMVTGeom(ST_Simplify(ST_Transform(linestring,3857), {tolerance}, true)"
+                )));
+                assert!(corridor.contains("AND linestring && ST_Transform(ST_TileEnvelope"));
+                assert!(!corridor.contains("geom_z9"));
+                assert!(!corridor.contains("geom_z11"));
+                if z <= NATIVE_MVT_MAX_ZOOM {
+                    let mixed = native_overview_sql(mode, z);
+                    assert!(mixed.contains(&rail_geometry_sql(z, "s.linestring")));
+                    assert!(mixed.contains("AND s.linestring && ST_Transform(ST_TileEnvelope"));
+                    assert!(
+                        mixed.contains("ST_Simplify(ST_Transform(s.linestring,3857), $4, true)")
+                    );
+                    assert!(!mixed.contains("geom_z9"));
+                    assert!(!mixed.contains("geom_z11"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_overview_uses_one_aggregate_and_preserves_fallback() {
         assert_eq!(NATIVE_MVT_MAX_ZOOM, 11);
         for mode in [Mode::Rail, Mode::Local] {
@@ -894,7 +923,7 @@ mod tests {
                 assert!(sql.contains("NOT s.rail_segmented"));
                 assert!(sql.contains("s.allowed_spatial_query AND s.use_for_map"));
                 assert!(sql.contains("margin => 64.0/4096"));
-                assert!(sql.contains(if z <= 9 { "s.geom_z9" } else { "s.geom_z11" }));
+                assert!(sql.contains(&rail_geometry_sql(z, "s.linestring")));
                 assert!(sql.contains(&mode.predicate("s")));
                 assert!(!sql.contains("ST_AsBinary"));
                 assert!(sql.contains("route_members"));
