@@ -35,7 +35,9 @@ fn command_for(gtfs_path: &str, profile: &PfaedleProfile) -> Command {
                 .arg(profile.osm_path)
                 .arg("--inplace");
             if profile.drop_shapes {
-                command.arg("--drop-shapes");
+                // Brosi declares --drop-shapes as taking an argument in getopt_long;
+                // -D is the equivalent flag without an argument.
+                command.arg("-D");
             }
             if profile.write_colours {
                 command.arg("--write-colors");
@@ -169,7 +171,7 @@ mod command_tests {
                 "--osm-file",
                 "./catalina-ferry.osm.pbf",
                 "--inplace",
-                "--drop-shapes",
+                "-D",
                 "--mots",
                 "ferry",
             ]
