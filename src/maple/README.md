@@ -55,3 +55,18 @@ ONLY_FEED_ID='f-w21z-lta~trains' ./target/release/maple
 
 If the key is absent or the download fails, Maple reports a failed download
 for this feed without ingesting the metadata response.
+
+### Catalina Express ferry shapes
+
+Install Patrick Brosi's `pfaedle` and download the ferry OSM extract into
+Maple's working directory before ingesting `f-catalina~express`:
+
+```bash
+curl --fail --location --retry 3 \
+  https://github.com/catenarytransit/osm-filter/releases/download/latest/catalina-ferry.osm.pbf \
+  --output catalina-ferry.osm.pbf
+
+ONLY_FEED_ID='f-catalina~express' ./target/release/maple
+```
+
+Maple regenerates ferry shapes in place using `./catalina-ferry.osm.pbf`.
