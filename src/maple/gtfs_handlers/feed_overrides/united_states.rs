@@ -15,6 +15,9 @@ pub(super) async fn preprocess_files(
     path: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     match feed_id {
+        "f-catalina~express" => {
+            run(path, &profiles::CATALINA_FERRY_BROSI_REPLACE).await?;
+        }
         "f-dqc-virginiarailwayexpress" => {
             let stops_txt_path = format!("{}/stops.txt", path);
 
