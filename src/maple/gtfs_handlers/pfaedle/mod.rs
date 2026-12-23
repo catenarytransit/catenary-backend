@@ -154,6 +154,29 @@ mod command_tests {
     }
 
     #[test]
+    fn brosi_regenerates_catalina_ferry_shapes() {
+        let command = command_for("feed", &profiles::CATALINA_FERRY_BROSI_REPLACE);
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "pfaedle");
+        assert_eq!(
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "--input",
+                "feed",
+                "--osm-file",
+                "./catalina-ferry.osm.pbf",
+                "--inplace",
+                "--drop-shapes",
+                "--mots",
+                "ferry",
+            ]
+        );
+    }
+
+    #[test]
     fn rust_replaces_shapes_without_a_modes_filter() {
         let command = command_for("feed", &profiles::NORTH_AMERICA_RAIL_RS_REPLACE);
         let command = command.as_std();
