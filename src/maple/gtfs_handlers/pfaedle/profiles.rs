@@ -14,6 +14,14 @@ pub(crate) const BRATISLAVA_RS_REPLACE_COLOURS: PfaedleProfile = PfaedleProfile 
     write_colours: true,
 };
 
+pub(crate) const CATALINA_FERRY_BROSI_REPLACE: PfaedleProfile = PfaedleProfile {
+    engine: PfaedleEngine::Brosi,
+    osm_path: "./catalina-ferry.osm.pbf",
+    modes: &["ferry"],
+    drop_shapes: true,
+    write_colours: false,
+};
+
 pub(crate) const CHINA_RAIL_RS_REPLACE: PfaedleProfile = PfaedleProfile {
     engine: PfaedleEngine::Rust,
     osm_path: "./pfaedle-filtered-china-latest-rail-only.osm.pbf",
