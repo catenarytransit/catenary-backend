@@ -105,26 +105,30 @@ impl Trip {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::Client;
 
-    #[tokio::test]
-    async fn test_fetch_and_deserialize_helium_subway() {
-        let client = Client::new();
-        let res = client
-            .get("https://helium-prod.mylirr.org/v1/subway/trips")
-            .send()
-            .await
-            .expect("Failed to send request");
+    #[test]
+    fn test_deserialize_subway_trips() {
+        let data: MtaSubwayTrips = serde_json::from_str(
+            r#"{
+                "trips": [{
+                    "routeId": "A",
+                    "direction": "N",
+                    "tripId": "test-trip",
+                    "isAssigned": true,
+                    "isDelayed": false,
+                    "headsign": "Test destination",
+                    "consist": {"carCount": 2, "carLengthFeet": 60},
+                    "consistCars": [{"number": "100"}, {"number": "101"}],
+                    "stops": [],
+                    "source": "test"
+                }],
+                "staleRouteIds": []
+            }"#,
+        )
+        .unwrap();
 
-        assert!(res.status().is_success());
-
-        let json_text = res.text().await.expect("Failed to get text");
-
-        let data: Result<MtaSubwayTrips, _> = serde_json::from_str(&json_text);
-        assert!(
-            data.is_ok(),
-            "Failed to deserialize Subway Trips: {:?}",
-            data.err()
-        );
+        assert_eq!(data.trips.len(), 1);
+        assert_eq!(data.trips[0].nyct_train_id, "test-trip");
+        assert_eq!(data.trips[0].get_consist_summary(), "100-101");
     }
 }
