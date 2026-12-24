@@ -512,6 +512,8 @@ async fn upsert_history_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     rows: &[BasicVehicleHistory],
 ) -> Result<(), diesel::result::Error> {
+    use diesel::query_dsl::methods::FilterDsl;
+
     for chunk in rows.chunks(UPSERT_BATCH_SIZE) {
         diesel::insert_into(basic_vehicle_history::table)
             .values(chunk)
@@ -555,6 +557,8 @@ async fn upsert_vehicle_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     rows: &[BasicVehicle],
 ) -> Result<(), diesel::result::Error> {
+    use diesel::query_dsl::methods::FilterDsl;
+
     for chunk in rows.chunks(UPSERT_BATCH_SIZE) {
         diesel::insert_into(basic_vehicles::table)
             .values(chunk)
