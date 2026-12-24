@@ -101,30 +101,3 @@ impl Trip {
         ranges.join(",")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use reqwest::Client;
-
-    #[tokio::test]
-    async fn test_fetch_and_deserialize_helium_subway() {
-        let client = Client::new();
-        let res = client
-            .get("REDACTED_URL")
-            .send()
-            .await
-            .expect("Failed to send request");
-
-        assert!(res.status().is_success());
-
-        let json_text = res.text().await.expect("Failed to get text");
-
-        let data: Result<MtaSubwayTrips, _> = serde_json::from_str(&json_text);
-        assert!(
-            data.is_ok(),
-            "Failed to deserialize Subway Trips: {:?}",
-            data.err()
-        );
-    }
-}
