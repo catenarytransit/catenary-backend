@@ -1,0 +1,2 @@
+# Concurrent index operations must run outside a transaction.
+run_in_transaction = false
