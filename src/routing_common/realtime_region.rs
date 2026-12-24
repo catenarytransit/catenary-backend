@@ -10,9 +10,10 @@
 //! A snapshot with missing chateaux is explicitly incomplete and MUST NOT
 //! be treated as complete realtime coverage.
 
+use crate::routing_common::dial::SparseAdjacency;
 use crate::routing_common::profile_compact::{LowerBoundTopology, RealtimeLowerBoundGraph};
 use crate::routing_common::realtime_overlay::{
-    RealtimeOverlay, RtPatternRef, RtRun, StaticInstance,
+    RealtimeOverlay, RtEventTimes, RtPatternRef, RtRun, StaticInstance,
 };
 use crate::routing_common::realtime_status::{RtEventKind, RtRunMetadata, StaticRunStatus};
 use crate::routing_common::timetable::{
@@ -51,11 +52,14 @@ fn overlay_may_shortcut(tt: &ZeroCopyTimetable<'_>, overlay: &RealtimeOverlay) -
         let Some(static_events) = tt.events_for_transport(TransportIdx(original.transport)) else {
             return true;
         };
+        let Some(rt_events) = overlay.event_times(run) else {
+            return true;
+        };
         (0..new.len() - 1).any(|i| {
-            let Some(rt_dep) = overlay.event_time(run, i * 2) else {
+            let Some(rt_dep) = rt_events.get(i * 2) else {
                 return true;
             };
-            let Some(rt_arr) = overlay.event_time(run, i * 2 + 1) else {
+            let Some(rt_arr) = rt_events.get(i * 2 + 1) else {
                 return true;
             };
             let Some(old_dep) = static_events.get(i * 2) else {
@@ -179,11 +183,12 @@ pub struct RegionRealtimeSnapshot {
     pub may_shortcut: bool,
     // Built against the region's immutable topology before publication.
     lower_bound_graph: OnceLock<RealtimeLowerBoundGraph>,
-    location_patterns: BTreeMap<u32, Vec<RegionRtPattern>>,
-    // Dense pattern IDs for reusable query-local marking, with the original
-    // shard-qualified handles retained for reconstruction and metadata.
+    // One compact stop -> dense pattern -> run index, shared by scanning
+    // and reconstruction. A run is listed once, not once per visited stop.
+    location_scan_patterns: SparseAdjacency<u32>,
     scan_patterns: Vec<RegionRtPattern>,
-    location_scan_patterns: HashMap<u32, Vec<usize>>,
+    scan_run_offsets: Vec<usize>,
+    scan_run_ids: Vec<u32>,
     suppressed_calendars: SuppressedCalendars,
     cancelled_static: Vec<StaticInstance>,
     /// Sparse O(log RT instances) lookup for saved-trip and OJP detail.
@@ -325,22 +330,47 @@ impl RegionRealtimeSnapshot {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if u32::try_from(scan_patterns.len()).is_err() {
+            return Err(RegionSnapshotError::InvalidPattern);
+        }
+        // Resolve pattern IDs and flatten the temporary location map at
+        // publication. No map, per-location Vec or duplicated handle survives.
         let pattern_ids: HashMap<_, _> = scan_patterns
             .iter()
-            .copied()
             .enumerate()
-            .map(|(id, pattern)| ((pattern.chateau_slot, pattern.pattern), id))
+            .map(|(id, pattern)| ((pattern.chateau_slot, pattern.pattern), id as u32))
             .collect();
-        let location_scan_patterns = location_patterns
-            .iter()
-            .map(|(&location, patterns)| {
-                let ids = patterns
-                    .iter()
-                    .map(|p| pattern_ids[&(p.chateau_slot, p.pattern)])
-                    .collect();
-                (location, ids)
-            })
-            .collect();
+        let location_scan_patterns = SparseAdjacency::from_sorted_entries(
+            location_patterns.into_iter().flat_map(|(location, patterns)| {
+                let ids = &pattern_ids;
+                patterns.into_iter().map(move |pattern| {
+                    (location as usize, ids[&(pattern.chateau_slot, pattern.pattern)])
+                })
+            }),
+        );
+        let mut scan_run_offsets = Vec::with_capacity(scan_patterns.len() + 1);
+        let mut scan_run_ids = Vec::new();
+        for pattern in &scan_patterns {
+            scan_run_offsets.push(scan_run_ids.len());
+            let overlay = &chateaux[pattern.chateau_slot as usize].overlay;
+            let ids = overlay
+                .pattern_runs
+                .get(&pattern.pattern)
+                .ok_or(RegionSnapshotError::InvalidPattern)?;
+            for &id in ids {
+                if overlay
+                    .runs
+                    .get(id as usize)
+                    .is_none_or(|run| run.pattern != pattern.pattern)
+                {
+                    return Err(RegionSnapshotError::InvalidPattern);
+                }
+                scan_run_ids.push(id);
+            }
+        }
+        if !scan_patterns.is_empty() {
+            scan_run_offsets.push(scan_run_ids.len());
+        }
         Ok(Self {
             timetable_generation,
             event_epoch,
@@ -350,9 +380,10 @@ impl RegionRealtimeSnapshot {
             missing_chateaux,
             may_shortcut,
             lower_bound_graph: OnceLock::new(),
-            location_patterns,
-            scan_patterns,
             location_scan_patterns,
+            scan_patterns,
+            scan_run_offsets,
+            scan_run_ids,
             suppressed_calendars,
             cancelled_static: cancelled_static.into_iter().collect(),
             original_instance_runs,
@@ -392,26 +423,29 @@ impl RegionRealtimeSnapshot {
 
     /// Sparse region-level stop -> (chateau shard, pattern) lookup. Returns
     /// valid identifiers only while this exact Arc snapshot is pinned.
-    pub fn patterns_at(&self, location: LocationIdx) -> &[RegionRtPattern] {
-        self.location_patterns
-            .get(&location.0)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    pub fn patterns_at(&self, location: LocationIdx) -> impl ExactSizeIterator<Item = RegionRtPattern> + '_ {
+        self.scan_pattern_ids_at(location).iter().map(move |&id| self.scan_pattern(id as usize))
     }
 
     pub(crate) fn scan_pattern_count(&self) -> usize {
         self.scan_patterns.len()
     }
 
-    pub(crate) fn scan_pattern_ids_at(&self, location: LocationIdx) -> &[usize] {
-        self.location_scan_patterns
-            .get(&location.0)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    pub(crate) fn scan_pattern_ids_at(&self, location: LocationIdx) -> &[u32] {
+        self.location_scan_patterns.row(location.idx())
     }
 
     pub(crate) fn scan_pattern(&self, id: usize) -> RegionRtPattern {
         self.scan_patterns[id]
+    }
+
+    /// Run IDs share one contiguous row per pattern, independent of how many
+    /// stops reference it. The original shard-qualified identity is unchanged.
+    pub(crate) fn scan_runs(&self, id: usize) -> impl Iterator<Item = RegionRtRun> + '_ {
+        let chateau_slot = self.scan_patterns[id].chateau_slot;
+        self.scan_run_ids[self.scan_run_offsets[id]..self.scan_run_offsets[id + 1]]
+            .iter()
+            .map(move |&run_index| RegionRtRun { chateau_slot, run_index })
     }
 
     pub(crate) fn route_has_suppressions(&self, route: RouteIdx) -> bool {
@@ -480,10 +514,14 @@ impl RegionRealtimeSnapshot {
         overlay.event_kind(handle.run_index, slot)
     }
 
-    pub fn run_event_time(&self, handle: RegionRtRun, slot: usize) -> Option<i64> {
+    pub(crate) fn run_event_times(&self, handle: RegionRtRun) -> Option<RtEventTimes<'_>> {
         let overlay = &self.chateaux.get(handle.chateau_slot as usize)?.overlay;
         let run = overlay.runs.get(handle.run_index as usize)?;
-        overlay.event_time(run, slot)
+        overlay.event_times(run)
+    }
+
+    pub fn run_event_time(&self, handle: RegionRtRun, slot: usize) -> Option<i64> {
+        self.run_event_times(handle)?.get(slot)
     }
 
     pub fn stops<'a, 't>(
@@ -537,7 +575,7 @@ impl RegionRealtimeSnapshot {
     }
 
     pub fn indexed_stop_count(&self) -> usize {
-        self.location_patterns.len()
+        self.location_scan_patterns.row_count()
     }
 }
 
@@ -627,7 +665,7 @@ mod tests {
         assert_eq!(region.expected_chateaux, 2);
         assert_eq!(region.run_count(), 2);
         assert!(Arc::ptr_eq(&region.chateaux[0].overlay, &keep));
-        let pat = region.patterns_at(LocationIdx(0))[0];
+        let pat = region.patterns_at(LocationIdx(0)).next().unwrap();
         assert_eq!(pat.chateau_slot, 0);
         assert_eq!(region.runs_for(pat).count(), 1);
         assert_eq!(
@@ -638,15 +676,67 @@ mod tests {
         assert_eq!(run.chateau_slot, 0);
         assert_eq!(region.run(run).unwrap().service_date, 20_000);
         assert_eq!(region.run_event_time(run, 0), Some(epoch + 1));
+        let events = region.run_event_times(run).unwrap();
+        assert_eq!(events.get(0), Some(epoch + 1));
+        assert_eq!(events.get(1), Some(epoch + 101));
+        assert_eq!(events.get(2), None);
+        let id = region.scan_pattern_ids_at(LocationIdx(0))[0] as usize;
+        assert_eq!(region.scan_pattern_ids_at(LocationIdx(1)), &[id as u32]);
+        assert_eq!(region.scan_runs(id).collect::<Vec<_>>(), vec![run]);
+        assert_eq!(region.indexed_stop_count(), 4);
+        assert_eq!(region.patterns_at(LocationIdx(999)).len(), 0);
         assert_eq!(
             region.stops(&tt, pat).unwrap()[0].location(),
             LocationIdx(0)
         );
-        let other_pat = region.patterns_at(LocationIdx(2))[0];
+        let other_pat = region.patterns_at(LocationIdx(2)).next().unwrap();
         assert_eq!(other_pat.chateau_slot, 1);
         assert_eq!(pat.pattern, RtPatternRef::Dynamic(0));
         assert_eq!(other_pat.pattern, RtPatternRef::Dynamic(0));
         assert_eq!(region.runs_for(other_pat).count(), 1);
+    }
+
+    #[test]
+    fn compact_index_shares_runs_across_stops_and_deduplicates_circular_patterns() {
+        let bytes = fixture();
+        let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+        let epoch = i64::from(tt.header().first_utc_day) * 86_400;
+        let generation = [7; 32];
+        let mut builder = RealtimeOverlayBuilder::new_sparse(&tt, generation, 1);
+        for i in 0..2 {
+            let start = epoch + i * 300;
+            builder.add_run(RtRunInput {
+                source: SourceIdx(0),
+                original: None,
+                service_date: 20_000,
+                external_id: Some(format!("circle-{i}")),
+                pattern: RtPatternInput::Stops(vec![
+                    PackedStop::new(LocationIdx(0), true, true, true, true).unwrap(),
+                    PackedStop::new(LocationIdx(1), true, true, true, true).unwrap(),
+                    PackedStop::new(LocationIdx(0), true, true, true, true).unwrap(),
+                ]),
+                event_times: vec![start, start + 100, start + 110, start + 200],
+                metadata: None,
+            }).unwrap();
+        }
+        let region = RegionRealtimeSnapshot::compose(
+            &tt, generation, 1, &BTreeSet::from(["chateau-a".to_owned()]),
+            vec![ChateauRealtimeShard {
+                chateau: "chateau-a".into(),
+                overlay: Arc::new(builder.finish().unwrap()),
+            }],
+        ).unwrap();
+        assert_eq!(region.scan_pattern_count(), 1);
+        assert_eq!(region.indexed_stop_count(), 2);
+        assert_eq!(region.scan_pattern_ids_at(LocationIdx(0)), &[0]);
+        assert_eq!(region.scan_pattern_ids_at(LocationIdx(1)), &[0]);
+        assert!(region.scan_pattern_ids_at(LocationIdx(2)).is_empty());
+        assert_eq!(region.scan_run_ids.len(), 2);
+        let handles = region.scan_runs(0).collect::<Vec<_>>();
+        let pattern = region.patterns_at(LocationIdx(0)).next().unwrap();
+        assert_eq!(handles, region.run_handles_for(pattern).collect::<Vec<_>>());
+        assert_eq!(region.stops(&tt, pattern).unwrap().len(), 3);
+        assert_eq!(region.run_event_times(handles[1]).unwrap().get(0), Some(epoch + 300));
     }
 
     #[test]

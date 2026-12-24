@@ -69,6 +69,21 @@ pub struct RtRun {
     pub event_to: u32,
 }
 
+/// Borrowed event times scoped to the immutable realtime overlay. No copy or
+/// expansion to an i64 array is needed; midnight and negative offsets remain exact.
+#[derive(Clone, Copy)]
+pub(crate) struct RtEventTimes<'a> {
+    epoch: i64,
+    offsets: &'a [i32],
+}
+
+impl RtEventTimes<'_> {
+    #[inline]
+    pub(crate) fn get(&self, slot: usize) -> Option<i64> {
+        self.offsets.get(slot).map(|&offset| self.epoch + i64::from(offset))
+    }
+}
+
 /// A self-contained, immutable RAM snapshot. Its static references are valid
 /// only with the matching timetable generation. Inverse indices are by *pattern*
 /// so repeated stops are not indexed once per realtime run.
@@ -133,13 +148,15 @@ impl RealtimeOverlay {
         }
     }
 
+    /// Borrow the exact second-resolution event column once per run.
+    pub(crate) fn event_times(&self, run: &RtRun) -> Option<RtEventTimes<'_>> {
+        let offsets = self.event_offsets_seconds
+            .get(run.event_from as usize..run.event_to as usize)?;
+        Some(RtEventTimes { epoch: self.event_epoch, offsets })
+    }
+
     pub fn event_time(&self, run: &RtRun, slot: usize) -> Option<i64> {
-        let from = run.event_from as usize;
-        let to = run.event_to as usize;
-        self.event_offsets_seconds
-            .get(from..to)?
-            .get(slot)
-            .map(|offset| self.event_epoch + i64::from(*offset))
+        self.event_times(run)?.get(slot)
     }
 
     pub fn patterns_at(&self, stop: LocationIdx) -> &[RtPatternRef] {
@@ -542,6 +559,32 @@ mod tests {
     use crate::routing_common::timetable::{
         BitfieldIdx, Clasz, Coordinate, LocationIdx, Range, StringRef, TimetableOwned,
     };
+
+    #[test]
+    fn borrowed_event_slice_preserves_signed_and_overnight_offsets() {
+        let epoch = 20_000_i64 * 86_400;
+        let mut overlay = RealtimeOverlay::empty([1; 32], 1, epoch);
+        overlay.event_offsets_seconds = vec![17, -20, 86_401, 90_001, 19];
+        let run = RtRun {
+            source: 0,
+            original: None,
+            service_date: 20_000,
+            external_id: None,
+            pattern: RtPatternRef::Dynamic(0),
+            event_from: 1,
+            event_to: 4,
+        };
+        let events = overlay.event_times(&run).unwrap();
+        assert_eq!(events.get(0), Some(epoch - 20));
+        assert_eq!(events.get(1), Some(epoch + 86_401));
+        assert_eq!(events.get(2), Some(epoch + 90_001));
+        assert_eq!(events.get(3), None);
+        for slot in 0..4 {
+            assert_eq!(events.get(slot), overlay.event_time(&run, slot));
+        }
+        let invalid = RtRun { event_to: 99, ..run };
+        assert!(overlay.event_times(&invalid).is_none());
+    }
 
     fn fixture() -> Vec<u8> {
         let mut tt = TimetableOwned::empty(20_000, 14);

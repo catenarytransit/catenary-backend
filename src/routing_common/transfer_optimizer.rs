@@ -1450,7 +1450,7 @@ mod tests {
         )
         .unwrap();
         let handle = snapshot.original_run(TransportIdx(0), DayIdx(0)).unwrap();
-        let pattern = snapshot.patterns_at(LocationIdx(0))[0];
+        let pattern = snapshot.patterns_at(LocationIdx(0)).next().unwrap();
         let mut j = journey();
         j.departure_unix_seconds = base - 60;
         j.legs[0] = Leg::Access {
@@ -1584,7 +1584,7 @@ mod tests {
             )
             .unwrap();
             let handle = snapshot.original_run(TransportIdx(0), DayIdx(0)).unwrap();
-            let pattern = snapshot.patterns_at(LocationIdx(0))[0];
+            let pattern = snapshot.patterns_at(LocationIdx(0)).next().unwrap();
             let mut j = journey();
             j.departure_unix_seconds = base + 60;
             if let Leg::Ride {

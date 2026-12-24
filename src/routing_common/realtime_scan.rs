@@ -136,14 +136,18 @@ pub(crate) fn scan_realtime_round_marked(
         if stop >= tt.coordinates().len() {
             continue;
         }
+        let ids = snapshot.scan_pattern_ids_at(LocationIdx(stop as u32));
+        if ids.is_empty() {
+            continue;
+        }
         let Some(ready) = ready_at(stop) else {
             continue;
         };
         if ready == if reverse { i64::MIN } else { i64::MAX } {
             continue;
         }
-        for &id in snapshot.scan_pattern_ids_at(LocationIdx(stop as u32)) {
-            pattern_marks.set(id);
+        for &id in ids {
+            pattern_marks.set(id as usize);
         }
     }
 
@@ -155,7 +159,7 @@ pub(crate) fn scan_realtime_round_marked(
         if stops.len() < 2 {
             continue;
         }
-        for handle in snapshot.run_handles_for(pattern) {
+        for handle in snapshot.scan_runs(id) {
             if !crate::routing_common::mode_filter::allows_realtime_run(
                 tt,
                 snapshot,
@@ -164,6 +168,9 @@ pub(crate) fn scan_realtime_round_marked(
             ) {
                 continue;
             }
+            let Some(events) = snapshot.run_event_times(handle) else {
+                continue;
+            };
             let mut carried: Option<(usize, u32, i64)> = None;
             if reverse {
                 for pos in (0..stops.len()).rev() {
@@ -173,7 +180,7 @@ pub(crate) fn scan_realtime_round_marked(
                     // then emit earlier boardings on the same RT run.
                     if pos + 1 < stops.len() && stop.outbound() {
                         if let Some((alight, to_stop, arrival)) = carried {
-                            if let Some(departure) = snapshot.run_event_time(handle, pos * 2) {
+                            if let Some(departure) = events.get(pos * 2) {
                                 if departure <= arrival {
                                     emit(RtScanCandidate {
                                         run: handle,
@@ -194,7 +201,7 @@ pub(crate) fn scan_realtime_round_marked(
                         && marked.test(loc)
                         && let Some(ready) = ready_at(loc)
                         && ready != i64::MIN
-                        && let Some(arrival) = snapshot.run_event_time(handle, pos * 2 - 1)
+                        && let Some(arrival) = events.get(pos * 2 - 1)
                         && arrival <= ready
                         && can_board(loc, arrival)
                         && carried.is_none_or(|(_, _, current)| arrival > current)
@@ -207,7 +214,7 @@ pub(crate) fn scan_realtime_round_marked(
                     let loc = stop.location().idx();
                     if pos > 0 && stop.inbound() {
                         if let Some((board, from_stop, departure)) = carried {
-                            if let Some(arrival) = snapshot.run_event_time(handle, pos * 2 - 1) {
+                            if let Some(arrival) = events.get(pos * 2 - 1) {
                                 if arrival >= departure {
                                     emit(RtScanCandidate {
                                         run: handle,
@@ -229,7 +236,7 @@ pub(crate) fn scan_realtime_round_marked(
                         && marked.test(loc)
                         && let Some(ready) = ready_at(loc)
                         && ready != i64::MAX
-                        && let Some(departure) = snapshot.run_event_time(handle, pos * 2)
+                        && let Some(departure) = events.get(pos * 2)
                         && departure >= ready
                         && can_board(loc, departure)
                     {

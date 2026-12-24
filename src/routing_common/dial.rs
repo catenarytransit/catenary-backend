@@ -79,6 +79,83 @@ pub(crate) struct DijkstraStats {
     pub realtime_edges: u64,
 }
 
+// Sparse CSR keyed by the original (possibly very large) location IDs.
+// A 64-location block stores a presence bitmap and the first compact row ID.
+// Rank within that bitmap identifies a row without hashing or allocating a
+// Vec/offset per location. Pages of 64 blocks are allocated only if populated,
+// keeping even distant sparse updates cheap. Only occupied rows have offsets
+// and edge payloads.
+#[derive(Clone, Copy, Default)]
+struct SparseRowBlock {
+    present: u64,
+    first_row: usize,
+}
+
+const BLOCKS_PER_PAGE: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct SparseAdjacency<T> {
+    pages: Vec<Option<Box<[SparseRowBlock; BLOCKS_PER_PAGE]>>>,
+    offsets: Vec<usize>,
+    values: Vec<T>,
+}
+
+impl<T> SparseAdjacency<T> {
+    /// Entries must be grouped by nondecreasing source ID. Preserve their
+    /// within-row order; callers choose the deterministic edge ordering.
+    pub(crate) fn from_sorted_entries(entries: impl IntoIterator<Item = (usize, T)>) -> Self {
+        let mut graph = Self {
+            pages: Vec::new(),
+            offsets: Vec::new(),
+            values: Vec::new(),
+        };
+        let mut previous = None;
+        for (source, value) in entries {
+            if previous != Some(source) {
+                assert!(previous.is_none_or(|old| old < source));
+                let block_index = source / 64;
+                let page_index = block_index / BLOCKS_PER_PAGE;
+                if graph.pages.len() <= page_index {
+                    graph.pages.resize_with(page_index + 1, || None);
+                }
+                let page = graph.pages[page_index].get_or_insert_with(|| {
+                    Box::new([SparseRowBlock::default(); BLOCKS_PER_PAGE])
+                });
+                let block = &mut page[block_index % BLOCKS_PER_PAGE];
+                if block.present == 0 {
+                    block.first_row = graph.offsets.len();
+                }
+                block.present |= 1u64 << (source % 64);
+                graph.offsets.push(graph.values.len());
+                previous = Some(source);
+            }
+            graph.values.push(value);
+        }
+        if previous.is_some() {
+            graph.offsets.push(graph.values.len());
+        }
+        graph
+    }
+
+    pub(crate) fn row(&self, source: usize) -> &[T] {
+        let block_index = source / 64;
+        let Some(page) = self.pages.get(block_index / BLOCKS_PER_PAGE).and_then(Option::as_deref) else {
+            return &[];
+        };
+        let block = &page[block_index % BLOCKS_PER_PAGE];
+        let bit = 1u64 << (source % 64);
+        if block.present & bit == 0 {
+            return &[];
+        }
+        let row = block.first_row + (block.present & (bit - 1)).count_ones() as usize;
+        &self.values[self.offsets[row]..self.offsets[row + 1]]
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+}
+
 /// Traverse the static CSR and optional sparse realtime shortcuts, as in Nigiri.
 /// Duration arithmetic is widened before comparison.
 pub(crate) fn dijkstra<F: Fn(&(u32, usize)) -> usize>(
@@ -87,7 +164,7 @@ pub(crate) fn dijkstra<F: Fn(&(u32, usize)) -> usize>(
     queue: &mut Dial<(u32, usize), F>,
     distances: &mut [u32],
     max_distance: u32,
-    realtime: Option<&std::collections::HashMap<usize, Vec<(u32, u32)>>>,
+    realtime: Option<&SparseAdjacency<(u32, u32)>>,
 ) -> DijkstraStats {
     let mut stats = DijkstraStats::default();
     while let Some((distance, stop)) = queue.pop() {
@@ -95,9 +172,7 @@ pub(crate) fn dijkstra<F: Fn(&(u32, usize)) -> usize>(
             continue;
         }
         stats.settled += 1;
-        let extra = realtime
-            .and_then(|graph| graph.get(&stop))
-            .map_or(&[][..], Vec::as_slice);
+        let extra = realtime.map_or(&[][..], |graph| graph.row(stop));
         stats.realtime_edges += extra.len() as u64;
         for &(target, duration) in edges[offsets[stop]..offsets[stop + 1]].iter().chain(extra) {
             stats.edges += 1;
@@ -118,6 +193,46 @@ pub(crate) fn dijkstra<F: Fn(&(u32, usize)) -> usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_rows_preserve_order_and_skip_empty_blocks() {
+        let graph = SparseAdjacency::from_sorted_entries([
+            (0, 10u32), (0, 11), (63, 20), (64, 30), (511, 40), (513, 50), (100_000, 60),
+        ]);
+        assert_eq!(graph.row_count(), 6);
+        assert_eq!(graph.pages.iter().filter(|p| p.is_some()).count(), 2);
+        assert_eq!(graph.row(0), &[10, 11]);
+        assert_eq!(graph.row(63), &[20]);
+        assert_eq!(graph.row(64), &[30]);
+        assert_eq!(graph.row(511), &[40]);
+        assert_eq!(graph.row(513), &[50]);
+        assert_eq!(graph.row(100_000), &[60]);
+        for missing in [1, 62, 65, 128, 510, 512, 514, usize::MAX] {
+            assert!(graph.row(missing).is_empty());
+        }
+        let empty = SparseAdjacency::<u32>::default();
+        assert_eq!(empty.row_count(), 0);
+        assert!(empty.row(0).is_empty());
+    }
+
+    #[test]
+    fn compressed_realtime_adjacency_matches_combined_dijkstra() {
+        let offsets = [0, 1, 2, 2, 2];
+        let edges = [(1, 10), (2, 10)];
+        let realtime = SparseAdjacency::from_sorted_entries([(0, (2, 3)), (2, (3, 4))]);
+        let mut queue = Dial::new(100, |label: &(u32, usize)| label.0 as usize);
+        let mut distances = [0, u32::MAX, u32::MAX, u32::MAX];
+        queue.push((0, 0));
+        let stats = dijkstra(&offsets, &edges, &mut queue, &mut distances, u32::MAX, Some(&realtime));
+        assert_eq!(distances, [0, 10, 3, 7]);
+        assert_eq!(stats.realtime_edges, 2);
+        let mut combined_queue = Dial::new(100, |label: &(u32, usize)| label.0 as usize);
+        let mut combined = [0, u32::MAX, u32::MAX, u32::MAX];
+        combined_queue.push((0, 0));
+        dijkstra(&[0, 2, 3, 4, 4], &[(1, 10), (2, 3), (2, 10), (3, 4)],
+                 &mut combined_queue, &mut combined, u32::MAX, None);
+        assert_eq!(distances, combined);
+    }
 
     #[test]
     fn radix_queue_matches_sorted_keys_across_boundaries() {
