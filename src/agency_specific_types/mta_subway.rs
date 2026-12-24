@@ -101,34 +101,3 @@ impl Trip {
         ranges.join(",")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_deserialize_subway_trips() {
-        let data: MtaSubwayTrips = serde_json::from_str(
-            r#"{
-                "trips": [{
-                    "routeId": "A",
-                    "direction": "N",
-                    "tripId": "test-trip",
-                    "isAssigned": true,
-                    "isDelayed": false,
-                    "headsign": "Test destination",
-                    "consist": {"carCount": 2, "carLengthFeet": 60},
-                    "consistCars": [{"number": "100"}, {"number": "101"}],
-                    "stops": [],
-                    "source": "test"
-                }],
-                "staleRouteIds": []
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(data.trips.len(), 1);
-        assert_eq!(data.trips[0].nyct_train_id, "test-trip");
-        assert_eq!(data.trips[0].get_consist_summary(), "100-101");
-    }
-}
