@@ -11,7 +11,14 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub type AmtrakGtfsCache = Arc<RwLock<Option<Arc<gtfs_structures::Gtfs>>>>;
+pub type AmtrakGtfsCache = Arc<RwLock<Option<Arc<gtfs_rapide::Gtfs>>>>;
+
+fn schedule_reader() -> gtfs_rapide::GtfsReader {
+    // Train matching requires stop times, but the realtime converter never uses shapes.
+    gtfs_rapide::GtfsReader::default()
+        .read_stop_times(true)
+        .read_shapes(false)
+}
 
 // Hold the assignment read lock only while publishing, so a worker that lost
 // the feed cannot install a schedule downloaded for its previous assignment.
@@ -47,10 +54,7 @@ pub async fn refresh_static_gtfs(
 
         println!("Downloading Amtrak static GTFS...");
         let result = tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
-            gtfs_structures::GtfsReader::default()
-                .read_shapes(false)
-                .read_from_url_async(STATIC_GTFS_URL)
-                .await
+            schedule_reader().read_from_url_async(STATIC_GTFS_URL).await
         })
         .await;
 
@@ -92,7 +96,7 @@ pub async fn fetch_amtrak_data(
         catenary::etcd_cache::EtcdCache<catenary::RealtimeFeedMetadataEtcd>,
     >,
     feed_id: &str,
-    gtfs: &gtfs_structures::Gtfs,
+    gtfs: &gtfs_rapide::Gtfs,
     client: &reqwest::Client,
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     let fetch_assigned_node_meta = realtime_feed_cache.get(feed_id);
@@ -154,6 +158,13 @@ pub async fn fetch_amtrak_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amtrak_schedule_reader_keeps_stop_times_and_skips_shapes() {
+        let reader = schedule_reader();
+        assert!(reader.read_stop_times);
+        assert!(!reader.read_shapes);
+    }
 
     #[tokio::test]
     async fn assigned_worker_atomically_replaces_schedule() {
