@@ -154,11 +154,17 @@ jobs:
           } > "$bundle/BUILD-INFO.txt"
 
           archive=catenary-backend-linux-x86_64.tar.gz
+          bridge_asset=libcatenary_osr_bridge.so
+          # Publish the exact packaged bridge (including its relocatable rpath)
+          # separately so deployments can restore it without the full archive.
+          install -m 755 "$bundle/lib/$bridge_asset" "$assets/$bridge_asset"
+          cmp "$bundle/lib/$bridge_asset" "$assets/$bridge_asset"
           tar -C "$bundle" -czf "$assets/$archive" .
           (
             cd "$assets"
             sha256sum "$archive" > "$archive.sha256"
-            sha256sum -c "$archive.sha256"
+            sha256sum "$bridge_asset" > "$bridge_asset.sha256"
+            sha256sum -c "$archive.sha256" "$bridge_asset.sha256"
             ls -lh
           )
 
@@ -204,10 +210,11 @@ jobs:
           fi
 
           archive=catenary-backend-linux-x86_64.tar.gz
-          (cd release-assets && sha256sum -c "$archive.sha256")
+          bridge_asset=libcatenary_osr_bridge.so
+          (cd release-assets && sha256sum -c "$archive.sha256" "$bridge_asset.sha256")
 
           # Publish a new immutable commit tag rather than deleting the
-          # previous working release. Draft until both assets are uploaded.
+          # previous working release. Draft until all assets are uploaded.
           tag="main-$GITHUB_SHA"
           if draft="$(gh release view "$tag" --json isDraft --jq '.isDraft')"; then
             if [[ "$draft" != true ]]; then
@@ -215,12 +222,13 @@ jobs:
               exit 0
             fi
           else
-            notes="$(printf 'Automated release build of main commit %s.\n\nLinux x86_64, built on Ubuntu 24.04 with GCC 14. Includes all backend Cargo binaries, osm_manager, the matching osr-extract and lib/libcatenary_osr_bridge.so. Keep the lib directory next to the binaries. System runtime libraries are not bundled.\n\nBuild: %s/%s/actions/runs/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
+            notes="$(printf 'Automated release build of main commit %s.\n\nLinux x86_64, built on Ubuntu 24.04 with GCC 14. Includes all backend Cargo binaries, osm_manager, the matching osr-extract and lib/libcatenary_osr_bridge.so. Keep the lib directory next to the binaries. The matching libcatenary_osr_bridge.so and its SHA-256 checksum are also available as standalone release assets for restoring the library without downloading the archive. Use the same release tag as the installed binaries; the bridge is not independently ABI-stable. System runtime libraries are not bundled.\n\nBuild: %s/%s/actions/runs/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
             gh release create "$tag" --draft --target "$GITHUB_SHA" \
               --title "Main ${{ github.sha }}" --notes "$notes"
           fi
           gh release upload "$tag" \
-            "release-assets/$archive" "release-assets/$archive.sha256" --clobber
+            "release-assets/$archive" "release-assets/$archive.sha256" \
+            "release-assets/$bridge_asset" "release-assets/$bridge_asset.sha256" --clobber
 
           if [[ "$(main_sha)" != "$GITHUB_SHA" ]]; then
             echo "Main advanced during upload; leaving $tag as a draft."
