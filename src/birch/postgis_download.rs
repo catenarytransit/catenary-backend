@@ -360,24 +360,27 @@ pub async fn shapes_local_rail(
     fetch_mvt(sqlx_pool_ref, query_str, max_age).await
 }
 
+const BUS_SHAPES_MIN_ZOOM: u8 = 8;
+
 #[actix_web::get("/shapes_bus/{z}/{x}/{y}")]
 pub async fn shapes_bus(
     sqlx_pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
-    pool: web::Data<Arc<CatenaryPostgresPool>>,
     path: web::Path<(u8, u32, u32)>,
-    req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
 
-    if z < 4 {
-        return HttpResponse::BadRequest().body("Zoom level too low");
+    // Older clients may still request tiles below the advertised minimum.
+    // Return an empty MVT without acquiring a database connection.
+    if z < BUS_SHAPES_MIN_ZOOM {
+        return HttpResponse::Ok()
+            .insert_header(("Content-Type", "application/x-protobuf"))
+            .insert_header(("Cache-Control", "max-age=1000, public"))
+            .body(Vec::<u8>::new());
     }
 
     let tile_width_degrees = tile_width_degrees_from_z(z);
 
     let simp_amount: f32 = match z {
-        6 => 0.005,
-        7 => 0.004,
         8 => 0.004,
         _ => 0.003,
     };
@@ -559,7 +562,7 @@ pub async fn shapes_bus_meta(req: HttpRequest) -> impl Responder {
         vec![String::from(
             "https://birch_shapes_bus.catenarymaps.org/shapes_bus/{z}/{x}/{y}",
         )],
-        None,
+        Some(BUS_SHAPES_MIN_ZOOM),
         Some(15),
         1000,
     )
@@ -1147,6 +1150,57 @@ pub async fn rail_shapes_unprocessed_meta() -> impl Responder {
         Some(11),
         300,
     )
+}
+
+#[cfg(test)]
+mod bus_shape_api_tests {
+    use super::*;
+    use actix_web::{http::StatusCode, test};
+
+    #[actix_web::test]
+    async fn bus_shape_min_zoom_is_advertised_and_enforced_without_postgres() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/postgres")
+            .unwrap();
+        pool.close().await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(Arc::new(pool)))
+                .service(shapes_bus)
+                .service(shapes_bus_meta),
+        )
+        .await;
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/shapes_bus").to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let tilejson: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(tilejson["minzoom"], serde_json::json!(8));
+
+        for path in ["/shapes_bus/0/0/0", "/shapes_bus/4/8/5", "/shapes_bus/7/64/42"] {
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                "application/x-protobuf"
+            );
+            assert!(test::read_body(response).await.is_empty());
+        }
+
+        // Zoom 8 still takes the regular database-backed path.
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/shapes_bus/8/128/85")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
 
 #[cfg(test)]
