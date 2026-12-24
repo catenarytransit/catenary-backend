@@ -512,6 +512,8 @@ async fn upsert_history_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     rows: &[BasicVehicleHistory],
 ) -> Result<(), diesel::result::Error> {
+    use diesel::query_dsl::methods::FilterDsl;
+
     for chunk in rows.chunks(UPSERT_BATCH_SIZE) {
         diesel::insert_into(basic_vehicle_history::table)
             .values(chunk)
@@ -530,6 +532,20 @@ async fn upsert_history_rows(
                     .eq(excluded(basic_vehicle_history::unified_agency_id)),
                 basic_vehicle_history::block_id.eq(excluded(basic_vehicle_history::block_id)),
             ))
+            // Repeated realtime observations often have identical history metadata.
+            // Compare null-safely and avoid creating a new row version unless it changed.
+            .filter(
+                basic_vehicle_history::chateau
+                    .is_distinct_from(excluded(basic_vehicle_history::chateau))
+                    .or(basic_vehicle_history::route_id
+                        .is_distinct_from(excluded(basic_vehicle_history::route_id)))
+                    .or(basic_vehicle_history::agency_id
+                        .is_distinct_from(excluded(basic_vehicle_history::agency_id)))
+                    .or(basic_vehicle_history::unified_agency_id
+                        .is_distinct_from(excluded(basic_vehicle_history::unified_agency_id)))
+                    .or(basic_vehicle_history::block_id
+                        .is_distinct_from(excluded(basic_vehicle_history::block_id))),
+            )
             .execute(conn)
             .await?;
     }
@@ -541,6 +557,8 @@ async fn upsert_vehicle_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     rows: &[BasicVehicle],
 ) -> Result<(), diesel::result::Error> {
+    use diesel::query_dsl::methods::FilterDsl;
+
     for chunk in rows.chunks(UPSERT_BATCH_SIZE) {
         diesel::insert_into(basic_vehicles::table)
             .values(chunk)
@@ -553,6 +571,12 @@ async fn upsert_vehicle_rows(
                 basic_vehicles::trip_id.eq(excluded(basic_vehicles::trip_id)),
                 basic_vehicles::block_id.eq(excluded(basic_vehicles::block_id)),
             ))
+            .filter(
+                basic_vehicles::trip_id
+                    .is_distinct_from(excluded(basic_vehicles::trip_id))
+                    .or(basic_vehicles::block_id
+                        .is_distinct_from(excluded(basic_vehicles::block_id))),
+            )
             .execute(conn)
             .await?;
     }
@@ -565,7 +589,11 @@ async fn mark_unified_agencies_with_histories(
     unified_agency_ids: &[String],
 ) -> Result<(), diesel::result::Error> {
     for chunk in unified_agency_ids.chunks(UPSERT_BATCH_SIZE) {
-        diesel::update(unified_agency::table.filter(unified_agency::id.eq_any(chunk)))
+        diesel::update(
+            unified_agency::table
+                .filter(unified_agency::id.eq_any(chunk))
+                .filter(unified_agency::has_vehicle_histories.eq(false)),
+        )
             .set(unified_agency::has_vehicle_histories.eq(true))
             .execute(conn)
             .await?;
