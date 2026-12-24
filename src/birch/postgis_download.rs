@@ -16,6 +16,16 @@ use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 use tilejson::TileJSON;
 
+const RAIL_STOPS_MIN_ZOOM: u8 = 7;
+const OTHER_STOPS_MIN_ZOOM: u8 = 9;
+
+fn empty_stop_tile() -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header(("Content-Type", "application/x-protobuf"))
+        .insert_header(("Cache-Control", "max-age=1000, public"))
+        .body(Vec::<u8>::new())
+}
+
 #[actix_web::get("/busstops")]
 pub async fn bus_stops_meta(req: HttpRequest) -> impl Responder {
     serve_tilejson(
@@ -78,14 +88,12 @@ pub async fn station_features(
 #[actix_web::get("/railstops/{z}/{x}/{y}")]
 pub async fn rail_stops(
     sqlx_pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
-    pool: web::Data<Arc<CatenaryPostgresPool>>,
     path: web::Path<(u8, u32, u32)>,
-    req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
 
-    if z < 4 {
-        return HttpResponse::BadRequest().body("Zoom level too low");
+    if z < RAIL_STOPS_MIN_ZOOM {
+        return empty_stop_tile();
     }
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
@@ -106,7 +114,7 @@ pub async fn rail_stops_meta(req: HttpRequest) -> impl Responder {
         vec![String::from(
             "https://birch_stops_tiles.catenarymaps.org/railstops/{z}/{x}/{y}",
         )],
-        None,
+        Some(RAIL_STOPS_MIN_ZOOM),
         Some(15),
         10000,
     )
@@ -115,14 +123,12 @@ pub async fn rail_stops_meta(req: HttpRequest) -> impl Responder {
 #[actix_web::get("/otherstops/{z}/{x}/{y}")]
 pub async fn other_stops(
     sqlx_pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
-    pool: web::Data<Arc<CatenaryPostgresPool>>,
     path: web::Path<(u8, u32, u32)>,
-    req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
 
-    if z < 4 {
-        return HttpResponse::BadRequest().body("Zoom level too low");
+    if z < OTHER_STOPS_MIN_ZOOM {
+        return empty_stop_tile();
     }
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
@@ -138,7 +144,7 @@ pub async fn other_stops_meta(req: HttpRequest) -> impl Responder {
         vec![String::from(
             "https://birch_stops_tiles.catenarymaps.org/otherstops/{z}/{x}/{y}",
         )],
-        None,
+        Some(OTHER_STOPS_MIN_ZOOM),
         Some(15),
         10000,
     )
@@ -147,14 +153,12 @@ pub async fn other_stops_meta(req: HttpRequest) -> impl Responder {
 #[actix_web::get("/unmatched_railstops/{z}/{x}/{y}")]
 pub async fn unmatched_rail_stops(
     sqlx_pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
-    pool: web::Data<Arc<CatenaryPostgresPool>>,
     path: web::Path<(u8, u32, u32)>,
-    req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
 
-    if z < 4 {
-        return HttpResponse::BadRequest().body("Zoom level too low");
+    if z < RAIL_STOPS_MIN_ZOOM {
+        return empty_stop_tile();
     }
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
@@ -178,7 +182,7 @@ pub async fn unmatched_rail_stops_meta(req: HttpRequest) -> impl Responder {
         vec![String::from(
             "https://birch_stops_tiles.catenarymaps.org/unmatched_railstops/{z}/{x}/{y}",
         )],
-        None,
+        Some(RAIL_STOPS_MIN_ZOOM),
         Some(15),
         10000,
     )
@@ -1150,6 +1154,74 @@ pub async fn rail_shapes_unprocessed_meta() -> impl Responder {
         Some(11),
         300,
     )
+}
+
+#[cfg(test)]
+mod stop_tile_api_tests {
+    use super::*;
+    use actix_web::{http::StatusCode, test};
+
+    #[actix_web::test]
+    async fn stop_tile_zoom_floors_are_advertised_and_bypass_postgres() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/postgres")
+            .unwrap();
+        pool.close().await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(Arc::new(pool)))
+                .service(rail_stops)
+                .service(rail_stops_meta)
+                .service(unmatched_rail_stops)
+                .service(unmatched_rail_stops_meta)
+                .service(other_stops)
+                .service(other_stops_meta),
+        )
+        .await;
+
+        for (endpoint, minimum) in [
+            ("railstops", 7),
+            ("unmatched_railstops", 7),
+            ("otherstops", 9),
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("/{endpoint}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let tilejson: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(tilejson["minzoom"], serde_json::json!(minimum));
+
+            for z in [0, 4, 5, minimum - 1] {
+                let response = test::call_service(
+                    &app,
+                    test::TestRequest::get()
+                        .uri(&format!("/{endpoint}/{z}/0/0"))
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers().get("content-type").unwrap(),
+                    "application/x-protobuf"
+                );
+                assert!(test::read_body(response).await.is_empty());
+            }
+
+            // At the minimum zoom, requests still use the ordinary database path.
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("/{endpoint}/{minimum}/0/0"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 }
 
 #[cfg(test)]
