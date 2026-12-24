@@ -126,6 +126,8 @@ pub struct AspenConfig {
     pub port: Option<u16>,
     pub sbb_api_key: Option<String>,
     pub sbb_api_keys: Option<Vec<String>>,
+    /// Optional private NYCT subway trips endpoint for consist polling.
+    pub nyct_subway_trips_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -414,6 +416,13 @@ impl TransitlandDownloadConfig {
 }
 
 impl AspenConfig {
+    pub fn nyct_subway_trips_url(&self) -> Option<&str> {
+        self.nyct_subway_trips_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+    }
+
     fn apply_env_overrides(&mut self) {
         if let Ok(value) = std::env::var("ETCD_URLS") {
             self.etcd_urls = Some(parse_comma_separated(&value));
@@ -712,5 +721,28 @@ mod lta_config_tests {
         config.lta.apply_api_key_override(Some("  ".into()));
         assert_eq!(config.lta.api_key(), None);
         assert_eq!(CatenaryConfig::default().lta.api_key(), None);
+    }
+}
+
+#[cfg(test)]
+mod nyct_subway_config_tests {
+    use super::*;
+
+    #[test]
+    fn subway_trips_url_is_opt_in() {
+        let missing: CatenaryConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.aspen.nyct_subway_trips_url(), None);
+
+        let empty: CatenaryConfig =
+            toml::from_str("[aspen]\nnyct_subway_trips_url = '  '").unwrap();
+        assert_eq!(empty.aspen.nyct_subway_trips_url(), None);
+
+        let configured: CatenaryConfig =
+            toml::from_str("[aspen]\nnyct_subway_trips_url = ' https://example.invalid/trips '")
+                .unwrap();
+        assert_eq!(
+            configured.aspen.nyct_subway_trips_url(),
+            Some("https://example.invalid/trips")
+        );
     }
 }
