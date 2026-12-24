@@ -13,7 +13,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 jiff-tzdb = { path = "../../crates/jiff-tzdb" }
 compact_str = { version = "0.9.0", features = ["serde"] }
-ecow = { version = "0.2.3", features = ["serde"] }
+ecow = { version = "0.3.1", features = ["serde"] }
 gtfs-realtime = "0.2.0"
 i24 = { version = "2.3", features = ["serde"] }
 rstar = { version = "0.12", features = ["serde"] }
