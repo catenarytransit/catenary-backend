@@ -153,7 +153,7 @@ regex = "1.13"
 fasthash = "0.4.0"
 clap = { version = "4.5", features = ["derive", "env"] }
 rgb = "0.8"
-amtrak-gtfs-rt = { git = "https://github.com/catenarytransit/amtrak-gtfs-rt", rev = "27703b2b597b93eaf5f909f2c6005d3b73cda768", version = "0.11.0" }
+amtrak-gtfs-rt = { git = "https://github.com/catenarytransit/amtrak-gtfs-rt", rev = "620ade13a645a1093addb2cfa2bafd39350ecb10", version = "0.12.0" }
 jiff-tzdb = { path = "crates/jiff-tzdb" }
 ping = "0.7.0"
 online = { version = "4.0.2", features = ["tokio-runtime"] }
