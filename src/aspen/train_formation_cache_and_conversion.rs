@@ -49,7 +49,7 @@ pub fn map_nyct_trip_to_consist(trip: &Trip) -> UnifiedConsist {
     }
 }
 
-/// Background task to fetch subway consists from the Helium API.
+/// Background task to fetch subway consists from the configured endpoint.
 pub async fn bg_fetch_nyct_consists(
     data_store: Arc<
         tokio::sync::RwLock<
@@ -57,14 +57,19 @@ pub async fn bg_fetch_nyct_consists(
         >,
     >,
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
+    let Some(url) = catenary::catenaryconfig::config()
+        .aspen
+        .nyct_subway_trips_url()
+    else {
+        eprintln!("NYCT subway consist polling disabled: aspen.nyct_subway_trips_url not configured");
+        // Aspen supervises this as a long-running task even when polling is disabled.
+        return std::future::pending().await;
+    };
+
     let client = Client::new();
 
     loop {
-        match client
-            .get("https://helium-prod.mylirr.org/v1/subway/trips")
-            .send()
-            .await
-        {
+        match client.get(url).send().await {
             Ok(res) => {
                 match res.json::<MtaSubwayTrips>().await {
                     Ok(data) => {
@@ -83,12 +88,18 @@ pub async fn bg_fetch_nyct_consists(
                         );
                     }
                     Err(e) => {
-                        eprintln!("Failed to fetch NYCT subway trips for Consist data: {}", e);
+                        eprintln!(
+                            "Failed to fetch NYCT subway trips for Consist data: {}",
+                            e.without_url()
+                        );
                     }
                 };
             }
             Err(e) => {
-                eprintln!("Failed to fetch NYCT subway trips for Consist data: {}", e);
+                eprintln!(
+                    "Failed to fetch NYCT subway trips for Consist data: {}",
+                    e.without_url()
+                );
             }
         }
 
