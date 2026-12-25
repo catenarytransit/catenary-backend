@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
 #[derive(Deserialize, Serialize)]
 pub(super) struct TimingPayload {
-    structure_id: String,
-    timing_index: i32,
+    pub(super) structure_id: String,
+    pub(super) timing_index: i32,
     byte_width: i32,
     payload: Vec<u8>,
     exception_indices: Vec<Option<i32>>,
@@ -70,7 +70,7 @@ impl From<MapleV2Stop> for StopPayload {
     }
 }
 impl StopPayload {
-    fn to_row(self, key: &str, m: &Manifest) -> io::Result<MapleV2Stop> {
+    pub(super) fn to_row(self, key: &str, m: &Manifest) -> io::Result<MapleV2Stop> {
         Ok(MapleV2Stop {
             onestop_feed_id: m.feed.clone(),
             attempt_id: m.attempt.clone(),
@@ -156,4 +156,76 @@ pub(crate) async fn load_v2_rows(
 
 pub(super) fn encode_stops(stops: &[StopPayload]) -> io::Result<Vec<u8>> {
     encode(&stops)
+}
+
+/// Exact-generation compiler reader. One pattern is materialized at a time;
+/// a shared structure can be reused without holding a feed's full timings.
+pub struct TimingSnapshot {
+    manifest: Manifest,
+    timings: std::sync::Arc<super::table::Table>,
+    structures: std::sync::Arc<super::table::Table>,
+    legacy: Option<std::sync::Arc<super::table::Table>>,
+}
+impl TimingSnapshot {
+    pub fn open(feed: &str, attempt: &str, chateau: &str, source_id: i32) -> Option<Self> {
+        let root = super::root()?;
+        let dir = super::attempt_dir(&root, feed, attempt);
+        let m = super::read_manifest(&dir).ok()?;
+        if m.version != super::FORMAT
+            || m.feed != feed
+            || m.attempt != attempt
+            || m.chateau != chateau
+            || m.source_id != source_id
+        {
+            return None;
+        }
+        let timings = super::open_table(&m, &dir, TIMINGS).ok()?;
+        let structures = super::open_table(&m, &dir, STRUCTURES).ok()?;
+        if timings.len() as u64 != m.timings || structures.len() as u64 != m.structures {
+            return None;
+        }
+        let legacy = if m.objects.contains_key(super::stops::LEGACY) {
+            Some(super::open_table(&m, &dir, super::stops::LEGACY).ok()?)
+        } else {
+            None
+        };
+        Some(Self {
+            manifest: m,
+            timings,
+            structures,
+            legacy,
+        })
+    }
+    /// None requests a SQL fallback for this pattern (old export or incomplete
+    /// legacy chateau scope). Errors after decoding begins abort the compiler.
+    pub fn pattern(
+        &self,
+        key: &str,
+        expected_rows: i32,
+    ) -> io::Result<Option<Vec<ItineraryPatternRow>>> {
+        if let Some(bytes) = self.timings.get(key)? {
+            let t: TimingPayload = decode(bytes)?;
+            let data = self
+                .structures
+                .get(&t.structure_id)?
+                .ok_or_else(|| io::Error::other("missing Maple v2 structure"))?;
+            let stops = decode::<Vec<StopPayload>>(data)?
+                .into_iter()
+                .map(|s| s.to_row(&t.structure_id, &self.manifest))
+                .collect::<io::Result<Vec<_>>>()?;
+            let timing = t.to_row(key, &self.manifest);
+            return Ok(Some(
+                crate::maple_v2_reader::decode_mapped_trip(&timing, &stops, &self.manifest.chateau)
+                    .map_err(io::Error::other)?,
+            ));
+        }
+        let Some(legacy) = &self.legacy else {
+            return Ok(None);
+        };
+        let rows = super::stops::compiler_legacy_rows(legacy, &self.manifest, key)?;
+        if i32::try_from(rows.len()).ok() != Some(expected_rows) {
+            return Ok(None);
+        }
+        Ok(Some(rows))
+    }
 }

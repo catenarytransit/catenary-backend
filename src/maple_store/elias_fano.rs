@@ -110,6 +110,19 @@ impl<'a> EliasFano<'a> {
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
+    /// Lower bound in a nondecreasing sequence, including duplicate values.
+    pub fn lower_bound(&self, value: u64) -> io::Result<usize> {
+        let (mut lo, mut hi) = (0, self.n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.get(mid)? < value {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
+    }
     pub fn get(&self, i: usize) -> io::Result<u64> {
         if i >= self.n {
             return Err(invalid());

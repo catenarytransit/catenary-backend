@@ -1,15 +1,23 @@
 //! Experimental, opt-in, per-feed-attempt immutable schedule storage.
 //! Postgres remains the publication authority during the transition.
+mod departure_index;
+mod directions;
+pub(crate) use directions::load as load_directions;
 pub mod elias_fano;
 mod export;
 mod records;
+mod spatial;
+mod stops;
+pub(crate) use stops::{load as load_v2_stops, load_legacy};
 mod table;
+pub use spatial::Bounds;
 mod timing;
 pub use export::{export_attempt, prune_retired};
 pub use records::{
-    TripSnapshot, load_calendar_dates, load_calendars, load_shapes, load_trips_by_id,
-    load_trips_by_pattern,
+    ShapeSnapshot, TripSnapshot, load_calendar_dates, load_calendars, load_shapes,
+    load_trips_by_id, load_trips_by_pattern, load_trips_by_pattern_window,
 };
+pub use timing::TimingSnapshot;
 pub(crate) use timing::load_v2_rows;
 
 use diesel::{
@@ -26,8 +34,10 @@ use std::{
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const TRIPS: &str = "trips.bin";
+const STARTS: &str = "departure_starts.bin";
 const POSTINGS: &str = "pattern_postings.bin";
 const SHAPES: &str = "shapes.bin";
+const SHAPE_TREE: &str = "shapes.rtree";
 const CALENDARS: &str = "calendars.bin";
 const DATES: &str = "calendar_dates.bin";
 const TIMINGS: &str = "v2_timings.bin";
@@ -62,6 +72,10 @@ struct Source {
     feed: String,
     #[diesel(sql_type = Text)]
     attempt: String,
+}
+
+pub fn enabled() -> bool {
+    root().is_some()
 }
 
 fn root() -> Option<PathBuf> {

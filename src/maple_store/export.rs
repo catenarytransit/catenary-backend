@@ -1,8 +1,8 @@
 use super::records::{CalendarPayload, DatePayload, ShapePayload, TripPayload, encode};
 use super::timing::{StopPayload, TimingPayload, encode_stops};
 use super::{
-    CALENDARS, DATES, FORMAT, MANIFEST, Manifest, POSTINGS, SHAPES, STRUCTURES, TIMINGS, TRIPS,
-    attempt_dir, elias_fano, feed_dir, read_manifest, root, table::Writer,
+    CALENDARS, DATES, FORMAT, MANIFEST, Manifest, POSTINGS, SHAPE_TREE, SHAPES, STRUCTURES,
+    TIMINGS, TRIPS, attempt_dir, elias_fano, feed_dir, read_manifest, root, table::Writer,
 };
 use crate::models::{Calendar, CalendarDate, CompressedTrip, MapleV2Stop, MapleV2TripMajor, Shape};
 use crate::schema::gtfs::{
@@ -75,6 +75,7 @@ async fn write_generation(
     let mut trips = Writer::new(&stage.join(TRIPS))?;
     let mut postings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut trip_count = 0u64;
+    let mut starts: BTreeMap<String, Vec<(u32, u64)>> = BTreeMap::new();
     {
         // PostgreSQL's C collation matches Rust's UTF-8 byte ordering.
         let stream = tc::table
@@ -89,6 +90,10 @@ async fn write_generation(
             let key = trip.trip_id.clone();
             let payload = TripPayload::from(trip);
             let ordinal = trips.push(&key, &encode(&payload)?)?;
+            starts
+                .entry(payload.itinerary_pattern_id.clone())
+                .or_default()
+                .push((payload.start_time, ordinal));
             postings
                 .entry(payload.itinerary_pattern_id)
                 .or_default()
@@ -102,8 +107,14 @@ async fn write_generation(
         index.push(&key, &elias_fano::encode(&ordinals)?)?;
     }
     index.finish()?;
+    let mut index = Writer::new(&stage.join(super::STARTS))?;
+    for (key, mut entries) in starts {
+        index.push(&key, &super::departure_index::encode(&mut entries)?)?;
+    }
+    index.finish()?;
     let mut shapes = Writer::new(&stage.join(SHAPES))?;
     let mut shape_count = 0u64;
+    let mut shape_bounds = Vec::new();
     {
         let stream = sh::table
             .filter(sh::onestop_feed_id.eq(feed))
@@ -116,11 +127,16 @@ async fn write_generation(
         futures::pin_mut!(stream);
         while let Some(shape) = stream.try_next().await? {
             let key = shape.shape_id.clone();
-            shapes.push(&key, &encode(&ShapePayload::from(shape))?)?;
+            let payload = ShapePayload::from(shape);
+            let ordinal = shapes.push(&key, &encode(&payload)?)?;
+            if let Some(bounds) = payload.bounds()? {
+                shape_bounds.push((bounds, ordinal));
+            }
             shape_count += 1;
         }
     }
     shapes.finish()?;
+    super::spatial::write(&stage.join(SHAPE_TREE), shape_bounds)?;
     let mut calendars = Writer::new(&stage.join(CALENDARS))?;
     let mut calendar_count = 0u64;
     {
@@ -173,6 +189,7 @@ async fn write_generation(
     dates.finish()?;
     let mut timings = Writer::new(&stage.join(TIMINGS))?;
     let mut timing_count = 0u64;
+    let mut mappings = BTreeMap::<String, Vec<(i32, String)>>::new();
     {
         let stream = tm::table
             .filter(tm::onestop_feed_id.eq(feed))
@@ -184,7 +201,12 @@ async fn write_generation(
         futures::pin_mut!(stream);
         while let Some(t) = stream.try_next().await? {
             let key = t.itinerary_pattern_id.clone();
-            timings.push(&key, &encode(&TimingPayload::from(t))?)?;
+            let payload = TimingPayload::from(t);
+            mappings
+                .entry(payload.structure_id.clone())
+                .or_default()
+                .push((payload.timing_index, key.clone()));
+            timings.push(&key, &encode(&payload)?)?;
             timing_count += 1;
         }
     }
@@ -216,11 +238,29 @@ async fn write_generation(
         }
     }
     structures.finish()?;
+    super::stops::export(conn, stage, feed, attempt, chateau, mappings).await?;
+    super::directions::export(conn, stage, feed, attempt, chateau).await?;
+    super::stops::export_legacy(conn, stage, feed, attempt, chateau).await?;
     // Hash with a bounded buffer instead of faulting the entire file into this
     // worker's address space. Remote replicas can verify bytes before mapping.
     let mut objects = BTreeMap::new();
     for name in [
-        TRIPS, POSTINGS, SHAPES, CALENDARS, DATES, TIMINGS, STRUCTURES,
+        TRIPS,
+        POSTINGS,
+        super::STARTS,
+        SHAPES,
+        SHAPE_TREE,
+        CALENDARS,
+        DATES,
+        TIMINGS,
+        STRUCTURES,
+        super::stops::COLUMNS,
+        super::stops::MAPPINGS,
+        super::stops::METADATA,
+        super::stops::LEGACY,
+        super::stops::LEGACY_STOPS,
+        super::directions::DIRECTIONS,
+        super::directions::STOP_DIRECTIONS,
     ] {
         use std::io::Read;
         let mut input = std::io::BufReader::new(File::open(stage.join(name))?);

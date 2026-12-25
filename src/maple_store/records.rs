@@ -21,7 +21,7 @@ pub(super) struct TripPayload {
     has_frequencies: bool,
     pub(super) itinerary_pattern_id: String,
     route_id: String,
-    start_time: u32,
+    pub(super) start_time: u32,
 }
 impl From<CompressedTrip> for TripPayload {
     fn from(t: CompressedTrip) -> Self {
@@ -97,6 +97,21 @@ impl From<Shape> for ShapePayload {
     }
 }
 impl ShapePayload {
+    pub(super) fn bounds(&self) -> io::Result<Option<super::Bounds>> {
+        let mut points = self.points.iter();
+        let Some(&(x, y, _)) = points.next() else {
+            return Ok(None);
+        };
+        let mut b = super::Bounds::new(x, y, x, y)?;
+        for &(x, y, _) in points {
+            super::Bounds::new(x, y, x, y)?;
+            b.min_x = b.min_x.min(x);
+            b.min_y = b.min_y.min(y);
+            b.max_x = b.max_x.max(x);
+            b.max_y = b.max_y.max(y);
+        }
+        Ok(Some(b))
+    }
     fn to_row(self, key: &str, m: &Manifest) -> io::Result<Shape> {
         use postgis_diesel::types::{LineString, Point};
         Ok(Shape {
@@ -150,6 +165,7 @@ fn read_trips(
     dir: &Path,
     ids: &[&str],
     by_pattern: bool,
+    windows: Option<&std::collections::HashMap<String, (u32, u32)>>,
 ) -> io::Result<Vec<CompressedTrip>> {
     let trips = super::open_table(m, dir, TRIPS)?;
     if trips.len() as u64 != m.trips {
@@ -161,7 +177,30 @@ fn read_trips(
     let mut out = Vec::new();
     if by_pattern {
         let postings = super::open_table(m, dir, POSTINGS)?;
+        let starts = if windows.is_some() && m.objects.contains_key(super::STARTS) {
+            Some(super::open_table(m, dir, super::STARTS)?)
+        } else {
+            None
+        };
         for key in ids {
+            if let (Some(starts), Some((min, max))) = (&starts, windows.and_then(|w| w.get(*key))) {
+                if let Some(data) = starts.get(key)? {
+                    let index = super::departure_index::Index::open(data)?;
+                    for item in index.range(*min, *max)? {
+                        let (time, ordinal) = item?;
+                        let (trip_id, bytes) =
+                            trips.record(usize::try_from(ordinal).map_err(io::Error::other)?)?;
+                        let payload: TripPayload = decode(bytes)?;
+                        if payload.itinerary_pattern_id != *key || payload.start_time != time {
+                            return Err(io::Error::other("departure posting mismatch"));
+                        }
+                        out.push(payload.to_row(trip_id, &m.chateau));
+                    }
+                } else if postings.get(key)?.is_some() {
+                    return Err(io::Error::other("missing departure posting"));
+                }
+                continue;
+            }
             if let Some(data) = postings.get(key)? {
                 let ef = EliasFano::open(data)?;
                 for i in 0..ef.len() {
@@ -195,6 +234,7 @@ async fn load_trips(
     by_pattern: bool,
     route_ids: Option<&[CompactString]>,
     services: Option<&BTreeSet<CompactString>>,
+    windows: Option<&std::collections::HashMap<String, (u32, u32)>>,
 ) -> QueryResult<Vec<CompressedTrip>> {
     let ids: Vec<_> = ids
         .iter()
@@ -208,7 +248,7 @@ async fn load_trips(
     let mut out = Vec::new();
     let mut covered = Vec::new();
     for (m, dir) in sources(conn, chateau).await? {
-        match read_trips(&m, &dir, &ids, by_pattern) {
+        match read_trips(&m, &dir, &ids, by_pattern, windows) {
             Ok(rows) => {
                 covered.push(m.source_id);
                 out.extend(rows);
@@ -254,7 +294,7 @@ pub async fn load_trips_by_id(
     chateau: &str,
     ids: &[impl AsRef<str>],
 ) -> QueryResult<Vec<CompressedTrip>> {
-    load_trips(conn, chateau, ids, false, None, None).await
+    load_trips(conn, chateau, ids, false, None, None, None).await
 }
 pub async fn load_trips_by_pattern(
     conn: &mut AsyncPgConnection,
@@ -263,7 +303,19 @@ pub async fn load_trips_by_pattern(
     route_ids: Option<&[CompactString]>,
     services: Option<&BTreeSet<CompactString>>,
 ) -> QueryResult<Vec<CompressedTrip>> {
-    load_trips(conn, chateau, ids, true, route_ids, services).await
+    load_trips(conn, chateau, ids, true, route_ids, services, None).await
+}
+/// Seek file-backed schedules for a conservative inclusive start-time
+/// window per pattern. Unmapped sources still use the original SQL path.
+/// Do not use this before realtime matching (delays can cross the window).
+pub async fn load_trips_by_pattern_window(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+    route_ids: Option<&[CompactString]>,
+    windows: &std::collections::HashMap<String, (u32, u32)>,
+) -> QueryResult<Vec<CompressedTrip>> {
+    load_trips(conn, chateau, ids, true, route_ids, None, Some(windows)).await
 }
 pub async fn load_shapes(
     conn: &mut AsyncPgConnection,
@@ -318,6 +370,91 @@ pub async fn load_shapes(
     }
     out.extend(query.select(Shape::as_select()).load::<Shape>(conn).await?);
     Ok(out)
+}
+
+/// Shape rows from one immutable source. Keep this handle alive throughout a
+/// LOOM job so a concurrent import cannot mix geometry generations.
+pub struct ShapeSnapshot {
+    manifest: Manifest,
+    shapes: std::sync::Arc<table::Table>,
+    tree: Option<super::spatial::Tree>,
+}
+impl ShapeSnapshot {
+    pub fn open(
+        feed: &str,
+        attempt: &str,
+        chateau: &str,
+        source_id: i32,
+    ) -> io::Result<Option<Self>> {
+        let Some(root) = super::root() else {
+            return Ok(None);
+        };
+        let dir = super::attempt_dir(&root, feed, attempt);
+        let m = match super::read_manifest(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if m.version != super::FORMAT
+            || m.feed != feed
+            || m.attempt != attempt
+            || m.chateau != chateau
+            || m.source_id != source_id
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wrong shape generation",
+            ));
+        }
+        let shapes = super::open_table(&m, &dir, SHAPES)?;
+        if shapes.len() as u64 != m.shapes {
+            return Err(io::Error::other("shape count mismatch"));
+        }
+        let tree = if let Some(info) = m.objects.get(super::SHAPE_TREE) {
+            let path = dir.join(super::SHAPE_TREE);
+            if std::fs::metadata(&path)?.len() != info.bytes {
+                return Err(io::Error::other("shape R-tree length mismatch"));
+            }
+            Some(super::spatial::Tree::open(&path)?)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            manifest: m,
+            shapes,
+            tree,
+        }))
+    }
+    pub fn len(&self) -> usize {
+        self.shapes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+    pub fn row(&self, ordinal: usize) -> io::Result<Shape> {
+        let (key, bytes) = self.shapes.record(ordinal)?;
+        decode::<ShapePayload>(bytes)?.to_row(key, &self.manifest)
+    }
+    /// Streaming traversal in deterministic shape ID order. One geometry is
+    /// decoded at a time; caller can stop early by returning an error.
+    pub fn rows(&self) -> impl Iterator<Item = io::Result<Shape>> + '_ {
+        (0..self.len()).map(|i| self.row(i))
+    }
+    /// Callback keeps memory bounded even for very broad spatial queries.
+    /// False positives from bounding boxes require an exact geometry test.
+    /// Older shadow exports have no tree; return Unsupported to permit SQL.
+    pub fn visit_intersecting(
+        &self,
+        bounds: super::Bounds,
+        mut visit: impl FnMut(Shape) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let tree = self.tree.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "shape generation has no R-tree")
+        })?;
+        tree.visit(bounds, |i| {
+            visit(self.row(usize::try_from(i).map_err(io::Error::other)?)?)
+        })
+    }
 }
 
 /// One physical source, streamed in itinerary/GTFS trip order for Gentian.
@@ -629,16 +766,16 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         let m = manifest(3, 0);
-        let rows = read_trips(&m, &dir, &["missing", "p"], true).unwrap();
+        let rows = read_trips(&m, &dir, &["missing", "p"], true, None).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].trip_id, "a");
         assert_eq!(rows[1].start_time, 96000);
-        let direct = read_trips(&m, &dir, &["b"], false).unwrap();
+        let direct = read_trips(&m, &dir, &["b"], false, None).unwrap();
         assert_eq!(
             serde_json::to_value(&direct[0]).unwrap(),
             serde_json::to_value(trip("b", "q", 123)).unwrap()
         );
-        assert!(read_trips(&manifest(4, 0), &dir, &["a"], false).is_err());
+        assert!(read_trips(&manifest(4, 0), &dir, &["a"], false, None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

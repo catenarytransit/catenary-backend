@@ -103,16 +103,51 @@ pub async fn load_departure_direction_rows(
             std::io::Error::other("No active physical direction_pattern table").into(),
         ));
     };
-    diesel::sql_query(direction_rows_sql(
-        compact,
-        patterns.is_some(),
-        stops.is_some(),
-    ))
-    .bind::<Text, _>(chateau)
-    .bind::<Nullable<Array<Text>>, _>(patterns)
-    .bind::<Nullable<Array<Text>>, _>(stops)
-    .load(conn)
-    .await
+    let (mapped, covered_ids, covered_feeds, covered_attempts) =
+        crate::maple_store::load_directions(conn, chateau, patterns, stops).await?;
+    let mut out: Vec<DepartureDirectionRow> = mapped
+        .into_iter()
+        .map(|r| DepartureDirectionRow {
+            chateau: r.chateau,
+            direction_pattern_id: r.direction_pattern_id,
+            stop_id: r.stop_id.to_string(),
+            stop_sequence: r.stop_sequence,
+            arrival_time_since_start: r.arrival_time_since_start,
+            departure_time_since_start: r.departure_time_since_start,
+            interpolated_time_since_start: r.interpolated_time_since_start,
+            stop_headsign_idx: r.stop_headsign_idx,
+        })
+        .collect();
+    let sql = direction_rows_sql(compact, patterns.is_some(), stops.is_some());
+    // Keep the compact physical source ID exclusion and legacy exact pair
+    // exclusion separate. Never exclude by public direction or stop ID.
+    let mut sql = sql;
+    if compact {
+        sql.push_str(" AND source_id <> ALL($4::integer[])");
+        out.extend(
+            diesel::sql_query(sql)
+                .bind::<Text, _>(chateau)
+                .bind::<Nullable<Array<Text>>, _>(patterns)
+                .bind::<Nullable<Array<Text>>, _>(stops)
+                .bind::<Array<diesel::sql_types::Integer>, _>(&covered_ids)
+                .load::<DepartureDirectionRow>(conn)
+                .await?,
+        );
+    } else {
+        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) AS covered(feed,attempt)
+            WHERE covered.feed=direction_pattern.onestop_feed_id AND covered.attempt=direction_pattern.attempt_id)");
+        out.extend(
+            diesel::sql_query(sql)
+                .bind::<Text, _>(chateau)
+                .bind::<Nullable<Array<Text>>, _>(patterns)
+                .bind::<Nullable<Array<Text>>, _>(stops)
+                .bind::<Array<Text>, _>(&covered_feeds)
+                .bind::<Array<Text>, _>(&covered_attempts)
+                .load::<DepartureDirectionRow>(conn)
+                .await?,
+        );
+    }
+    Ok(out)
 }
 
 pub type StopDataResult = (
@@ -143,6 +178,8 @@ WITH stop_rows AS MATERIALIZED (
         ip.timepoint, ip.stop_headsign_idx, ip.pickup_type, ip.drop_off_type
     FROM gtfs.itinerary_pattern ip
     WHERE ip.chateau = $1 AND ip.stop_id = ANY($2)
+      AND NOT EXISTS (SELECT 1 FROM unnest($4::text[],$5::text[]) AS covered(feed,attempt)
+        WHERE covered.feed=ip.onestop_feed_id AND covered.attempt=ip.attempt_id)
 ),
 pattern_keys AS MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
@@ -188,13 +225,20 @@ async fn query_stop_itinerary_matches(
     chateau_id: &str,
     stop_ids: &[String],
     direction_pattern_ids: Option<&[String]>,
+    covered: &[(String, String)],
 ) -> diesel::QueryResult<Vec<StopItineraryMatch>> {
     use diesel::sql_types::{Array, Nullable, Text};
 
+    let (feeds, attempts): (Vec<_>, Vec<_>) = covered
+        .iter()
+        .map(|(f, a)| (f.as_str(), a.as_str()))
+        .unzip();
     diesel::sql_query(statement)
         .bind::<Text, _>(chateau_id)
         .bind::<Array<Text>, _>(stop_ids)
         .bind::<Nullable<Array<Text>>, _>(direction_pattern_ids)
+        .bind::<Array<Text>, _>(&feeds)
+        .bind::<Array<Text>, _>(&attempts)
         .load(conn)
         .await
 }
@@ -215,12 +259,24 @@ pub async fn load_stop_itineraries(
         return (Vec::new(), Vec::new());
     }
     let mut conn = pool.get().await.unwrap();
+    let (mapped, covered) = crate::maple_store::load_legacy(
+        &mut conn,
+        chateau_id,
+        Some(stop_ids),
+        None,
+        None,
+        None,
+        Some((direction_pattern_ids, None, &[], false)),
+    )
+    .await
+    .unwrap_or_default();
     let legacy = query_stop_itinerary_matches(
         &mut conn,
         STOP_ITINERARY_SQL,
         chateau_id,
         stop_ids,
         direction_pattern_ids,
+        &covered,
     )
     .await;
     let native = crate::maple_v2_reader::load_v2_stops(
@@ -234,10 +290,16 @@ pub async fn load_stop_itineraries(
         false,
     )
     .await;
-    let legacy = legacy.unwrap_or_else(|e| {
+    let mut legacy = legacy.unwrap_or_else(|e| {
         eprintln!("legacy stop itinerary query failed for {chateau_id}: {e}");
         Vec::new()
     });
+    legacy.extend(mapped.into_iter().filter_map(|(stop_row, metadata)| {
+        Some(StopItineraryMatch {
+            stop_row,
+            metadata: metadata?,
+        })
+    }));
     let native = native
         .unwrap_or_else(|e| {
             eprintln!("native v2 stop itinerary query failed for {chateau_id}: {e}");
@@ -989,7 +1051,7 @@ VALUES
             (Some(empty.as_slice()), 0),
         ] {
             let matches =
-                query_stop_itinerary_matches(&mut conn, &statement, "test", &stops, filter)
+                query_stop_itinerary_matches(&mut conn, &statement, "test", &stops, filter, &[])
                     .await
                     .unwrap();
             assert_eq!(matches.len(), expected_count);

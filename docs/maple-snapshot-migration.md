@@ -1,6 +1,6 @@
 # Immutable Maple snapshot migration
 
-This is phase one of the file-backed storage transition. PostgreSQL is still
+This is the shadow-export and indexed-read phase of the file-backed storage transition. PostgreSQL is still
 the authority for successful production attempts, and Maple still performs its
 existing ingestion. A shadow export after production assignment builds an
 immutable generation. No schema migration or destructive active-row deletion
@@ -30,10 +30,59 @@ This PR does not provide an object-store distributor or a distributed catalog.
 (including the final sentinel). Elias–Fano stores the sequence count, maximum,
 low-bit width, low bits, unary high bits and select checkpoints every 64
 entries. The trip directory is indexed by trip ID; an additional keyed table
-indexes itinerary IDs using Elias–Fano ordinal lists. Shared stop structures
+indexes itinerary IDs using Elias–Fano ordinal lists. `departure_starts.bin`
+indexes each itinerary by nondecreasing GTFS start seconds (Elias–Fano) and
+aligned little-endian u64 trip ordinals. The seek iterator performs binary
+lower-bound search on the encoded timestamp sequence and only decodes
+selected trip records. Equal times and >24-hour GTFS times are preserved.
+A static nearby request derives conservative inclusive start windows from
+each selected stop offset and all existing service-day anchors (local noon
+minus 12 hours). Realtime requests deliberately retain complete candidates.
+Shared stop structures
 and packed timing variations retain Maple v2's existing encoding.
 Château and feed-attempt provenance live in the manifest. Calendar weekdays
 use a seven-bit mask.
+
+New exports additionally write:
+
+| Object | Key / layout | Purpose |
+| --- | --- | --- |
+| `stop_columns.bin` | stop ID → packed stop-major columns | Native stop lookup, retaining repeated occurrences |
+| `structure_patterns.bin` | structure ID → timing index and itinerary ID | Join only matching timing variants |
+| `pattern_metadata.bin` | itinerary ID → metadata and route type | Exact-source route/direction/coach filters |
+| `legacy_patterns.bin` | itinerary ID → packed legacy rows | Legacy-only and dual-written patterns |
+| `legacy_stop_postings.bin` | stop ID → Elias–Fano pattern ordinals | Reverse lookup without an itinerary scan |
+| `directions.bin` | direction ID → rows | Direction-pattern lookup |
+| `stop_directions.bin` | stop ID → Elias–Fano direction ordinals | Reverse direction lookup and nearby selection |
+| `shapes.rtree` | packed STR R-tree | Bounding-box candidate queries |
+
+Earlier snapshots have none of these optional objects and fall back for those
+reads. Reimport to produce the new sections; never modify a published
+generation in place.
+
+### Shapes and LOOM
+
+`shapes.bin` is the canonical shape table, including source-independent
+geometry and route memberships. `shapes.rtree` has an eight-byte
+`MAPLERT1` magic, little-endian u64 node count and root ordinal (u64::MAX for
+an empty tree). Each 48-byte node contains four little-endian f64 coordinates
+(min x, min y, max x, max y), a u64 first ordinal, and a u64 child count.
+Leaves have zero children and point to shape ordinals; internal nodes point
+to contiguous child ranges. The root is last and fanout is at most 32.
+STR bulk loading sorts envelopes rather than geometries. Empty geometries
+are still present in the shape file, but absent from the tree. Use two
+envelopes for a dateline-crossing query.
+
+`ShapeSnapshot::open(feed, attempt, chateau, source_id)` pins one immutable
+generation. `rows()` yields one decoded shape at a time in shape ID order;
+`row(ordinal)` supports random access; `visit_intersecting(bounds, callback)`
+streams envelope candidates without materializing a result vector. A LOOM
+adapter can feed these rows to a graph builder, or serialize them to its
+input stream. Preserve the shape's route associations and exact feed/attempt
+identity. Spatial candidates require exact geometry refinement, and the
+caller applies mode and `allowed_spatial_query` policies. The tree does not
+replace PostGIS clipping, simplification, geography distances or MVT encoding
+yet. No LOOM executable integration or benchmark is included.
 
 Readers use read-only file-backed mmap without prefaulting or copying the
 mapped bytes to a Vec. The bounded weak mapping cache shares mappings across
@@ -72,13 +121,19 @@ files disappear from `lsof +L1` after in-flight requests finish.
   use the shared reader. Tile/spatial-geometry queries still use PostGIS.
 * Nearby and stop departure handlers use mapped trip/calendar reads where
   available. The trip-major v2 timing reader also has a file-backed path.
-  Stop-major lookup, station discovery, direction metadata, route/agency
-  lookup and final departure enumeration/sorting are still existing code.
+  Native stop-major and legacy stop/itinerary queries and direction rows now
+  resolve through mapped indexes, including nearby priority direction
+  selection. Station discovery, direction metadata, route/agency lookup and
+  final departure enumeration/sorting remain in existing code. Static nearby
+  start-time seeks use the new index; realtime and frequency-aware boards
+  retain complete candidate selection.
 * Aspen's principal trip-ID resolution, selected provider paths and shape
   trajectory lookup use the transition reader. Special short-name/block/
   substring matching, other SQL readers and realtime cache invalidation remain.
-* Gentian streams the mapped trip postings for an exact input attempt and
-  retains PostgreSQL for stops, timing/transfer and other compilation stages.
+* Gentian streams the mapped trip postings and reads native/legacy timings
+  one pattern at a time for an exact input attempt. It retains PostgreSQL for
+  stops, metadata, calendar/transfer and other compilation stages. The legacy
+  compiler fallback is preserved for incomplete chateau-scoped patterns.
   If a mapped source fails partway through enumeration, abort compilation
   rather than emit duplicate transports via a mid-stream retry.
 
@@ -99,8 +154,26 @@ bytes, import throughput, peak build RSS, per-process PSS/private dirty, query
 p50/p95/p99, and Gentian build time. Validate a retired generation while a
 reader still has it mapped.
 
-Next steps: native direct writing from ingestion, file-backed stop-major and
-direction/route/station indexes, stop-to-pattern seek/merge iterators, other
-SQL consumer migration, regional catalog/replication, and a separately reviewed
-per-source live-row retirement migration. Drop the old tables only after the
-migration audit and parity benchmarks pass.
+### Remaining retirement blockers (active source rows)
+
+| SQL data | Known remaining consumers / operations |
+| --- | --- |
+| Trips | Aspen route/name and provider-specific reconciliation; Birch block queries; Globeflower; Edelweiss SQL metadata |
+| Native/legacy timing | Gentian bus footpath pruning; Edelweiss SQL metadata; OSM ranking; Globeflower and provider-specific paths |
+| Calendar / exceptions | Gentian compilation and other direct readers, including Birch block API |
+| Directions / pattern metadata | Direction metadata and route membership queries, provider-specific matching, compiler metadata |
+| Shapes / stops / routes | PostGIS tile generation, spatial discovery, route hit testing, rail corridor processing, metadata dictionaries |
+
+The above is a deployment gate, not an allowlist. A complete transitive
+reader audit, parity checks (including corrupt or unavailable replicas),
+and verified replica readiness are required before deleting any active SQL
+rows. Never convert an unreadable retired generation into an empty result.
+Retired *non-production* attempts continue to use existing Maple cleanup.
+PostgreSQL DELETE still leaves dead tuples for vacuum; this phase does not
+claim immediate reclamation of existing heap or index disk space.
+
+Next steps: native direct ingestion writers, file-backed route/station
+indexes, realtime-correct departure merge iterators and frequency seeking,
+remaining SQL consumer migrations, regional catalog/replication, and a
+separately reviewed per-source live-row retirement migration. Drop the old
+tables only after the migration audit and parity benchmarks pass.
