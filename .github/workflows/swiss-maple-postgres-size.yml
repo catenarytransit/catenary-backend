@@ -1,0 +1,115 @@
+name: Swiss Maple PostgreSQL storage A/B
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/swiss-maple-postgres-size.yml'
+      - 'benchmarks/swiss_maple_postgres_size.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      PGPASSWORD: postgres
+      CC: gcc-14
+      CXX: g++-14
+      OSR_BUILD_JOBS: '2'
+      SKIP_PFAEDLE: '1'
+      ONLY_FEED_IDS: f-u0-switzerland
+      PYTHONUNBUFFERED: '1'
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 15
+    steps:
+      - name: Checkout exact revision without unused submodules
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v4
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: transitland-atlas
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: swiss-maple-size-gcc14
+          cache-on-failure: true
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14 build-essential binutils lld libtbb-dev protobuf-compiler libpq-dev libssl-dev pkg-config cmake ninja-build libcoinutils-dev coinor-libcbc-dev postgresql-client libboost-all-dev libzstd-dev liblz4-dev jq time
+          python -m pip install 'psycopg[binary]==3.2.3'
+          cargo install diesel_cli --no-default-features --features postgres --locked
+      - name: Build Maple once and download one Swiss GTFS snapshot
+        run: |
+          set -euo pipefail
+          python -m py_compile benchmarks/swiss_maple_postgres_size.py
+          mkdir -p benchmark-results
+          cargo build --release --locked --bin maple
+          sha256sum target/release/maple > benchmark-results/maple.sha256
+          python benchmarks/swiss_maple_postgres_size.py prepare
+      - name: Import both layouts into independent clean databases
+        run: |
+          set -euo pipefail
+          python -m http.server 8765 --bind 127.0.0.1 --directory temp/swiss-maple-size > benchmark-results/http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in {1..30}; do curl -fsI http://127.0.0.1:8765/switzerland.zip && break; sleep 1; done
+          curl -fsI http://127.0.0.1:8765/switzerland.zip
+          for variant in v1 v2; do
+            export DATABASE_URL="postgres://postgres:postgres@localhost:5432/maple_${variant}"
+            createdb -h localhost -U postgres "maple_${variant}"
+            export MAPLE_SYRUP_V2_CONFIG="$PWD/temp/swiss-maple-size/$variant.toml"
+            rm -rf temp/gtfs_zip temp/gtfs_uncompressed
+            mkdir -p temp/gtfs_zip temp/gtfs_uncompressed
+            cat > catenaryconfig.toml <<EOF
+          [maple]
+          transitland = "./transitland-atlas"
+          use_girolle = false
+          no_elastic = true
+          delete_before_ingest = false
+          threads_gtfs = 2
+          force_ingest_all = true
+          bypass_temp_delete = false
+          gtfs_zip_temp = "./temp/gtfs_zip"
+          gtfs_uncompressed_temp = "./temp/gtfs_uncompressed"
+          only_feed_ids = ["f-u0-switzerland"]
+
+          [postgres]
+          database_url = "$DATABASE_URL"
+          max_connections = 8
+          EOF
+            diesel migration run 2>&1 | tee "benchmark-results/$variant-migrations.log"
+            python benchmarks/swiss_maple_postgres_size.py snapshot "$variant" empty
+            /usr/bin/time -v -o "benchmark-results/$variant-time.txt" ./target/release/maple 2>&1 | tee "benchmark-results/$variant-maple.log"
+            expected=v1
+            if [[ "$variant" == v2 ]]; then expected='v2 only'; fi
+            grep -F "Itinerary timing storage for f-u0-switzerland: $expected" "benchmark-results/$variant-maple.log"
+            python benchmarks/swiss_maple_postgres_size.py snapshot "$variant" loaded
+          done
+      - name: Compare physical sizes and validate timetable parity
+        run: python benchmarks/swiss_maple_postgres_size.py report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swiss-maple-postgres-size
+          path: benchmark-results/
+          retention-days: 14
+          if-no-files-found: warn
