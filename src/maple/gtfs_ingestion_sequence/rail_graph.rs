@@ -10,8 +10,7 @@ const CUT_EPSILON: f64 = 0.5;
 // Spatial partition size in degrees; matching uses metric halos per section.
 const PARTITION_DEGREES: f64 = 0.5;
 const SECTION_LENGTH_M: f64 = 2_000.0;
-// Bounds are per connected overlap component, not per feed. A component that
-// exceeds either limit is emitted without partial geometric consolidation.
+// Each component has one bounded recovery attempt after isolating a hot path.
 const MAX_CUTS_PER_PATH: usize = 512;
 const MAX_COMPONENT_CUT_WORK: usize = 4_000_000;
 
@@ -499,10 +498,42 @@ fn equivalent(a: &Path, a0: f64, a1: f64, b: &Path, b0: f64, b1: f64, tolerance:
     if n > 100_000 {
         return false;
     }
-    (0..=n.max(1)).all(|i| {
-        let t = i as f64 / n.max(1) as f64;
+
+    if distance(a.point(a0), b.point(b0)) > tolerance
+        || distance(a.point(a1), b.point(b1)) > tolerance
+    {
+        return false;
+    }
+    // Preserve the cheap aligned case. For unequal sampling or accumulated
+    // mileage drift, require ordered coverage in both directions.
+    if (1..n).all(|i| {
+        let t = i as f64 / n as f64;
         distance(a.point(a0 + (a1 - a0) * t), b.point(b0 + (b1 - b0) * t)) <= tolerance
-    })
+    }) {
+        return true;
+    }
+    let covers = |src: &Path, start: f64, end: f64, dst: &Path, lo: f64, hi: f64| {
+        let sign = (hi - lo).signum();
+        let mut last = lo;
+        let max_step = 3.0 * (end - start).abs() / n as f64 + tolerance;
+        for i in 1..n {
+            let m = start + (end - start) * (i as f64 / n as f64);
+            let Some(p) = dst.nearest(
+                src.point(m), tolerance, lo.min(hi), lo.max(hi), Some(src.tangent(m)),
+            ) else {
+                return false;
+            };
+            let step = sign * (p.measure - last);
+            if step < -CUT_EPSILON || step > max_step {
+                return false;
+            }
+            if step > 0.0 {
+                last = p.measure;
+            }
+        }
+        (hi - last).abs() <= max_step
+    };
+    covers(a, a0, a1, b, b0, b1) && covers(b, b0, b1, a, a0, a1)
 }
 
 /// Find common, ordered runs of geometry, not just identical station pairs.
@@ -708,9 +739,7 @@ fn propagate_component(
     Ok(work)
 }
 
-// Discover overlap-connected components using adjacency lists. If closure
-// exceeds a budget, discard *all* cuts of that component, so no partially
-// aligned pieces can enter endpoint grouping. Other components still merge.
+// Roll back before retrying. Never group pieces from an incomplete closure.
 fn propagate_cuts(
     common: &mut Vec<Overlap>,
     paths: &[Path],
@@ -757,20 +786,51 @@ fn propagate_cuts(
         }
         // Keep overlap anchor insertion deterministic in original discovery order.
         overlaps.sort_unstable();
-        match propagate_component(
-            &members, &overlaps, &incident, common, paths, cuts, tolerance, max_cuts, max_work,
-        ) {
-            Ok(work) => total_work = total_work.saturating_add(work),
-            Err((work, reason)) => {
-                total_work = total_work.saturating_add(work);
-                fallback_paths += members.len();
-                eprintln!(
-                    "Rail graph cut propagation fallback: reason={reason} paths={} overlaps={} work={work}; retaining original edges",
-                    members.len(),
-                    overlaps.len()
-                );
-                for i in members {
-                    cuts[i].clear();
+        let seeds: Vec<_> = members.iter().map(|&i| cuts[i].clone()).collect();
+        for attempt in 0..2 {
+            match propagate_component(
+                &members, &overlaps, &incident, common, paths, cuts, tolerance, max_cuts, max_work,
+            ) {
+                Ok(work) => {
+                    total_work = total_work.saturating_add(work);
+                    break;
+                }
+                Err((work, reason)) => {
+                    total_work = total_work.saturating_add(work);
+                    if attempt == 1 || members.len() <= 2 || max_work == 0 {
+                        fallback_paths += members.len();
+                        for &i in &members {
+                            cuts[i].clear();
+                        }
+                        break;
+                    }
+                    // A cut overflow identifies the offending path directly.
+                    // For a work overflow remove the busiest adjacency list.
+                    let hot = *members.iter().max_by_key(|&&i| {
+                        (cuts[i].len() > max_cuts, incident[i].len(), cuts[i].len())
+                    }).unwrap();
+                    eprintln!("Rail graph isolating path {hot} after {reason}");
+                    for (&i, seed) in members.iter().zip(&seeds) {
+                        cuts[i].clone_from(seed);
+                        incident[i].retain(|&k| common[k].a != hot && common[k].b != hot);
+                    }
+                    cuts[hot].clear();
+                    fallback_paths += 1;
+                    overlaps.retain(|&k| common[k].a != hot && common[k].b != hot);
+                    members.retain(|&i| {
+                        if incident[i].is_empty() {
+                            if i != hot {
+                                cuts[i].clear();
+                                fallback_paths += 1;
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if overlaps.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -1240,6 +1300,42 @@ mod tests {
         }
     }
     #[test]
+    fn recover_other_overlap_after_cut_overflow() {
+        let paths: Vec<_> = (0..3)
+            .map(|_| Path::new(vec![[0., 0.], [0.01, 0.]]).unwrap())
+            .collect();
+        let l = paths[0].length();
+        let mut cuts = vec![vec![
+            Cut { measure: 0., endpoint: Endpoint::station("A") },
+            Cut { measure: l, endpoint: Endpoint::station("B") },
+        ]; 3];
+        let mut common = vec![
+            Overlap { a: 0, b: 1, a0: 50., a1: l, b0: 50., b1: l },
+            Overlap { a: 1, b: 2, a0: 0., a1: l, b0: 0., b1: l },
+        ];
+        propagate_cuts(&mut common, &paths, &mut cuts, 20., 2, 100);
+        assert!(cuts[0].is_empty());
+        assert_eq!(common.len(), 1);
+        assert_eq!((common[0].a, common[0].b), (1, 2));
+        assert_eq!((cuts[1].len(), cuts[2].len()), (2, 2));
+    }
+
+    #[test]
+    fn merge_tracks_with_accumulated_measure_drift() {
+        let mut points: Vec<_> = (0..=20)
+            .map(|i| [i as f64 * 0.0005, (i % 2) as f64 * 0.0003])
+            .collect();
+        points.push([0.03, 0.]);
+        let out = consolidate_routes(vec![
+            edge("local", "A", "B", points),
+            edge("express", "A", "B", vec![[0., 0.], [0.03, 0.]]),
+        ], 40.);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].routes.len(), 2);
+        assert_eq!(out[0].source_shape_ids.len(), 2);
+    }
+
+    #[test]
     fn propagation_budget_retains_original_edges_and_unrelated_merges() {
         let a = edge("a", "A", "B", vec![[0.0, 0.0], [0.01, 0.0]]);
         let b = edge("b", "A", "B", vec![[0.0, 0.0], [0.005, 0.0], [0.01, 0.0]]);
@@ -1494,7 +1590,7 @@ mod tests {
 }
 
 /// Contract compatible degree-two chains for rendering, not routing.
-/// Never interpolate, snap or bridge a gap. Keep source identity to preserve
+/// Allow small rail digitization offsets at a shared node. Keep source identity for
 /// source-specific filtering (e.g. UNGL) and exact route memberships.
 pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
     compact_corridors(input, route_type, false)
@@ -1502,6 +1598,25 @@ pub fn compact_map_corridors(input: Vec<Edge>, route_type: i16) -> Vec<Edge> {
 
 /// Display-only contraction may cross source shape boundaries; keep all provenance.
 pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) -> Vec<Edge> {
+    if route_type != 2 || std::env::var_os("MAPLE_BENCH_RAIL_VERTICES").is_none() {
+        return compact_with_limit(input, route_type, cross_source, 1024);
+    }
+    let candidate_input = input.clone();
+    let start = std::time::Instant::now();
+    let baseline = compact_with_limit(input, route_type, cross_source, 1024);
+    let baseline_us = start.elapsed().as_micros();
+    let start = std::time::Instant::now();
+    let candidate = compact_with_limit(candidate_input, route_type, cross_source, 4096);
+    let candidate_us = start.elapsed().as_micros();
+    let vertices = |v: &[Edge]| v.iter().map(|e| e.points.len()).sum::<usize>();
+    eprintln!(
+        "rail_vertex_ab cross_source={cross_source} rows_1024={} rows_4096={} vertices_1024={} vertices_4096={} us_1024={baseline_us} us_4096={candidate_us}",
+        baseline.len(), candidate.len(), vertices(&baseline), vertices(&candidate)
+    );
+    baseline
+}
+
+fn compact_with_limit(input: Vec<Edge>, route_type: i16, cross_source: bool, max_vertices: usize) -> Vec<Edge> {
     use std::collections::HashMap;
     let max_length = match (route_type, cross_source) {
         (2, true) => 100_000.0,
@@ -1509,7 +1624,7 @@ pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) 
         (0 | 5, _) => 3_000.0,
         _ => 5_000.0,
     };
-    const MAX_VERTICES: usize = 1024;
+
     let mut incidence: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
     for (i, e) in input.iter().enumerate() {
         incidence.entry(&e.from.node).or_default().push((i, 0));
@@ -1542,9 +1657,27 @@ pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) 
                 e.points.last().copied()
             }
         };
-        let pa = endpoint(ea, sa);
-        if pa.is_none() || pa != endpoint(eb, sb) {
+        let (Some(pa), Some(pb)) = (endpoint(ea, sa), endpoint(eb, sb)) else {
             continue;
+        };
+        if pa != pb {
+            let gap = distance(pa, pb);
+            if route_type != 2 || gap > 10.0 {
+                continue;
+            }
+            // Avoid swallowing short terminal segments or joining a turnback.
+            let inward = |e: &Edge, side: usize, p: Point| {
+                let index = if side == 0 { 1 } else { e.points.len().saturating_sub(2) };
+                e.points.get(index).map(|&q| delta(p, q))
+            };
+            let (Some(u), Some(v)) = (inward(ea, sa, pa), inward(eb, sb, pb)) else {
+                continue;
+            };
+            let lu = u[0].hypot(u[1]);
+            let lv = v[0].hypot(v[1]);
+            if lu.min(lv) < 2.0 * gap || u[0] * v[0] + u[1] * v[1] > -0.8 * lu * lv {
+                continue;
+            }
         }
         links[a][sa] = Some((b, sb));
         links[b][sb] = Some((a, sa));
@@ -1585,7 +1718,7 @@ pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool) 
                         .points
                         .len()
                         .saturating_add(edge.points.len().saturating_sub(1))
-                        > MAX_VERTICES
+                        > max_vertices
                 {
                     break;
                 }
@@ -1624,6 +1757,45 @@ mod corridor_compaction_tests {
             opaque: false,
         }
     }
+    #[test]
+    fn small_offsets_require_continuous_rail_at_the_same_node() {
+        let check = |x, y, mode| compact_map_corridors(vec![
+            edge("a", "b", 0., 0.01, "r"),
+            edge("b", "c", x, y, "r"),
+        ], mode).len();
+        assert_eq!(check(0.0101, 0.02, 2), 1);
+        assert_eq!(check(0.0101, 0.02, 0), 2);
+        assert_eq!(check(0.0102, 0.02, 2), 2);
+        assert_eq!(check(0.0101, 0.005, 2), 2);
+    }
+
+    #[test]
+    fn benchmark_rail_vertex_caps() {
+        let mut input = Vec::new();
+        for i in 0..128 {
+            let mut part = edge(&i.to_string(), &(i + 1).to_string(), 0., 0., "r");
+            part.points = (0..=200)
+                .map(|j| [(i * 200 + j) as f64 * 0.00001, 51.])
+                .collect();
+            input.push(part);
+        }
+        let total = input.iter().map(Edge::length).sum::<f64>();
+        for cap in [1024, 4096] {
+            let mut times = Vec::new();
+            for _ in 0..11 {
+                let data = input.clone();
+                let start = std::time::Instant::now();
+                let output = compact_with_limit(data, 2, true, cap);
+                times.push(start.elapsed().as_nanos());
+                assert_eq!(output.len(), if cap == 1024 { 26 } else { 7 });
+                assert!(output.iter().all(|e| e.points.len() <= cap));
+                assert!((output.iter().map(Edge::length).sum::<f64>() - total).abs() < 0.001);
+            }
+            times.sort_unstable();
+            eprintln!("rail cap={cap} median_ns={}", times[5]);
+        }
+    }
+
     #[test]
     fn joins_reversed_edges_without_changing_coordinates() {
         let result = compact_map_corridors(

@@ -1,0 +1,100 @@
+name: SNCB vertex comparison
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sncb-vertices.yml'
+      - 'benchmarks/sncb_*'
+      - 'src/maple/gtfs_ingestion_sequence/rail_graph.rs'
+  workflow_dispatch:
+concurrency:
+  group: sncb-vertices-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      db:
+        image: postgis/postgis:16-3.5
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    steps:
+      - name: Fetch pinned revisions and one SNCB archive
+        env:
+          MAIN: ${{ github.event.pull_request.base.sha || 'main' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir results
+          echo "$MAIN $HEAD" | tee results/revisions.txt
+          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY"
+          for file in sncb_vertices.py sncb_graph.rs; do
+            curl -fsSL --retry 3 "$base/$HEAD/benchmarks/$file" -o "$file"
+          done
+          graph=src/maple/gtfs_ingestion_sequence/rail_graph.rs
+          curl -fsSL --retry 3 "$base/$MAIN/$graph" -o main.rs
+          curl -fsSL --retry 3 "$base/$HEAD/$graph" -o pr.rs
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/catenarytransit/catenary-atlas/main/feeds/sncb.dmfr.json -o atlas.json
+          url=$(jq -er '.feeds[]|select(.id=="f-sncb")|.urls.static_current' atlas.json)
+          curl -fsSL --retry 4 "$url" -o sncb.zip
+          sha256sum sncb.zip | tee results/feed.txt
+          python3 -m venv venv
+          venv/bin/pip install -q 'psycopg[binary]>=3.2,<4'
+          venv/bin/python -u sncb_vertices.py prepare
+      - name: Compare both graph revisions
+        run: |
+          set -euo pipefail
+          cargo new --edition 2024 graph
+          cp sncb_graph.rs graph/src/main.rs
+          printf 'blake3="1"\nrstar="0.12"\nserde_json="1"\n' >> graph/Cargo.toml
+          # Isolate the three changes without modifying the checkout.
+          python3 - <<'PY'
+          from pathlib import Path
+          base, pr = (Path(f"{v}.rs").read_text() for v in ("main", "pr"))
+          def splice(source, donor, fn):
+              marker = "fn " + fn + "("
+              def region(s):
+                  start = s.index(marker)
+                  return s[start:s.index("\n}", start)+2]
+              return source.replace(region(source), region(donor))
+          Path("projection.rs").write_text(splice(base, pr, "equivalent"))
+          Path("recovery.rs").write_text(splice(base, pr, "propagate_cuts"))
+          Path("strict.rs").write_text(splice(pr, base, "compact_corridors").replace(
+              "fn compact_with_limit(", "fn unused_limit("))
+          PY
+          for variant in main pr projection recovery strict; do
+            src=graph/src/rail_graph.rs
+            cp "$variant.rs" "$src"
+            # Parameterize the existing limit only in the temporary baseline.
+            if grep -q 'const MAX_VERTICES: usize = 1024;' "$src"; then
+              sed -i 's/pub fn compact_corridors(input: Vec<Edge>, route_type: i16, cross_source: bool)/fn compact_with_limit(input: Vec<Edge>, route_type: i16, cross_source: bool, max_vertices: usize)/; /const MAX_VERTICES: usize = 1024;/d; s/> MAX_VERTICES/> max_vertices/' "$src"
+              echo 'pub fn compact_corridors(e:Vec<Edge>,r:i16,c:bool)->Vec<Edge>{ compact_with_limit(e,r,c,1024) }' >> "$src"
+            fi
+            echo 'pub fn bench_compact(e:Vec<Edge>,cap:usize)->Vec<Edge>{ compact_with_limit(e,2,true,cap) }' >> "$src"
+            cargo build --manifest-path graph/Cargo.toml --release
+            graph/target/release/graph < input 2> "results/$variant.log" || { tail "results/$variant.log"; exit 1; }
+            echo "Graph variant $variant"
+            tail "results/$variant.log"
+            python3 - <<'PY'
+          import json, collections
+          rows = [json.loads(line) for line in open("1024.jsonl")]
+          print("compacted", len(rows), round(sum(r[8] for r in rows)/1000,3),
+                  "km, max vertices", max(len(r[9]) for r in rows),
+                  "length bins <10m, <100m, <1km, >=1km",
+                  sorted(collections.Counter(sum(r[8]>=n for n in (10,100,1000)) for r in rows).items()))
+          PY
+            for cap in 1024 4096; do mv "$cap.jsonl" "$variant$cap.jsonl"; done
+          done
+      - name: Encode and measure rail tiles
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: venv/bin/python -u sncb_vertices.py report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sncb-vertex-results
+          path: results/
