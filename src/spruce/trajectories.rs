@@ -396,6 +396,15 @@ pub async fn get_single_chateau_trajectories(
                                         }
                                     }
 
+                                    crate::national_rail_labels::apply_trajectory_label(
+                                        &traj.chateau_id,
+                                        traj.route_type,
+                                        traj.route_id.as_deref(),
+                                        &mut traj.route_short_name,
+                                        traj.route_long_name.as_deref(),
+                                        &mut traj.display_name,
+                                    );
+
                                     TrajectoryWrapper {
                                         source: "trajectory".to_string(),
                                         timestamp: now_ms,
@@ -714,6 +723,15 @@ pub async fn get_trajectories(
                                                     pt[1] = format_coordinate_precise(pt[1], zoom);
                                                 }
                                             }
+
+                                            crate::national_rail_labels::apply_trajectory_label(
+                                                &traj.chateau_id,
+                                                traj.route_type,
+                                                traj.route_id.as_deref(),
+                                                &mut traj.route_short_name,
+                                                traj.route_long_name.as_deref(),
+                                                &mut traj.display_name,
+                                            );
 
                                             TrajectoryWrapper {
                                                 source: "trajectory".to_string(),
