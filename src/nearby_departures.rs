@@ -1628,17 +1628,22 @@ async fn fetch_chateau_data(
 
     // A. Fetch Direction & Itinerary Meta
     let direction_rows_list: Vec<NearbyDirectionRow> =
-        load_pattern_batches(&final_stop_ids, &query_slots, |stop_batch| async {
-            indexed_nearby_direction_rows(
-                &pool,
-                direction_storage,
-                &chateau,
-                &stop_batch,
-                &sql_timings,
-                request_started,
-                "direction_rows",
-            )
-            .await
+        load_pattern_batches(&final_stop_ids, &query_slots, |stop_batch| {
+            let pool = &pool;
+            let chateau = &chateau;
+            let sql_timings = &sql_timings;
+            async move {
+                indexed_nearby_direction_rows(
+                    pool,
+                    direction_storage,
+                    chateau,
+                    &stop_batch,
+                    sql_timings,
+                    request_started,
+                    "direction_rows",
+                )
+                .await
+            }
         })
         .await
         .unwrap_or_default();
