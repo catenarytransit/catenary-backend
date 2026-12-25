@@ -307,7 +307,13 @@ async fn load_route_metadata(
     let mut result = AHashMap::with_capacity(requested_ids.len());
     for (id, short_name, long_name, color, text_color, route_type, agency_id) in rows {
         result.entry(id).or_insert(AspenisedVehicleRouteCache {
-            route_short_name: short_name,
+            route_short_name: crate::national_rail_labels::operator_label(
+                chateau_id,
+                i32::from(route_type),
+                agency_id.as_deref(),
+            )
+            .map(str::to_owned)
+            .or(short_name),
             route_long_name: long_name,
             route_colour: color,
             route_text_colour: text_color,
