@@ -630,16 +630,12 @@ async fn resolve_train_requests(
     let mut conn = conn_pool.get().await?;
 
     if !unresolved_trip_ids.is_empty() {
-        let compressed_trips = CompressedTrip::query()
-            .filter(
-                catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(SWITZERLAND_CHATEAU_ID),
-            )
-            .filter(
-                catenary::schema::gtfs::trips_compressed::dsl::trip_id.eq_any(&unresolved_trip_ids),
-            )
-            .select(CompressedTrip::as_select())
-            .load::<CompressedTrip>(&mut conn)
-            .await?;
+        let compressed_trips = catenary::maple_store::load_trips_by_id(
+            &mut conn,
+            SWITZERLAND_CHATEAU_ID,
+            &unresolved_trip_ids,
+        )
+        .await?;
 
         let route_ids = compressed_trips
             .iter()

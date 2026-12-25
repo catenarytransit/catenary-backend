@@ -865,13 +865,13 @@ pub async fn get_rt_of_route(
         }
     }
 
-    let trips = catenary::models::CompressedTrip::query()
-        .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::trips_compressed::dsl::trip_id.eq_any(&trip_ids_to_lookup))
-        .select(catenary::models::CompressedTrip::as_select())
-        .load(conn)
-        .await
-        .unwrap();
+    let trips = catenary::maple_store::load_trips_by_id(
+        conn,
+        &query.chateau,
+        &trip_ids_to_lookup.iter().collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
 
     let mut trips_table = AHashMap::new();
 

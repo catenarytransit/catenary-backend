@@ -1,0 +1,667 @@
+use super::{Manifest, POSTINGS, SHAPES, TRIPS, elias_fano::EliasFano, sources, table};
+use crate::models::{CompressedTrip, Shape};
+use crate::schema::gtfs::{shapes as sh, trips_compressed as tc};
+use compact_str::CompactString;
+use diesel::prelude::*;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, io, path::Path};
+
+// Feed/attempt/chateau and the row key are stored once in the manifest or
+// record directory instead of repeating them in every row payload.
+#[derive(Deserialize, Serialize)]
+pub(super) struct TripPayload {
+    service_id: CompactString,
+    trip_short_name: Option<CompactString>,
+    direction_id: Option<bool>,
+    block_id: Option<String>,
+    wheelchair_accessible: i16,
+    bikes_allowed: i16,
+    frequencies: Option<Vec<u8>>,
+    has_frequencies: bool,
+    pub(super) itinerary_pattern_id: String,
+    route_id: String,
+    start_time: u32,
+}
+impl From<CompressedTrip> for TripPayload {
+    fn from(t: CompressedTrip) -> Self {
+        Self {
+            service_id: t.service_id,
+            trip_short_name: t.trip_short_name,
+            direction_id: t.direction_id,
+            block_id: t.block_id,
+            wheelchair_accessible: t.wheelchair_accessible,
+            bikes_allowed: t.bikes_allowed,
+            frequencies: t.frequencies,
+            has_frequencies: t.has_frequencies,
+            itinerary_pattern_id: t.itinerary_pattern_id,
+            route_id: t.route_id,
+            start_time: t.start_time,
+        }
+    }
+}
+impl TripPayload {
+    fn to_row(self, key: &str, chateau: &str) -> CompressedTrip {
+        CompressedTrip {
+            trip_id: key.to_owned(),
+            chateau: chateau.to_owned(),
+            service_id: self.service_id,
+            trip_short_name: self.trip_short_name,
+            direction_id: self.direction_id,
+            block_id: self.block_id,
+            wheelchair_accessible: self.wheelchair_accessible,
+            bikes_allowed: self.bikes_allowed,
+            frequencies: self.frequencies,
+            has_frequencies: self.has_frequencies,
+            itinerary_pattern_id: self.itinerary_pattern_id,
+            route_id: self.route_id,
+            start_time: self.start_time,
+        }
+    }
+}
+#[derive(Deserialize, Serialize)]
+pub(super) struct ShapePayload {
+    srid: Option<u32>,
+    points: Vec<(f64, f64, Option<u32>)>,
+    color: Option<String>,
+    routes: Option<Vec<Option<String>>>,
+    route_type: i16,
+    route_label: Option<String>,
+    // serde_json::Value requires deserialize_any, unsupported by bincode.
+    route_label_translations_json: Option<String>,
+    text_color: Option<String>,
+    allowed_spatial_query: bool,
+    stop_to_stop_generated: Option<bool>,
+    rail_segmented: bool,
+}
+impl From<Shape> for ShapePayload {
+    fn from(s: Shape) -> Self {
+        Self {
+            srid: s.linestring.srid,
+            points: s
+                .linestring
+                .points
+                .into_iter()
+                .map(|p| (p.x, p.y, p.srid))
+                .collect(),
+            color: s.color,
+            routes: s.routes,
+            route_type: s.route_type,
+            route_label: s.route_label,
+            route_label_translations_json: s.route_label_translations.map(|v| v.to_string()),
+            text_color: s.text_color,
+            allowed_spatial_query: s.allowed_spatial_query,
+            stop_to_stop_generated: s.stop_to_stop_generated,
+            rail_segmented: s.rail_segmented,
+        }
+    }
+}
+impl ShapePayload {
+    fn to_row(self, key: &str, m: &Manifest) -> io::Result<Shape> {
+        use postgis_diesel::types::{LineString, Point};
+        Ok(Shape {
+            onestop_feed_id: m.feed.clone(),
+            attempt_id: m.attempt.clone(),
+            chateau: m.chateau.clone(),
+            shape_id: key.to_owned(),
+            linestring: LineString {
+                srid: self.srid,
+                points: self
+                    .points
+                    .into_iter()
+                    .map(|(x, y, srid)| Point { x, y, srid })
+                    .collect(),
+            },
+            color: self.color,
+            routes: self.routes,
+            route_type: self.route_type,
+            route_label: self.route_label,
+            route_label_translations: self
+                .route_label_translations_json
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(io::Error::other)?,
+            text_color: self.text_color,
+            allowed_spatial_query: self.allowed_spatial_query,
+            stop_to_stop_generated: self.stop_to_stop_generated,
+            rail_segmented: self.rail_segmented,
+        })
+    }
+}
+pub(super) fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(io::Error::other)
+}
+pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    let (value, n) = bincode::serde::decode_from_slice(
+        bytes,
+        bincode::config::standard().with_limit::<268435456>(),
+    )
+    .map_err(io::Error::other)?;
+    if n != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing Maple record bytes",
+        ));
+    }
+    Ok(value)
+}
+fn read_trips(
+    m: &Manifest,
+    dir: &Path,
+    ids: &[&str],
+    by_pattern: bool,
+) -> io::Result<Vec<CompressedTrip>> {
+    let trips = super::open_table(&m, &dir, TRIPS)?;
+    if trips.len() as u64 != m.trips {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trip count mismatch",
+        ));
+    }
+    let mut out = Vec::new();
+    if by_pattern {
+        let postings = super::open_table(&m, &dir, POSTINGS)?;
+        for key in ids {
+            if let Some(data) = postings.get(key)? {
+                let ef = EliasFano::open(data)?;
+                for i in 0..ef.len() {
+                    let ordinal = usize::try_from(ef.get(i)?).map_err(io::Error::other)?;
+                    let (trip_id, bytes) = trips.record(ordinal)?;
+                    let payload: TripPayload = decode(bytes)?;
+                    if payload.itinerary_pattern_id != *key {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "posting points to wrong itinerary",
+                        ));
+                    }
+                    out.push(payload.to_row(trip_id, &m.chateau));
+                }
+            }
+        }
+    } else {
+        for key in ids {
+            if let Some(data) = trips.get(key)? {
+                let payload: TripPayload = decode(data)?;
+                out.push(payload.to_row(key, &m.chateau));
+            }
+        }
+    }
+    Ok(out)
+}
+async fn load_trips(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+    by_pattern: bool,
+    route_ids: Option<&[CompactString]>,
+    services: Option<&BTreeSet<CompactString>>,
+) -> QueryResult<Vec<CompressedTrip>> {
+    let ids: Vec<_> = ids
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut covered = Vec::new();
+    for (m, dir) in sources(conn, chateau).await? {
+        match read_trips(&m, &dir, &ids, by_pattern) {
+            Ok(rows) => {
+                covered.push(m.source_id);
+                out.extend(rows);
+            }
+            Err(e) => {
+                tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple trip snapshot unavailable; retaining PostgreSQL fallback")
+            }
+        }
+    }
+    // Source exclusion is per attempt, never per public trip ID. Overlapping
+    // GTFS feeds and retained service-date attempts remain distinct.
+    let mut query = CompressedTrip::query()
+        .filter(tc::chateau.eq(chateau))
+        .into_boxed();
+    if by_pattern {
+        query = query.filter(tc::itinerary_pattern_id.eq_any(&ids));
+    } else {
+        query = query.filter(tc::trip_id.eq_any(&ids));
+    }
+    if !covered.is_empty() {
+        query = query.filter(tc::source_id.ne_all(&covered));
+    }
+    if let Some(routes) = route_ids {
+        query = query.filter(tc::route_id.eq_any(routes));
+    }
+    if let Some(services) = services {
+        query = query.filter(tc::service_id.eq_any(services.iter().collect::<Vec<_>>()));
+    }
+    out.retain(|t| {
+        route_ids.is_none_or(|r| r.iter().any(|id| id.as_str() == t.route_id))
+            && services.is_none_or(|s| s.contains(&t.service_id))
+    });
+    out.extend(
+        query
+            .select(CompressedTrip::as_select())
+            .load::<CompressedTrip>(conn)
+            .await?,
+    );
+    Ok(out)
+}
+pub async fn load_trips_by_id(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+) -> QueryResult<Vec<CompressedTrip>> {
+    load_trips(conn, chateau, ids, false, None, None).await
+}
+pub async fn load_trips_by_pattern(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+    route_ids: Option<&[CompactString]>,
+    services: Option<&BTreeSet<CompactString>>,
+) -> QueryResult<Vec<CompressedTrip>> {
+    load_trips(conn, chateau, ids, true, route_ids, services).await
+}
+pub async fn load_shapes(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+) -> QueryResult<Vec<Shape>> {
+    let ids: Vec<_> = ids
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut covered = Vec::new();
+    for (m, dir) in sources(conn, chateau).await? {
+        let result = (|| -> io::Result<Vec<Shape>> {
+            let shapes = super::open_table(&m, &dir, SHAPES)?;
+            if shapes.len() as u64 != m.shapes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "shape count mismatch",
+                ));
+            }
+            let mut rows = Vec::new();
+            for key in &ids {
+                if let Some(bytes) = shapes.get(key)? {
+                    let payload: ShapePayload = decode(bytes)?;
+                    rows.push(payload.to_row(key, &m)?);
+                }
+            }
+            Ok(rows)
+        })();
+        match result {
+            Ok(rows) => {
+                out.extend(rows);
+                covered.push((m.feed, m.attempt));
+            }
+            Err(e) => {
+                tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple shape snapshot unavailable; retaining PostgreSQL fallback")
+            }
+        }
+    }
+    let mut query = sh::table
+        .filter(sh::chateau.eq(chateau))
+        .filter(sh::shape_id.eq_any(&ids))
+        .into_boxed();
+    for (feed, attempt) in &covered {
+        query = query.filter(sh::onestop_feed_id.ne(feed).or(sh::attempt_id.ne(attempt)));
+    }
+    out.extend(query.select(Shape::as_select()).load::<Shape>(conn).await?);
+    Ok(out)
+}
+
+/// One physical source, streamed in itinerary/GTFS trip order for Gentian.
+/// The build aborts on a corrupt record after iteration starts; it must never
+/// switch to SQL halfway through and duplicate an already emitted transport.
+pub struct TripSnapshot {
+    manifest: Manifest,
+    trips: std::sync::Arc<table::Table>,
+    postings: std::sync::Arc<table::Table>,
+}
+impl TripSnapshot {
+    pub fn open(feed: &str, attempt: &str, chateau: &str, source_id: i32) -> Option<Self> {
+        let root = super::root()?;
+        let dir = super::attempt_dir(&root, feed, attempt);
+        let m = super::read_manifest(&dir).ok()?;
+        if m.version != super::FORMAT
+            || m.feed != feed
+            || m.attempt != attempt
+            || m.chateau != chateau
+            || m.source_id != source_id
+        {
+            return None;
+        }
+        let trips = super::open_table(&m, &dir, TRIPS).ok()?;
+        let postings = super::open_table(&m, &dir, POSTINGS).ok()?;
+        if trips.len() as u64 != m.trips {
+            return None;
+        }
+        Some(Self {
+            manifest: m,
+            trips,
+            postings,
+        })
+    }
+    pub fn visit(
+        &self,
+        mut f: impl FnMut(CompressedTrip) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut count = 0u64;
+        for i in 0..self.postings.len() {
+            let (pattern, bytes) = self.postings.record(i)?;
+            let ef = EliasFano::open(bytes)?;
+            for j in 0..ef.len() {
+                let (trip_id, bytes) = self.trips.record(usize::try_from(ef.get(j)?)?)?;
+                let payload: TripPayload = decode(bytes)?;
+                anyhow::ensure!(
+                    payload.itinerary_pattern_id == pattern,
+                    "invalid Maple itinerary posting"
+                );
+                f(payload.to_row(trip_id, &self.manifest.chateau))?;
+                count += 1;
+            }
+        }
+        anyhow::ensure!(
+            count == self.manifest.trips,
+            "incomplete Maple trip posting index"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct CalendarPayload {
+    weekdays: u8,
+    start: String,
+    end: String,
+}
+impl From<crate::models::Calendar> for CalendarPayload {
+    fn from(c: crate::models::Calendar) -> Self {
+        let weekdays = [
+            c.monday,
+            c.tuesday,
+            c.wednesday,
+            c.thursday,
+            c.friday,
+            c.saturday,
+            c.sunday,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0u8, |mask, (i, v)| mask | (u8::from(v) << i));
+        Self {
+            weekdays,
+            start: c.gtfs_start_date.to_string(),
+            end: c.gtfs_end_date.to_string(),
+        }
+    }
+}
+impl CalendarPayload {
+    fn to_row(self, key: &str, m: &Manifest) -> io::Result<crate::models::Calendar> {
+        let day = |i: u8| self.weekdays & (1 << i) != 0;
+        Ok(crate::models::Calendar {
+            onestop_feed_id: m.feed.clone(),
+            attempt_id: m.attempt.clone(),
+            chateau: m.chateau.clone(),
+            service_id: key.to_owned(),
+            monday: day(0),
+            tuesday: day(1),
+            wednesday: day(2),
+            thursday: day(3),
+            friday: day(4),
+            saturday: day(5),
+            sunday: day(6),
+            gtfs_start_date: self.start.parse().map_err(io::Error::other)?,
+            gtfs_end_date: self.end.parse().map_err(io::Error::other)?,
+        })
+    }
+}
+pub(super) type DatePayload = Vec<(String, i16)>;
+
+pub async fn load_calendars(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+) -> QueryResult<Vec<crate::models::Calendar>> {
+    use crate::{models::Calendar, schema::gtfs::calendar as c};
+    let ids: Vec<_> = ids
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut covered = Vec::new();
+    for (m, dir) in sources(conn, chateau).await? {
+        let result = (|| -> io::Result<Vec<Calendar>> {
+            let table = super::open_table(&m, &dir, super::CALENDARS)?;
+            if table.len() as u64 != m.calendars {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "calendar count mismatch",
+                ));
+            }
+            let mut rows = Vec::new();
+            for key in &ids {
+                if let Some(bytes) = table.get(key)? {
+                    let payload: CalendarPayload = decode(bytes)?;
+                    rows.push(payload.to_row(key, &m)?);
+                }
+            }
+            Ok(rows)
+        })();
+        match result {
+            Ok(rows) => {
+                out.extend(rows);
+                covered.push((m.feed, m.attempt));
+            }
+            Err(e) => {
+                tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple calendar unavailable; retaining PostgreSQL fallback")
+            }
+        }
+    }
+    let mut query = c::table
+        .filter(c::chateau.eq(chateau))
+        .filter(c::service_id.eq_any(&ids))
+        .into_boxed();
+    for (feed, attempt) in &covered {
+        query = query.filter(c::onestop_feed_id.ne(feed).or(c::attempt_id.ne(attempt)));
+    }
+    out.extend(
+        query
+            .select(Calendar::as_select())
+            .load::<Calendar>(conn)
+            .await?,
+    );
+    Ok(out)
+}
+pub async fn load_calendar_dates(
+    conn: &mut AsyncPgConnection,
+    chateau: &str,
+    ids: &[impl AsRef<str>],
+    window: Option<(jiff::civil::Date, jiff::civil::Date)>,
+) -> QueryResult<Vec<crate::models::CalendarDate>> {
+    use crate::{models::CalendarDate, schema::gtfs::calendar_dates as c};
+    let ids: Vec<_> = ids
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut covered = Vec::new();
+    for (m, dir) in sources(conn, chateau).await? {
+        let result = (|| -> io::Result<Vec<CalendarDate>> {
+            let table = super::open_table(&m, &dir, super::DATES)?;
+            if table.len() as u64 != m.date_services {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "calendar dates count mismatch",
+                ));
+            }
+            let mut rows = Vec::new();
+            for key in &ids {
+                if let Some(bytes) = table.get(key)? {
+                    let payload: DatePayload = decode(bytes)?;
+                    for (date, exception_type) in payload {
+                        let gtfs_date = date.parse().map_err(io::Error::other)?;
+                        if window.is_some_and(|(start, end)| gtfs_date < start || gtfs_date > end) {
+                            continue;
+                        }
+                        rows.push(CalendarDate {
+                            onestop_feed_id: m.feed.clone(),
+                            attempt_id: m.attempt.clone(),
+                            chateau: m.chateau.clone(),
+                            service_id: (*key).to_owned(),
+                            gtfs_date,
+                            exception_type,
+                        });
+                    }
+                }
+            }
+            Ok(rows)
+        })();
+        match result {
+            Ok(rows) => {
+                out.extend(rows);
+                covered.push((m.feed, m.attempt));
+            }
+            Err(e) => {
+                tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple calendar dates unavailable; retaining PostgreSQL fallback")
+            }
+        }
+    }
+    let mut query = c::table
+        .filter(c::chateau.eq(chateau))
+        .filter(c::service_id.eq_any(&ids))
+        .into_boxed();
+    for (feed, attempt) in &covered {
+        query = query.filter(c::onestop_feed_id.ne(feed).or(c::attempt_id.ne(attempt)));
+    }
+    if let Some((start, end)) = window {
+        query = query
+            .filter(c::gtfs_date.ge(start))
+            .filter(c::gtfs_date.le(end));
+    }
+    out.extend(
+        query
+            .select(CalendarDate::as_select())
+            .load::<CalendarDate>(conn)
+            .await?,
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maple_store::{FORMAT, elias_fano, table::Writer};
+
+    fn manifest(trips: u64, shapes: u64) -> Manifest {
+        Manifest {
+            version: FORMAT,
+            source_id: 42,
+            feed: "example-feed".into(),
+            attempt: "old".into(),
+            chateau: "example".into(),
+            trips,
+            shapes,
+            calendars: 0,
+            date_services: 0,
+            timings: 0,
+            structures: 0,
+            objects: Default::default(),
+        }
+    }
+    fn trip(id: &str, pattern: &str, time: u32) -> CompressedTrip {
+        CompressedTrip {
+            trip_id: id.into(),
+            service_id: "weekday".into(),
+            trip_short_name: Some("103".into()),
+            direction_id: Some(true),
+            block_id: Some("block".into()),
+            wheelchair_accessible: 1,
+            bikes_allowed: 2,
+            chateau: "example".into(),
+            frequencies: Some(vec![1, 2, 3]),
+            has_frequencies: true,
+            itinerary_pattern_id: pattern.into(),
+            route_id: "route".into(),
+            start_time: time,
+        }
+    }
+    #[test]
+    fn trip_postings_preserve_identity_and_after_midnight_times() {
+        let dir = std::env::temp_dir().join(format!("maple-records-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut writer = Writer::new(&dir.join(TRIPS)).unwrap();
+        for (id, pattern, time) in [("a", "p", 90000), ("b", "q", 123), ("c", "p", 96000)] {
+            writer
+                .push(
+                    id,
+                    &encode(&TripPayload::from(trip(id, pattern, time))).unwrap(),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let mut writer = Writer::new(&dir.join(POSTINGS)).unwrap();
+        writer
+            .push("p", &elias_fano::encode(&[0, 2]).unwrap())
+            .unwrap();
+        writer
+            .push("q", &elias_fano::encode(&[1]).unwrap())
+            .unwrap();
+        writer.finish().unwrap();
+        let m = manifest(3, 0);
+        let rows = read_trips(&m, &dir, &["missing", "p"], true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].trip_id, "a");
+        assert_eq!(rows[1].start_time, 96000);
+        let direct = read_trips(&m, &dir, &["b"], false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&direct[0]).unwrap(),
+            serde_json::to_value(trip("b", "q", 123)).unwrap()
+        );
+        assert!(read_trips(&manifest(4, 0), &dir, &["a"], false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn calendar_weekday_round_trip() {
+        let original = crate::models::Calendar {
+            onestop_feed_id: "example-feed".into(),
+            attempt_id: "old".into(),
+            chateau: "example".into(),
+            service_id: "weekday".into(),
+            monday: true,
+            tuesday: false,
+            wednesday: true,
+            thursday: false,
+            friday: true,
+            saturday: false,
+            sunday: true,
+            gtfs_start_date: "2026-12-01".parse().unwrap(),
+            gtfs_end_date: "2027-01-01".parse().unwrap(),
+        };
+        let payload = CalendarPayload::from(original.clone());
+        let encoded = encode(&payload).unwrap();
+        let decoded: CalendarPayload = decode(&encoded).unwrap();
+        let row = decoded.to_row("weekday", &manifest(0, 0)).unwrap();
+        assert_eq!(format!("{row:?}"), format!("{original:?}"));
+    }
+}

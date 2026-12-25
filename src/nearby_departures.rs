@@ -1863,31 +1863,39 @@ async fn fetch_chateau_data(
 
     // Query only itineraries that actually serve these stops. The existing
     // (chateau, itinerary_pattern_id) index supports each batch directly.
-    let trips_compressed_result: Vec<crate::models::CompressedTrip> = load_pattern_batches(
-        &actual_itinerary_ids,
-        &query_slots,
-        |itinerary_batch| async {
-            timed_nearby_sql!(
-                sql_timings,
-                request_started,
-                &chateau,
-                "compressed_trips",
-                itinerary_batch.len(),
-                pool,
-                crate::models::CompressedTrip::query()
-                    .filter(crate::schema::gtfs::trips_compressed::chateau.eq(&chateau))
-                    .filter(crate::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
-                    .filter(
-                        crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                            .eq_any(itinerary_batch),
-                    )
-                    .select(crate::models::CompressedTrip::as_select()),
-                crate::models::CompressedTrip
-            )
-        },
-    )
-    .await
-    .unwrap_or_default();
+    let trips_compressed_result: Vec<crate::models::CompressedTrip> =
+        load_pattern_batches(&actual_itinerary_ids, &query_slots, |itinerary_batch| {
+            let pool = &pool;
+            let chateau = &chateau;
+            let route_ids = &route_ids;
+            let sql_timings = &sql_timings;
+            async move {
+                let checkout_started = Instant::now();
+                let mut conn = pool.get().await.unwrap();
+                let started = Instant::now();
+                let result = crate::maple_store::load_trips_by_pattern(
+                    &mut conn,
+                    chateau,
+                    &itinerary_batch,
+                    Some(route_ids),
+                    None,
+                )
+                .await;
+                record_sql_timing(
+                    sql_timings,
+                    request_started,
+                    Some(chateau.to_owned()),
+                    "compressed_trips",
+                    itinerary_batch.len(),
+                    checkout_started,
+                    started,
+                    &result,
+                );
+                result
+            }
+        })
+        .await
+        .unwrap_or_default();
 
     // println!(
     //     "V3_OPT: Fetch for {} took {}ms. Found {} trips (filtered by {} itins).",
@@ -1919,40 +1927,48 @@ async fn fetch_chateau_data(
         let sql_timings_calendar_dates = sql_timings.clone();
         tokio::join!(
             async move {
-                timed_nearby_sql!(
-                    sql_timings_calendar,
+                let checkout_started = Instant::now();
+                let mut conn = pool_cal1.get().await.unwrap();
+                let started = Instant::now();
+                let result =
+                    crate::maple_store::load_calendars(&mut conn, &chateau_cal1, &s_ids1).await;
+                record_sql_timing(
+                    &sql_timings_calendar,
                     request_started,
-                    &chateau_cal1,
+                    Some(chateau_cal1),
                     "calendar",
                     s_ids1.len(),
-                    pool_cal1,
-                    crate::schema::gtfs::calendar::dsl::calendar
-                        .filter(crate::schema::gtfs::calendar::chateau.eq(chateau_cal1))
-                        .filter(crate::schema::gtfs::calendar::service_id.eq_any(&s_ids1))
-                        .select(crate::models::Calendar::as_select()),
-                    crate::models::Calendar
-                )
-                .unwrap_or_default()
+                    checkout_started,
+                    started,
+                    &result,
+                );
+                result.unwrap_or_default()
             },
             async move {
-                timed_nearby_sql!(
-                    sql_timings_calendar_dates,
-                    request_started,
+                let checkout_started = Instant::now();
+                let mut conn = pool_cal2.get().await.unwrap();
+                let started = Instant::now();
+                let result = crate::maple_store::load_calendar_dates(
+                    &mut conn,
                     &chateau_cal2,
+                    &s_ids2,
+                    Some((
+                        crate::chrono_to_gtfs_date(date_window_start),
+                        crate::chrono_to_gtfs_date(date_window_end),
+                    )),
+                )
+                .await;
+                record_sql_timing(
+                    &sql_timings_calendar_dates,
+                    request_started,
+                    Some(chateau_cal2),
                     "calendar_dates",
                     s_ids2.len(),
-                    pool_cal2,
-                    crate::schema::gtfs::calendar_dates::dsl::calendar_dates
-                        .filter(crate::schema::gtfs::calendar_dates::chateau.eq(chateau_cal2))
-                        .filter(crate::schema::gtfs::calendar_dates::service_id.eq_any(&s_ids2))
-                        .filter(
-                            crate::schema::gtfs::calendar_dates::gtfs_date.ge(date_window_start)
-                        )
-                        .filter(crate::schema::gtfs::calendar_dates::gtfs_date.le(date_window_end))
-                        .select(crate::models::CalendarDate::as_select()),
-                    crate::models::CalendarDate
-                )
-                .unwrap_or_default()
+                    checkout_started,
+                    started,
+                    &result,
+                );
+                result.unwrap_or_default()
             }
         )
     } else {

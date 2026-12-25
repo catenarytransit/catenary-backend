@@ -12,8 +12,6 @@ use catenary::aspen_dataset::{
 };
 use catenary::postgres_tools::CatenaryPostgresPool;
 use compact_str::CompactString;
-use diesel::{ExpressionMethods, QueryDsl};
-use diesel_async::RunQueryDsl;
 use scc::HashMap as SccHashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -476,37 +474,31 @@ async fn build_missing_patterns(
         }
     };
 
-    use catenary::schema::gtfs::shapes::dsl::{
-        chateau as db_chateau, linestring as db_linestring, shape_id as db_shape_id, shapes,
-    };
-
     let mut loaded_shapes = 0usize;
     let mut unavailable_shape_backed_patterns = 0usize;
 
     for chunk in shape_ids.chunks(SHAPE_FETCH_BATCH_SIZE) {
-        let fetched_shapes = match shapes
-            .filter(db_chateau.eq(chateau_id))
-            .filter(db_shape_id.eq_any(chunk))
-            .select((db_shape_id, db_linestring))
-            .load::<(String, ShapeLineString)>(&mut conn_pre)
-            .await
-        {
-            Ok(rows) => rows.into_iter().collect::<AHashMap<_, _>>(),
-            Err(error) => {
-                unavailable_shape_backed_patterns += chunk
-                    .iter()
-                    .filter_map(|shape_id| patterns_by_shape.get(shape_id))
-                    .map(Vec::len)
-                    .sum::<usize>();
-                eprintln!(
-                    "Chateau {}: Error fetching trajectory shape batch of {} shapes: {:?}",
-                    chateau_id,
-                    chunk.len(),
-                    error
-                );
-                continue;
-            }
-        };
+        let fetched_shapes =
+            match catenary::maple_store::load_shapes(&mut conn_pre, chateau_id, chunk).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|s| (s.shape_id, s.linestring))
+                    .collect::<AHashMap<_, _>>(),
+                Err(error) => {
+                    unavailable_shape_backed_patterns += chunk
+                        .iter()
+                        .filter_map(|shape_id| patterns_by_shape.get(shape_id))
+                        .map(Vec::len)
+                        .sum::<usize>();
+                    eprintln!(
+                        "Chateau {}: Error fetching trajectory shape batch of {} shapes: {:?}",
+                        chateau_id,
+                        chunk.len(),
+                        error
+                    );
+                    continue;
+                }
+            };
 
         loaded_shapes += fetched_shapes.len();
 

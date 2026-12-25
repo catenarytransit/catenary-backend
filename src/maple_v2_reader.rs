@@ -632,6 +632,8 @@ CROSS JOIN LATERAL (
 WHERE m.chateau=$1 AND m.itinerary_pattern_id=ANY($2)
   AND ($3::text IS NULL OR m.onestop_feed_id=$3)
   AND ($4::text IS NULL OR m.attempt_id=$4)
+  AND NOT EXISTS (SELECT 1 FROM unnest($5::text[], $6::text[]) AS covered(feed, attempt)
+                  WHERE covered.feed=m.onestop_feed_id AND covered.attempt=m.attempt_id)
 "#;
 
 pub async fn load_trip_rows(
@@ -665,11 +667,15 @@ pub async fn load_trip_rows_scoped(
         legacy_query = legacy_query.filter(ip::attempt_id.eq(attempt));
     }
     let legacy = legacy_query.load::<ItineraryPatternRow>(conn).await?;
+    let (mut mapped_rows, covered_feeds, covered_attempts) =
+        crate::maple_store::load_v2_rows(conn, chateau, patterns, feed, attempt).await?;
     let trips = diesel::sql_query(TRIP_SQL)
         .bind::<Text, _>(chateau)
         .bind::<Array<Text>, _>(patterns)
         .bind::<Nullable<Text>, _>(feed)
         .bind::<Nullable<Text>, _>(attempt)
+        .bind::<Array<Text>, _>(&covered_feeds)
+        .bind::<Array<Text>, _>(&covered_attempts)
         .load::<MapleV2TripMajor>(conn)
         .await?;
     let keys: HashSet<_> = trips
@@ -729,9 +735,34 @@ pub async fn load_trip_rows_scoped(
             ));
         }
     }
-    let mut out = merge(legacy, native, |r| r);
+    mapped_rows.extend(native);
+    let mut out = merge(legacy, mapped_rows, |r| r);
     out.sort_unstable_by(|a, b| a.stop_sequence.cmp(&b.stop_sequence));
     Ok(out)
+}
+
+pub(crate) fn decode_mapped_trip(
+    t: &MapleV2TripMajor,
+    stops: &[MapleV2Stop],
+    chateau: &str,
+) -> QueryResult<Vec<ItineraryPatternRow>> {
+    let exceptions = Exceptions::try_from(t)?;
+    let mut rows = Vec::with_capacity(stops.len());
+    for stop in stops {
+        let stop = Stop::try_from(stop.clone())?;
+        let times = exceptions.times(stop.stop_index, || {
+            fixed(&t.payload, t.byte_width, stop.stop_index)
+        })?;
+        rows.push(make_row(
+            &t.onestop_feed_id,
+            &t.attempt_id,
+            &t.itinerary_pattern_id,
+            chateau,
+            &stop,
+            times,
+        ));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

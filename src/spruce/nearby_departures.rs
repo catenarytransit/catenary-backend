@@ -659,13 +659,15 @@ async fn fetch_chateau_intermediate(
     let trips_compressed_raw: Vec<catenary::models::CompressedTrip> = {
         let chateau_clone_trips = chateau.clone();
         let mut conn = pool.get().await.unwrap();
-        catenary::models::CompressedTrip::query()
-            .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_clone_trips))
-            .filter(catenary::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
-            .select(catenary::models::CompressedTrip::as_select())
-            .load::<catenary::models::CompressedTrip>(&mut conn)
-            .await
-            .unwrap_or_default()
+        catenary::maple_store::load_trips_by_pattern(
+            &mut conn,
+            &chateau_clone_trips,
+            &actual_itinerary_ids,
+            Some(&route_ids),
+            None,
+        )
+        .await
+        .unwrap_or_default()
     };
 
     let approved_itins: HashSet<&str> = actual_itinerary_ids.iter().map(|s| s.as_str()).collect();
@@ -700,25 +702,23 @@ async fn fetch_chateau_intermediate(
         tokio::join!(
             async move {
                 let mut conn = pool_cal1.get().await.unwrap();
-                catenary::schema::gtfs::calendar::dsl::calendar
-                    .filter(catenary::schema::gtfs::calendar::chateau.eq(chateau_cal1))
-                    .filter(catenary::schema::gtfs::calendar::service_id.eq_any(&s_ids1))
-                    .select(catenary::models::Calendar::as_select())
-                    .load::<catenary::models::Calendar>(&mut conn)
+                catenary::maple_store::load_calendars(&mut conn, &chateau_cal1, &s_ids1)
                     .await
                     .unwrap_or_default()
             },
             async move {
                 let mut conn = pool_cal2.get().await.unwrap();
-                catenary::schema::gtfs::calendar_dates::dsl::calendar_dates
-                    .filter(catenary::schema::gtfs::calendar_dates::chateau.eq(chateau_cal2))
-                    .filter(catenary::schema::gtfs::calendar_dates::service_id.eq_any(&s_ids2))
-                    .filter(catenary::schema::gtfs::calendar_dates::gtfs_date.ge(date_window_start))
-                    .filter(catenary::schema::gtfs::calendar_dates::gtfs_date.le(date_window_end))
-                    .select(catenary::models::CalendarDate::as_select())
-                    .load::<catenary::models::CalendarDate>(&mut conn)
-                    .await
-                    .unwrap_or_default()
+                catenary::maple_store::load_calendar_dates(
+                    &mut conn,
+                    &chateau_cal2,
+                    &s_ids2,
+                    Some((
+                        catenary::chrono_to_gtfs_date(date_window_start),
+                        catenary::chrono_to_gtfs_date(date_window_end),
+                    )),
+                )
+                .await
+                .unwrap_or_default()
             }
         )
     } else {

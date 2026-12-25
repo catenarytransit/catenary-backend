@@ -399,15 +399,15 @@ pub async fn fetch_stop_data_for_chateau(
         let shapes_task = async {
             if include_shapes {
                 let mut conn = pool_for_join.get().await.unwrap();
-                crate::schema::gtfs::shapes::dsl::shapes
-                    .filter(crate::schema::gtfs::shapes::chateau.eq(chateau_id_clone_shapes))
-                    .filter(
-                        crate::schema::gtfs::shapes::shape_id
-                            .eq_any(&shape_ids_to_fetch_for_this_chateau),
-                    )
-                    .load::<crate::models::Shape>(&mut conn)
-                    .await
-                    .unwrap_or_default()
+                crate::maple_store::load_shapes(
+                    &mut conn,
+                    &chateau_id_clone_shapes,
+                    &shape_ids_to_fetch_for_this_chateau
+                        .iter()
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .unwrap_or_default()
             } else {
                 vec![]
             }
@@ -579,26 +579,15 @@ pub async fn fetch_stop_data_for_chateau(
 
                 async move {
                     let mut conn = pool.get().await.unwrap();
-                    let mut query = crate::models::CompressedTrip::query()
-                        .into_boxed()
-                        .filter(crate::schema::gtfs::trips_compressed::chateau.eq(chateau))
-                        .filter(
-                            crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                                .eq_any(chunk),
-                        )
-                        .select(crate::models::CompressedTrip::as_select());
-
-                    if let Some(services) = &active_services {
-                        let services_vec: Vec<CompactString> = services.iter().cloned().collect();
-                        query = query.filter(
-                            crate::schema::gtfs::trips_compressed::service_id.eq_any(services_vec),
-                        );
-                    }
-
-                    query
-                        .load::<crate::models::CompressedTrip>(&mut conn)
-                        .await
-                        .unwrap_or_default()
+                    crate::maple_store::load_trips_by_pattern(
+                        &mut conn,
+                        &chateau,
+                        &chunk,
+                        None,
+                        active_services.as_deref(),
+                    )
+                    .await
+                    .unwrap_or_default()
                 }
             });
 
@@ -611,26 +600,15 @@ pub async fn fetch_stop_data_for_chateau(
             results.into_iter().flatten().collect::<Vec<_>>()
         } else {
             let mut conn2 = pool_for_schedule.get().await.unwrap();
-            let mut query = crate::models::CompressedTrip::query()
-                .into_boxed()
-                .filter(
-                    crate::schema::gtfs::trips_compressed::chateau.eq(chateau_id_clone2.clone()),
-                )
-                .filter(
-                    crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                        .eq_any(&itinerary_list_clone),
-                )
-                .select(crate::models::CompressedTrip::as_select());
-
-            if let Some(services) = &active_service_ids_opt {
-                query = query
-                    .filter(crate::schema::gtfs::trips_compressed::service_id.eq_any(services));
-            }
-
-            query
-                .load::<crate::models::CompressedTrip>(&mut conn2)
-                .await
-                .unwrap_or_default()
+            crate::maple_store::load_trips_by_pattern(
+                &mut conn2,
+                &chateau_id_clone2,
+                &itinerary_list_clone,
+                None,
+                active_service_ids_opt.as_ref(),
+            )
+            .await
+            .unwrap_or_default()
         };
         // println!(
         //     "PERF: trips_compressed fetch took {}ms. Count: {}",
@@ -647,35 +625,32 @@ pub async fn fetch_stop_data_for_chateau(
         }
 
         let mut conn_calendar = pool_for_schedule.get().await.unwrap();
-        let calendar = crate::schema::gtfs::calendar::dsl::calendar
-            .filter(crate::schema::gtfs::calendar::chateau.eq(chateau_id_clone2.clone()))
-            .filter(crate::schema::gtfs::calendar::service_id.eq_any(&service_ids_to_search))
-            .select(crate::models::Calendar::as_select())
-            .load::<crate::models::Calendar>(&mut conn_calendar)
-            .await
-            .unwrap_or_default();
+        let calendar = crate::maple_store::load_calendars(
+            &mut conn_calendar,
+            &chateau_id_clone2,
+            &service_ids_to_search.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap_or_default();
         // println!(
         //     "PERF: calendar fetch took {}ms",
         //     t_section.elapsed().as_millis()
         // );
         let t_section = std::time::Instant::now();
 
-        let mut calendar_dates_query = crate::schema::gtfs::calendar_dates::dsl::calendar_dates
-            .into_boxed()
-            .filter(crate::schema::gtfs::calendar_dates::chateau.eq(chateau_id_clone2.clone()))
-            .filter(crate::schema::gtfs::calendar_dates::service_id.eq_any(&service_ids_to_search));
-
-        if let Some((start_date, end_date)) = date_filter {
-            calendar_dates_query = calendar_dates_query
-                .filter(crate::schema::gtfs::calendar_dates::gtfs_date.ge(start_date))
-                .filter(crate::schema::gtfs::calendar_dates::gtfs_date.le(end_date));
-        }
-
-        let calendar_dates = calendar_dates_query
-            .select(crate::models::CalendarDate::as_select())
-            .load::<crate::models::CalendarDate>(&mut conn_calendar)
-            .await
-            .unwrap_or_default();
+        let calendar_dates = crate::maple_store::load_calendar_dates(
+            &mut conn_calendar,
+            &chateau_id_clone2,
+            &service_ids_to_search.iter().collect::<Vec<_>>(),
+            date_filter.map(|(start, end)| {
+                (
+                    crate::chrono_to_gtfs_date(start),
+                    crate::chrono_to_gtfs_date(end),
+                )
+            }),
+        )
+        .await
+        .unwrap_or_default();
         // println!(
         //     "PERF: calendar_dates fetch took {}ms",
         //     t_section.elapsed().as_millis()

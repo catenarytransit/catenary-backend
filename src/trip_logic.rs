@@ -15,7 +15,6 @@ use crate::schema::gtfs::calendar_dates as calendar_dates_pg_schema;
 use crate::schema::gtfs::itinerary_pattern_meta as itinerary_pattern_meta_pg_schema;
 use crate::schema::gtfs::routes as routes_pg_schema;
 use crate::schema::gtfs::stops as stops_pg_schema;
-use crate::schema::gtfs::trips_compressed as trips_compressed_pg_schema;
 use ahash::AHashMap;
 use catenary::time_compat::Tz;
 use chrono::Datelike;
@@ -503,12 +502,9 @@ pub async fn fetch_trip_information(
     }
 
     //ask postgres first
-    let trip_compressed = crate::models::CompressedTrip::query()
-        .filter(trips_compressed_pg_schema::dsl::chateau.eq(&chateau))
-        .filter(trips_compressed_pg_schema::dsl::trip_id.eq(&query.trip_id))
-        .select(crate::models::CompressedTrip::as_select())
-        .load(conn)
-        .await;
+    let trip_compressed =
+        crate::maple_store::load_trips_by_id(conn, &chateau, std::slice::from_ref(&query.trip_id))
+            .await;
 
     if let Err(trip_compressed_err) = &trip_compressed {
         eprintln!("{}", trip_compressed_err);
