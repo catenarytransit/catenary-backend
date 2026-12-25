@@ -779,6 +779,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
+    fn shape_snapshot_stream_and_spatial_lookup_share_canonical_rows() {
+        use postgis_diesel::types::{LineString, Point};
+        let dir = std::env::temp_dir().join(format!("maple-shapes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut writer = Writer::new(&dir.join(SHAPES)).unwrap();
+        let mut bounds = Vec::new();
+        for (id, x) in [("a", 1.), ("b", 10.), ("c", 20.)] {
+            let shape = Shape {
+                onestop_feed_id: "example-feed".into(),
+                attempt_id: "old".into(),
+                chateau: "example".into(),
+                shape_id: id.into(),
+                linestring: LineString {
+                    srid: Some(4326),
+                    points: vec![
+                        Point {
+                            x,
+                            y: 0.,
+                            srid: Some(4326),
+                        },
+                        Point {
+                            x: x + 1.,
+                            y: 1.,
+                            srid: Some(4326),
+                        },
+                    ],
+                },
+                color: Some("FFFFFF".into()),
+                routes: Some(vec![Some("route".into())]),
+                route_type: 2,
+                route_label: Some("train".into()),
+                route_label_translations: Some(serde_json::json!({"fr":"train"})),
+                text_color: None,
+                allowed_spatial_query: true,
+                stop_to_stop_generated: None,
+                rail_segmented: false,
+            };
+            let payload = ShapePayload::from(shape);
+            let ordinal = writer.push(id, &encode(&payload).unwrap()).unwrap();
+            bounds.push((payload.bounds().unwrap().unwrap(), ordinal));
+        }
+        writer.finish().unwrap();
+        super::super::spatial::write(&dir.join(super::super::SHAPE_TREE), bounds).unwrap();
+        let snapshot = ShapeSnapshot {
+            manifest: manifest(0, 3),
+            shapes: table::mapped(&dir.join(SHAPES)).unwrap(),
+            tree: Some(
+                super::super::spatial::Tree::open(&dir.join(super::super::SHAPE_TREE)).unwrap(),
+            ),
+        };
+        assert_eq!(
+            snapshot
+                .rows()
+                .map(|r| r.unwrap().shape_id)
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        let mut hits = Vec::new();
+        snapshot
+            .visit_intersecting(
+                super::super::Bounds::new(10., -1., 12., 2.).unwrap(),
+                |shape| {
+                    assert_eq!(shape.routes, Some(vec![Some("route".into())]));
+                    assert_eq!(shape.linestring.points[0].x, 10.);
+                    hits.push(shape.shape_id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(hits, vec!["b"]);
+        drop(snapshot);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn calendar_weekday_round_trip() {
         let original = crate::models::Calendar {
             onestop_feed_id: "example-feed".into(),

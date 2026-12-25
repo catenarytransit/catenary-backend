@@ -22,6 +22,10 @@ are immutable per generation. To replicate, copy into a staging directory on
 the destination filesystem, check all hashes and sizes, flush and atomically
 rename into the final generation path. Never rsync in place to a mapped file.
 This PR does not provide an object-store distributor or a distributed catalog.
+The offline `maple_store::verify_complete_attempt` API streams every declared
+object, checks required section presence, identity, length and BLAKE3 digest,
+and returns the manifest digest for a future replica-acknowledgment protocol.
+A successful verification does not authorize SQL deletion.
 
 ## File layout and memory
 
@@ -123,7 +127,8 @@ files disappear from `lsof +L1` after in-flight requests finish.
   available. The trip-major v2 timing reader also has a file-backed path.
   Native stop-major and legacy stop/itinerary queries and direction rows now
   resolve through mapped indexes, including nearby priority direction
-  selection. Station discovery, direction metadata, route/agency lookup and
+  selection. Spruce uses the same stop-first itinerary metadata reader as
+  Birch. Station discovery, direction metadata, route/agency lookup and
   final departure enumeration/sorting remain in existing code. Static nearby
   start-time seeks use the new index; realtime and frequency-aware boards
   retain complete candidate selection.

@@ -143,3 +143,163 @@ async fn sources(
         }
     }).collect())
 }
+
+/// Verify an exact generation on a replica before acknowledging readiness.
+/// This intentionally reads and hashes every required object with bounded
+/// memory. It is an offline/deployment operation, not a request-path check.
+/// The returned digest identifies the *manifest bytes* (not merely source ID).
+/// Readiness alone must never trigger active PostgreSQL deletion: consumer
+/// deployment and query parity must also be independently established.
+pub fn verify_complete_attempt(
+    feed: &str,
+    attempt: &str,
+    chateau: &str,
+    source_id: i32,
+) -> io::Result<String> {
+    let root = root().ok_or_else(|| io::Error::other("MAPLE_SNAPSHOT_DIR is not set"))?;
+    let dir = attempt_dir(&root, feed, attempt);
+    verify_generation(&dir, feed, attempt, chateau, source_id)
+}
+fn verify_generation(
+    dir: &Path,
+    feed: &str,
+    attempt: &str,
+    chateau: &str,
+    source_id: i32,
+) -> io::Result<String> {
+    use std::io::Read;
+    let manifest_bytes = std::fs::read(dir.join(MANIFEST))?;
+    let m: Manifest = serde_json::from_slice(&manifest_bytes).map_err(io::Error::other)?;
+    if m.version != FORMAT
+        || m.source_id != source_id
+        || m.feed != feed
+        || m.attempt != attempt
+        || m.chateau != chateau
+    {
+        return Err(io::Error::other("wrong Maple manifest identity"));
+    }
+    let required = [
+        TRIPS,
+        POSTINGS,
+        STARTS,
+        SHAPES,
+        SHAPE_TREE,
+        CALENDARS,
+        DATES,
+        TIMINGS,
+        STRUCTURES,
+        stops::COLUMNS,
+        stops::MAPPINGS,
+        stops::METADATA,
+        stops::LEGACY,
+        stops::LEGACY_STOPS,
+        directions::DIRECTIONS,
+        directions::STOP_DIRECTIONS,
+    ];
+    for name in required {
+        if !m.objects.contains_key(name) {
+            return Err(io::Error::other(format!(
+                "missing required Maple object {name}"
+            )));
+        }
+    }
+    // Check every declared object, including optional future additions. Guard
+    // against path traversal or following a symlink outside the generation.
+    for (name, info) in &m.objects {
+        let mut components = Path::new(name).components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return Err(io::Error::other("invalid Maple object name"));
+        }
+        let path = dir.join(name);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.len() != info.bytes {
+            return Err(io::Error::other(format!(
+                "Maple object size/type mismatch: {name}"
+            )));
+        }
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut hash = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut n = 0u64;
+        loop {
+            let count = file.read(&mut buf)?;
+            if count == 0 {
+                break;
+            }
+            n += count as u64;
+            hash.update(&buf[..count]);
+        }
+        if n != info.bytes || hash.finalize().to_hex().as_str() != info.blake3 {
+            return Err(io::Error::other(format!(
+                "Maple object digest mismatch: {name}"
+            )));
+        }
+    }
+    Ok(blake3::hash(&manifest_bytes).to_hex().to_string())
+}
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+    #[test]
+    fn replica_verifier_rejects_missing_and_same_size_corrupt_objects() {
+        let dir = std::env::temp_dir().join(format!("maple-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut m = Manifest {
+            version: FORMAT,
+            source_id: 1,
+            feed: "f".into(),
+            attempt: "a".into(),
+            chateau: "c".into(),
+            trips: 0,
+            shapes: 0,
+            calendars: 0,
+            date_services: 0,
+            timings: 0,
+            structures: 0,
+            objects: Default::default(),
+        };
+        let names = [
+            TRIPS,
+            POSTINGS,
+            STARTS,
+            SHAPES,
+            SHAPE_TREE,
+            CALENDARS,
+            DATES,
+            TIMINGS,
+            STRUCTURES,
+            stops::COLUMNS,
+            stops::MAPPINGS,
+            stops::METADATA,
+            stops::LEGACY,
+            stops::LEGACY_STOPS,
+            directions::DIRECTIONS,
+            directions::STOP_DIRECTIONS,
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), b"original").unwrap();
+            m.objects.insert(
+                name.into(),
+                ObjectInfo {
+                    bytes: 8,
+                    blake3: blake3::hash(b"original").to_hex().to_string(),
+                },
+            );
+        }
+        let write_manifest = |m: &Manifest| {
+            std::fs::write(dir.join(MANIFEST), serde_json::to_vec(m).unwrap()).unwrap()
+        };
+        write_manifest(&m);
+        assert!(verify_generation(&dir, "f", "a", "c", 1).is_ok());
+        assert!(verify_generation(&dir, "f", "b", "c", 1).is_err());
+        std::fs::write(dir.join(SHAPES), b"modified").unwrap();
+        assert!(verify_generation(&dir, "f", "a", "c", 1).is_err());
+        std::fs::write(dir.join(SHAPES), b"original").unwrap();
+        m.objects.remove(STARTS);
+        write_manifest(&m);
+        assert!(verify_generation(&dir, "f", "a", "c", 1).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -228,7 +228,16 @@ mod tests {
             assert_eq!(expected, actual);
         }
         #[cfg(unix)]
-        std::fs::remove_file(&path).unwrap();
+        {
+            std::fs::remove_file(&path).unwrap();
+            let mut n = 0;
+            tree.visit(Bounds::new(-1., -1., 200., 200.).unwrap(), |_| {
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(n, entries.len());
+        }
         #[cfg(not(unix))]
         {
             drop(tree);

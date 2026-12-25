@@ -541,26 +541,6 @@ async fn fetch_chateau_intermediate(
         .into_iter()
         .collect();
 
-    let mut meta_conn = pool.get().await.unwrap();
-    let itin_meta_list: Vec<catenary::models::ItineraryPatternMeta> =
-        catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta
-            .filter(catenary::schema::gtfs::itinerary_pattern_meta::chateau.eq(chateau.clone()))
-            .filter(
-                catenary::schema::gtfs::itinerary_pattern_meta::direction_pattern_id
-                    .eq_any(&direction_pattern_ids),
-            )
-            .select(catenary::models::ItineraryPatternMeta::as_select())
-            .load(&mut meta_conn)
-            .await
-            .unwrap_or_default();
-
-    let filtered_itinerary_ids: Vec<String> = itin_meta_list
-        .iter()
-        .map(|m| m.itinerary_pattern_id.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-
     let direction_stop_ids: Vec<String> = direction_rows_list
         .iter()
         .map(|r| r.stop_id.to_string())
@@ -568,25 +548,28 @@ async fn fetch_chateau_intermediate(
         .into_iter()
         .collect();
 
+    // Use the shared stop-first reader and exact source-local metadata join.
+    // This avoids requiring the SQL itinerary metadata for exported patterns.
+    let (itins_result, itin_meta_list) = catenary::departures_shared::load_stop_itineraries(
+        &pool,
+        &chateau,
+        &direction_stop_ids,
+        Some(&direction_pattern_ids),
+    )
+    .await;
+    let filtered_itinerary_ids: Vec<String> = itin_meta_list
+        .iter()
+        .map(|m| m.itinerary_pattern_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
     let route_ids: Vec<CompactString> = itin_meta_list.iter().map(|m| m.route_id.clone()).collect();
     let pool_clone = pool.clone();
-    let chateau_clone_itin = chateau.clone();
     let chateau_clone_dm = chateau.clone();
     let chateau_clone_routes = chateau.clone();
 
-    let (itins_result, direction_meta_result, routes_result) = tokio::join!(
-        async {
-            let mut conn = pool_clone.get().await.unwrap();
-            // Read only matched stop occurrences, including loop stops.
-            catenary::maple_v2_reader::load_stop_rows(
-                &mut conn,
-                &chateau_clone_itin,
-                &filtered_itinerary_ids,
-                &direction_stop_ids,
-            )
-            .await
-            .unwrap_or_default()
-        },
+    let (direction_meta_result, routes_result) = tokio::join!(
         async {
             let mut conn = pool_clone.get().await.unwrap();
             catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
