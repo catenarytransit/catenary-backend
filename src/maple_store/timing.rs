@@ -87,8 +87,8 @@ fn read_source(
     dir: &Path,
     patterns: &[String],
 ) -> io::Result<Vec<ItineraryPatternRow>> {
-    let timings = super::open_table(&m, &dir, TIMINGS)?;
-    let structures = super::open_table(&m, &dir, STRUCTURES)?;
+    let timings = super::open_table(m, dir, TIMINGS)?;
+    let structures = super::open_table(m, dir, STRUCTURES)?;
     if timings.len() as u64 != m.timings || structures.len() as u64 != m.structures {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -104,7 +104,9 @@ fn read_source(
             continue;
         };
         let t: TimingPayload = decode(bytes)?;
-        if !cached.contains_key(&t.structure_id) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            cached.entry(t.structure_id.clone())
+        {
             let bytes = structures.get(&t.structure_id)?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing Maple v2 structure")
             })?;
@@ -113,7 +115,7 @@ fn read_source(
                 .into_iter()
                 .map(|s| s.to_row(&t.structure_id, m))
                 .collect::<io::Result<Vec<_>>>()?;
-            cached.insert(t.structure_id.clone(), stops);
+            entry.insert(stops);
         }
         let key = t.structure_id.clone();
         let trip = t.to_row(pattern, m);

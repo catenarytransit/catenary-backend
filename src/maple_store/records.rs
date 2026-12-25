@@ -151,7 +151,7 @@ fn read_trips(
     ids: &[&str],
     by_pattern: bool,
 ) -> io::Result<Vec<CompressedTrip>> {
-    let trips = super::open_table(&m, &dir, TRIPS)?;
+    let trips = super::open_table(m, dir, TRIPS)?;
     if trips.len() as u64 != m.trips {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -160,7 +160,7 @@ fn read_trips(
     }
     let mut out = Vec::new();
     if by_pattern {
-        let postings = super::open_table(&m, &dir, POSTINGS)?;
+        let postings = super::open_table(m, dir, POSTINGS)?;
         for key in ids {
             if let Some(data) = postings.get(key)? {
                 let ef = EliasFano::open(data)?;
