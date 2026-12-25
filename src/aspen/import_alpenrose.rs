@@ -1309,14 +1309,7 @@ pub async fn new_rt_data(
             .collect::<Vec<&String>>();
         cpu_timings.add_since("trip_cache_prepare", cpu_started);
 
-        let trips = catenary::models::CompressedTrip::query()
-            .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&chateau_id))
-            .filter(
-                catenary::schema::gtfs::trips_compressed::dsl::trip_id
-                    .eq_any(&trip_ids_to_lookup_to_hit),
-            )
-            .select(catenary::models::CompressedTrip::as_select()).load::<catenary::models::CompressedTrip>(conn)
-            .await.map_err(|e| {
+        let trips = catenary::maple_store::load_trips_by_id(conn, &chateau_id, &trip_ids_to_lookup_to_hit).await.map_err(|e| {
                 tracing::error!(chateau = %chateau_id, error = ?e, "Direct gtfs.trips_compressed lookup failed");
                 e
             })?;

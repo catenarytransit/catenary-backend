@@ -1084,6 +1084,26 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                     )
                                     .await;
                                 if assign_prod_tables.is_ok() {
+                                    // Compile the new read representation while this feed is locked.
+                                    // A shadow export failure leaves the production SQL attempt intact.
+                                    if std::env::var_os("MAPLE_SNAPSHOT_DIR").is_some() {
+                                        let export = async {
+                                            let mut conn = arc_conn_pool.get().await?;
+                                            catenary::maple_store::export_attempt(
+                                                &mut conn,
+                                                &feed_id,
+                                                &attempt_id,
+                                                &chateau_id,
+                                            )
+                                            .await
+                                        }
+                                        .await;
+                                        if let Err(error) = export {
+                                            eprintln!(
+                                                "Maple snapshot export failed for {feed_id}/{attempt_id}: {error}"
+                                            );
+                                        }
+                                    }
                                     feeds_updated
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 } else {
@@ -1142,6 +1162,16 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
                                         Arc::clone(&arc_conn_pool),
                                     )
                                     .await;
+                                    if assign_prod_tables.is_ok() {
+                                        if let Err(error) = catenary::maple_store::prune_retired(
+                                            &feed_id,
+                                            &active_attempts,
+                                        ) {
+                                            eprintln!(
+                                                "Maple snapshot cleanup failed for {feed_id}: {error}"
+                                            );
+                                        }
+                                    }
                                 }
 
                                 match route_slug_unified_agency_ids {

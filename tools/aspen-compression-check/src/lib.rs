@@ -48,3 +48,12 @@ pub mod departures_shared {
 }
 #[path = "../../../src/departure_realtime.rs"]
 pub mod departure_realtime;
+
+// Use the same standalone revision type as the RPC service.
+#[path = "../../../src/aspen/revision.rs"]
+mod aspen_revision;
+pub mod aspen {
+    pub mod lib {
+        pub use crate::aspen_revision::ChateauRealtimeRevision;
+    }
+}

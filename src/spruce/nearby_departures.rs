@@ -541,26 +541,6 @@ async fn fetch_chateau_intermediate(
         .into_iter()
         .collect();
 
-    let mut meta_conn = pool.get().await.unwrap();
-    let itin_meta_list: Vec<catenary::models::ItineraryPatternMeta> =
-        catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta
-            .filter(catenary::schema::gtfs::itinerary_pattern_meta::chateau.eq(chateau.clone()))
-            .filter(
-                catenary::schema::gtfs::itinerary_pattern_meta::direction_pattern_id
-                    .eq_any(&direction_pattern_ids),
-            )
-            .select(catenary::models::ItineraryPatternMeta::as_select())
-            .load(&mut meta_conn)
-            .await
-            .unwrap_or_default();
-
-    let filtered_itinerary_ids: Vec<String> = itin_meta_list
-        .iter()
-        .map(|m| m.itinerary_pattern_id.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-
     let direction_stop_ids: Vec<String> = direction_rows_list
         .iter()
         .map(|r| r.stop_id.to_string())
@@ -568,25 +548,28 @@ async fn fetch_chateau_intermediate(
         .into_iter()
         .collect();
 
+    // Use the shared stop-first reader and exact source-local metadata join.
+    // This avoids requiring the SQL itinerary metadata for exported patterns.
+    let (itins_result, itin_meta_list) = catenary::departures_shared::load_stop_itineraries(
+        &pool,
+        &chateau,
+        &direction_stop_ids,
+        Some(&direction_pattern_ids),
+    )
+    .await;
+    let filtered_itinerary_ids: Vec<String> = itin_meta_list
+        .iter()
+        .map(|m| m.itinerary_pattern_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
     let route_ids: Vec<CompactString> = itin_meta_list.iter().map(|m| m.route_id.clone()).collect();
     let pool_clone = pool.clone();
-    let chateau_clone_itin = chateau.clone();
     let chateau_clone_dm = chateau.clone();
     let chateau_clone_routes = chateau.clone();
 
-    let (itins_result, direction_meta_result, routes_result) = tokio::join!(
-        async {
-            let mut conn = pool_clone.get().await.unwrap();
-            // Read only matched stop occurrences, including loop stops.
-            catenary::maple_v2_reader::load_stop_rows(
-                &mut conn,
-                &chateau_clone_itin,
-                &filtered_itinerary_ids,
-                &direction_stop_ids,
-            )
-            .await
-            .unwrap_or_default()
-        },
+    let (direction_meta_result, routes_result) = tokio::join!(
         async {
             let mut conn = pool_clone.get().await.unwrap();
             catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
@@ -659,13 +642,15 @@ async fn fetch_chateau_intermediate(
     let trips_compressed_raw: Vec<catenary::models::CompressedTrip> = {
         let chateau_clone_trips = chateau.clone();
         let mut conn = pool.get().await.unwrap();
-        catenary::models::CompressedTrip::query()
-            .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_clone_trips))
-            .filter(catenary::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
-            .select(catenary::models::CompressedTrip::as_select())
-            .load::<catenary::models::CompressedTrip>(&mut conn)
-            .await
-            .unwrap_or_default()
+        catenary::maple_store::load_trips_by_pattern(
+            &mut conn,
+            &chateau_clone_trips,
+            &actual_itinerary_ids,
+            Some(&route_ids),
+            None,
+        )
+        .await
+        .unwrap_or_default()
     };
 
     let approved_itins: HashSet<&str> = actual_itinerary_ids.iter().map(|s| s.as_str()).collect();
@@ -700,25 +685,23 @@ async fn fetch_chateau_intermediate(
         tokio::join!(
             async move {
                 let mut conn = pool_cal1.get().await.unwrap();
-                catenary::schema::gtfs::calendar::dsl::calendar
-                    .filter(catenary::schema::gtfs::calendar::chateau.eq(chateau_cal1))
-                    .filter(catenary::schema::gtfs::calendar::service_id.eq_any(&s_ids1))
-                    .select(catenary::models::Calendar::as_select())
-                    .load::<catenary::models::Calendar>(&mut conn)
+                catenary::maple_store::load_calendars(&mut conn, &chateau_cal1, &s_ids1)
                     .await
                     .unwrap_or_default()
             },
             async move {
                 let mut conn = pool_cal2.get().await.unwrap();
-                catenary::schema::gtfs::calendar_dates::dsl::calendar_dates
-                    .filter(catenary::schema::gtfs::calendar_dates::chateau.eq(chateau_cal2))
-                    .filter(catenary::schema::gtfs::calendar_dates::service_id.eq_any(&s_ids2))
-                    .filter(catenary::schema::gtfs::calendar_dates::gtfs_date.ge(date_window_start))
-                    .filter(catenary::schema::gtfs::calendar_dates::gtfs_date.le(date_window_end))
-                    .select(catenary::models::CalendarDate::as_select())
-                    .load::<catenary::models::CalendarDate>(&mut conn)
-                    .await
-                    .unwrap_or_default()
+                catenary::maple_store::load_calendar_dates(
+                    &mut conn,
+                    &chateau_cal2,
+                    &s_ids2,
+                    Some((
+                        catenary::chrono_to_gtfs_date(date_window_start),
+                        catenary::chrono_to_gtfs_date(date_window_end),
+                    )),
+                )
+                .await
+                .unwrap_or_default()
             }
         )
     } else {

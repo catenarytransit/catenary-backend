@@ -236,6 +236,8 @@ WITH stop_keys AS MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, gtfs_id
     FROM gtfs.stops
     WHERE chateau = $1 AND gtfs_id = ANY($2)
+      AND NOT EXISTS (SELECT 1 FROM unnest($3::text[], $4::text[]) AS covered(feed,attempt)
+        WHERE covered.feed=stops.onestop_feed_id AND covered.attempt=stops.attempt_id)
 )
 SELECT c.*
 FROM stop_keys k
@@ -427,17 +429,30 @@ async fn load_v2_stops_inner(
     excluded_local: &[String],
     nearby: bool,
 ) -> QueryResult<Vec<(ItineraryPatternRow, ItineraryPatternMeta)>> {
+    let (mut mapped, covered_feeds, covered_attempts) = crate::maple_store::load_v2_stops(
+        conn,
+        chateau,
+        stops,
+        patterns,
+        directions,
+        routes,
+        excluded_local,
+        nearby,
+    )
+    .await?;
     let started = Instant::now();
     let columns = diesel::sql_query(STOP_SQL)
         .bind::<Text, _>(chateau)
         .bind::<Array<Text>, _>(stops)
+        .bind::<Array<Text>, _>(&covered_feeds)
+        .bind::<Array<Text>, _>(&covered_attempts)
         .load::<MapleV2StopColumn>(conn)
         .await?;
     log_stage(chateau, "stop_columns_unified", started, columns.len());
     let payload_bytes: usize = columns.iter().map(|c| c.timing.payload.len()).sum();
     tracing::debug!(chateau, payload_bytes, "Maple v2 stop-major packed bytes");
     if columns.is_empty() {
-        return Ok(Vec::new());
+        return Ok(mapped);
     }
 
     let mut structure_keys: Vec<Key> = columns
@@ -474,7 +489,7 @@ async fn load_v2_stops_inner(
     log_stage(chateau, "timing_keys", started, timing_keys.len());
 
     if timing_keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok(mapped);
     }
     let pattern_keys: HashSet<Key> = timing_keys
         .iter()
@@ -593,7 +608,44 @@ async fn load_v2_stops_inner(
         }
     }
     log_stage(chateau, "decode_and_join", started, out.len());
-    Ok(out)
+    mapped.extend(out);
+    Ok(mapped)
+}
+
+/// Shared native stop-column decoder for immutable snapshots.
+pub(crate) fn decode_mapped_stop(
+    stop: MapleV2Stop,
+    timing: &MapleV2StopMajor,
+    mappings: &[(i32, ItineraryPatternMeta)],
+    chateau: &str,
+) -> QueryResult<Vec<(ItineraryPatternRow, ItineraryPatternMeta)>> {
+    let stop = Stop::try_from(stop)?;
+    let exceptions = Exceptions::try_from(timing)?;
+    mappings
+        .iter()
+        .map(|(idx, m)| {
+            let times = exceptions.times(*idx, || {
+                column(
+                    &timing.payload,
+                    timing.base,
+                    timing.unit,
+                    timing.bit_width,
+                    *idx,
+                )
+            })?;
+            Ok((
+                make_row(
+                    &timing.onestop_feed_id,
+                    &timing.attempt_id,
+                    &m.itinerary_pattern_id,
+                    chateau,
+                    &stop,
+                    times,
+                ),
+                m.clone(),
+            ))
+        })
+        .collect()
 }
 
 pub async fn load_stop_rows(
@@ -606,13 +658,31 @@ pub async fn load_stop_rows(
         return Ok(Vec::new());
     }
     use crate::schema::gtfs::itinerary_pattern as ip;
-    let legacy = ip::table
+    let (mapped, covered) = crate::maple_store::load_legacy(
+        conn,
+        chateau,
+        Some(stops),
+        Some(patterns),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let mut legacy_query = ip::table
         .filter(ip::chateau.eq(chateau))
         .filter(ip::itinerary_pattern_id.eq_any(patterns))
         .filter(ip::stop_id.eq_any(stops))
         .select(ItineraryPatternRow::as_select())
-        .load::<ItineraryPatternRow>(conn)
-        .await?;
+        .into_boxed();
+    for (feed, attempt) in &covered {
+        legacy_query = legacy_query.filter(
+            ip::onestop_feed_id
+                .ne(feed.clone())
+                .or(ip::attempt_id.ne(attempt.clone())),
+        );
+    }
+    let mut legacy = legacy_query.load::<ItineraryPatternRow>(conn).await?;
+    legacy.extend(mapped.into_iter().map(|(row, _)| row));
     let native = load_v2_stops(conn, chateau, stops, Some(patterns), None, None, &[], false)
         .await?
         .into_iter()
@@ -632,6 +702,8 @@ CROSS JOIN LATERAL (
 WHERE m.chateau=$1 AND m.itinerary_pattern_id=ANY($2)
   AND ($3::text IS NULL OR m.onestop_feed_id=$3)
   AND ($4::text IS NULL OR m.attempt_id=$4)
+  AND NOT EXISTS (SELECT 1 FROM unnest($5::text[], $6::text[]) AS covered(feed, attempt)
+                  WHERE covered.feed=m.onestop_feed_id AND covered.attempt=m.attempt_id)
 "#;
 
 pub async fn load_trip_rows(
@@ -664,12 +736,27 @@ pub async fn load_trip_rows_scoped(
     if let Some(attempt) = attempt {
         legacy_query = legacy_query.filter(ip::attempt_id.eq(attempt));
     }
-    let legacy = legacy_query.load::<ItineraryPatternRow>(conn).await?;
+    let (mapped, covered) =
+        crate::maple_store::load_legacy(conn, chateau, None, Some(patterns), feed, attempt, None)
+            .await?;
+    for (feed, attempt) in &covered {
+        legacy_query = legacy_query.filter(
+            ip::onestop_feed_id
+                .ne(feed.clone())
+                .or(ip::attempt_id.ne(attempt.clone())),
+        );
+    }
+    let mut legacy = legacy_query.load::<ItineraryPatternRow>(conn).await?;
+    legacy.extend(mapped.into_iter().map(|(row, _)| row));
+    let (mut mapped_rows, covered_feeds, covered_attempts) =
+        crate::maple_store::load_v2_rows(conn, chateau, patterns, feed, attempt).await?;
     let trips = diesel::sql_query(TRIP_SQL)
         .bind::<Text, _>(chateau)
         .bind::<Array<Text>, _>(patterns)
         .bind::<Nullable<Text>, _>(feed)
         .bind::<Nullable<Text>, _>(attempt)
+        .bind::<Array<Text>, _>(&covered_feeds)
+        .bind::<Array<Text>, _>(&covered_attempts)
         .load::<MapleV2TripMajor>(conn)
         .await?;
     let keys: HashSet<_> = trips
@@ -729,9 +816,34 @@ pub async fn load_trip_rows_scoped(
             ));
         }
     }
-    let mut out = merge(legacy, native, |r| r);
+    mapped_rows.extend(native);
+    let mut out = merge(legacy, mapped_rows, |r| r);
     out.sort_unstable_by(|a, b| a.stop_sequence.cmp(&b.stop_sequence));
     Ok(out)
+}
+
+pub(crate) fn decode_mapped_trip(
+    t: &MapleV2TripMajor,
+    stops: &[MapleV2Stop],
+    chateau: &str,
+) -> QueryResult<Vec<ItineraryPatternRow>> {
+    let exceptions = Exceptions::try_from(t)?;
+    let mut rows = Vec::with_capacity(stops.len());
+    for stop in stops {
+        let stop = Stop::try_from(stop.clone())?;
+        let times = exceptions.times(stop.stop_index, || {
+            fixed(&t.payload, t.byte_width, stop.stop_index)
+        })?;
+        rows.push(make_row(
+            &t.onestop_feed_id,
+            &t.attempt_id,
+            &t.itinerary_pattern_id,
+            chateau,
+            &stop,
+            times,
+        ));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

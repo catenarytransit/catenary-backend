@@ -103,16 +103,51 @@ pub async fn load_departure_direction_rows(
             std::io::Error::other("No active physical direction_pattern table").into(),
         ));
     };
-    diesel::sql_query(direction_rows_sql(
-        compact,
-        patterns.is_some(),
-        stops.is_some(),
-    ))
-    .bind::<Text, _>(chateau)
-    .bind::<Nullable<Array<Text>>, _>(patterns)
-    .bind::<Nullable<Array<Text>>, _>(stops)
-    .load(conn)
-    .await
+    let (mapped, covered_ids, covered_feeds, covered_attempts) =
+        crate::maple_store::load_directions(conn, chateau, patterns, stops).await?;
+    let mut out: Vec<DepartureDirectionRow> = mapped
+        .into_iter()
+        .map(|r| DepartureDirectionRow {
+            chateau: r.chateau,
+            direction_pattern_id: r.direction_pattern_id,
+            stop_id: r.stop_id.to_string(),
+            stop_sequence: r.stop_sequence,
+            arrival_time_since_start: r.arrival_time_since_start,
+            departure_time_since_start: r.departure_time_since_start,
+            interpolated_time_since_start: r.interpolated_time_since_start,
+            stop_headsign_idx: r.stop_headsign_idx,
+        })
+        .collect();
+    let sql = direction_rows_sql(compact, patterns.is_some(), stops.is_some());
+    // Keep the compact physical source ID exclusion and legacy exact pair
+    // exclusion separate. Never exclude by public direction or stop ID.
+    let mut sql = sql;
+    if compact {
+        sql.push_str(" AND source_id <> ALL($4::integer[])");
+        out.extend(
+            diesel::sql_query(sql)
+                .bind::<Text, _>(chateau)
+                .bind::<Nullable<Array<Text>>, _>(patterns)
+                .bind::<Nullable<Array<Text>>, _>(stops)
+                .bind::<Array<diesel::sql_types::Integer>, _>(&covered_ids)
+                .load::<DepartureDirectionRow>(conn)
+                .await?,
+        );
+    } else {
+        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) AS covered(feed,attempt)
+            WHERE covered.feed=direction_pattern.onestop_feed_id AND covered.attempt=direction_pattern.attempt_id)");
+        out.extend(
+            diesel::sql_query(sql)
+                .bind::<Text, _>(chateau)
+                .bind::<Nullable<Array<Text>>, _>(patterns)
+                .bind::<Nullable<Array<Text>>, _>(stops)
+                .bind::<Array<Text>, _>(&covered_feeds)
+                .bind::<Array<Text>, _>(&covered_attempts)
+                .load::<DepartureDirectionRow>(conn)
+                .await?,
+        );
+    }
+    Ok(out)
 }
 
 pub type StopDataResult = (
@@ -143,6 +178,8 @@ WITH stop_rows AS MATERIALIZED (
         ip.timepoint, ip.stop_headsign_idx, ip.pickup_type, ip.drop_off_type
     FROM gtfs.itinerary_pattern ip
     WHERE ip.chateau = $1 AND ip.stop_id = ANY($2)
+      AND NOT EXISTS (SELECT 1 FROM unnest($4::text[],$5::text[]) AS covered(feed,attempt)
+        WHERE covered.feed=ip.onestop_feed_id AND covered.attempt=ip.attempt_id)
 ),
 pattern_keys AS MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
@@ -188,13 +225,20 @@ async fn query_stop_itinerary_matches(
     chateau_id: &str,
     stop_ids: &[String],
     direction_pattern_ids: Option<&[String]>,
+    covered: &[(String, String)],
 ) -> diesel::QueryResult<Vec<StopItineraryMatch>> {
     use diesel::sql_types::{Array, Nullable, Text};
 
+    let (feeds, attempts): (Vec<_>, Vec<_>) = covered
+        .iter()
+        .map(|(f, a)| (f.as_str(), a.as_str()))
+        .unzip();
     diesel::sql_query(statement)
         .bind::<Text, _>(chateau_id)
         .bind::<Array<Text>, _>(stop_ids)
         .bind::<Nullable<Array<Text>>, _>(direction_pattern_ids)
+        .bind::<Array<Text>, _>(&feeds)
+        .bind::<Array<Text>, _>(&attempts)
         .load(conn)
         .await
 }
@@ -215,12 +259,24 @@ pub async fn load_stop_itineraries(
         return (Vec::new(), Vec::new());
     }
     let mut conn = pool.get().await.unwrap();
+    let (mapped, covered) = crate::maple_store::load_legacy(
+        &mut conn,
+        chateau_id,
+        Some(stop_ids),
+        None,
+        None,
+        None,
+        Some((direction_pattern_ids, None, &[], false)),
+    )
+    .await
+    .unwrap_or_default();
     let legacy = query_stop_itinerary_matches(
         &mut conn,
         STOP_ITINERARY_SQL,
         chateau_id,
         stop_ids,
         direction_pattern_ids,
+        &covered,
     )
     .await;
     let native = crate::maple_v2_reader::load_v2_stops(
@@ -234,10 +290,16 @@ pub async fn load_stop_itineraries(
         false,
     )
     .await;
-    let legacy = legacy.unwrap_or_else(|e| {
+    let mut legacy = legacy.unwrap_or_else(|e| {
         eprintln!("legacy stop itinerary query failed for {chateau_id}: {e}");
         Vec::new()
     });
+    legacy.extend(mapped.into_iter().filter_map(|(stop_row, metadata)| {
+        Some(StopItineraryMatch {
+            stop_row,
+            metadata: metadata?,
+        })
+    }));
     let native = native
         .unwrap_or_else(|e| {
             eprintln!("native v2 stop itinerary query failed for {chateau_id}: {e}");
@@ -399,15 +461,15 @@ pub async fn fetch_stop_data_for_chateau(
         let shapes_task = async {
             if include_shapes {
                 let mut conn = pool_for_join.get().await.unwrap();
-                crate::schema::gtfs::shapes::dsl::shapes
-                    .filter(crate::schema::gtfs::shapes::chateau.eq(chateau_id_clone_shapes))
-                    .filter(
-                        crate::schema::gtfs::shapes::shape_id
-                            .eq_any(&shape_ids_to_fetch_for_this_chateau),
-                    )
-                    .load::<crate::models::Shape>(&mut conn)
-                    .await
-                    .unwrap_or_default()
+                crate::maple_store::load_shapes(
+                    &mut conn,
+                    &chateau_id_clone_shapes,
+                    &shape_ids_to_fetch_for_this_chateau
+                        .iter()
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .unwrap_or_default()
             } else {
                 vec![]
             }
@@ -472,96 +534,9 @@ pub async fn fetch_stop_data_for_chateau(
 
         let t_section = std::time::Instant::now();
 
-        // New Logic: If date_filter is present, we first fetch distinct service_ids
-        let mut active_service_ids_opt: Option<BTreeSet<CompactString>> = None;
-        let mut service_ids_to_search: BTreeSet<CompactString> = BTreeSet::new();
-
-        if false {
-            if let Some((start_date, end_date)) = date_filter {
-                let mut conn_lite = pool_for_schedule.get().await.unwrap();
-
-                // 1. Fetch ALL service IDs for these itinerary patterns (lightweight query)
-                let service_ids: Vec<CompactString> =
-                    crate::schema::gtfs::trips_compressed::dsl::trips_compressed
-                        .filter(
-                            crate::schema::gtfs::trips_compressed::chateau
-                                .eq(chateau_id_clone2.clone()),
-                        )
-                        .filter(
-                            crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                                .eq_any(&itinerary_list_clone),
-                        )
-                        .select(crate::schema::gtfs::trips_compressed::service_id)
-                        .distinct()
-                        .load::<CompactString>(&mut conn_lite)
-                        .await
-                        .unwrap_or_default();
-
-                // println!(
-                //     "PERF: service_id fetch (distinct) took {}ms. Count: {}",
-                //     t_section.elapsed().as_millis(),
-                //     service_ids.len()
-                // );
-
-                // 2. Fetch Calendar / Calendar Dates for these specific service IDs
-                let mut conn_cal = pool_for_schedule.get().await.unwrap();
-                let calendar = crate::schema::gtfs::calendar::dsl::calendar
-                    .filter(crate::schema::gtfs::calendar::chateau.eq(chateau_id_clone2.clone()))
-                    .filter(crate::schema::gtfs::calendar::service_id.eq_any(&service_ids))
-                    .select(crate::models::Calendar::as_select())
-                    .load::<crate::models::Calendar>(&mut conn_cal)
-                    .await
-                    .unwrap_or_default();
-
-                let calendar_dates = crate::schema::gtfs::calendar_dates::dsl::calendar_dates
-                    .filter(
-                        crate::schema::gtfs::calendar_dates::chateau.eq(chateau_id_clone2.clone()),
-                    )
-                    .filter(crate::schema::gtfs::calendar_dates::service_id.eq_any(&service_ids))
-                    .filter(crate::schema::gtfs::calendar_dates::gtfs_date.ge(start_date))
-                    .filter(crate::schema::gtfs::calendar_dates::gtfs_date.le(end_date))
-                    .select(crate::models::CalendarDate::as_select())
-                    .load::<crate::models::CalendarDate>(&mut conn_cal)
-                    .await
-                    .unwrap_or_default();
-
-                // 3. Determine Active Services
-                let unified_cal = crate::make_calendar_structure_from_pg(
-                    vec![calendar.clone()],
-                    vec![calendar_dates.clone()],
-                )
-                .unwrap_or_default();
-
-                let mut active_services = BTreeSet::new();
-                if let Some(cal_map) = unified_cal.get(&chateau_id_clone2) {
-                    for service_id in &service_ids {
-                        if let Some(service) = cal_map.get(service_id.as_str()) {
-                            let mut is_active = false;
-                            let mut d = start_date;
-                            while d <= end_date {
-                                if crate::datetime_in_service(service, d) {
-                                    is_active = true;
-                                    break;
-                                }
-                                d = d.succ_opt().unwrap();
-                            }
-                            if is_active {
-                                active_services.insert(service_id.clone());
-                            }
-                        }
-                    }
-                }
-
-                // println!(
-                //     "PERF: Active Services Calculation took {}ms. Active: {} / {}",
-                //     t_section.elapsed().as_millis(),
-                //     active_services.len(),
-                //     service_ids.len()
-                // );
-
-                active_service_ids_opt = Some(active_services);
-            }
-        }
+        // Determine service IDs from the actual merged file/SQL trip rows.
+        // The old disabled service-ID prequery would miss retired sources.
+        let mut service_ids_to_search = BTreeSet::<CompactString>::new();
 
         // --- Fetch Trips ---
         let trips = if use_parallel_fetching {
@@ -570,35 +545,17 @@ pub async fn fetch_stop_data_for_chateau(
                 .map(|chunk| chunk.to_vec())
                 .collect();
 
-            let active_services_arc = active_service_ids_opt.as_ref().map(|s| Arc::new(s.clone()));
-
             let futures_trips = chunks.into_iter().map(|chunk| {
                 let pool = pool_for_schedule.clone();
                 let chateau = chateau_id_clone2.clone();
-                let active_services = active_services_arc.clone();
 
                 async move {
                     let mut conn = pool.get().await.unwrap();
-                    let mut query = crate::models::CompressedTrip::query()
-                        .into_boxed()
-                        .filter(crate::schema::gtfs::trips_compressed::chateau.eq(chateau))
-                        .filter(
-                            crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                                .eq_any(chunk),
-                        )
-                        .select(crate::models::CompressedTrip::as_select());
-
-                    if let Some(services) = &active_services {
-                        let services_vec: Vec<CompactString> = services.iter().cloned().collect();
-                        query = query.filter(
-                            crate::schema::gtfs::trips_compressed::service_id.eq_any(services_vec),
-                        );
-                    }
-
-                    query
-                        .load::<crate::models::CompressedTrip>(&mut conn)
-                        .await
-                        .unwrap_or_default()
+                    crate::maple_store::load_trips_by_pattern(
+                        &mut conn, &chateau, &chunk, None, None,
+                    )
+                    .await
+                    .unwrap_or_default()
                 }
             });
 
@@ -611,26 +568,15 @@ pub async fn fetch_stop_data_for_chateau(
             results.into_iter().flatten().collect::<Vec<_>>()
         } else {
             let mut conn2 = pool_for_schedule.get().await.unwrap();
-            let mut query = crate::models::CompressedTrip::query()
-                .into_boxed()
-                .filter(
-                    crate::schema::gtfs::trips_compressed::chateau.eq(chateau_id_clone2.clone()),
-                )
-                .filter(
-                    crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                        .eq_any(&itinerary_list_clone),
-                )
-                .select(crate::models::CompressedTrip::as_select());
-
-            if let Some(services) = &active_service_ids_opt {
-                query = query
-                    .filter(crate::schema::gtfs::trips_compressed::service_id.eq_any(services));
-            }
-
-            query
-                .load::<crate::models::CompressedTrip>(&mut conn2)
-                .await
-                .unwrap_or_default()
+            crate::maple_store::load_trips_by_pattern(
+                &mut conn2,
+                &chateau_id_clone2,
+                &itinerary_list_clone,
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_default()
         };
         // println!(
         //     "PERF: trips_compressed fetch took {}ms. Count: {}",
@@ -647,35 +593,32 @@ pub async fn fetch_stop_data_for_chateau(
         }
 
         let mut conn_calendar = pool_for_schedule.get().await.unwrap();
-        let calendar = crate::schema::gtfs::calendar::dsl::calendar
-            .filter(crate::schema::gtfs::calendar::chateau.eq(chateau_id_clone2.clone()))
-            .filter(crate::schema::gtfs::calendar::service_id.eq_any(&service_ids_to_search))
-            .select(crate::models::Calendar::as_select())
-            .load::<crate::models::Calendar>(&mut conn_calendar)
-            .await
-            .unwrap_or_default();
+        let calendar = crate::maple_store::load_calendars(
+            &mut conn_calendar,
+            &chateau_id_clone2,
+            &service_ids_to_search.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap_or_default();
         // println!(
         //     "PERF: calendar fetch took {}ms",
         //     t_section.elapsed().as_millis()
         // );
         let t_section = std::time::Instant::now();
 
-        let mut calendar_dates_query = crate::schema::gtfs::calendar_dates::dsl::calendar_dates
-            .into_boxed()
-            .filter(crate::schema::gtfs::calendar_dates::chateau.eq(chateau_id_clone2.clone()))
-            .filter(crate::schema::gtfs::calendar_dates::service_id.eq_any(&service_ids_to_search));
-
-        if let Some((start_date, end_date)) = date_filter {
-            calendar_dates_query = calendar_dates_query
-                .filter(crate::schema::gtfs::calendar_dates::gtfs_date.ge(start_date))
-                .filter(crate::schema::gtfs::calendar_dates::gtfs_date.le(end_date));
-        }
-
-        let calendar_dates = calendar_dates_query
-            .select(crate::models::CalendarDate::as_select())
-            .load::<crate::models::CalendarDate>(&mut conn_calendar)
-            .await
-            .unwrap_or_default();
+        let calendar_dates = crate::maple_store::load_calendar_dates(
+            &mut conn_calendar,
+            &chateau_id_clone2,
+            &service_ids_to_search.iter().collect::<Vec<_>>(),
+            date_filter.map(|(start, end)| {
+                (
+                    crate::chrono_to_gtfs_date(start),
+                    crate::chrono_to_gtfs_date(end),
+                )
+            }),
+        )
+        .await
+        .unwrap_or_default();
         // println!(
         //     "PERF: calendar_dates fetch took {}ms",
         //     t_section.elapsed().as_millis()
@@ -1014,7 +957,7 @@ VALUES
             (Some(empty.as_slice()), 0),
         ] {
             let matches =
-                query_stop_itinerary_matches(&mut conn, &statement, "test", &stops, filter)
+                query_stop_itinerary_matches(&mut conn, &statement, "test", &stops, filter, &[])
                     .await
                     .unwrap();
             assert_eq!(matches.len(), expected_count);

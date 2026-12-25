@@ -1270,16 +1270,15 @@ async fn fetch_chateau_data_optimized(
                 async move {
                     let _permit = trip_batch_limiter.acquire_owned().await.unwrap();
                     let mut conn = pool.get().await.unwrap();
-                    catenary::models::CompressedTrip::query()
-                        .filter(catenary::schema::gtfs::trips_compressed::chateau.eq(chateau_id))
-                        .filter(
-                            catenary::schema::gtfs::trips_compressed::itinerary_pattern_id
-                                .eq_any(&batch),
-                        )
-                        .select(catenary::models::CompressedTrip::as_select())
-                        .load::<catenary::models::CompressedTrip>(&mut conn)
-                        .await
-                        .unwrap_or_default()
+                    catenary::maple_store::load_trips_by_pattern(
+                        &mut conn,
+                        &chateau_id,
+                        &batch,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_default()
                 }
             })
             .buffer_unordered(TRIP_BATCHES_PER_CHATEAU)
@@ -1362,12 +1361,10 @@ async fn fetch_chateau_data_optimized(
             .collect();
         if !shape_ids.is_empty() {
             let mut conn = pool.get().await.unwrap();
-            let shapes: Vec<catenary::models::Shape> = catenary::schema::gtfs::shapes::dsl::shapes
-                .filter(catenary::schema::gtfs::shapes::chateau.eq(chateau_clone_shapes))
-                .filter(catenary::schema::gtfs::shapes::shape_id.eq_any(&shape_ids))
-                .load(&mut conn)
-                .await
-                .unwrap_or_default();
+            let shapes: Vec<catenary::models::Shape> =
+                catenary::maple_store::load_shapes(&mut conn, &chateau_clone_shapes, &shape_ids)
+                    .await
+                    .unwrap_or_default();
 
             for s in shapes {
                 let poly = polyline::encode_coordinates(
@@ -1409,25 +1406,23 @@ async fn fetch_chateau_data_optimized(
         tokio::join!(
             async move {
                 let mut conn = pool_cal.get().await.unwrap();
-                catenary::schema::gtfs::calendar::dsl::calendar
-                    .filter(catenary::schema::gtfs::calendar::chateau.eq(chateau_cal))
-                    .filter(catenary::schema::gtfs::calendar::service_id.eq_any(&s_ids_1))
-                    .select(catenary::models::Calendar::as_select())
-                    .load(&mut conn)
+                catenary::maple_store::load_calendars(&mut conn, &chateau_cal, &s_ids_1)
                     .await
                     .unwrap_or_default()
             },
             async move {
                 let mut conn = pool_cd.get().await.unwrap();
-                catenary::schema::gtfs::calendar_dates::dsl::calendar_dates
-                    .filter(catenary::schema::gtfs::calendar_dates::chateau.eq(chateau_cd))
-                    .filter(catenary::schema::gtfs::calendar_dates::service_id.eq_any(&s_ids_2))
-                    .filter(catenary::schema::gtfs::calendar_dates::gtfs_date.ge(start_date))
-                    .filter(catenary::schema::gtfs::calendar_dates::gtfs_date.le(end_date))
-                    .select(catenary::models::CalendarDate::as_select())
-                    .load(&mut conn)
-                    .await
-                    .unwrap_or_default()
+                catenary::maple_store::load_calendar_dates(
+                    &mut conn,
+                    &chateau_cd,
+                    &s_ids_2,
+                    Some((
+                        catenary::chrono_to_gtfs_date(start_date),
+                        catenary::chrono_to_gtfs_date(end_date),
+                    )),
+                )
+                .await
+                .unwrap_or_default()
             }
         )
     } else {

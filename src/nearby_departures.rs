@@ -95,6 +95,8 @@ WITH stop_rows AS MATERIALIZED (
     FROM gtfs.itinerary_pattern ip
     WHERE ip.chateau = $1
       AND ip.stop_id = ANY($2)
+      AND NOT EXISTS (SELECT 1 FROM unnest($7::text[],$8::text[]) AS covered(feed,attempt)
+        WHERE covered.feed=ip.onestop_feed_id AND covered.attempt=ip.attempt_id)
 ),
 pattern_keys AS MATERIALIZED (
     SELECT DISTINCT onestop_feed_id, attempt_id, itinerary_pattern_id
@@ -1460,6 +1462,55 @@ impl PreparedNearby {
     }
 }
 
+async fn indexed_nearby_direction_rows(
+    pool: &CatenaryPostgresPool,
+    storage: NearbyDirectionStorage,
+    chateau: &str,
+    stops: &[String],
+    sql_timings: &SharedSqlTimings,
+    request_started: Instant,
+    label: &'static str,
+) -> diesel::QueryResult<Vec<NearbyDirectionRow>> {
+    let checkout = Instant::now();
+    let mut conn = pool.get().await.unwrap();
+    let started = Instant::now();
+    let result = if crate::maple_store::enabled() {
+        crate::departures_shared::load_departure_direction_rows(
+            &mut conn,
+            chateau,
+            None,
+            Some(stops),
+        )
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| NearbyDirectionRow {
+                    direction_pattern_id: r.direction_pattern_id,
+                    stop_id: r.stop_id,
+                    stop_headsign_idx: r.stop_headsign_idx,
+                })
+                .collect()
+        })
+    } else {
+        sql_query(storage.rows_sql())
+            .bind::<Text, _>(chateau)
+            .bind::<Array<Text>, _>(stops)
+            .load::<NearbyDirectionRow>(&mut conn)
+            .await
+    };
+    record_sql_timing(
+        sql_timings,
+        request_started,
+        Some(chateau.to_owned()),
+        label,
+        stops.len(),
+        checkout,
+        started,
+        &result,
+    );
+    result
+}
+
 async fn fetch_chateau_data(
     pool: Arc<CatenaryPostgresPool>,
     chateau: String,
@@ -1533,18 +1584,16 @@ async fn fetch_chateau_data(
         }
 
         if !stops_to_check.is_empty() {
-            let direction_rows: Vec<NearbyDirectionRow> = timed_nearby_sql!(
-                sql_timings,
-                request_started,
+            let direction_rows = indexed_nearby_direction_rows(
+                &pool,
+                direction_storage,
                 &chateau,
+                &stops_to_check,
+                &sql_timings,
+                request_started,
                 "nearest_direction_rows",
-                stops_to_check.len(),
-                pool,
-                sql_query(direction_storage.rows_sql())
-                    .bind::<Text, _>(&chateau)
-                    .bind::<Array<Text>, _>(&stops_to_check),
-                NearbyDirectionRow
             )
+            .await
             .unwrap_or_default();
 
             let mut best_stops: HashMap<(String, Option<i16>), (f64, String)> = HashMap::new();
@@ -1579,19 +1628,22 @@ async fn fetch_chateau_data(
 
     // A. Fetch Direction & Itinerary Meta
     let direction_rows_list: Vec<NearbyDirectionRow> =
-        load_pattern_batches(&final_stop_ids, &query_slots, |stop_batch| async {
-            timed_nearby_sql!(
-                sql_timings,
-                request_started,
-                &chateau,
-                "direction_rows",
-                stop_batch.len(),
-                pool,
-                sql_query(direction_storage.rows_sql())
-                    .bind::<Text, _>(&chateau)
-                    .bind::<Array<Text>, _>(stop_batch),
-                NearbyDirectionRow
-            )
+        load_pattern_batches(&final_stop_ids, &query_slots, |stop_batch| {
+            let pool = &pool;
+            let chateau = &chateau;
+            let sql_timings = &sql_timings;
+            async move {
+                indexed_nearby_direction_rows(
+                    pool,
+                    direction_storage,
+                    chateau,
+                    &stop_batch,
+                    sql_timings,
+                    request_started,
+                    "direction_rows",
+                )
+                .await
+            }
         })
         .await
         .unwrap_or_default();
@@ -1628,16 +1680,38 @@ async fn fetch_chateau_data(
                 let input_ids = stop_batch.len();
                 // NULL priority means unrestricted; an empty priority array
                 // matches nothing. Earlier phases exclude only local modes.
+                let checkout_started = Instant::now();
+                let mut conn = pool.get().await.unwrap();
+                let sql_started = Instant::now();
+                let (mapped, covered) = crate::maple_store::load_legacy(
+                    &mut conn,
+                    chateau,
+                    Some(&stop_batch),
+                    None,
+                    None,
+                    None,
+                    Some((
+                        Some(direction_pattern_ids),
+                        priority_route_ids,
+                        excluded_local_route_ids,
+                        true,
+                    )),
+                )
+                .await
+                .unwrap_or_default();
+                let (feeds, attempts): (Vec<_>, Vec<_>) = covered
+                    .iter()
+                    .map(|(f, a)| (f.as_str(), a.as_str()))
+                    .unzip();
                 let query = sql_query(NEARBY_ITINERARY_SQL)
                     .bind::<Text, _>(chateau)
                     .bind::<Array<Text>, _>(&stop_batch)
                     .bind::<Array<Text>, _>(direction_pattern_ids)
                     .bind::<Nullable<Array<Text>>, _>(priority_route_ids)
                     .bind::<Array<Text>, _>(excluded_local_route_ids)
-                    .bind::<SmallInt, _>(COACH_ROUTE_TYPE);
-                let checkout_started = Instant::now();
-                let mut conn = pool.get().await.unwrap();
-                let sql_started = Instant::now();
+                    .bind::<SmallInt, _>(COACH_ROUTE_TYPE)
+                    .bind::<Array<Text>, _>(&feeds)
+                    .bind::<Array<Text>, _>(&attempts);
                 let legacy = query.load::<NearbyItineraryMatch>(&mut conn).await;
                 record_sql_timing(
                     sql_timings,
@@ -1671,10 +1745,23 @@ async fn fetch_chateau_data(
                     native_started,
                     &native,
                 );
-                let legacy = legacy.unwrap_or_else(|e| {
+                let mut legacy = legacy.unwrap_or_else(|e| {
                     eprintln!("legacy nearby itinerary query failed for {chateau}: {e}");
                     Vec::new()
                 });
+                legacy.extend(mapped.into_iter().filter_map(|(stop_row, m)| {
+                    let m = m?;
+                    Some(NearbyItineraryMatch {
+                        stop_row,
+                        metadata: NearbyItineraryPatternMeta {
+                            itinerary_pattern_id: m.itinerary_pattern_id,
+                            route_id: m.route_id,
+                            direction_pattern_id: m.direction_pattern_id,
+                            timezone: m.timezone,
+                            row_count: m.row_count,
+                        },
+                    })
+                }));
                 let native = native
                     .unwrap_or_else(|e| {
                         eprintln!("native v2 nearby itinerary query failed for {chateau}: {e}");
@@ -1861,33 +1948,113 @@ async fn fetch_chateau_data(
         .into_iter()
         .collect();
 
+    // For static requests, derive a conservative start-time window from
+    // every selected occurrence and all three existing GTFS service-day
+    // anchors. Keep full trip selection for realtime: a delayed or early
+    // update can move a scheduled departure across either window boundary.
+    let start_windows = if skip_realtime {
+        let mut windows = HashMap::<String, (u32, u32)>::new();
+        let meta: HashMap<_, _> = itin_meta_list
+            .iter()
+            .map(|m| (m.itinerary_pattern_id.as_str(), m))
+            .collect();
+        let mut anchors = HashMap::new();
+        let lower = departure_time_chrono.timestamp();
+        let upper = lower.saturating_add(18 * 3600);
+        for row in &itins_result {
+            let Some(m) = meta.get(row.itinerary_pattern_id.as_str()) else {
+                continue;
+            };
+            let days = anchors.entry(m.timezone.as_str()).or_insert_with(|| {
+                let tz = catenary::time_compat::Tz::from_str_insensitive(&m.timezone)
+                    .unwrap_or(catenary::time_compat::UTC);
+                let base = departure_time_chrono.date_naive() - chrono::Duration::days(1);
+                (0..3)
+                    .map(|i| {
+                        let date = base + chrono::Duration::days(i);
+                        tz.from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
+                            .single()
+                            .map(|t| t.timestamp() - 12 * 3600)
+                            .unwrap_or(0)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let offset = i64::from(
+                row.departure_time_since_start
+                    .or(row.arrival_time_since_start)
+                    .or(row.interpolated_time_since_start)
+                    .unwrap_or(0),
+            );
+            for &day in days.iter() {
+                let lo = lower
+                    .saturating_sub(day)
+                    .saturating_sub(offset)
+                    .clamp(0, i64::from(u32::MAX)) as u32;
+                let hi = upper
+                    .saturating_sub(day)
+                    .saturating_sub(offset)
+                    .clamp(0, i64::from(u32::MAX)) as u32;
+                windows
+                    .entry(row.itinerary_pattern_id.clone())
+                    .and_modify(|w| {
+                        w.0 = w.0.min(lo);
+                        w.1 = w.1.max(hi);
+                    })
+                    .or_insert((lo, hi));
+            }
+        }
+        Some(windows)
+    } else {
+        None
+    };
+
     // Query only itineraries that actually serve these stops. The existing
     // (chateau, itinerary_pattern_id) index supports each batch directly.
-    let trips_compressed_result: Vec<crate::models::CompressedTrip> = load_pattern_batches(
-        &actual_itinerary_ids,
-        &query_slots,
-        |itinerary_batch| async {
-            timed_nearby_sql!(
-                sql_timings,
-                request_started,
-                &chateau,
-                "compressed_trips",
-                itinerary_batch.len(),
-                pool,
-                crate::models::CompressedTrip::query()
-                    .filter(crate::schema::gtfs::trips_compressed::chateau.eq(&chateau))
-                    .filter(crate::schema::gtfs::trips_compressed::route_id.eq_any(&route_ids))
-                    .filter(
-                        crate::schema::gtfs::trips_compressed::itinerary_pattern_id
-                            .eq_any(itinerary_batch),
+    let trips_compressed_result: Vec<crate::models::CompressedTrip> =
+        load_pattern_batches(&actual_itinerary_ids, &query_slots, |itinerary_batch| {
+            let pool = &pool;
+            let chateau = &chateau;
+            let route_ids = &route_ids;
+            let start_windows = &start_windows;
+            let sql_timings = &sql_timings;
+            async move {
+                let checkout_started = Instant::now();
+                let mut conn = pool.get().await.unwrap();
+                let started = Instant::now();
+                let result = if let Some(windows) = start_windows {
+                    crate::maple_store::load_trips_by_pattern_window(
+                        &mut conn,
+                        chateau,
+                        &itinerary_batch,
+                        Some(route_ids),
+                        windows,
                     )
-                    .select(crate::models::CompressedTrip::as_select()),
-                crate::models::CompressedTrip
-            )
-        },
-    )
-    .await
-    .unwrap_or_default();
+                    .await
+                } else {
+                    crate::maple_store::load_trips_by_pattern(
+                        &mut conn,
+                        chateau,
+                        &itinerary_batch,
+                        Some(route_ids),
+                        None,
+                    )
+                    .await
+                };
+                record_sql_timing(
+                    sql_timings,
+                    request_started,
+                    Some(chateau.to_owned()),
+                    "compressed_trips",
+                    itinerary_batch.len(),
+                    checkout_started,
+                    started,
+                    &result,
+                );
+                result
+            }
+        })
+        .await
+        .unwrap_or_default();
 
     // println!(
     //     "V3_OPT: Fetch for {} took {}ms. Found {} trips (filtered by {} itins).",
@@ -1919,40 +2086,48 @@ async fn fetch_chateau_data(
         let sql_timings_calendar_dates = sql_timings.clone();
         tokio::join!(
             async move {
-                timed_nearby_sql!(
-                    sql_timings_calendar,
+                let checkout_started = Instant::now();
+                let mut conn = pool_cal1.get().await.unwrap();
+                let started = Instant::now();
+                let result =
+                    crate::maple_store::load_calendars(&mut conn, &chateau_cal1, &s_ids1).await;
+                record_sql_timing(
+                    &sql_timings_calendar,
                     request_started,
-                    &chateau_cal1,
+                    Some(chateau_cal1),
                     "calendar",
                     s_ids1.len(),
-                    pool_cal1,
-                    crate::schema::gtfs::calendar::dsl::calendar
-                        .filter(crate::schema::gtfs::calendar::chateau.eq(chateau_cal1))
-                        .filter(crate::schema::gtfs::calendar::service_id.eq_any(&s_ids1))
-                        .select(crate::models::Calendar::as_select()),
-                    crate::models::Calendar
-                )
-                .unwrap_or_default()
+                    checkout_started,
+                    started,
+                    &result,
+                );
+                result.unwrap_or_default()
             },
             async move {
-                timed_nearby_sql!(
-                    sql_timings_calendar_dates,
-                    request_started,
+                let checkout_started = Instant::now();
+                let mut conn = pool_cal2.get().await.unwrap();
+                let started = Instant::now();
+                let result = crate::maple_store::load_calendar_dates(
+                    &mut conn,
                     &chateau_cal2,
+                    &s_ids2,
+                    Some((
+                        crate::chrono_to_gtfs_date(date_window_start),
+                        crate::chrono_to_gtfs_date(date_window_end),
+                    )),
+                )
+                .await;
+                record_sql_timing(
+                    &sql_timings_calendar_dates,
+                    request_started,
+                    Some(chateau_cal2),
                     "calendar_dates",
                     s_ids2.len(),
-                    pool_cal2,
-                    crate::schema::gtfs::calendar_dates::dsl::calendar_dates
-                        .filter(crate::schema::gtfs::calendar_dates::chateau.eq(chateau_cal2))
-                        .filter(crate::schema::gtfs::calendar_dates::service_id.eq_any(&s_ids2))
-                        .filter(
-                            crate::schema::gtfs::calendar_dates::gtfs_date.ge(date_window_start)
-                        )
-                        .filter(crate::schema::gtfs::calendar_dates::gtfs_date.le(date_window_end))
-                        .select(crate::models::CalendarDate::as_select()),
-                    crate::models::CalendarDate
-                )
-                .unwrap_or_default()
+                    checkout_started,
+                    started,
+                    &result,
+                );
+                result.unwrap_or_default()
             }
         )
     } else {
@@ -3008,12 +3183,23 @@ impl PreparedNearby {
                     let checkout_started = Instant::now();
                     let mut conn = pool.get().await.map_err(|e| e.to_string())?;
                     let sql_started = Instant::now();
-                    let sql_result = sql_query(direction_storage.priority_sql())
-                        .bind::<Text, _>(&chateau)
-                        .bind::<Array<Text>, _>(&ids)
-                        .bind::<SmallInt, _>(COACH_ROUTE_TYPE)
-                        .load::<NearbyPriorityRouteRow>(&mut conn)
-                        .await;
+                    let sql_result = if crate::maple_store::enabled() {
+                        let rows = crate::departures_shared::load_departure_direction_rows(
+                            &mut conn,&chateau,None,Some(&ids)
+                        ).await.map_err(|e|e.to_string())?;
+                        let (directions,stops):(Vec<_>,Vec<_>)=rows.into_iter().map(|r|(r.direction_pattern_id,r.stop_id)).unzip();
+                        let statement = format!("WITH stop_rows AS MATERIALIZED (SELECT DISTINCT direction_pattern_id,stop_id FROM unnest($2::text[],$4::text[]) AS k(direction_pattern_id,stop_id)) {PRIORITY_ROUTE_SUFFIX}");
+                        sql_query(statement).bind::<Text,_>(&chateau).bind::<Array<Text>,_>(&directions)
+                            .bind::<SmallInt,_>(COACH_ROUTE_TYPE).bind::<Array<Text>,_>(&stops)
+                            .load::<NearbyPriorityRouteRow>(&mut conn).await
+                    } else {
+                        sql_query(direction_storage.priority_sql())
+                            .bind::<Text, _>(&chateau)
+                            .bind::<Array<Text>, _>(&ids)
+                            .bind::<SmallInt, _>(COACH_ROUTE_TYPE)
+                            .load::<NearbyPriorityRouteRow>(&mut conn)
+                            .await
+                    };
                     record_sql_timing(
                         &priority_timings,
                         request_started,
@@ -3665,6 +3851,8 @@ INSERT INTO itinerary_pattern (
                 .bind::<Nullable<Array<Text>>, _>(priority)
                 .bind::<Array<Text>, _>(excluded)
                 .bind::<SmallInt, _>(COACH_ROUTE_TYPE)
+                .bind::<Array<Text>, _>(Vec::<String>::new())
+                .bind::<Array<Text>, _>(Vec::<String>::new())
                 .load(&mut conn)
                 .await
                 .unwrap();

@@ -1,7 +1,7 @@
 use crate::CatenaryPostgresPool;
 use actix_web::http::{StatusCode, header};
 use actix_web::{HttpResponse, web};
-use catenary::models::{DirectionPatternMeta, DirectionPatternRow, Route, Shape, Stop};
+use catenary::models::{DirectionPatternMeta, DirectionPatternRow, Route, Stop};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use serde::Deserialize;
@@ -165,12 +165,12 @@ pub async fn export_route_geom(
     }
 
     let shape_ids = shape_ids.into_iter().collect::<Vec<String>>();
-    let shape_rows = catenary::schema::gtfs::shapes::dsl::shapes
-        .filter(catenary::schema::gtfs::shapes::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::shapes::dsl::shape_id.eq_any(&shape_ids))
-        .select(Shape::as_select())
-        .load::<Shape>(conn)
-        .await;
+    let shape_rows = catenary::maple_store::load_shapes(
+        conn,
+        &query.chateau,
+        &shape_ids.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+    )
+    .await;
 
     let shape_rows = match shape_rows {
         Ok(shapes) => shapes,
