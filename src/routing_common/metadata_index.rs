@@ -3,28 +3,44 @@
 //! The timetable keeps source-scoped trip IDs and many-to-many trip/transport
 //! relations. Reconstructing these relations for every returned ride requires
 //! scanning all trips; these compact indexes instead use four bytes per entry.
-//! Where several trips share a transport (or several IDs name a trip), the first
-//! association in timetable order matches the previous metadata lookup.
+//! For merged transports, original trip metadata is selected by departure day.
+//! The first association remains the fallback for unsplit transport calendars.
 
 use crate::routing_common::timetable::{TripIdRecord, TripTransportRange, ZeroCopyTimetable};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 
 const MISSING: u32 = u32::MAX;
 
 pub struct MetadataIndex {
     transport_to_trip: Vec<u32>,
     trip_to_id_record: Vec<u32>,
+    // Sparse reverse index only for transports with day-specific original IDs.
+    day_aliases: HashMap<u32, Vec<(u32, u32)>>,
 }
 
 impl MetadataIndex {
     pub fn build(tt: &ZeroCopyTimetable<'_>) -> Result<Self> {
-        Self::from_columns(
+        let mut index = Self::from_columns(
             tt.transport_route().len(),
             tt.trip_transport_offsets(),
             tt.trip_transport_ranges(),
             tt.trip_public_route_ids().len(),
             tt.trip_ids(),
-        )
+        )?;
+        // The ranges with overrides form a sorted subset of all ranges.
+        let mut trip = 0;
+        for entry in tt.trip_calendar_overrides() {
+            let range_index = entry.range as usize;
+            while *tt.trip_transport_offsets().get(trip + 1)
+                .context("calendar override outside trip CSR")? as usize <= range_index {
+                trip += 1;
+            }
+            let transport = tt.trip_transport_ranges().get(range_index)
+                .context("calendar override outside trip ranges")?.transport.0;
+            index.day_aliases.entry(transport).or_default().push((trip as u32, entry.range));
+        }
+        Ok(index)
     }
 
     fn from_columns(
@@ -56,6 +72,7 @@ impl MetadataIndex {
         Ok(Self {
             transport_to_trip,
             trip_to_id_record,
+            day_aliases: HashMap::new(),
         })
     }
 
@@ -65,6 +82,21 @@ impl MetadataIndex {
             .copied()
             .filter(|&idx| idx != MISSING)
             .map(|idx| idx as usize)
+    }
+
+    /// For compressed transports use the original trip active on this UTC
+    /// departure day. Never return an alias belonging to a different day.
+    pub fn trip_for_transport_on_day(
+        &self, tt: &ZeroCopyTimetable<'_>, transport: u32, day: u16,
+    ) -> Option<usize> {
+        match self.day_aliases.get(&transport) {
+            Some(aliases) => aliases.iter().find_map(|&(trip, range)| {
+                tt.trip_range_days(range as usize)
+                    .filter(|days| days.test(day as usize))
+                    .map(|_| trip as usize)
+            }),
+            None => self.trip_for_transport(transport),
+        }
     }
 
     pub fn id_record_for_trip(&self, trip: usize) -> Option<usize> {

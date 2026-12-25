@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-pub const IDENTITY_FORMAT_VERSION: u32 = 2;
+pub const IDENTITY_FORMAT_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TransportGtfsIdentity {
@@ -38,6 +38,7 @@ pub struct GtfsIdentityCatalog {
     pub timezones: Vec<String>,
     pub service_ids: Vec<String>,
     pub transports: Vec<TransportGtfsIdentity>,
+    pub trip_service_overrides: Vec<(u32, u32)>,
     /// Interned, *original* stop_sequence numbers; non-contiguous values
     /// and circular routes are preserved exactly as supplied by GTFS.
     pub stop_sequence_offsets: Vec<u32>,
@@ -51,11 +52,28 @@ pub struct GtfsIdentityBuilder {
     timezone_ids: HashMap<String, u16>,
     service_ids_map: HashMap<String, u32>,
     transports: Vec<TransportGtfsIdentity>,
+    trip_service_overrides: Vec<(u32, u32)>,
     stop_sequences: Vec<Vec<u32>>,
     sequence_lookup: HashMap<u64, Vec<u32>>,
 }
 
 impl GtfsIdentityBuilder {
+    fn intern_service(&mut self, service: &str) -> anyhow::Result<u32> {
+        if let Some(&id) = self.service_ids_map.get(service) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.service_ids.len())?;
+        self.service_ids.push(service.to_owned());
+        self.service_ids_map.insert(service.to_owned(), id);
+        Ok(id)
+    }
+
+    pub fn add_trip_service_override(&mut self, trip: TripIdx, service: &str) -> anyhow::Result<()> {
+        let id = self.intern_service(service)?;
+        self.trip_service_overrides.push((trip.0, id));
+        Ok(())
+    }
+
     pub fn push(
         &mut self,
         tz: &str,
@@ -103,14 +121,7 @@ impl GtfsIdentityBuilder {
             self.timezone_ids.insert(tz.to_owned(), id);
             id
         };
-        let service_id = if let Some(&id) = self.service_ids_map.get(service) {
-            id
-        } else {
-            let id = u32::try_from(self.service_ids.len())?;
-            self.service_ids.push(service.to_owned());
-            self.service_ids_map.insert(service.to_owned(), id);
-            id
-        };
+        let service_id = self.intern_service(service)?;
         self.transports.push(TransportGtfsIdentity {
             timezone,
             service_id,
@@ -140,6 +151,7 @@ impl GtfsIdentityBuilder {
             timezones: self.timezones,
             service_ids: self.service_ids,
             transports: self.transports,
+            trip_service_overrides: self.trip_service_overrides,
             stop_sequence_offsets: sequence_offsets,
             stop_sequence_values: sequence_values,
         })
@@ -157,6 +169,7 @@ pub fn timetable_fingerprint(tt: &ZeroCopyTimetable<'_>) -> [u8; 32] {
     h.update(bytemuck::cast_slice(tt.trip_ids()));
     h.update(bytemuck::cast_slice(tt.trip_transport_offsets()));
     h.update(bytemuck::cast_slice(tt.trip_transport_ranges()));
+    h.update(bytemuck::cast_slice(tt.trip_calendar_overrides()));
     h.update(bytemuck::cast_slice(tt.trip_public_route_ids()));
     h.update(bytemuck::cast_slice(tt.transport_route()));
     h.update(bytemuck::cast_slice(tt.transport_traffic_days()));
@@ -219,6 +232,13 @@ impl GtfsIdentityCatalog {
             }),
             "invalid realtime identity dictionary index"
         );
+        anyhow::ensure!(
+            self.trip_service_overrides.windows(2).all(|w| w[0].0 < w[1].0)
+                && self.trip_service_overrides.iter().all(|&(trip, service)|
+                    (trip as usize) < tt.trip_public_route_ids().len()
+                        && (service as usize) < self.service_ids.len()),
+            "invalid per-trip service overrides"
+        );
         for zone in &self.timezones {
             let _: Tz = zone.parse().map_err(anyhow::Error::msg)?;
         }
@@ -234,6 +254,13 @@ impl GtfsIdentityCatalog {
             .stop_sequence_offsets
             .get(row.stop_sequence_pattern as usize + 1)? as usize;
         self.stop_sequence_values.get(start..end)
+    }
+
+    pub fn service_id_index_for_trip(&self, transport: TransportIdx, trip: TripIdx) -> Option<u32> {
+        match self.trip_service_overrides.binary_search_by_key(&trip.0, |&(i, _)| i) {
+            Ok(i) => Some(self.trip_service_overrides[i].1),
+            Err(_) => Some(self.transports.get(transport.idx())?.service_id),
+        }
     }
 
     pub fn service_id(&self, transport: TransportIdx) -> Option<&str> {
@@ -658,11 +685,12 @@ impl<'tt, 'data> RealtimeGtfsResolver<'tt, 'data> {
                 .trip_transport_offsets()
                 .get(trip.idx() + 1)
                 .ok_or(ResolveIssue::BadCatalog)? as usize;
-            for r in self
+            for (offset, r) in self
                 .tt
                 .trip_transport_ranges()
                 .get(from..to)
                 .ok_or(ResolveIssue::BadCatalog)?
+                .iter().enumerate()
             {
                 let transport = r.transport;
                 let row = self
@@ -717,7 +745,7 @@ impl<'tt, 'data> RealtimeGtfsResolver<'tt, 'data> {
                         continue;
                     }
                     let day = DayIdx(day as u16);
-                    if !self.tt.is_transport_active(transport, day) {
+                    if !self.tt.trip_range_days(from + offset).is_some_and(|days| days.test(day.idx())) {
                         last_rejection = ResolveIssue::InactiveTrafficDay;
                         continue;
                     }
