@@ -271,6 +271,20 @@ async fn routesofchateau(
         .body(serde_json::to_string(&routes).unwrap())
 }
 
+// The agency-filtered route endpoints populate clients' live-map caches.
+// Keep the full route name, IDs and colours intact; normalise the map label
+// with the same policy as Spruce's incremental route metadata.
+fn with_map_route_label(mut route: catenary::models::Route) -> catenary::models::Route {
+    route.short_name = catenary::national_rail_labels::map_short_name(
+        &route.chateau,
+        i32::from(route.route_type),
+        route.agency_id.as_deref(),
+        Some(route.route_id.as_str()),
+        route.short_name.take(),
+    );
+    route
+}
+
 #[derive(Deserialize)]
 struct RouteFetchParamsV2 {
     pub agency_filter: Option<Vec<String>>,
@@ -333,6 +347,7 @@ async fn routesofchateauwithagencyv2(
                 return true;
             }
         })
+        .map(with_map_route_label)
         .collect::<Vec<catenary::models::Route>>();
 
     HttpResponse::Ok()
@@ -403,6 +418,7 @@ async fn routesofchateauwithagency(
                 return true;
             }
         })
+        .map(with_map_route_label)
         .collect::<Vec<catenary::models::Route>>();
 
     HttpResponse::Ok()

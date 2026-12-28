@@ -396,7 +396,7 @@ pub async fn get_single_chateau_trajectories(
                                         }
                                     }
 
-                                    crate::national_rail_labels::apply_trajectory_label(
+                                    catenary::national_rail_labels::apply_trajectory_label(
                                         &traj.chateau_id,
                                         traj.route_type,
                                         traj.route_id.as_deref(),
@@ -724,7 +724,7 @@ pub async fn get_trajectories(
                                                 }
                                             }
 
-                                            crate::national_rail_labels::apply_trajectory_label(
+                                            catenary::national_rail_labels::apply_trajectory_label(
                                                 &traj.chateau_id,
                                                 traj.route_type,
                                                 traj.route_id.as_deref(),
