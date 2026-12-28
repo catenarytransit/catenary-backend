@@ -20,6 +20,7 @@ mod compile;
 mod external_assembly;
 mod file_sizes;
 mod footpath_columns;
+mod footpath_reuse;
 mod footpath_spool;
 mod footpaths;
 mod transfer_rules;
@@ -86,6 +87,12 @@ struct Args {
     /// Approximate directional bus-only footpath sparsification (may lose Pareto journeys).
     #[arg(long, requires = "build")]
     prune_redundant_bus_footpaths: bool,
+
+    /// Reuse validated footpaths and OSR matches from the previous published
+    /// generation, remapping locations across GTFS feed updates. A cache miss
+    /// falls back to a complete footpath build. Schedules and calendars are always rebuilt.
+    #[arg(long, requires = "build")]
+    reuse_footpaths: bool,
 
     /// Maximum simultaneous OSR matches/searches and closure searches.
     /// 1 is the serial low-memory fallback; higher counts trade search scratch
@@ -403,6 +410,7 @@ fn main() -> Result<()> {
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
             args.prune_redundant_bus_footpaths,
+            args.reuse_footpaths,
             (args.transfer_workers as usize).min(
                 std::thread::available_parallelism()
                     .map(|n| n.get())
@@ -576,6 +584,15 @@ mod tests {
             Args::try_parse_from(base.into_iter().chain(["--max-bus-transfer-meters", "0"]),)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn reuse_footpaths_is_opt_in_for_builds() {
+        let base = ["gentian", "--region", "europe", "--build"];
+        assert!(!Args::try_parse_from(base).unwrap().reuse_footpaths);
+        assert!(Args::try_parse_from(base.into_iter().chain(["--reuse-footpaths"]))
+            .unwrap().reuse_footpaths);
+        assert!(Args::try_parse_from(["gentian", "--output", "timetable.bin", "--reuse-footpaths"]).is_err());
     }
 
     #[test]

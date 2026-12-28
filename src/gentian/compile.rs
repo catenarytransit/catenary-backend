@@ -1359,6 +1359,7 @@ pub fn build(
     scratch_dir: Option<&Path>,
     schedule_memory_mib: usize,
     prune_redundant_bus_footpaths: bool,
+    reuse_footpaths: bool,
     transfer_workers: usize,
 ) -> Result<()> {
     ensure!((1..=512).contains(&day_count), "invalid timetable horizon");
@@ -1464,6 +1465,33 @@ pub fn build(
                 explicit_transfer_exemptions,
             )
         });
+    // All GTFS schedules, calendar masks, sources and stop patterns above are
+    // rebuilt from the current DB/horizon regardless of cache outcome.
+    let graph = catenary::routing_common::osr_graph_identity::fingerprint(osr_dir)?;
+    let inputs = super::footpath_reuse::Inputs {
+        tt: &tt,
+        platforms: &platform_metadata,
+        graph,
+        max_seconds,
+        candidate_meters,
+        bus_limit: bus_limit.as_ref(),
+        bus_coverage: bus_coverage.as_ref(),
+    };
+    let fingerprint = inputs.current_fingerprint()?;
+    let reuse = if reuse_footpaths {
+        match inputs.previous(output) {
+            Ok(plan) => {
+                eprintln!("Gentian: footpath cache hit; remapping previous generation");
+                Some(plan)
+            }
+            Err(error) => {
+                eprintln!("Gentian: footpath cache miss: {error:#}; running full OSR build");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let stage = Instant::now();
     eprintln!("Gentian: spilling timetable columns");
     let spilled = tt.spill_for_osr(scratch_root)?;
@@ -1471,44 +1499,50 @@ pub fn build(
         "Gentian: timetable columns spilled elapsed_ms={}",
         stage.elapsed().as_millis()
     );
-    eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
-    let (raw_transfers, osr_candidates) = super::footpaths::compute(
-        osr_dir,
-        &mut tt,
-        spilled.string_pool_path(),
-        &platform_metadata,
-        max_seconds,
-        candidate_meters,
-        bus_limit.as_ref(),
-        scratch_root,
-        transfer_workers,
-    )?;
-    // compute() owns the router and both native match stores. All have
-    // been dropped before closure and before schedule publication.
-    eprintln!("Gentian: OSR graph and native match stores released");
-    // Every edge must be routed through the OSM pedestrian network. Avoid
-    // parent/child beelines that can jump over tracks or between OSR levels.
-    // Search the original directed graph; prune only the completed row before
-    // its scratch write so redundant edges cannot alter shortest-path closure.
-    let closed_transfers = super::footpaths::bounded_closure(
-        &raw_transfers,
-        max_seconds,
-        scratch_root,
-        bus_limit
-            .as_ref()
-            .map(|limit| (limit, tt.coordinates.as_slice())),
-        bus_coverage.as_ref(),
-        transfer_workers,
-    )?;
-    eprintln!(
-        "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
-        raw_transfers.edge_count(),
-        closed_transfers.edge_count()
-    );
-    drop(raw_transfers);
+    let (closed_transfers, osr_candidates, incoming) = if let Some(plan) = reuse {
+        plan.remap(&mut tt, scratch_root)?
+    } else {
+        eprintln!("Gentian: assembled timetable columns spilled; opening OSR");
+        let (raw_transfers, osr_candidates) = super::footpaths::compute(
+            osr_dir,
+            &mut tt,
+            spilled.string_pool_path(),
+            &platform_metadata,
+            max_seconds,
+            candidate_meters,
+            bus_limit.as_ref(),
+            scratch_root,
+            transfer_workers,
+        )?;
+        // The native router and match stores were dropped by compute.
+        // Search the original directed graph; prune only the completed row.
+        eprintln!("Gentian: OSR graph and native match stores released");
+        let closed_transfers = super::footpaths::bounded_closure(
+            &raw_transfers,
+            max_seconds,
+            scratch_root,
+            bus_limit
+                .as_ref()
+                .map(|limit| (limit, tt.coordinates.as_slice())),
+            bus_coverage.as_ref(),
+            transfer_workers,
+        )?;
+        eprintln!(
+            "Gentian footpaths: {} raw edges; {} closed edges (disk-backed scratch)",
+            raw_transfers.edge_count(),
+            closed_transfers.edge_count()
+        );
+        drop(raw_transfers);
+        let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
+        (closed_transfers, osr_candidates, incoming)
+    };
     drop(bus_coverage);
-    // Derive both CSR directions from the same already-pruned graph.
-    let incoming = add_footpaths(&mut tt, &closed_transfers, scratch_root)?;
+    ensure!(
+        tt.osr_match_graphs.len() == 1
+            && tt.osr_match_graphs[0].fingerprint == graph
+            && catenary::routing_common::osr_graph_identity::fingerprint(osr_dir)? == graph,
+        "OSR graph changed during Gentian compilation"
+    );
     let mut footpath_columns = spilled.sections();
     footpath_columns.push(osr_candidates.section());
     footpath_columns.extend([
@@ -1523,7 +1557,7 @@ pub fn build(
             count: u64::from(incoming.count()),
         },
     ]);
-    // Keep all four files private until the complete generation is ready.
+    // Keep all files private until the complete generation is ready.
     let generation = catenary::routing_common::timetable_mmap::TimetableGeneration::new(output)?;
     let staged_output = generation.timetable_path();
     let output = staged_output.as_path();
@@ -1560,6 +1594,7 @@ pub fn build(
     let staging = sidecar.with_extension("platforms.json.tmp");
     std::fs::write(&staging, serde_json::to_vec(&platform_metadata)?)?;
     std::fs::rename(&staging, &sidecar)?;
+    super::footpath_reuse::write_manifest(output, fingerprint)?;
     generation.commit()?;
     println!(
         "Wrote {} bytes; {} stops, {} RAPTOR routes, {} trips, {} footpaths",
