@@ -164,6 +164,10 @@ fn inspect_timetable(path: &Path, stop_names: &[String]) -> Result<()> {
         "path": path.display().to_string(),
         "source_count": tt.sources().len(),
         "route_count": tt.route_transport_ranges().len(),
+        "transport_count": tt.transport_route().len(),
+        "trip_count": tt.trip_ids().len(),
+        "unique_calendars": tt.bitfields().len(),
+        "merged_trip_associations": tt.trip_calendar_overrides().len(),
         "sources": sources,
     });
     if !stop_names.is_empty() {
@@ -442,7 +446,7 @@ fn main() -> Result<()> {
 
     let bytes = catenary::routing_common::timetable_mmap::publish(&tt, &output)?;
     println!(
-        "Wrote V6 seconds-precision schema-only timetable: {} bytes, {} sources; no compiled routes or transports",
+        "Wrote V7 seconds-precision schema-only timetable: {} bytes, {} sources; no compiled routes or transports",
         bytes,
         tt.sources.len()
     );

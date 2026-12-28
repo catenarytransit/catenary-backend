@@ -33,7 +33,71 @@ pub(crate) struct TransportChain {
     pub(crate) event_days: IndexArray<u64>,
     // Built lazily only for large chains. Start-day eligibility is independent
     // of the event slot because each FIFO chain shares its event-day offsets.
-    pub(crate) active_columns: OnceLock<Vec<u64>>,
+    pub(crate) active_columns: OnceLock<DayMasks>,
+}
+
+/// Intern masks within a chain. Weekdays with the same eligible transports
+/// share one row. The day-to-row mapping is bounded by MAX_DAYS.
+pub(crate) struct DayMasks {
+    rows: Vec<u64>,
+    day_to_row: Vec<u16>,
+    words: usize,
+}
+
+impl DayMasks {
+    pub(crate) fn build(calendars: &[BitfieldIdx], bitfields: &[crate::routing_common::timetable::TrafficDays], day_count: usize) -> Self {
+        let words = calendars.len().div_ceil(64);
+        // Group columns with the same calendar; identical active calendar sets
+        // imply identical masks. Materialize a row only on its first occurrence.
+        let mut groups: Vec<(BitfieldIdx, Vec<usize>)> = Vec::new();
+        let mut by_calendar = HashMap::new();
+        for (col, &calendar) in calendars.iter().enumerate() {
+            let group = *by_calendar.entry(calendar).or_insert_with(|| {
+                groups.push((calendar, Vec::new()));
+                groups.len() - 1
+            });
+            groups[group].1.push(col);
+        }
+        let mut rows = Vec::new();
+        let mut day_to_row = Vec::with_capacity(day_count);
+        let mut interned = HashMap::<Vec<u64>, u16>::new();
+        for day in 0..day_count {
+            let mut active = vec![0u64; groups.len().div_ceil(64)];
+            for (i, (id, _)) in groups.iter().enumerate() {
+                if bitfields[id.idx()].test(day) {
+                    active[i / 64] |= 1 << (i % 64);
+                }
+            }
+            let row = *interned.entry(active).or_insert_with_key(|active| {
+                let row = u16::try_from(rows.len() / words).expect("at most MAX_DAYS unique masks");
+                let start = rows.len();
+                rows.resize(start + words, 0u64);
+                for (word, &bits) in active.iter().enumerate() {
+                    let mut bits = bits;
+                    while bits != 0 {
+                        let group = word * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        for &col in &groups[group].1 {
+                            rows[start + col / 64] |= 1 << (col % 64);
+                        }
+                    }
+                }
+                row
+            });
+            day_to_row.push(row);
+        }
+        Self { rows, day_to_row, words }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_bytes(&self) -> usize {
+        self.rows.len() * 8 + self.day_to_row.len() * 2
+    }
+
+    fn mask(&self, day: usize) -> &[u64] {
+        let start = self.day_to_row[day] as usize * self.words;
+        &self.rows[start..start + self.words]
+    }
 }
 
 impl TransportChain {
@@ -102,7 +166,6 @@ impl TransportChain {
         if n == 0 {
             return None;
         }
-        let words = n.div_ceil(64);
         let day_count = tt.header().day_count as usize;
         let first_day = (ready - base).div_euclid(DAY);
         let second = (ready - base).rem_euclid(DAY);
@@ -161,23 +224,9 @@ impl TransportChain {
                 }
                 let mask = if n >= 128 {
                     let masks = self.active_columns.get_or_init(|| {
-                        let mut masks = vec![0u64; words * day_count];
-                        for (col, calendar) in calendars.iter().enumerate() {
-                            for (word, &value) in bitfields[calendar.idx()].words.iter().enumerate()
-                            {
-                                let mut bits = value;
-                                while bits != 0 {
-                                    let d = word * 64 + bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    if d < day_count {
-                                        masks[d * words + col / 64] |= 1 << (col % 64);
-                                    }
-                                }
-                            }
-                        }
-                        masks
+                        DayMasks::build(calendars, bitfields, day_count)
                     });
-                    Some(&masks[start_day as usize * words..(start_day as usize + 1) * words])
+                    Some(masks.mask(start_day as usize))
                 } else {
                     None
                 };
@@ -468,6 +517,26 @@ impl TransportIndex {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_day_masks_share_storage_and_keep_exact_columns() {
+        let mut weekday = TrafficDays::default();
+        let mut weekend = TrafficDays::default();
+        for day in 0..365 {
+            if day % 7 < 5 { weekday.set(day, true).unwrap(); }
+            else { weekend.set(day, true).unwrap(); }
+        }
+        let calendars: Vec<_> = (0..130).map(|col| BitfieldIdx(col % 2)).collect();
+        let bitfields = [weekday, weekend];
+        let masks = DayMasks::build(&calendars, &bitfields, 365);
+        assert_eq!(masks.rows.len(), 6); // two unique rows of three words
+        for day in 0..365 {
+            for (col, id) in calendars.iter().enumerate() {
+                assert_eq!(masks.mask(day)[col / 64] & (1 << (col % 64)) != 0,
+                    bitfields[id.idx()].test(day));
+            }
+        }
+    }
+
     #[test]
     fn calendar_successor_crosses_empty_words_and_respects_direction() {
         let mask = [1u64 << 63, 0, 1u64 << 7];
