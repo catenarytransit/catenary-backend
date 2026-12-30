@@ -128,6 +128,8 @@ pub struct AspenConfig {
     pub sbb_api_keys: Option<Vec<String>>,
     /// Optional private NYCT subway trips endpoint for consist polling.
     pub nyct_subway_trips_url: Option<String>,
+    /// Full URL of the dated Trenitalia /platforms snapshot; opt-in.
+    pub trenitalia_platforms_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -416,6 +418,13 @@ impl TransitlandDownloadConfig {
 }
 
 impl AspenConfig {
+    pub fn trenitalia_platforms_url(&self) -> Option<&str> {
+        self.trenitalia_platforms_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+    }
+
     pub fn nyct_subway_trips_url(&self) -> Option<&str> {
         self.nyct_subway_trips_url
             .as_deref()
@@ -598,6 +607,23 @@ impl ElasticsearchConfig {
 #[cfg(test)]
 mod platform_endpoint_tests {
     use super::*;
+
+    #[test]
+    fn trenitalia_platform_endpoint_is_opt_in() {
+        let omitted: CatenaryConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted.aspen.trenitalia_platforms_url(), None);
+        let configured: CatenaryConfig = toml::from_str(
+            "[aspen]\ntrenitalia_platforms_url = ' http://trenitalia.local:8080/platforms '",
+        )
+        .unwrap();
+        assert_eq!(
+            configured.aspen.trenitalia_platforms_url(),
+            Some("http://trenitalia.local:8080/platforms")
+        );
+        let blank: CatenaryConfig =
+            toml::from_str("[aspen]\ntrenitalia_platforms_url = '  '").unwrap();
+        assert_eq!(blank.aspen.trenitalia_platforms_url(), None);
+    }
 
     #[test]
     fn platform_endpoint_defaults_are_backwards_compatible() {

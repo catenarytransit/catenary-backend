@@ -29,6 +29,10 @@ jobs:
       run: cargo build --verbose
     - name: Test UP Express platform and service-day regressions
       run: cargo test --bin aspen track_number::metrolinx_platforms::tests -- --nocapture
+    - name: Test Trenitalia platform snapshots and Aspen endpoint configuration
+      run: |
+        cargo test --bin aspen track_number::trenitalia::tests -- --nocapture
+        cargo test --lib catenaryconfig::platform_endpoint_tests -- --nocapture
     - name: Test response size middleware
       run: cargo test --lib response_size::tests -- --nocapture
     - name: Test OSM station ranking regions
