@@ -954,7 +954,7 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
             "fake_shape": d.gtfs_shape_id.is_none(), "route_id": crate::route_id_transform(&m.feed, itin.route_id.to_string()),
             "route_type": itin.route_type, "direction_id": itin.direction_id,
             "direction_pattern_id_parents": encode_pattern_id(d.direction_pattern_id_with_parents),
-            "stop_headsigns_unique_list": itin.stop_headsigns_unique_list, "row_count": rows.len(),
+            "stop_headsigns_unique_list": d.stop_headsigns_unique_list, "row_count": rows.len(),
         })).map_err(io::Error::other)?)?;
     }
     writer.finish()?;
@@ -1045,8 +1045,8 @@ fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, reduction:
             "long_name": route.long_name, "description": route.desc, "url": route.url,
             "route_type": crate::enum_to_int::route_type_to_int(&route.route_type),
             "order": route.order,
-            "color": format!("#{:02x}{:02x}{:02x}", route.color.r, route.color.g, route.color.b),
-            "text_color": format!("#{:02x}{:02x}{:02x}", route.text_color.r, route.text_color.g, route.text_color.b),
+            "color": route.color.as_ref().map(|rgb| format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)),
+            "text_color": route.text_color.as_ref().map(|rgb| format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)),
             "shapes": route_shapes.get(&id),
         }))?)?;
         index_search(&mut route_search, ordinal, &[&id, route.short_name.as_deref().unwrap_or(""), route.long_name.as_deref().unwrap_or("")]);
