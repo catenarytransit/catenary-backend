@@ -546,6 +546,50 @@ pub struct StaticPassword {
 
 // the parent task in import.rs is in charge of assigning it to other threads + task scheduling, this portion is only for downloading and seeing what is eligible for download
 
+/// Download through the existing feed-specific authentication and provider
+/// paths but write the response directly to a private staging file, without
+/// querying static_download_attempts or any other SQL table.
+pub async fn download_to_disk(
+    feed_id: &str,
+    url: &str,
+    path: &std::path::Path,
+) -> anyhow::Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let parsed = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid Atlas URL"))?;
+    anyhow::ensure!(matches!(parsed.scheme(), "http" | "https"), "unsupported Atlas URL scheme");
+    let result = if feed_id == crate::lta_schedule::FEED_ID {
+        crate::lta_schedule::download().await
+            .map(|(bytes, status)| DownloadResult::ValidatedBytes(bytes, status))
+            .map_err(|_| anyhow::anyhow!("provider schedule download failed"))?
+    } else {
+        try_to_download(feed_id, &make_reqwest_client(), url, &parsed).await
+            .map_err(|_| anyhow::anyhow!("provider schedule download failed"))?
+    };
+    let mut writer = tokio::fs::OpenOptions::new().create_new(true).write(true).open(path).await?;
+    let mut hash = blake3::Hasher::new();
+    match result {
+        DownloadResult::Response(mut response) => {
+            anyhow::ensure!(response.status().is_success(), "provider returned HTTP {}", response.status());
+            while let Some(chunk) = response.chunk().await
+                .map_err(|_| anyhow::anyhow!("provider download interrupted"))? {
+                hash.update(&chunk);
+                writer.write_all(&chunk).await?;
+            }
+        }
+        DownloadResult::ValidatedBytes(bytes, status) => {
+            anyhow::ensure!(status.is_success(), "provider returned HTTP {status}");
+            hash.update(&bytes);
+            writer.write_all(&bytes).await?;
+        }
+        DownloadResult::WgetBytes(bytes) => {
+            hash.update(&bytes);
+            writer.write_all(&bytes).await?;
+        }
+    }
+    writer.sync_all().await?;
+    Ok(hash.finalize().to_hex().to_string())
+}
+
 pub async fn download_return_eligible_feeds(
     gtfs_temp_storage: &str,
     transitland_meta: &ReturnDmfrAnalysis,
@@ -1208,3 +1252,4 @@ mod tests {
         }
     }
 }
+

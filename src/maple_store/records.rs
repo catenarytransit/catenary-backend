@@ -250,10 +250,11 @@ async fn load_trips(
     for (m, dir) in sources(conn, chateau).await? {
         match read_trips(&m, &dir, &ids, by_pattern, windows) {
             Ok(rows) => {
-                covered.push(m.source_id);
+                if !super::is_native(&m) { covered.push(m.source_id); }
                 out.extend(rows);
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple trip snapshot unavailable; retaining PostgreSQL fallback")
             }
         }
@@ -354,9 +355,10 @@ pub async fn load_shapes(
         match result {
             Ok(rows) => {
                 out.extend(rows);
-                covered.push((m.feed, m.attempt));
+                if !super::is_native(&m) { covered.push((m.feed, m.attempt)); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple shape snapshot unavailable; retaining PostgreSQL fallback")
             }
         }
@@ -386,26 +388,9 @@ impl ShapeSnapshot {
         chateau: &str,
         source_id: i32,
     ) -> io::Result<Option<Self>> {
-        let Some(root) = super::root() else {
+        let Some((m, dir)) = super::exact_generation(feed, attempt, chateau, source_id)? else {
             return Ok(None);
         };
-        let dir = super::attempt_dir(&root, feed, attempt);
-        let m = match super::read_manifest(&dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if m.version != super::FORMAT
-            || m.feed != feed
-            || m.attempt != attempt
-            || m.chateau != chateau
-            || m.source_id != source_id
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "wrong shape generation",
-            ));
-        }
         let shapes = super::open_table(&m, &dir, SHAPES)?;
         if shapes.len() as u64 != m.shapes {
             return Err(io::Error::other("shape count mismatch"));
@@ -467,17 +452,7 @@ pub struct TripSnapshot {
 }
 impl TripSnapshot {
     pub fn open(feed: &str, attempt: &str, chateau: &str, source_id: i32) -> Option<Self> {
-        let root = super::root()?;
-        let dir = super::attempt_dir(&root, feed, attempt);
-        let m = super::read_manifest(&dir).ok()?;
-        if m.version != super::FORMAT
-            || m.feed != feed
-            || m.attempt != attempt
-            || m.chateau != chateau
-            || m.source_id != source_id
-        {
-            return None;
-        }
+        let (m, dir) = super::exact_generation(feed, attempt, chateau, source_id).ok()??;
         let trips = super::open_table(&m, &dir, TRIPS).ok()?;
         let postings = super::open_table(&m, &dir, POSTINGS).ok()?;
         if trips.len() as u64 != m.trips {
@@ -603,9 +578,10 @@ pub async fn load_calendars(
         match result {
             Ok(rows) => {
                 out.extend(rows);
-                covered.push((m.feed, m.attempt));
+                if !super::is_native(&m) { covered.push((m.feed, m.attempt)); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple calendar unavailable; retaining PostgreSQL fallback")
             }
         }
@@ -677,9 +653,10 @@ pub async fn load_calendar_dates(
         match result {
             Ok(rows) => {
                 out.extend(rows);
-                covered.push((m.feed, m.attempt));
+                if !super::is_native(&m) { covered.push((m.feed, m.attempt)); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple calendar dates unavailable; retaining PostgreSQL fallback")
             }
         }

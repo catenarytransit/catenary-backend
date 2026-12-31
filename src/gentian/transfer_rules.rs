@@ -176,6 +176,42 @@ pub fn load(
     Ok(())
 }
 
+/// Read the native transfer table without querying SQL. Preserve scoped and
+/// stay-seated handling from the existing reader rather than turning these
+/// constraints into ordinary walking edges.
+pub fn load_native(
+    generation: &catenary::maple_store::disk::DiskGeneration,
+    lookup: &HashMap<String, LocationIdx>,
+    tt: &mut TimetableOwned,
+    rules: &mut TransferRules,
+) -> Result<()> {
+    let mut children = HashMap::<u32, Vec<LocationIdx>>::new();
+    for &location in lookup.values() {
+        let parent = tt.location_parent[location.idx()];
+        if parent != LocationIdx::INVALID { children.entry(parent.0).or_default().push(location); }
+    }
+    generation.visit_transfers(|row| {
+        let val = |key: &str| row.get(key).map(String::as_str).filter(|s| !s.is_empty());
+        let kind: i16 = val("transfer_type").unwrap_or("0").parse().map_err(std::io::Error::other)?;
+        if matches!(kind, 4 | 5) || ["from_route_id", "to_route_id", "from_trip_id", "to_trip_id"]
+            .iter().any(|key| val(key).is_some()) { return Ok(()); }
+        if !(0..=3).contains(&kind) { return Err(std::io::Error::other("invalid native GTFS transfer_type")); }
+        let (Some(from),Some(to)) = (val("from_stop_id").and_then(|id| lookup.get(id)),
+            val("to_stop_id").and_then(|id| lookup.get(id))) else { return Ok(()); };
+        let min = val("min_transfer_time").map(str::parse::<u32>).transpose().map_err(std::io::Error::other)?;
+        for a in locations_for(*from, tt, &children) {
+            for b in locations_for(*to, tt, &children) {
+                if a == b && kind != 3 {
+                    if let Some(seconds) = min { tt.location_transfer_seconds[a.idx()] = seconds; }
+                }
+                rules.insert(a,b,kind,min);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,3 +245,4 @@ mod tests {
         assert_eq!(tt.station_transfer_rules[1].min_seconds, 45);
     }
 }
+

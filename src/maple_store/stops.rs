@@ -90,7 +90,7 @@ impl From<MetadataRow> for Metadata {
     }
 }
 impl Metadata {
-    fn row(self, m: &Manifest, key: &str) -> io::Result<ItineraryPatternMeta> {
+    pub(super) fn row(self, m: &Manifest, key: &str) -> io::Result<ItineraryPatternMeta> {
         Ok(ItineraryPatternMeta {
             onestop_feed_id: m.feed.clone(),
             attempt_id: m.attempt.clone(),
@@ -293,10 +293,10 @@ pub(crate) async fn load(
         ) {
             Ok(rows) => {
                 out.extend(rows);
-                feeds.push(m.feed);
-                attempts.push(m.attempt);
+                if !super::is_native(&m) { feeds.push(m.feed); attempts.push(m.attempt); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed,attempt=%m.attempt,error=%e,"Maple stop index unavailable; retaining SQL fallback")
             }
         }
@@ -516,9 +516,10 @@ pub(crate) async fn load_legacy(
         match read_legacy(&m, &dir, stops, patterns, filters) {
             Ok(result) => {
                 rows.extend(result);
-                covered.push((m.feed, m.attempt));
+                if !super::is_native(&m) { covered.push((m.feed, m.attempt)); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed,attempt=%m.attempt,error=%e,"Maple legacy stop index unavailable; retaining SQL fallback")
             }
         }

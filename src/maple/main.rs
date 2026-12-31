@@ -71,6 +71,7 @@ mod assign_production_tables;
 mod chateau_postprocess;
 mod cleanup;
 mod disk_ingest;
+mod disk_sync;
 mod feed_lock;
 mod gtfs_handlers;
 mod gtfs_ingestion_sequence;
@@ -140,6 +141,43 @@ enum Commands {
         feed_id: String,
         #[arg(long)]
         chateau: String,
+    },
+    /// Download/import Atlas schedules using the disk catalog only.
+    DiskSync {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long, env = "TRANSITLAND")]
+        atlas: String,
+        /// Repeat for a controlled feed-by-feed rollout.
+        #[arg(long)]
+        feed_id: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show non-overlapping service-date ownership without connecting to SQL.
+    DiskOwners {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+    },
+    /// Stage and verify a native feed on a local replica, then atomically advance its catalog.
+    DiskReplicate {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+    },
+    /// Report expiry/supersession candidates. Never remove live mapped data.
+    DiskRetentionPlan {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+        #[arg(long)]
+        cutoff: jiff::civil::Date,
     },
     /// List retained, published native generations for one feed.
     DiskList {
@@ -256,6 +294,26 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
     match &args.command {
         Some(Commands::DiskIngest { store, gtfs_dir, feed_id, chateau }) => {
             return disk_ingest::run(store, gtfs_dir, feed_id, chateau).await;
+        }
+        Some(Commands::DiskSync { store, atlas, feed_id, force }) => {
+            disk_sync::run(store, atlas, feed_id, *force).await?;
+            return Ok(());
+        }
+        Some(Commands::DiskOwners { store, feed_id }) => {
+            let store = catenary::maple_store::disk::DiskStore::open_reader(store)?;
+            println!("{}", serde_json::to_string_pretty(&store.owners(feed_id)?)?);
+            return Ok(());
+        }
+        Some(Commands::DiskReplicate { store, destination, feed_id }) => {
+            let source = catenary::maple_store::disk::DiskStore::open_reader(store)?;
+            let replica = catenary::maple_store::disk::DiskStore::open(destination)?;
+            println!("{}", serde_json::to_string_pretty(&source.replicate_feed(&replica, feed_id)?)?);
+            return Ok(());
+        }
+        Some(Commands::DiskRetentionPlan { store, feed_id, cutoff }) => {
+            let store = catenary::maple_store::disk::DiskStore::open_reader(store)?;
+            println!("{}", serde_json::to_string_pretty(&store.retirement_candidates(feed_id, *cutoff)?)?);
+            return Ok(());
         }
         Some(Commands::DiskList { store, feed_id }) => {
             let store = catenary::maple_store::disk::DiskStore::open(store)?;

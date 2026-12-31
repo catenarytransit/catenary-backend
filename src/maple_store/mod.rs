@@ -1,5 +1,5 @@
 //! Experimental, opt-in, per-feed-attempt immutable schedule storage.
-//! Postgres remains the publication authority during the transition.
+//! SQL mirror generations and opt-in native generations have separate authority.
 mod departure_index;
 pub mod disk;
 mod directions;
@@ -76,7 +76,63 @@ struct Source {
 }
 
 pub fn enabled() -> bool {
-    root().is_some()
+    root().is_some() || native_root().is_some() && !native_feeds().is_empty()
+}
+fn native_root() -> Option<PathBuf> {
+    std::env::var_os("MAPLE_DISK_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+fn native_feeds() -> Vec<String> {
+    std::env::var("MAPLE_NATIVE_FEEDS").unwrap_or_default().split(',')
+        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+/// Explicitly requested native feed IDs for regional/compiler discovery.
+pub fn configured_native_feeds() -> Vec<String> { native_feeds() }
+pub fn configured_native_store() -> io::Result<Option<disk::DiskStore>> {
+    if native_feeds().is_empty() { return Ok(None); }
+    let root = native_root().ok_or_else(|| io::Error::other("MAPLE_NATIVE_FEEDS requires MAPLE_DISK_DIR"))?;
+    disk::DiskStore::open_reader(&root).map(Some)
+}
+pub fn open_native_generation(feed: &str, attempt: &str, chateau: &str) -> io::Result<Option<disk::DiskGeneration>> {
+    if !native_feeds().iter().any(|f| f == feed) { return Ok(None); }
+    let Some(store) = configured_native_store()? else { return Ok(None); };
+    let Some(entry) = store.attempts(feed)?.into_iter().find(|a| a.attempt == attempt) else { return Ok(None); };
+    if entry.chateau != chateau { return Err(io::Error::other("native château mismatch")); }
+    store.open_verified(&entry).map(Some)
+}
+fn native_error(e: io::Error) -> diesel::result::Error {
+    diesel::result::Error::DeserializationError(Box::new(e))
+}
+fn is_native(m: &Manifest) -> bool {
+    m.source_id == disk::NO_SQL_SOURCE
+}
+
+/// Resolve exact native identities for consumers that already carry a
+/// feed/attempt tuple. Zero is a legacy wire sentinel, never a SQL key.
+fn exact_generation(
+    feed: &str, attempt: &str, chateau: &str, source_id: i32,
+) -> io::Result<Option<(Manifest, PathBuf)>> {
+    if source_id == disk::NO_SQL_SOURCE {
+        if !native_feeds().iter().any(|f| f == feed) { return Ok(None); }
+        let root = native_root().ok_or_else(|| io::Error::other("MAPLE_DISK_DIR not set"))?;
+        let store = disk::DiskStore::open_reader(&root)?;
+        let entry = store.attempts(feed)?.into_iter().find(|a| a.attempt == attempt)
+            .ok_or_else(|| io::Error::other("native generation is not published"))?;
+        if entry.chateau != chateau { return Err(io::Error::other("native château mismatch")); }
+        return store.transition_manifest(&entry).map(Some);
+    }
+    let Some(root) = root() else { return Ok(None); };
+    let dir = attempt_dir(&root, feed, attempt);
+    let m = match read_manifest(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if m.version != FORMAT || m.feed != feed || m.attempt != attempt
+        || m.chateau != chateau || m.source_id != source_id {
+        return Err(io::Error::other("wrong Maple generation"));
+    }
+    Ok(Some((m, dir)))
 }
 
 fn root() -> Option<PathBuf> {
@@ -118,31 +174,67 @@ async fn sources(
     conn: &mut AsyncPgConnection,
     chateau: &str,
 ) -> QueryResult<Vec<(Manifest, PathBuf)>> {
-    let Some(root) = root() else {
+    let root = root();
+    let native_feeds = native_feeds();
+    if root.is_none() && native_feeds.is_empty() {
         return Ok(Vec::new());
-    };
-    let sources = diesel::sql_query(
-        "SELECT s.source_id, s.onestop_feed_id AS feed, s.attempt_id AS attempt
-         FROM gtfs.source_registry s
-         JOIN gtfs.ingested_static i USING (onestop_feed_id, attempt_id)
-         JOIN gtfs.static_feeds f USING (onestop_feed_id)
-         WHERE f.chateau=$1 AND i.production AND NOT i.deleted
-           AND i.ingestion_successfully_finished AND NOT i.ingestion_errored
-           AND NOT i.ingesting_in_progress ORDER BY s.source_id",
-    )
-    .bind::<Text, _>(chateau)
-    .load::<Source>(conn)
-    .await?;
-    Ok(sources.into_iter().filter_map(|s| {
-        let dir = attempt_dir(&root, &s.feed, &s.attempt);
-        match read_manifest(&dir) {
-            Ok(m) if m.version == FORMAT && m.source_id == s.source_id && m.feed == s.feed
-                && m.attempt == s.attempt && m.chateau == chateau => Some((m, dir)),
-            Ok(_) => None,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => { tracing::warn!(feed=%s.feed, attempt=%s.attempt, error=%e, "Maple manifest unavailable; retaining PostgreSQL fallback"); None }
-        }
-    }).collect())
+    }
+    let mut result = Vec::new();
+    if let Some(root) = root {
+        let sql_sources = diesel::sql_query(
+            "SELECT s.source_id, s.onestop_feed_id AS feed, s.attempt_id AS attempt
+             FROM gtfs.source_registry s
+             JOIN gtfs.ingested_static i USING (onestop_feed_id, attempt_id)
+             JOIN gtfs.static_feeds f USING (onestop_feed_id)
+             WHERE f.chateau=$1 AND i.production AND NOT i.deleted
+               AND i.ingestion_successfully_finished AND NOT i.ingestion_errored
+               AND NOT i.ingesting_in_progress ORDER BY s.source_id",
+        )
+        .bind::<Text, _>(chateau)
+        .load::<Source>(conn).await?;
+        result.extend(sql_sources.into_iter().filter_map(|s| {
+            let dir = attempt_dir(&root, &s.feed, &s.attempt);
+            match read_manifest(&dir) {
+                Ok(m) if m.version == FORMAT && m.source_id == s.source_id && m.feed == s.feed
+                    && m.attempt == s.attempt && m.chateau == chateau => Some((m, dir)),
+                Ok(_) => None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    tracing::warn!(feed=%s.feed, attempt=%s.attempt, error=%e, "Maple manifest unavailable; retaining PostgreSQL fallback");
+                    None
+                }
+            }
+        }));
+    }
+    if native_feeds.is_empty() { return Ok(result); }
+    let root = native_root().ok_or_else(|| native_error(io::Error::other("MAPLE_NATIVE_FEEDS requires MAPLE_DISK_DIR")))?;
+    let store = disk::DiskStore::open_reader(&root).map_err(native_error)?;
+    // A native generation does not prove equivalence to any SQL attempt.
+    // Block all registered feeds, including retired attempts whose physical
+    // rows may still exist. Exact SQL mirrors above remain usable. This guard
+    // deliberately prevents premature per-feed cutover or duplicate trips.
+    #[derive(diesel::QueryableByName)]
+    struct Registered {
+        #[diesel(sql_type = Text)]
+        feed: String,
+    }
+    use diesel::sql_types::Array;
+    let registered = diesel::sql_query(
+        "SELECT DISTINCT onestop_feed_id AS feed FROM gtfs.source_registry
+         WHERE onestop_feed_id=ANY($1)")
+        .bind::<Array<Text>, _>(&native_feeds)
+        .load::<Registered>(conn).await?
+        .into_iter().map(|s| s.feed).collect::<std::collections::HashSet<_>>();
+    let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
+    for feed in native_feeds {
+        if registered.contains(&feed) { continue; }
+        let attempts = store.attempts(&feed).map_err(native_error)?;
+        if !attempts.iter().any(|a| a.chateau == chateau) { continue; }
+        let Some(entry) = store.transition_owner(&feed, today).map_err(native_error)? else { continue; };
+        if entry.chateau != chateau { continue; }
+        result.push(store.transition_manifest(&entry).map_err(native_error)?);
+    }
+    Ok(result)
 }
 
 /// Verify an exact generation on a replica before acknowledging readiness.

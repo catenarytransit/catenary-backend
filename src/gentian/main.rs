@@ -23,6 +23,7 @@ mod footpath_columns;
 mod footpath_spool;
 mod footpaths;
 mod transfer_rules;
+mod native_source;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -55,6 +56,13 @@ struct Args {
     /// Resolve this configured region through PostGIS, including whole chateaux.
     #[arg(long, value_name = "REGION_ID", conflicts_with = "sources")]
     region: Option<String>,
+
+    /// Explicitly include a native-only feed in this region (repeatable).
+    /// The feed must be listed in MAPLE_NATIVE_FEEDS and absent from the SQL
+    /// source registry. Without this flag, native feeds are included only
+    /// when their château is already selected by the region resolver.
+    #[arg(long = "native-feed", requires = "region")]
+    native_feeds: Vec<String>,
 
     /// TOML definition of routable regions.
     #[arg(long, default_value = "routing_regions.toml")]
@@ -320,10 +328,11 @@ fn main() -> Result<()> {
             step.elapsed()
         );
 
-        let resolved =
+        let mut resolved =
             resolve_with_progress(&config, &args.regions_config, id, &mut client, |stage| {
                 eprintln!("Gentian startup: {stage}")
             })?;
+        native_source::extend_selection(&mut client, &mut resolved, &args.native_feeds)?;
         eprintln!(
             "Gentian startup: region {id} resolved in {:?}",
             startup.elapsed()
@@ -585,3 +594,4 @@ mod tests {
         assert!(args.day_count.is_none());
     }
 }
+

@@ -1,8 +1,8 @@
 //! Native, database-independent Maple import store.
 //!
-//! This catalog is intentionally disjoint from the transitional SQL catalog.
-//! A source is identified by (feed, UUID attempt), never by an allocated SQL
-//! source ID. No generation is retired automatically during this phase.
+//! A native source is identified by (feed, UUID attempt). The on-disk
+//! registry is authoritative for publication and service-date ownership;
+//! SQL registration is never required. Physical retirement remains explicit.
 use super::{
     CALENDARS, DATES, FORMAT, MANIFEST, Manifest, ObjectInfo, POSTINGS, SHAPE_TREE,
     SHAPES, STARTS, STRUCTURES, TIMINGS, TRIPS, attempt_dir, directions, elias_fano,
@@ -26,15 +26,17 @@ use std::{
 
 const NATIVE_DIR: &str = "native-v1";
 const CATALOG: &str = "catalog.json";
-const CATALOG_VERSION: u32 = 1;
+const CATALOG_VERSION: u32 = 2;
 // Zero is the historical table format's reserved "not registered in SQL"
 // sentinel, NOT a source ID. Native generations are never discoverable by the
 // SQL-authoritative readers. The UUID is their permanent source identity.
-const NO_SQL_SOURCE: i32 = 0;
+pub(super) const NO_SQL_SOURCE: i32 = 0;
 const ROUTES: &str = "routes.native.bin";
 const STOPS: &str = "stops.native.bin";
 const AGENCIES: &str = "agencies.native.bin";
 const DIRECTION_META: &str = "direction_metadata.native.bin";
+const STOP_TREE: &str = "stops.native.rtree";
+const TRANSFERS: &str = "transfers.native.bin";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -51,13 +53,22 @@ pub struct DiskAttempt {
     pub manifest_digest: String,
     pub trips: u64,
     pub shapes: u64,
+    // Version 1 catalogs remain readable; only fresh, bounded generations
+    // participate in date ownership and native mixed-service reads.
+    #[serde(default)]
+    pub service_start: Option<jiff::civil::Date>,
+    #[serde(default)]
+    pub service_end: Option<jiff::civil::Date>,
+    #[serde(default)]
+    pub download_digest: Option<String>,
+    #[serde(default)]
+    pub importer_version: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct Catalog {
     version: u32,
     feed: String,
-    // Publication order, not service-date ownership. Overlapping and future
-    // timetables are retained until a date-aware retirement policy is ready.
+    // Publication order is the tie-breaker for service-date ownership.
     attempts: Vec<DiskAttempt>,
 }
 fn catalog(dir: &Path, feed: &str) -> io::Result<Catalog> {
@@ -70,12 +81,80 @@ fn catalog(dir: &Path, feed: &str) -> io::Result<Catalog> {
     };
     let c: Catalog = serde_json::from_reader(file).map_err(io::Error::other)?;
     let unique: BTreeSet<_> = c.attempts.iter().map(|a| a.attempt.as_str()).collect();
-    if c.version != CATALOG_VERSION || c.feed != feed || unique.len() != c.attempts.len()
-        || c.attempts.iter().any(|a| a.feed != feed || uuid::Uuid::parse_str(&a.attempt).is_err())
+    if ![1, CATALOG_VERSION].contains(&c.version) || c.feed != feed || unique.len() != c.attempts.len()
+        || c.attempts.iter().any(|a| a.feed != feed || uuid::Uuid::parse_str(&a.attempt).is_err()
+            || match (a.service_start, a.service_end) {
+                (Some(start), Some(end)) => start > end,
+                (None, None) => false,
+                _ => true,
+            })
     {
         return Err(invalid("invalid native Maple catalog identity"));
     }
     Ok(c)
+}
+
+/// Version 2 catalog ownership. Newer imports supersede older timetables
+/// starting at their first service date, including holes in service. Older
+/// generations are *not* revived after a newer timetable expires.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct OwnedGeneration {
+    pub attempt: DiskAttempt,
+    pub start: jiff::civil::Date,
+    pub end: jiff::civil::Date,
+}
+
+fn ownership(attempts: &[DiskAttempt]) -> Vec<OwnedGeneration> {
+    let mut result = Vec::new();
+    let mut cutoff: Option<jiff::civil::Date> = None;
+    for a in attempts.iter().rev() {
+        let (Some(start), Some(end)) = (a.service_start, a.service_end) else {
+            // Date-less legacy pilot generations cannot be activated. They
+            // remain inspectable and are never silently assigned dates.
+            continue;
+        };
+        let end = match cutoff {
+            None => end,
+            Some(next) => match next.yesterday() {
+                Ok(day) => end.min(day),
+                Err(_) => break,
+            },
+        };
+        if start <= end {
+            result.push(OwnedGeneration { attempt: a.clone(), start, end });
+        }
+        cutoff = Some(cutoff.map_or(start, |next| next.min(start)));
+        // Preserve the existing Maple policy for feeds that replace the
+        // entire schedule on every successful download.
+        if matches!(a.feed.as_str(), "f-networkrail" | "f-sncf~fr" |
+            "f-9-amtrak~amtrakcalifornia~amtrakcharteredvehicle") {
+            break;
+        }
+    }
+    result.reverse();
+    result
+}
+
+fn coverage(gtfs: &gtfs_rapide::Gtfs) -> io::Result<(jiff::civil::Date, jiff::civil::Date)> {
+    let mut extent = None::<(jiff::civil::Date, jiff::civil::Date)>;
+    let mut add = |start, end| {
+        if start <= end {
+            extent = Some(extent.map_or((start, end), |(a, b)| (a.min(start), b.max(end))));
+        }
+    };
+    for c in gtfs.calendar.values() {
+        if c.monday || c.tuesday || c.wednesday || c.thursday || c.friday || c.saturday || c.sunday {
+            add(c.start_date, c.end_date);
+        }
+    }
+    for exceptions in gtfs.calendar_dates.values() {
+        for d in exceptions {
+            if matches!(d.exception_type, gtfs_rapide::Exception::Added) {
+                add(d.date, d.date);
+            }
+        }
+    }
+    extent.ok_or_else(|| invalid("native generation has no service-date coverage"))
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -103,6 +182,108 @@ impl DiskStore {
         sync_dir(root.parent().ok_or_else(|| invalid("invalid store root"))?)?;
         Ok(Self { root })
     }
+    /// Copy one complete feed registry from a writer to a local replica.
+    /// The destination must be an empty registry or an exact prefix. Never
+    /// overwrite an immutable object or accept divergent writers.
+    pub fn replicate_feed(&self, destination: &DiskStore, feed: &str) -> io::Result<Vec<DiskAttempt>> {
+        if self.root == destination.root { return Err(invalid("source and replica are the same store")); }
+        let source = catalog(&feed_dir(&self.root, feed), feed)?;
+        if source.attempts.is_empty() { return Err(invalid("no published generations to replicate")); }
+        let parent = feed_dir(&destination.root, feed);
+        fs::create_dir_all(&parent)?;
+        sync_dir(&destination.root)?;
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(parent.join(".writer.lock"))?;
+        lock.lock()?;
+        let prior = catalog(&parent, feed)?;
+        if !source.attempts.starts_with(&prior.attempts) {
+            return Err(invalid("native replica is not an exact prefix of writer catalog"));
+        }
+        for entry in &source.attempts {
+            let src = attempt_dir(&self.root, feed, &entry.attempt);
+            let final_dir = attempt_dir(&destination.root, feed, &entry.attempt);
+            if !final_dir.exists() {
+                // A crash can only leave a staged directory or an unreferenced
+                // immutable final directory. Neither is visible to readers.
+                let stage = parent.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&stage)?;
+                let copied = (|| -> io::Result<()> {
+                    let manifest = super::read_manifest(&src)?;
+                    for name in manifest.objects.keys().map(String::as_str).chain(std::iter::once(MANIFEST)) {
+                        let mut components = Path::new(name).components();
+                        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                            || components.next().is_some() {
+                            return Err(invalid("invalid replica object name"));
+                        }
+                        if !fs::symlink_metadata(src.join(name))?.is_file() {
+                            return Err(invalid("replica source object is not a regular file"));
+                        }
+                        fs::copy(src.join(name), stage.join(name))?;
+                        File::open(stage.join(name))?.sync_all()?;
+                    }
+                    let digest = super::verify_generation(&stage, feed, &entry.attempt, &entry.chateau, NO_SQL_SOURCE)?;
+                    if digest != entry.manifest_digest { return Err(invalid("replica manifest digest mismatch")); }
+                    sync_dir(&stage)?;
+                    fs::rename(&stage, &final_dir)?;
+                    sync_dir(&parent)?;
+                    Ok(())
+                })();
+                if copied.is_err() { let _ = fs::remove_dir_all(&stage); }
+                copied?;
+            } else {
+                let digest = super::verify_generation(&final_dir, feed, &entry.attempt, &entry.chateau, NO_SQL_SOURCE)?;
+                if digest != entry.manifest_digest { return Err(invalid("existing replica generation differs")); }
+            }
+        }
+        let pending = parent.join(format!(".catalog-{}.tmp", uuid::Uuid::new_v4()));
+        let mut f = File::create_new(&pending)?;
+        serde_json::to_writer(&mut f, &source).map_err(io::Error::other)?;
+        f.flush()?;
+        f.sync_all()?;
+        fs::rename(pending, parent.join(CATALOG))?;
+        sync_dir(&parent)?;
+        Ok(source.attempts)
+    }
+
+    /// Report fully superseded or expired generations. Do not unlink them:
+    /// services may still be between table opens on the exact attempt.
+    pub fn retirement_candidates(&self, feed: &str, cutoff: jiff::civil::Date) -> io::Result<Vec<DiskAttempt>> {
+        let attempts = self.attempts(feed)?;
+        let owners = ownership(&attempts);
+        Ok(attempts.into_iter().filter(|a| {
+            a.service_start.is_some() && !owners.iter().any(|o| o.attempt.attempt == a.attempt && o.end >= cutoff)
+        }).collect())
+    }
+
+    /// Read-only activation never creates directories or changes catalogs.
+    pub fn open_reader(root: &Path) -> io::Result<Self> {
+        if !root.is_absolute() { return Err(invalid("native Maple store must be absolute")); }
+        let root = root.canonicalize()?.join(NATIVE_DIR);
+        if !root.is_dir() { return Err(invalid("native Maple registry not found")); }
+        Ok(Self { root })
+    }
+
+    pub fn owners(&self, feed: &str) -> io::Result<Vec<OwnedGeneration>> {
+        Ok(ownership(&self.attempts(feed)?))
+    }
+
+    pub fn owner_on(&self, feed: &str, date: jiff::civil::Date) -> io::Result<Option<OwnedGeneration>> {
+        Ok(self.owners(feed)?.into_iter().find(|a| a.start <= date && date <= a.end))
+    }
+
+    /// For date-less legacy DTOs only expose a single live attempt. Do not
+    /// combine colliding trip IDs from multiple generations in these APIs.
+    /// Use owner_on for date-aware queries and Gentian's bounded compilation.
+    pub fn transition_owner(&self, feed: &str, today: jiff::civil::Date) -> io::Result<Option<DiskAttempt>> {
+        let recent = today.checked_sub(jiff::Span::new().days(5)).map_err(io::Error::other)?;
+        let mut live = self.owners(feed)?.into_iter().filter(|a| a.end >= recent);
+        let Some(first) = live.next() else { return Ok(None); };
+        if live.next().is_some() {
+            return Err(invalid(format!("native feed {feed} has multiple retained date owners; date-aware reader required")));
+        }
+        Ok(Some(first.attempt))
+    }
+
     pub fn begin(&self, feed: &str, chateau: &str) -> io::Result<DiskImport> {
         if feed.is_empty() || chateau.is_empty() {
             return Err(invalid("feed and chateau must be nonempty"));
@@ -139,7 +320,7 @@ impl DiskStore {
         fs::create_dir(&stage)?;
         Ok(DiskImport {
             root: self.root.clone(), parent, stage, feed: feed.to_owned(),
-            chateau: chateau.to_owned(), attempt, _lock: lock,
+            chateau: chateau.to_owned(), attempt, download_digest: None, importer_version: None, _lock: lock,
         })
     }
     pub fn attempts(&self, feed: &str) -> io::Result<Vec<DiskAttempt>> {
@@ -186,8 +367,44 @@ impl DiskStore {
         {
             return Err(invalid("native catalog counts or required objects mismatch"));
         }
+        if entry.service_start.is_some() && ![STOP_TREE, TRANSFERS].iter().all(|name| manifest.objects.contains_key(*name)) {
+            return Err(invalid("native version 2 generation lacks stop or transfer indexes"));
+        }
         Ok(DiskGeneration { dir, manifest, entry })
     }
+    pub fn open_verified(&self, entry: &DiskAttempt) -> io::Result<DiskGeneration> {
+        let (manifest, dir) = self.transition_manifest(entry)?;
+        Ok(DiskGeneration { dir, manifest, entry: entry.clone() })
+    }
+    /// Verify once per immutable manifest digest and local path. Native
+    /// generations are never overwritten. The cache stores metadata only,
+    /// not decoded schedules or geometry.
+    pub(super) fn transition_manifest(&self, entry: &DiskAttempt) -> io::Result<(Manifest, PathBuf)> {
+        use std::sync::{Mutex, OnceLock};
+        type Cache = std::collections::VecDeque<(PathBuf, String, Manifest)>;
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Cache::new()));
+        let dir = attempt_dir(&self.root, &entry.feed, &entry.attempt);
+        {
+            let mut c = cache.lock().map_err(|_| invalid("native activation cache poisoned"))?;
+            if let Some(i) = c.iter().position(|(p, d, _)| p == &dir && d == &entry.manifest_digest) {
+                let item = c.remove(i).ok_or_else(|| invalid("native activation cache invalid"))?;
+                let manifest = item.2.clone();
+                c.push_back(item);
+                return Ok((manifest, dir));
+            }
+        }
+        let generation = self.open_attempt(&entry.feed, &entry.attempt)?;
+        if generation.entry != *entry {
+            return Err(invalid("native catalog changed during activation"));
+        }
+        let manifest = generation.manifest;
+        let mut c = cache.lock().map_err(|_| invalid("native activation cache poisoned"))?;
+        c.push_back((dir.clone(), entry.manifest_digest.clone(), manifest.clone()));
+        if c.len() > 256 { c.pop_front(); }
+        Ok((manifest, dir))
+    }
+
 }
 
 /// The staged transaction owns the feed lock. Dropping an incomplete import
@@ -201,6 +418,8 @@ pub struct DiskImport {
     feed: String,
     chateau: String,
     attempt: String,
+    download_digest: Option<String>,
+    importer_version: Option<String>,
     _lock: File,
 }
 impl Drop for DiskImport {
@@ -211,6 +430,20 @@ impl Drop for DiskImport {
 impl DiskImport {
     pub fn attempt(&self) -> &str { &self.attempt }
     pub fn working_dir(&self) -> &Path { &self.stage }
+
+    /// Compare while holding the feed writer lock and only against the latest
+    /// successful import, so failure and changed chateau/version force retry.
+    pub fn set_download(&mut self, digest: String, version: String) -> io::Result<bool> {
+        let c = catalog(&self.parent, &self.feed)?;
+        let unchanged = c.attempts.last().is_some_and(|a| {
+            a.chateau == self.chateau && a.download_digest.as_ref() == Some(&digest)
+                && a.importer_version.as_ref() == Some(&version)
+                && a.service_start.is_some()
+        });
+        self.download_digest = Some(digest);
+        self.importer_version = Some(version);
+        Ok(unchanged)
+    }
 
     /// The stage doubles as an isolated GTFS working directory. Retain the
     /// original tables after preprocessing for metadata not yet converted to
@@ -252,10 +485,11 @@ impl DiskImport {
             trips: 0, shapes: 0, calendars: 0, date_services: 0, timings: 0, structures: 0,
             objects: Default::default(),
         };
+        let (service_start, service_end) = coverage(gtfs)?;
         write_trips(&self.stage, &mut manifest, reduction)?;
         write_patterns(&self.stage, &manifest, gtfs, reduction)?;
         write_calendars(&self.stage, &mut manifest, gtfs)?;
-        write_metadata(&self.stage, &manifest, gtfs)?;
+        write_metadata(&self.stage, &manifest, gtfs, reduction)?;
         let mut writer = Writer::new(&self.stage.join(SHAPES))?;
         let mut bounds = Vec::new();
         for shape in shapes {
@@ -318,12 +552,15 @@ impl DiskImport {
             feed_start_date: gtfs.feed_info.first().and_then(|f| f.start_date).map(|d| d.to_string()),
             feed_end_date: gtfs.feed_info.first().and_then(|f| f.end_date).map(|d| d.to_string()),
             manifest_digest: digest, trips: manifest.trips, shapes: manifest.shapes,
+            service_start: Some(service_start), service_end: Some(service_end),
+            download_digest: self.download_digest.clone(), importer_version: self.importer_version.clone(),
         };
         self.commit(entry)
     }
 
     fn commit(self, entry: DiskAttempt) -> io::Result<DiskAttempt> {
         let mut c = catalog(&self.parent, &self.feed)?;
+        c.version = CATALOG_VERSION;
         c.attempts.push(entry.clone());
         let pending = self.parent.join(format!(".catalog-{}.tmp", self.attempt));
         let final_dir = attempt_dir(&self.root, &self.feed, &self.attempt);
@@ -377,6 +614,64 @@ impl DiskGeneration {
         };
         let t = super::open_table(&self.manifest, &self.dir, name)?;
         t.get(id)?.map(|bytes| serde_json::from_slice(bytes).map_err(io::Error::other)).transpose()
+    }
+    /// Sequential metadata traversal, without materializing a feed-sized DTO vector.
+    pub fn visit_metadata(&self, section: &str, mut visit: impl FnMut(&str, serde_json::Value) -> io::Result<()>) -> io::Result<()> {
+        let name = match section { "routes" => ROUTES, "stops" => STOPS,
+            "agencies" => AGENCIES, "directions" => DIRECTION_META,
+            _ => return Err(invalid("unknown native metadata section")) };
+        let table = super::open_table(&self.manifest, &self.dir, name)?;
+        for i in 0..table.len() {
+            let (key, bytes) = table.record(i)?;
+            visit(key, serde_json::from_slice(bytes).map_err(io::Error::other)?)?;
+        }
+        Ok(())
+    }
+    pub fn visit_calendars(&self, mut visit: impl FnMut(Calendar) -> io::Result<()>) -> io::Result<()> {
+        let table = super::open_table(&self.manifest, &self.dir, CALENDARS)?;
+        for i in 0..table.len() {
+            let (key, bytes) = table.record(i)?;
+            visit(records::decode::<CalendarPayload>(bytes)?.to_row(key, &self.manifest)?)?;
+        }
+        Ok(())
+    }
+    pub fn visit_exceptions(&self, mut visit: impl FnMut(crate::models::CalendarDate) -> io::Result<()>) -> io::Result<()> {
+        let table = super::open_table(&self.manifest, &self.dir, DATES)?;
+        for i in 0..table.len() {
+            let (key, _) = table.record(i)?;
+            for date in self.calendar_exceptions(key)? { visit(date)?; }
+        }
+        Ok(())
+    }
+    pub fn visit_pattern_metadata(&self, mut visit: impl FnMut(ItineraryPatternMeta) -> io::Result<()>) -> io::Result<()> {
+        let table = super::open_table(&self.manifest, &self.dir, stops::METADATA)?;
+        for i in 0..table.len() {
+            let (key, bytes) = table.record(i)?;
+            visit(records::decode::<stops::Metadata>(bytes)?.row(&self.manifest, key)?)?;
+        }
+        Ok(())
+    }
+    pub fn visit_transfers(&self, mut visit: impl FnMut(BTreeMap<String, String>) -> io::Result<()>) -> io::Result<()> {
+        let table = super::open_table(&self.manifest, &self.dir, TRANSFERS)?;
+        for i in 0..table.len() {
+            let (_, bytes) = table.record(i)?;
+            let rows: Vec<BTreeMap<String, String>> = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+            for row in rows { visit(row)?; }
+        }
+        Ok(())
+    }
+    pub fn visit_stops(&self, bounds: super::Bounds, mut visit: impl FnMut(serde_json::Value) -> io::Result<()>) -> io::Result<()> {
+        let table = super::open_table(&self.manifest, &self.dir, STOPS)?;
+        let tree = super::spatial::Tree::open(&self.dir.join(STOP_TREE))?;
+        tree.visit(bounds, |ordinal| {
+            let (_, bytes) = table.record(usize::try_from(ordinal).map_err(io::Error::other)?)?;
+            visit(serde_json::from_slice(bytes).map_err(io::Error::other)?)
+        })
+    }
+    pub fn transfers_from(&self, stop_id: &str) -> io::Result<Vec<BTreeMap<String, String>>> {
+        let table = super::open_table(&self.manifest, &self.dir, TRANSFERS)?;
+        table.get(stop_id)?.map(|bytes| serde_json::from_slice(bytes).map_err(io::Error::other))
+            .transpose().map(|value| value.unwrap_or_default())
     }
     pub fn calendar(&self, service_id: &str) -> io::Result<Option<Calendar>> {
         let table = super::open_table(&self.manifest, &self.dir, CALENDARS)?;
@@ -470,7 +765,7 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
             onestop_feed_id: m.feed.clone(), attempt_id: m.attempt.clone(), chateau: m.chateau.clone(),
             itinerary_pattern_id: id.clone(), trip_ids: vec![], timezone: itin.timezone.clone(),
             trip_headsign: headsign, trip_headsign_translations: None, shape_id: itin.shape_id.clone(),
-            route_id: itin.route_id.clone(), direction_pattern_id: Some(encode_pattern_id(itin.direction_pattern_id)),
+            route_id: CompactString::from(crate::route_id_transform(&m.feed, itin.route_id.to_string())), direction_pattern_id: Some(encode_pattern_id(itin.direction_pattern_id)),
             row_count: i32::try_from(itin.stop_sequences.len()).map_err(io::Error::other)?,
         };
         meta.push(&id, &encode(&Metadata::from(MetadataRow { metadata, route_type: Some(itin.route_type) }))?)?;
@@ -528,7 +823,7 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
         meta.push(&key, &serde_json::to_vec(&serde_json::json!({
             "direction_pattern_id": key, "headsign_or_destination": headsign.unwrap_or_default(),
             "gtfs_shape_id": d.gtfs_shape_id.as_deref().unwrap_or(&key),
-            "fake_shape": d.gtfs_shape_id.is_none(), "route_id": itin.route_id,
+            "fake_shape": d.gtfs_shape_id.is_none(), "route_id": crate::route_id_transform(&m.feed, itin.route_id.to_string()),
             "route_type": itin.route_type, "direction_id": itin.direction_id,
             "direction_pattern_id_parents": encode_pattern_id(d.direction_pattern_id_with_parents),
             "stop_headsigns_unique_list": itin.stop_headsigns_unique_list, "row_count": rows.len(),
@@ -560,7 +855,7 @@ fn write_calendars(dir: &Path, m: &mut Manifest, gtfs: &gtfs_rapide::Gtfs) -> io
     for (service_id, exceptions) in dates {
         let mut group = DatePayload::new();
         for d in exceptions {
-            if d.service_id.to_string() != service_id {
+            if d.service_id != service_id {
                 return Err(invalid("calendar exception belongs to wrong service"));
             }
             group.push((d.date.to_string(), match d.exception_type {
@@ -577,7 +872,7 @@ fn write_calendars(dir: &Path, m: &mut Manifest, gtfs: &gtfs_rapide::Gtfs) -> io
     writer.finish()
 }
 
-fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs) -> io::Result<()> {
+fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, reduction: &ResponseFromReduce) -> io::Result<()> {
     let json = |value: serde_json::Value| serde_json::to_vec(&value).map_err(io::Error::other);
     let mut writer = Writer::new(&dir.join(ROUTES))?;
     let routes: BTreeMap<_, _> = gtfs.routes.iter()
@@ -592,14 +887,34 @@ fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs) -> io::Res
     }
     writer.finish()?;
     let mut writer = Writer::new(&dir.join(STOPS))?;
+    let mut stop_routes = BTreeMap::<String, BTreeSet<String>>::new();
+    for itinerary in reduction.itineraries.values() {
+        let route = crate::route_id_transform(&m.feed, itinerary.route_id.to_string());
+        for stop in &itinerary.stop_sequences {
+            stop_routes.entry(stop.stop_id.to_string()).or_default().insert(route.clone());
+        }
+    }
     let stops: BTreeMap<_, _> = gtfs.stops.iter().collect();
+    let mut bounds = Vec::new();
     for (id, stop) in stops {
-        writer.push(id.as_str(), &json(serde_json::json!({
+        let ordinal = writer.push(id.as_str(), &json(serde_json::json!({
             "stop_id": id, "name": stop.name, "latitude": stop.latitude,
             "longitude": stop.longitude, "parent_station": stop.parent_station,
+            "code": stop.code, "description": stop.description, "zone_id": stop.zone_id,
+            "url": stop.url, "platform_code": stop.platform_code, "timezone": stop.timezone,
+            "location_type": crate::enum_to_int::location_type_conversion(&stop.location_type),
+            "routes": stop_routes.get(id.as_str()),
+            "wheelchair_boarding": crate::enum_to_int::availability_to_int(&stop.wheelchair_boarding),
         }))?)?;
+        if let Some((lon, lat)) = stop.longitude.zip(stop.latitude) {
+            if lon.is_finite() && lat.is_finite() && lon.abs() <= 180. && lat.abs() <= 90. {
+                bounds.push((super::Bounds::new(lon, lat, lon, lat)?, ordinal));
+            }
+        }
     }
     writer.finish()?;
+    super::spatial::write(&dir.join(STOP_TREE), bounds)?;
+    write_transfers(dir)?;
     let mut writer = Writer::new(&dir.join(AGENCIES))?;
     let mut agencies = BTreeMap::new();
     for agency in &gtfs.agencies {
@@ -611,6 +926,30 @@ fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs) -> io::Res
             "url": agency.url, "language": agency.lang, "phone": agency.phone,
             "fare_url": agency.fare_url,
         }))?)?;
+    }
+    writer.finish()
+}
+
+/// Group retained raw transfer rows by from_stop_id. Keep all columns, even
+/// provider-specific ones, rather than discarding route/trip restrictions.
+fn write_transfers(dir: &Path) -> io::Result<()> {
+    let mut writer = Writer::new(&dir.join(TRANSFERS))?;
+    let input = dir.join("transfers.txt");
+    if input.is_file() {
+        let mut reader = csv::Reader::from_path(input).map_err(io::Error::other)?;
+        let headers = reader.headers().map_err(io::Error::other)?.clone();
+        let from = headers.iter().position(|h| h == "from_stop_id")
+            .ok_or_else(|| invalid("transfers.txt has no from_stop_id"))?;
+        let mut groups = BTreeMap::<String, Vec<BTreeMap<String, String>>>::new();
+        for record in reader.records() {
+            let row = record.map_err(io::Error::other)?;
+            let key = row.get(from).ok_or_else(|| invalid("invalid transfer record"))?;
+            groups.entry(key.to_owned()).or_default().push(headers.iter().zip(row.iter())
+                .map(|(k,v)| (k.to_owned(), v.to_owned())).collect());
+        }
+        for (key, rows) in groups {
+            writer.push(&key, &serde_json::to_vec(&rows).map_err(io::Error::other)?)?;
+        }
     }
     writer.finish()
 }

@@ -289,3 +289,122 @@ to run the existing scheduled ingestion until the reader migration and
 parity checks have passed. The native integration fixture exercises direct
 publication and retrieval, repeated imports, failed imports and corruption
 rejection without a database server.
+
+## Catalog v2 and native Atlas sync (follow-up)
+
+The catalog is now the native production-generation registry rather than a
+list of attempts. The existing native-v1 *directory/record format* is kept
+for compatibility; each per-feed catalog.json is upgraded to schema version
+2 on the next successful import. Entries carry UUID source identities, actual
+normalized service-calendar coverage (including additions), the archive
+BLAKE3 digest, the Maple ingestion version and publication time. Old schema
+version 1 entries remain readable/replicable, but are not automatically
+assigned dates. Reimport them before native activation. Packed Maple v2
+timing writing is intentionally unchanged.
+
+```sh
+export MAPLE_DISK_DIR=/srv/catenary/maple-disk
+# Run periodically from systemd/cron, start with one feed:
+maple disk-sync --atlas /srv/transitland-atlas --feed-id f-example
+# Repeat --feed-id for a batch; ONLY_FEED_IDS and SKIP_FEED_IDS also apply.
+maple disk-owners --feed-id f-example
+maple disk-retention-plan --feed-id f-example --cutoff 2026-12-25
+# Stage, verify and atomically publish a replica of this feed on local storage.
+maple disk-replicate --feed-id f-example --destination /srv/maple-replica
+```
+
+`disk-sync` uses Atlas membership and château assignment, existing provider
+download/authentication, archive flattening and feed normalization, then
+the native direct writer. No PostgreSQL connection or search server is
+opened by the scheduler. No SQL write is required to record download
+deduplication, success or failure. A root-level scheduler lock protects
+scratch recovery; the per-feed writer lock protects the generation and
+receipt together. Normal HTTP responses stream directly into disk staging;
+special providers that already return bytes retain their existing behavior.
+Imports execute serially to bound peak memory; the next scheduled run retries
+failed feeds and skips a matching latest successful content/version receipt.
+Use `--force` to rebuild without losing the receipt. Status JSON is written
+atomically under `sync-status/`. This is an explicit disk-only scheduled
+command, not a change to the legacy default Maple invocation. The Atlas
+checkout must itself be kept current by the operator.
+
+Native ownership uses normalized calendar coverage and newest publication
+first. An older attempt ends before the earliest newer start date, without
+being resurrected after the newer feed expires. The existing single-ingest
+policy for Network Rail, SNCF and Amtrak is preserved. DiskOwners reports
+each non-overlapping interval; DiskStore::owner_on resolves a local service
+date to a UUID. All immutable generations remain available for audit and
+rollback. The retirement plan is deliberately a report, not a deletion
+command: no process/replica lease protocol has been established.
+
+The new stop R-tree stores only point envelopes and ordinals. Stop metadata
+includes GTFS location type, parent, accessibility, platform, route IDs and
+other basic fields; transfers are grouped by source stop retaining all raw
+columns, including route/trip-specific constraints. These are foundations
+for native station matching, not a substitute for the enriched OSM catalog,
+rail corridor construction, search indexing or PostGIS MVT generation.
+
+### Mixed-mode readers
+
+Use both roots and the same local inode for all participating processes:
+
+```sh
+export MAPLE_SNAPSHOT_DIR=/srv/catenary/maple-snapshots
+export MAPLE_DISK_DIR=/srv/catenary/maple-disk
+export MAPLE_NATIVE_FEEDS=f-new-native-only-feed
+```
+
+Without MAPLE_NATIVE_FEEDS, the production behavior remains the SQL plus
+exact SQL-shadow export transition already implemented in #439. Each enabled
+native feed is independently registered in the disk catalog. The shared
+Aspen/Birch/Spruce trip, calendar, shape, legacy timing and direction readers
+can discover native generations together with SQL mirrors and remaining SQL
+rows. They deliberately refuse to substitute a native import for an existing
+SQL feed: **any SQL registration for that feed keeps it on the SQL/SQL-mirror
+path** until a separately reviewed migration can prove that overlap,
+metadata, and date ownership have been reconciled. Native source IDs never
+participate in SQL source-exclusion filters. Read errors from native files
+propagate rather than silently retrying a nonexistent SQL equivalent.
+
+The legacy chateau-only DTOs cannot represent multiple native generations
+with reused GTFS IDs. For the opt-in mixed API they accept one recent/live
+date owner, and error if multiple recent/live owners would be combined.
+Expired historical date owners are available in the catalog but are not
+automatically merged into date-less HTTP responses. Do not enable on a
+production feed until date-aware query and metadata coverage has been
+verified. Native activation verifies the manifest and object digests once
+per immutable identity/path in a bounded metadata cache; the existing
+read-only mmap tables continue to share pages across Linux processes.
+Never edit or rsync into any published directory.
+
+Gentian's region selection includes native feeds within selected SQL
+châteaux, or explicitly add an allowlisted native-only feed with
+`gentian --region REGION --native-feed FEED --build ...`. Explicit region
+membership is an operator decision; it is not inferred from a native
+feed's bounding box. Gentian compiles each date-owned native attempt
+alongside SQL attempts, reading native stops, routes, calendars, timing
+patterns, trips, stop-level transfer constraints and platform labels. An
+unavailable native timing/trip is a build error, not a query of SQL source
+zero. The redundant-bus directional-coverage pruning option still needs
+a native adapter; a mixed build requesting it is rejected. Region resolution
+for SQL sources continues to require PostgreSQL.
+
+Native-only spatial/route/station discovery and provider-specific paths in
+Aspen, Birch and Spruce still require adapters before serving newly imported
+native-only feeds end to end. Existing SQL-backed feeds remain fully on the
+existing transitional paths. No PostgreSQL data is deleted by this follow-up.
+
+DiskReplicate is a local stage-and-verify copy suitable for a replica
+directory on a destination filesystem. It accepts an empty or exact-prefix
+catalog and rejects conflicting independent writes. It checks object hashes,
+syncs the generation and only then swaps the catalog; no live file is
+overwritten. It does not transfer across a network or implement
+distributed replica acknowledgments. Do not use a network/object-storage
+mount as a writable registry.
+
+Integration CI now enables the SQL-shadow path instead of only exercising
+the fallback; it requires a published manifest, runs a mixed native/SQL
+fixture and builds Gentian. Native fixture coverage includes ownership,
+content receipt deduplication, indexed stops/transfers, failed import
+retention, replica validation and corruption rejection. Benchmark the
+SQL-only, shadow and native paths independently before production rollout.

@@ -212,16 +212,11 @@ pub fn flatten_feed(
     let source_path = format!("{}/{}.zip", &gtfs_temp_storage, &feed_id);
     let target_path = format!("{}/{}", &gtfs_uncompressed_temp_storage, &feed_id);
 
-    // Attempt to open file and pass back error if failed
-    let mut file = File::open(&source_path)?;
-    let mut buf: Vec<u8> = vec![];
-
-    // read bytes and pass back error if unable to read
-    let read = file.read_to_end(&mut buf)?;
+    // File implements Read + Seek. Avoid a second in-memory copy of the
+    // compressed archive on both standard and native disk ingests.
+    let file = File::open(&source_path)?;
     let target_dir = PathBuf::from(&target_path);
-
-    //extract file
-    zip_extract::extract(Cursor::new(buf), &target_dir, true)?;
+    zip_extract::extract(file, &target_dir, true)?;
 
     if feed_id == "f-uc~irvine~anteater~express"
         || feed_id == "f-9muq-lagunabeach~ca~us"
@@ -375,3 +370,4 @@ pub fn flatten_feed(
 
     Ok(())
 }
+

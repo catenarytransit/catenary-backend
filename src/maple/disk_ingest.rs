@@ -22,8 +22,27 @@ pub async fn run(
     feed: &str,
     chateau: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    import_feed(store, input, feed, chateau, None, false).await?;
+    Ok(())
+}
+
+/// Shared manual and scheduled ingestion. The content receipt is committed
+/// atomically with the immutable generation, never on unsuccessful import.
+pub async fn import_feed(
+    store: &Path,
+    input: &Path,
+    feed: &str,
+    chateau: &str,
+    receipt: Option<(String, String)>,
+    force: bool,
+) -> Result<Option<catenary::maple_store::disk::DiskAttempt>, Box<dyn Error + Send + Sync>> {
     let store = DiskStore::open(store)?;
-    let import = store.begin(feed, chateau)?;
+    let mut import = store.begin(feed, chateau)?;
+    if let Some((digest, version)) = receipt {
+        if import.set_download(digest, version)? && !force {
+            return Ok(None);
+        }
+    }
     import.copy_gtfs(input)?;
     let path = import.working_dir().to_path_buf();
     let attempt = import.attempt().to_owned();
@@ -89,7 +108,7 @@ pub async fn run(
 
     let published = import.publish(&gtfs, &reduction, shapes)?;
     println!("{}", serde_json::to_string_pretty(&published)?);
-    Ok(())
+    Ok(Some(published))
 }
 
 #[cfg(test)]
@@ -97,15 +116,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    // This fixture requires neither DATABASE_URL nor catenaryconfig.toml. It
-    // exercises the actual Maple preprocessing, reduction, disk publication,
-    // indexed reads, generation retention and corruption detection.
-    #[tokio::test]
-    async fn direct_native_ingest_and_corruption_fallback_boundary() {
-        let root = std::env::temp_dir().join(format!("maple-native-{}", uuid::Uuid::new_v4()));
-        let input = root.join("fixture");
-        let storage = root.join("store");
-        fs::create_dir_all(&input).unwrap();
+    fn write_fixture(input: &Path) {
+        fs::create_dir_all(input).unwrap();
         let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
         let start = today.checked_sub(jiff::Span::new().days(1)).unwrap().to_string().replace('-', "");
         let end = today.checked_add(jiff::Span::new().days(14)).unwrap().to_string().replace('-', "");
@@ -118,9 +130,21 @@ mod tests {
             ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,08:00:00,08:00:00,S1,1\nT,08:10:00,08:11:00,S2,2\nT,08:20:00,08:20:00,S3,3\n"),
             ("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH,34.1,-118.1,1\nSH,34.2,-118.1,2\nSH,34.3,-118.1,3\n"),
             ("calendar.txt", calendar.as_str()),
+            ("transfers.txt", "from_stop_id,to_stop_id,transfer_type,min_transfer_time\nS1,S2,2,90\n"),
         ] {
             fs::write(input.join(name), content).unwrap();
         }
+    }
+
+    // This fixture requires neither DATABASE_URL nor catenaryconfig.toml. It
+    // exercises the actual Maple preprocessing, reduction, disk publication,
+    // indexed reads, generation retention and corruption detection.
+    #[tokio::test]
+    async fn direct_native_ingest_and_corruption_fallback_boundary() {
+        let root = std::env::temp_dir().join(format!("maple-native-{}", uuid::Uuid::new_v4()));
+        let input = root.join("fixture");
+        let storage = root.join("store");
+        write_fixture(&input);
         let feed = "f-native-test-fixture";
         let chateau = "native-test-fixture";
         run(&storage, &input, feed, chateau).await.unwrap();
@@ -146,6 +170,14 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(shapes, 1);
+        let mut count = 0;
+        generation.visit_stops(catenary::maple_store::Bounds::new(-119.0, 33.0, -117.0, 35.0).unwrap(), |_| {
+            count += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(generation.transfers_from("S1").unwrap()[0]["min_transfer_time"], "90");
+        assert_eq!(store.owners(feed).unwrap().len(), 1);
         // An unsuccessful import must not replace a valid generation.
         let missing = root.join("missing");
         fs::create_dir(&missing).unwrap();
@@ -153,11 +185,22 @@ mod tests {
         assert_eq!(store.attempts(feed).unwrap(), entries);
         // New successful attempts are retained separately, even if trip IDs
         // recur. Source identity is UUID-based, not a PostgreSQL integer.
-        run(&storage, &input, feed, chateau).await.unwrap();
-        let both = store.all_attempts().unwrap();
+        let receipt = ("test-digest".to_owned(), "20".to_owned());
+        assert!(import_feed(&storage, &input, feed, chateau, Some(receipt.clone()), false).await.unwrap().is_some());
+        assert!(import_feed(&storage, &input, feed, chateau, Some(receipt), false).await.unwrap().is_none());
+        let both = store.attempts(feed).unwrap();
         assert_eq!(both.len(), 2);
         assert_ne!(both[0].attempt, both[1].attempt);
         assert!(store.open_attempt(feed, &first.attempt).is_ok());
+        let owners = store.owners(feed).unwrap();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].attempt, both[1]);
+        // Replica publication includes the entire catalog and all verified
+        // objects, never a partially copied active generation.
+        let replica = DiskStore::open(&root.join("replica")).unwrap();
+        assert_eq!(store.replicate_feed(&replica, feed).unwrap(), both);
+        assert_eq!(replica.owners(feed).unwrap(), owners);
+        assert_eq!(replica.open_attempt(feed, &both[1].attempt).unwrap().trips_by_id(&["T"]).unwrap().len(), 1);
 
         let path = storage.join("native-v1")
             .join(blake3::hash(feed.as_bytes()).to_hex().as_str())
@@ -171,4 +214,39 @@ mod tests {
         assert!(store.open_attempt(feed, &other.attempt).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
+    /// Requires a migrated database with an existing SQL feed. Environment
+    /// variables are provided by integration CI, not changed in parallel tests.
+    #[tokio::test]
+    async fn mixed_native_and_sql_readers() {
+        use diesel::prelude::*;
+        use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+        use catenary::{maple_store, schema::gtfs::trips_compressed as trips};
+        let Ok(chateau) = std::env::var("MAPLE_MIXED_TEST_CHATEAU") else { return; };
+        let storage = std::path::PathBuf::from(std::env::var("MAPLE_DISK_DIR").unwrap());
+        let input = storage.join("mixed-test-input");
+        write_fixture(&input);
+        run(&storage, &input, "f-native-test-fixture", &chateau).await.unwrap();
+        let mut conn = AsyncPgConnection::establish(&std::env::var("DATABASE_URL").unwrap()).await.unwrap();
+        let sql_trip = trips::table.filter(trips::chateau.eq(&chateau))
+            .filter(trips::trip_id.ne("T")).select(trips::trip_id)
+            .first::<String>(&mut conn).await.unwrap();
+        let found = maple_store::load_trips_by_id(&mut conn, &chateau, &[sql_trip.as_str(), "T"]).await.unwrap();
+        assert!(found.iter().any(|t| t.trip_id == sql_trip));
+        let fixture = found.iter().filter(|t| t.trip_id == "T").collect::<Vec<_>>();
+        assert_eq!(fixture.len(), 1);
+        assert_eq!(fixture[0].start_time, 8 * 3600);
+        let store = DiskStore::open_reader(&storage).unwrap();
+        let attempt = store.attempts("f-native-test-fixture").unwrap().pop().unwrap();
+        let generation = store.open_attempt(&attempt.feed, &attempt.attempt).unwrap();
+        let mut shape_ids = Vec::new();
+        generation.shapes(|shape| { shape_ids.push(shape.shape_id); Ok(()) }).unwrap();
+        assert!(!shape_ids.is_empty());
+        let shapes = maple_store::load_shapes(&mut conn, &chateau, &shape_ids).await.unwrap();
+        assert!(shapes.iter().any(|s| s.onestop_feed_id == "f-native-test-fixture"));
+        let calendar = maple_store::load_calendars(&mut conn, &chateau, &[fixture[0].service_id.as_str()]).await.unwrap();
+        let dates = maple_store::load_calendar_dates(&mut conn, &chateau, &[fixture[0].service_id.as_str()], None).await.unwrap();
+        assert!(calendar.iter().any(|c| c.onestop_feed_id == "f-native-test-fixture")
+            || dates.iter().any(|d| d.onestop_feed_id == "f-native-test-fixture"));
+    }
+
 }
