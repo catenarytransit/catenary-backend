@@ -24,6 +24,7 @@ pub const ALLOWED_CHATEAUX: &[&str] = &[
     "sncf",
     "nationalrailuk",
     "schweiz",
+    "trenitalia",
     "île~de~france~mobilités",
     "sncb",
     "tisséo",
@@ -1193,6 +1194,14 @@ pub(crate) fn trajectory_route_allowed(
 #[cfg(test)]
 mod trajectory_route_tests {
     use super::*;
+
+    #[test]
+    fn trenitalia_trajectories_are_enabled() {
+        let chateau = "trenitalia";
+        assert!(ALLOWED_CHATEAUX.contains(&chateau));
+        assert!(trajectory_route_allowed(chateau, Some("rail"), Some(2)));
+        assert!(trajectory_route_allowed(chateau, None, None));
+    }
 
     #[test]
     fn bay_area_trajectories_are_bart_only() {
