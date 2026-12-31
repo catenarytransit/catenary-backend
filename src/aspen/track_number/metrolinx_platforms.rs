@@ -509,7 +509,7 @@ pub async fn resolve_upexpress_departures(
     conn: &mut diesel_async::AsyncPgConnection,
     boards: &[UpExpressBoardDeparture],
 ) -> diesel::QueryResult<Vec<(CompressedTrip, AspenisedTripUpdate)>> {
-    use catenary::schema::gtfs::{calendar, calendar_dates, trips_compressed};
+    use catenary::schema::gtfs::{calendar, calendar_dates};
     use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
 
@@ -518,12 +518,7 @@ pub async fn resolve_upexpress_departures(
         return Ok(Vec::new());
     }
     let trip_ids: Vec<String> = trip_ids.into_iter().collect();
-    let trips = CompressedTrip::query()
-        .filter(trips_compressed::chateau.eq(UP_CHATEAU))
-        .filter(trips_compressed::trip_id.eq_any(&trip_ids))
-        .select(CompressedTrip::as_select())
-        .load::<CompressedTrip>(conn)
-        .await?;
+    let trips = catenary::maple_store::load_trips_by_id(conn, UP_CHATEAU, &trip_ids).await?;
     if trips.is_empty() {
         return Ok(Vec::new());
     }

@@ -29,6 +29,10 @@ jobs:
       run: cargo build --verbose
     - name: Test UP Express platform and service-day regressions
       run: cargo test --bin aspen track_number::metrolinx_platforms::tests -- --nocapture
+    - name: Test Maple mapped storage and Elias–Fano
+      run: cargo test --lib maple_store:: -- --nocapture
+    - name: Test direct native Maple ingestion without PostgreSQL
+      run: cargo test --bin maple disk_ingest::tests -- --nocapture
     - name: Test Trenitalia platform snapshots and Aspen endpoint configuration
       run: |
         cargo test --bin aspen track_number::trenitalia::tests -- --nocapture
@@ -52,3 +56,4 @@ jobs:
         cargo test --lib national_rail_labels::tests -- --nocapture
         cargo test --bin spruce route_metadata_lookup_tests -- --nocapture
         cargo test --bin spruce route_metadata_tests -- --nocapture
+

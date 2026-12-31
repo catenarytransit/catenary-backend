@@ -147,6 +147,112 @@ fn remove_invalid_pathways_rows(gtfs_path: &str) -> Result<usize, Box<dyn Error 
     Ok(removed)
 }
 
+/// Load and normalize a GTFS working directory before choosing a storage backend.
+/// Feed preprocessing may modify the supplied working copy.
+pub(crate) async fn read_normalized_gtfs(
+    path: &str,
+    feed_id: &str,
+    chateau_id: &str,
+) -> Result<Gtfs, Box<dyn Error + Send + Sync>> {
+    crate::gtfs_handlers::feed_overrides::preprocess_files(feed_id, path).await?;
+
+    let removed_pathways = remove_invalid_pathways_rows(path)?;
+    if removed_pathways > 0 {
+        println!(
+            "Removed {} invalid pathways.txt rows for feed {}",
+            removed_pathways, feed_id
+        );
+    }
+
+    println!("starting GTFS read for feed {}", feed_id);
+
+    // The mmap reader handles shapes later. National Rail's shapes.txt can exceed 9 GB.
+    let mut gtfs = gtfs_rapide::GtfsReader::default()
+        .read_shapes(false)
+        .read_stop_times(false)
+        .read(path)
+        .context("Failed to read GTFS via gtfs_rapide")?;
+
+    // Normalize invalid geometry before StopTime clones share the stop Arcs.
+    // Keep stop IDs and schedule references intact; a valid parent station can
+    // still supply coordinates when the stop is written to the database.
+    let mut invalid_stop_coordinates = 0;
+    for stop in gtfs.stops.values_mut() {
+        if stop
+            .longitude
+            .zip(stop.latitude)
+            .is_some_and(|(lon, lat)| !catenary::is_valid_gtfs_coordinate(lon, lat))
+        {
+            let stop = std::sync::Arc::make_mut(stop);
+            stop.longitude = None;
+            stop.latitude = None;
+            invalid_stop_coordinates += 1;
+        }
+    }
+    if invalid_stop_coordinates != 0 {
+        println!("Removed {invalid_stop_coordinates} invalid stop coordinate pairs for {feed_id}");
+    }
+
+    println!("injecting stop times for feed {}", feed_id);
+
+    let gtfs = faster_stop_time_reader_injection(
+        gtfs,
+        &Path::new(path).join("stop_times.txt"),
+    )?;
+
+    let gtfs = crate::gtfs_handlers::feed_overrides::normalize_gtfs(feed_id, gtfs);
+
+    let mut gtfs = gtfs;
+    let coach_policy = crate::gtfs_handlers::coach_route_overrides::CoachRouteOverrides::load()?;
+    let coach_routes = coach_policy.apply(feed_id, chateau_id, &mut gtfs);
+    if coach_routes != 0 {
+        println!("Coach GTFS normalization: {coach_routes} routes -> 200 for {feed_id}");
+    }
+
+    let gtfs = crate::gtfs_handlers::feed_overrides::after_coach_policy(feed_id, gtfs);
+
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+
+    let number_of_days = match feed_id {
+        "f-gtfs~de" => 7,
+        _ => 20,
+    };
+
+    let gtfs = minimum_day_filter(
+        gtfs,
+        today
+            .checked_sub(Span::new().days(number_of_days))
+            .expect("valid GTFS filter horizon"),
+    );
+
+    println!(
+        "Finished reading GTFS for {}, took {:?}",
+        feed_id, gtfs.read_duration
+    );
+
+    Ok(gtfs)
+}
+
+/// Keep service IDs and namespaced shape IDs identical between both writers.
+pub(crate) fn prepare_schedule(
+    gtfs: &mut Gtfs,
+    feed_id: &str,
+    chateau_id: &str,
+) -> String {
+    maple_syrup::service_optimisation::optimise_services(gtfs);
+    let shape_prefix = shape_id_prefix(chateau_id, feed_id);
+    if !shape_prefix.is_empty() {
+        for trip in gtfs.trips.values_mut() {
+            if let Some(id) = &mut trip.shape_id {
+                if !id.is_empty() {
+                    id.insert_str(0, &shape_prefix);
+                }
+            }
+        }
+    }
+    shape_prefix
+}
+
 // take a feed id and throw it into postgres
 pub async fn gtfs_process_feed(
     gtfs_unzipped_path: &str,
@@ -176,84 +282,7 @@ pub async fn gtfs_process_feed(
     //read the GTFS zip file
     let path = format!("{}/{}", gtfs_unzipped_path, feed_id);
 
-    crate::gtfs_handlers::feed_overrides::preprocess_files(feed_id, &path).await?;
-
-    let removed_pathways = remove_invalid_pathways_rows(&path)?;
-    if removed_pathways > 0 {
-        println!(
-            "Removed {} invalid pathways.txt rows for feed {}",
-            removed_pathways, feed_id
-        );
-    }
-
-    println!("starting GTFS read for feed {}", feed_id);
-
-    // The mmap reader handles shapes later. National Rail's shapes.txt can exceed 9 GB.
-    let mut gtfs = gtfs_rapide::GtfsReader::default()
-        .read_shapes(false)
-        .read_stop_times(false)
-        .read(path.as_str())
-        .context("Failed to read GTFS via gtfs_rapide")?;
-
-    // Normalize invalid geometry before StopTime clones share the stop Arcs.
-    // Keep stop IDs and schedule references intact; a valid parent station can
-    // still supply coordinates when the stop is written to the database.
-    let mut invalid_stop_coordinates = 0;
-    for stop in gtfs.stops.values_mut() {
-        if stop
-            .longitude
-            .zip(stop.latitude)
-            .is_some_and(|(lon, lat)| !catenary::is_valid_gtfs_coordinate(lon, lat))
-        {
-            let stop = std::sync::Arc::make_mut(stop);
-            stop.longitude = None;
-            stop.latitude = None;
-            invalid_stop_coordinates += 1;
-        }
-    }
-    if invalid_stop_coordinates != 0 {
-        println!("Removed {invalid_stop_coordinates} invalid stop coordinate pairs for {feed_id}");
-    }
-
-    println!("injecting stop times for feed {}", feed_id);
-
-    let gtfs = faster_stop_time_reader_injection(
-        gtfs,
-        Path::new(&format!(
-            "{}/{}/stop_times.txt",
-            gtfs_unzipped_path, feed_id
-        )),
-    )?;
-
-    let gtfs = crate::gtfs_handlers::feed_overrides::normalize_gtfs(feed_id, gtfs);
-
-    let mut gtfs = gtfs;
-    let coach_policy = crate::gtfs_handlers::coach_route_overrides::CoachRouteOverrides::load()?;
-    let coach_routes = coach_policy.apply(feed_id, chateau_id, &mut gtfs);
-    if coach_routes != 0 {
-        println!("Coach GTFS normalization: {coach_routes} routes -> 200 for {feed_id}");
-    }
-
-    let gtfs = crate::gtfs_handlers::feed_overrides::after_coach_policy(feed_id, gtfs);
-
-    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
-
-    let number_of_days = match feed_id {
-        "f-gtfs~de" => 7,
-        _ => 20,
-    };
-
-    let mut gtfs = minimum_day_filter(
-        gtfs,
-        today
-            .checked_sub(Span::new().days(number_of_days))
-            .expect("valid GTFS filter horizon"),
-    );
-
-    println!(
-        "Finished reading GTFS for {}, took {:?}",
-        feed_id, gtfs.read_duration
-    );
+    let mut gtfs = read_normalized_gtfs(&path, feed_id, chateau_id).await?;
 
     // Read Translations.txt, don't fail if it doesn't exist
     let translation_path = format!("{}/{}/translations.txt", gtfs_unzipped_path, feed_id);
@@ -288,25 +317,12 @@ pub async fn gtfs_process_feed(
     };
 
     let start_optimization_timer = Instant::now();
-    maple_syrup::service_optimisation::optimise_services(&mut gtfs);
+    let shape_prefix = prepare_schedule(&mut gtfs, feed_id, chateau_id);
     println!(
         "Optimized services for {} in {:?}",
         feed_id,
         start_optimization_timer.elapsed()
     );
-
-    // Independent German feeds can reuse pfaedle IDs. Apply the same namespace
-    // before reduction and when indexing shapes.txt so all consumers agree.
-    let shape_prefix = shape_id_prefix(chateau_id, feed_id);
-    if !shape_prefix.is_empty() {
-        for trip in gtfs.trips.values_mut() {
-            if let Some(id) = &mut trip.shape_id {
-                if !id.is_empty() {
-                    id.insert_str(0, &shape_prefix);
-                }
-            }
-        }
-    }
 
     let start_reduction_timer = Instant::now();
     let reduction = maple_syrup::reduce(&gtfs, feed_id)?;
@@ -1566,3 +1582,4 @@ pub(crate) fn faster_stop_time_reader_injection(
 
     Ok(gtfs)
 }
+

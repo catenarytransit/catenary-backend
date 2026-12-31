@@ -186,12 +186,37 @@ ORDER BY k.id, s.pos
 fn query_source_timings(
     client: &mut Client,
     source: &ChateauSource,
+    source_id: i32,
     counts: &HashMap<String, i32>,
-    mut on_row: impl FnMut(Row) -> Result<()>,
+    mut on_row: impl FnMut(String, String, Option<i32>, Option<i32>, Option<i32>, i64) -> Result<()>,
 ) -> Result<()> {
     // Keep batches small enough that estimates and peak sort memory do not
     // scale with a continent's itinerary population.
-    let keys = counts.keys().collect::<Vec<_>>();
+    let snapshot = catenary::maple_store::TimingSnapshot::open(
+        &source.onestop_feed_id,
+        &source.attempt_id,
+        &source.chateau,
+        source_id,
+    );
+    let mut keys = Vec::new();
+    for (key, count) in counts {
+        if let Some(snapshot) = &snapshot {
+            if let Some(rows) = snapshot.pattern(key, *count)? {
+                for row in rows {
+                    on_row(
+                        row.itinerary_pattern_id,
+                        row.stop_id.to_string(),
+                        row.arrival_time_since_start,
+                        row.departure_time_since_start,
+                        row.interpolated_time_since_start,
+                        i64::from(row.gtfs_stop_sequence),
+                    )?;
+                }
+                continue;
+            }
+        }
+        keys.push(key);
+    }
     for chunk in keys.chunks(256) {
         let ids = chunk.iter().map(|id| id.as_str()).collect::<Vec<_>>();
         let expected = chunk.iter().map(|id| counts[*id]).collect::<Vec<_>>();
@@ -206,7 +231,14 @@ fn query_source_timings(
             .query_raw(SOURCE_TIMING_SQL, params)
             .context("loading exact source itinerary timings")?;
         while let Some(row) = rows.next()? {
-            on_row(row)?;
+            on_row(
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+                row.get(4),
+                row.get(5),
+            )?;
         }
     }
     Ok(())
@@ -1062,30 +1094,34 @@ fn compile_source(
     )?;
     source_stage(source, "itinerary_timings");
     let mut negative_patterns = HashSet::<String>::new();
-    query_source_timings(client, source, &counts, |r| {
-        let id: String = r.get(0);
-        if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
-            return Ok(());
-        }
-        let Some(pattern) = patterns.get_mut(&id) else {
-            invalid_metadata_patterns.insert(id);
-            return Ok(());
-        };
-        let raw_sequence: i64 = r.get(5);
-        let Ok(raw_sequence) = u32::try_from(raw_sequence) else {
-            negative_patterns.insert(id);
-            pattern.stops.clear();
-            pattern.stop_sequences.clear();
-            return Ok(());
-        };
-        if !append_pattern_stop(pattern, r.get(1), r.get(2), r.get(3), r.get(4))? {
-            negative_patterns.insert(id);
-            pattern.stop_sequences.clear();
-        } else {
-            pattern.stop_sequences.push(raw_sequence);
-        }
-        Ok(())
-    })?;
+    query_source_timings(
+        client,
+        source,
+        source_id,
+        &counts,
+        |id, stop_id, arrival, departure, interpolated, raw_sequence| {
+            if negative_patterns.contains(&id) || invalid_metadata_patterns.contains(&id) {
+                return Ok(());
+            }
+            let Some(pattern) = patterns.get_mut(&id) else {
+                invalid_metadata_patterns.insert(id);
+                return Ok(());
+            };
+            let Ok(raw_sequence) = u32::try_from(raw_sequence) else {
+                negative_patterns.insert(id);
+                pattern.stops.clear();
+                pattern.stop_sequences.clear();
+                return Ok(());
+            };
+            if !append_pattern_stop(pattern, stop_id, arrival, departure, interpolated)? {
+                negative_patterns.insert(id);
+                pattern.stop_sequences.clear();
+            } else {
+                pattern.stop_sequences.push(raw_sequence);
+            }
+            Ok(())
+        },
+    )?;
     drop(counts);
     source_stage(source, "validate_patterns");
     let invalid_patterns = invalid_itinerary_patterns(&patterns, &negative_patterns, &lookup);
@@ -1096,94 +1132,110 @@ fn compile_source(
     let mut invalid_trip_examples = Vec::new();
     let mut bad_data_examples = Vec::new();
     source_stage(source, "trips");
-    query_source(
-        client,
-        "
-        SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,
-               has_frequencies, frequencies
-        FROM gtfs.trips_compressed
-        WHERE source_id = $1
-        ORDER BY itinerary_pattern_id, trip_id
-    ",
-        source_id,
-        |r| {
-            let trip_id: String = r.get(0);
-            let itinerary: String = r.get(1);
-            let service: String = r.get(2);
-            let start: i64 = r.get(3);
-            let has_frequencies: bool = r.get(4);
-            let frequency_blob: Option<Vec<u8>> = r.get(5);
-            if negative_patterns.contains(&itinerary) {
-                skipped_trips += 1;
-                return Ok(());
+    let mut consume_trip = |trip_id: String,
+                            itinerary: String,
+                            service: String,
+                            start: i64,
+                            has_frequencies: bool,
+                            frequency_blob: Option<Vec<u8>>|
+     -> Result<()> {
+        if negative_patterns.contains(&itinerary) {
+            skipped_trips += 1;
+            return Ok(());
+        }
+        if invalid_patterns.contains(&itinerary) {
+            skipped_invalid_trips += 1;
+            if invalid_trip_examples.len() < 5 {
+                invalid_trip_examples.push(trip_id);
             }
-            if invalid_patterns.contains(&itinerary) {
-                skipped_invalid_trips += 1;
-                if invalid_trip_examples.len() < 5 {
-                    invalid_trip_examples.push(trip_id);
+            return Ok(());
+        }
+        if invalid_metadata_patterns.contains(&itinerary) {
+            skipped_metadata_trips += 1;
+            return Ok(());
+        }
+        let PreparedTrip {
+            pattern,
+            anchors,
+            departures,
+        } = match prepare_trip(
+            &trip_id,
+            &itinerary,
+            &service,
+            start,
+            has_frequencies,
+            frequency_blob.as_deref(),
+            &patterns,
+            &calendars,
+            &lookup,
+            tt.first_utc_day,
+            tt.day_count,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                skipped_bad_data_trips += 1;
+                if bad_data_examples.len() < 5 {
+                    bad_data_examples.push(format!("{error:#}"));
                 }
                 return Ok(());
             }
-            if invalid_metadata_patterns.contains(&itinerary) {
-                skipped_metadata_trips += 1;
-                return Ok(());
-            }
-            let PreparedTrip {
-                pattern,
-                anchors,
-                departures,
-            } = match prepare_trip(
-                &trip_id,
-                &itinerary,
+        };
+        let mut emitted = false;
+        let mut add_departure = |first_departure: u32| -> Result<()> {
+            for schedule in make_schedules_from_anchors(
                 &service,
-                start,
-                has_frequencies,
-                frequency_blob.as_deref(),
-                &patterns,
-                &calendars,
+                &trip_id,
+                source_idx,
+                pattern,
                 &lookup,
+                first_departure,
+                &anchors,
                 tt.first_utc_day,
                 tt.day_count,
-            ) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    skipped_bad_data_trips += 1;
-                    if bad_data_examples.len() < 5 {
-                        bad_data_examples.push(format!("{error:#}"));
-                    }
-                    return Ok(());
-                }
-            };
-            let mut emitted = false;
-            let mut add_departure = |first_departure: u32| -> Result<()> {
-                for schedule in make_schedules_from_anchors(
-                    &service,
-                    &trip_id,
-                    source_idx,
-                    pattern,
-                    &lookup,
-                    first_departure,
-                    &anchors,
-                    tt.first_utc_day,
-                    tt.day_count,
-                )? {
-                    schedules.push(schedule)?;
-                    emitted = true;
-                }
-                Ok(())
-            };
-            match departures {
-                TripDepartures::Scheduled(first_departure) => add_departure(first_departure)?,
-                TripDepartures::Frequencies(data) => {
-                    emit_frequency_departures(&trip_id, &data, &mut add_departure)?;
-                }
-            }
-            if collect_bus && emitted {
-                active_bus_patterns.insert(itinerary);
+            )? {
+                schedules.push(schedule)?;
+                emitted = true;
             }
             Ok(())
-        },
-    )?;
+        };
+        match departures {
+            TripDepartures::Scheduled(first_departure) => add_departure(first_departure)?,
+            TripDepartures::Frequencies(data) => {
+                emit_frequency_departures(&trip_id, &data, &mut add_departure)?;
+            }
+        }
+        if collect_bus && emitted {
+            active_bus_patterns.insert(itinerary);
+        }
+        Ok(())
+    };
+    if let Some(snapshot) = catenary::maple_store::TripSnapshot::open(
+        &source.onestop_feed_id,
+        &source.attempt_id,
+        &source.chateau,
+        source_id,
+    ) {
+        snapshot.visit(|trip| {
+            consume_trip(
+                trip.trip_id,
+                trip.itinerary_pattern_id,
+                trip.service_id.to_string(),
+                i64::from(trip.start_time),
+                trip.has_frequencies,
+                trip.frequencies,
+            )
+        })?;
+    } else {
+        query_source(
+            client,
+            "SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,
+                    has_frequencies, frequencies
+             FROM gtfs.trips_compressed WHERE source_id = $1
+             ORDER BY itinerary_pattern_id, trip_id",
+            source_id,
+            |r| consume_trip(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)),
+        )?;
+    }
     // Release all decoded timing patterns before the structural SQL pass.
     drop(patterns);
     if let Some(coverage) = bus_coverage {

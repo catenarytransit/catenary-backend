@@ -82,6 +82,11 @@ jobs:
         run: |
           cargo build --release --bin maple --bin spruce --bin birch --bin alpenrose --bin aspen --bin aspenleader
 
+      - name: Direct native Maple disk ingestion round trip
+        env:
+          DATABASE_URL: postgres://invalid:invalid@127.0.0.1:1/no_database
+        run: cargo test --release --bin maple disk_ingest::tests -- --nocapture
+
       - name: Setup catenaryconfig.toml
         run: |
           cat <<EOF > catenaryconfig.toml
@@ -193,3 +198,4 @@ jobs:
           # Print the first 50 lines
           echo "First 50 lines:"
           head -n 50 trip_updates.txt
+

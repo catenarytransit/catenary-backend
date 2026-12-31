@@ -1,8 +1,6 @@
 use crate::CatenaryPostgresPool;
 use actix_web::{HttpResponse, Responder, web};
 use catenary::models::Shape;
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use geo::Simplify;
 use geo::algorithm::intersects::Intersects;
 use geo::coord;
@@ -83,12 +81,12 @@ pub async fn get_shape(
     let conn = &mut conn_pre.unwrap();
 
     // Fetch the shape using Diesel
-    let shape_data: Result<Vec<Shape>, _> = catenary::schema::gtfs::shapes::dsl::shapes
-        .filter(catenary::schema::gtfs::shapes::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::shapes::dsl::shape_id.eq(&query.shape_id))
-        .select(Shape::as_select())
-        .load(conn)
-        .await;
+    let shape_data: Result<Vec<Shape>, _> = catenary::maple_store::load_shapes(
+        conn,
+        &query.chateau,
+        std::slice::from_ref(&query.shape_id),
+    )
+    .await;
 
     match shape_data {
         Ok(shapes) => {
@@ -151,12 +149,8 @@ pub async fn get_shapes(
 
     for item in body.iter() {
         // Fetch shapes for this chateau and list of shape_ids
-        let shape_data: Result<Vec<Shape>, _> = catenary::schema::gtfs::shapes::dsl::shapes
-            .filter(catenary::schema::gtfs::shapes::dsl::chateau.eq(&item.chateau))
-            .filter(catenary::schema::gtfs::shapes::dsl::shape_id.eq_any(&item.shape_ids))
-            .select(Shape::as_select())
-            .load(conn)
-            .await;
+        let shape_data: Result<Vec<Shape>, _> =
+            catenary::maple_store::load_shapes(conn, &item.chateau, &item.shape_ids).await;
 
         match shape_data {
             Ok(shapes) => {

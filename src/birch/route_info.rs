@@ -403,13 +403,16 @@ pub async fn route_info(
 
     // fetch shapes
 
-    let shapes_pg: Vec<catenary::models::Shape> = catenary::schema::gtfs::shapes::dsl::shapes
-        .filter(catenary::schema::gtfs::shapes::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::shapes::dsl::shape_id.eq_any(&list_of_shape_ids))
-        .select(catenary::models::Shape::as_select())
-        .load(conn)
-        .await
-        .unwrap();
+    let shapes_pg: Vec<catenary::models::Shape> = catenary::maple_store::load_shapes(
+        conn,
+        &query.chateau,
+        &list_of_shape_ids
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
 
     //query realtime data pool for alerts
 
@@ -915,13 +918,16 @@ pub async fn route_info_v2(
 
     // fetch shapes (lightweight)
 
-    let shapes_pg: Vec<catenary::models::Shape> = catenary::schema::gtfs::shapes::dsl::shapes
-        .filter(catenary::schema::gtfs::shapes::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::shapes::dsl::shape_id.eq_any(&list_of_shape_ids))
-        .select(catenary::models::Shape::as_select())
-        .load(conn)
-        .await
-        .unwrap();
+    let shapes_pg: Vec<catenary::models::Shape> = catenary::maple_store::load_shapes(
+        conn,
+        &query.chateau,
+        &list_of_shape_ids
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
 
     //query realtime data pool for alerts
 

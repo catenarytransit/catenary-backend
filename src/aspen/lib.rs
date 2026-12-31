@@ -34,13 +34,9 @@ pub struct TripsSelectionResponse {
     pub stop_id_to_parent_id: AHashMap<String, String>,
 }
 
-/// Content fingerprints for the published authoritative snapshot, not feed-header timestamps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChateauRealtimeRevision {
-    pub trip_updates: u64,
-    pub vehicle_positions: u64,
-    pub alerts: u64,
-}
+#[path = "revision.rs"]
+mod revision;
+pub use revision::ChateauRealtimeRevision;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum VehicleTrackingQuery {

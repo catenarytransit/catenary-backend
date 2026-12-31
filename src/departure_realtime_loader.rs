@@ -158,12 +158,8 @@ pub async fn apply_departure_realtime_timed(
         if !affected.is_empty() {
             let sql_started = std::time::Instant::now();
             if let Ok(mut conn) = pool.get().await {
-                use crate::schema::gtfs::{itinerary_pattern_meta as im, trips_compressed as tc};
-                let trips = crate::models::CompressedTrip::query()
-                    .filter(tc::chateau.eq(chateau))
-                    .filter(tc::trip_id.eq_any(&affected))
-                    .select(crate::models::CompressedTrip::as_select())
-                    .load::<crate::models::CompressedTrip>(&mut conn)
+                use crate::schema::gtfs::itinerary_pattern_meta as im;
+                let trips = crate::maple_store::load_trips_by_id(&mut conn, chateau, &affected)
                     .await
                     .unwrap_or_default();
                 let patterns: Vec<_> = trips
