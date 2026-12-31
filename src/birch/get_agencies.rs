@@ -33,11 +33,7 @@ pub async fn get_agencies_raw(
     let conn = &mut conn_pre.unwrap();
 
     let agencies_pg: Result<Vec<catenary::models::Agency>, _> =
-        catenary::schema::gtfs::agencies::dsl::agencies
-            .select(catenary::models::Agency::as_select())
-            .order(catenary::schema::gtfs::agencies::dsl::agency_name)
-            .load(conn)
-            .await;
+        catenary::maple_store::discovery::all_agencies(conn, None).await;
 
     if let Err(agencies_pg) = &agencies_pg {
         eprintln!("{}", agencies_pg);
@@ -79,12 +75,7 @@ pub async fn get_agencies_for_chateau(
     let conn = &mut conn_pre.unwrap();
 
     let agencies_pg: Result<Vec<catenary::models::Agency>, _> =
-        catenary::schema::gtfs::agencies::dsl::agencies
-            .filter(catenary::schema::gtfs::agencies::dsl::chateau.eq(&params.chateau))
-            .select(catenary::models::Agency::as_select())
-            .order(catenary::schema::gtfs::agencies::dsl::agency_name)
-            .load(conn)
-            .await;
+        catenary::maple_store::discovery::all_agencies(conn, Some(&params.chateau)).await;
 
     if let Err(agencies_pg) = &agencies_pg {
         eprintln!("{}", agencies_pg);

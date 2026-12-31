@@ -484,7 +484,7 @@ impl DiskImport {
             return Err(invalid("refusing to publish an empty reduced schedule"));
         }
         let mut manifest = Manifest {
-            version: FORMAT, source_id: NO_SQL_SOURCE,
+            trips_retired: false, version: FORMAT, source_id: NO_SQL_SOURCE,
             feed: self.feed.clone(), attempt: self.attempt.clone(), chateau: self.chateau.clone(),
             trips: 0, shapes: 0, calendars: 0, date_services: 0, timings: 0, structures: 0,
             objects: Default::default(),
@@ -834,6 +834,7 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
     let mut writer = Writer::new(&dir.join(TRIPS))?;
     let mut postings = BTreeMap::<String, Vec<u64>>::new();
     let mut starts = BTreeMap::<String, Vec<(u32, u64)>>::new();
+    let mut blocks = BTreeMap::<String, Vec<u64>>::new();
     // Sort lightweight references only, not decoded trip DTOs.
     let mut trips: Vec<_> = r.itineraries_to_trips.iter()
         .flat_map(|(pattern, trips)| trips.iter().map(move |t| (*pattern, t))).collect();
@@ -853,6 +854,7 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
         };
         let trip_id = trip.trip_id.clone();
         let ordinal = writer.push(&trip_id, &encode(&TripPayload::from(trip))?)?;
+        if let Some(block) = &t.block_id { blocks.entry(block.clone()).or_default().push(ordinal); }
         postings.entry(key.clone()).or_default().push(ordinal);
         starts.entry(key).or_default().push((t.start_time, ordinal));
         m.trips += 1;
@@ -861,6 +863,9 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
     writer.finish()?;
     let mut writer = Writer::new(&dir.join(POSTINGS))?;
     for (key, ordinals) in postings { writer.push(&key, &elias_fano::encode(&ordinals)?)?; }
+    writer.finish()?;
+    let mut writer = Writer::new(&dir.join(super::BLOCKS))?;
+    for (key, ordinals) in blocks { writer.push(&key, &elias_fano::encode(&ordinals)?)?; }
     writer.finish()?;
     let mut writer = Writer::new(&dir.join(STARTS))?;
     for (key, mut entries) in starts {
@@ -1174,7 +1179,7 @@ mod catalog_tests {
         let dir = std::env::temp_dir().join(format!("maple-discovery-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let entry = entry("2026-12-01", "2027-01-01");
-        let mut manifest = Manifest { version: FORMAT, source_id: NO_SQL_SOURCE, feed: entry.feed.clone(),
+        let mut manifest = Manifest { trips_retired: false, version: FORMAT, source_id: NO_SQL_SOURCE, feed: entry.feed.clone(),
             attempt: entry.attempt.clone(), chateau: entry.chateau.clone(), trips: 0, shapes: 0,
             calendars: 0, date_services: 0, timings: 0, structures: 0, objects: Default::default() };
         let mut writer = Writer::new(&dir.join(ROUTES)).unwrap();

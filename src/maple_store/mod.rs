@@ -14,10 +14,12 @@ pub(crate) use stops::{load as load_v2_stops, load_legacy};
 mod table;
 pub use spatial::Bounds;
 mod timing;
+pub mod native_tiles;
+pub mod retirement;
 pub use export::{export_attempt, prune_retired};
 pub use records::{
     ShapeSnapshot, TripSnapshot, load_calendar_dates, load_calendars, load_shapes,
-    load_trips_by_id, load_trips_by_pattern, load_trips_by_pattern_window,
+    load_trips_by_id, load_trips_by_block, load_trips_by_pattern, load_trips_by_pattern_window,
 };
 pub use timing::TimingSnapshot;
 pub(crate) use timing::load_v2_rows;
@@ -37,6 +39,7 @@ const FORMAT: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const TRIPS: &str = "trips.bin";
 const STARTS: &str = "departure_starts.bin";
+const BLOCKS: &str = "block_postings.bin";
 const POSTINGS: &str = "pattern_postings.bin";
 const SHAPES: &str = "shapes.bin";
 const SHAPE_TREE: &str = "shapes.rtree";
@@ -47,6 +50,8 @@ const STRUCTURES: &str = "v2_structures.bin";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Manifest {
+    #[serde(skip)]
+    trips_retired: bool,
     version: u32,
     source_id: i32,
     feed: String,
@@ -65,15 +70,6 @@ struct Manifest {
 struct ObjectInfo {
     bytes: u64,
     blake3: String,
-}
-#[derive(diesel::QueryableByName)]
-struct Source {
-    #[diesel(sql_type = Integer)]
-    source_id: i32,
-    #[diesel(sql_type = Text)]
-    feed: String,
-    #[diesel(sql_type = Text)]
-    attempt: String,
 }
 
 pub fn enabled() -> bool {
@@ -176,36 +172,52 @@ async fn sources(
     chateau: &str,
 ) -> QueryResult<Vec<(Manifest, PathBuf)>> {
     let root = root();
-    let native_feeds = native_feeds();
-    if root.is_none() && native_feeds.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut result = Vec::new();
-    if let Some(root) = root {
-        let sql_sources = diesel::sql_query(
-            "SELECT s.source_id, s.onestop_feed_id AS feed, s.attempt_id AS attempt
-             FROM gtfs.source_registry s
-             JOIN gtfs.ingested_static i USING (onestop_feed_id, attempt_id)
-             JOIN gtfs.static_feeds f USING (onestop_feed_id)
-             WHERE f.chateau=$1 AND i.production AND NOT i.deleted
-               AND i.ingestion_successfully_finished AND NOT i.ingestion_errored
-               AND NOT i.ingesting_in_progress ORDER BY s.source_id",
-        )
-        .bind::<Text, _>(chateau)
-        .load::<Source>(conn).await?;
-        result.extend(sql_sources.into_iter().filter_map(|s| {
-            let dir = attempt_dir(&root, &s.feed, &s.attempt);
-            match read_manifest(&dir) {
-                Ok(m) if m.version == FORMAT && m.source_id == s.source_id && m.feed == s.feed
-                    && m.attempt == s.attempt && m.chateau == chateau => Some((m, dir)),
-                Ok(_) => None,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    tracing::warn!(feed=%s.feed, attempt=%s.attempt, error=%e, "Maple manifest unavailable; retaining PostgreSQL fallback");
-                    None
-                }
+    #[derive(diesel::QueryableByName)]
+    struct RetiredSource {
+        #[diesel(sql_type = Integer)] source_id: i32,
+        #[diesel(sql_type = Text)] feed: String,
+        #[diesel(sql_type = Text)] attempt: String,
+        #[diesel(sql_type = diesel::sql_types::Nullable<Text>)] digest: Option<String>,
+    }
+    // A retirement marker changes missing-file semantics from fallback to 503.
+    // Always check markers even if the snapshot directory was misconfigured.
+    let sql_sources = diesel::sql_query(
+        "SELECT s.source_id, s.onestop_feed_id AS feed, s.attempt_id AS attempt,
+                r.manifest_digest AS digest
+         FROM gtfs.source_registry s
+         JOIN gtfs.ingested_static i USING (onestop_feed_id, attempt_id)
+         JOIN gtfs.static_feeds f USING (onestop_feed_id)
+         LEFT JOIN gtfs.maple_trip_retirement r USING (source_id)
+         WHERE f.chateau=$1 AND i.production AND NOT i.deleted
+           AND i.ingestion_successfully_finished AND NOT i.ingestion_errored
+           AND NOT i.ingesting_in_progress AND (r.source_id IS NOT NULL OR $2) ORDER BY s.source_id",
+    ).bind::<Text,_>(chateau).bind::<diesel::sql_types::Bool,_>(root.is_some()).load::<RetiredSource>(conn).await?;
+    for s in sql_sources {
+        let retired = s.digest.is_some();
+        let Some(root) = &root else {
+            if retired { return Err(native_error(io::Error::other("retired Maple source requires MAPLE_SNAPSHOT_DIR"))); }
+            continue;
+        };
+        let dir = attempt_dir(root, &s.feed, &s.attempt);
+        let manifest = (|| -> io::Result<Manifest> {
+            let bytes = std::fs::read(dir.join(MANIFEST))?;
+            if let Some(digest) = &s.digest {
+                if blake3::hash(&bytes).to_hex().as_str() != digest { return Err(io::Error::other("retired Maple manifest digest mismatch")); }
             }
-        }));
+            let mut m: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if m.version != FORMAT || m.source_id != s.source_id || m.feed != s.feed || m.attempt != s.attempt || m.chateau != chateau {
+                return Err(io::Error::other("wrong Maple generation identity"));
+            }
+            m.trips_retired = retired;
+            Ok(m)
+        })();
+        match manifest {
+            Ok(m) => result.push((m,dir)),
+            Err(e) if retired => return Err(native_error(e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => tracing::warn!(feed=%s.feed, attempt=%s.attempt, error=%e, "Maple manifest unavailable; retaining PostgreSQL fallback"),
+        }
     }
     result.extend(native_generations(conn, Some(chateau)).await?
         .into_iter().map(|g| g.into_manifest()));
@@ -358,7 +370,7 @@ mod verification_tests {
         let dir = std::env::temp_dir().join(format!("maple-verify-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let mut m = Manifest {
-            version: FORMAT,
+            trips_retired: false, version: FORMAT,
             source_id: 1,
             feed: "f".into(),
             attempt: "a".into(),

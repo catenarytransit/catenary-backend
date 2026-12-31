@@ -148,7 +148,7 @@ Keep this as a shadow/dual-write pilot until all direct SQL readers have been
 migrated. Per-feed retirement must be coordinated with reader deployment,
 schema integrity and publication to every required replica. A local file
 existing on Maple's machine is insufficient proof that other services can
-read it. There is deliberately no flag that deletes active SQL rows yet.
+read it. At the original shadow-export stage there was no flag that deleted active SQL rows. See the guarded compressed-trip retirement stage below.
 
 Measure parity on Network Rail, Swiss national rail, SNCB and an urban bus feed,
 including future-date overlapping imports, cancelled and additional trips,
@@ -163,11 +163,11 @@ reader still has it mapped.
 
 | SQL data | Known remaining consumers / operations |
 | --- | --- |
-| Trips | Aspen route/name and provider-specific reconciliation; Birch block queries; Globeflower; Edelweiss SQL metadata |
-| Native/legacy timing | Gentian bus footpath pruning; Edelweiss SQL metadata; OSM ranking; Globeflower and provider-specific paths |
-| Calendar / exceptions | Gentian compilation and other direct readers, including Birch block API |
+| Trips | Aspen route/name and provider-specific reconciliation; Globeflower; Edelweiss SQL metadata |
+| Native/legacy timing | Edelweiss SQL metadata; OSM ranking; Globeflower and provider-specific paths |
+| Calendar / exceptions | Gentian compilation and other direct readers |
 | Directions / pattern metadata | Direction metadata and route membership queries, provider-specific matching, compiler metadata |
-| Shapes / stops / routes | PostGIS tile generation, spatial discovery, route hit testing, rail corridor processing, metadata dictionaries |
+| Shapes / stops / routes | SQL/enriched rail corridor processing and remaining metadata dictionaries |
 
 The above is a deployment gate, not an allowlist. A complete transitive
 reader audit, parity checks (including corrupt or unavailable replicas),
@@ -420,3 +420,83 @@ fixture and builds Gentian. Native fixture coverage includes ownership,
 content receipt deduplication, indexed stops/transfers, failed import
 retention, replica validation and corruption rejection. Benchmark the
 SQL-only, shadow and native paths independently before production rollout.
+
+## Native vector tiles and guarded compressed-trip retirement (PR 443)
+
+Birch's GTFS stop, station-feature, bus/coach/metro/other shape, unified rail
+and unprocessed-rail endpoints extend the SQL MVT with native features
+from the same configured feed authority as departures. Both sources are
+encoded into the single `data` layer with remapped dictionaries. SQL-only
+rail cache entries are never contaminated by native tiles. Native data is
+added after cache lookup; mixed responses are cached for at most five
+minutes. OSM stations, rail corridor/segment construction and enriched
+spatial properties remain PostgreSQL-backed. Native tiles use indexed
+candidate selection, bounded workers, clipping and geometry/feature limits;
+oversized requests fail rather than silently truncate. Measure low-zoom
+latency and compare actual client-rendered properties before fleet rollout.
+
+Block lookups now use an Elias–Fano block-to-trip posting index. Older native
+generations can be scanned as a compatibility path; SQL mirrors without the
+index continue using SQL until their trips are retired. Re-import native
+generations for indexed lookup. Agency listings and feed metadata include
+native entries. Native and SQL block metadata, calendars and directions are
+hydrated through shared readers.
+
+### Stage 1: exact SQL mirror, compressed trips only
+
+Apply the new ledger migration before deploying the new readers. No
+automatic retirement happens on import or startup. Do **not** run apply on
+production until every direct compressed-trip reader has been migrated and
+its deployment/parity verified. Independent native imports are still
+excluded when the feed has SQL registration. The following is an explicit
+opt-in for *exact source-qualified SQL mirror snapshots*, not promotion of a
+different native generation.
+
+1. Set `MAPLE_SNAPSHOT_DIR` identically for every reader node. Keep a
+   separate, independently recoverable copy of the snapshot directory
+   (same hashed feed/attempt hierarchy). A second directory or hard link on
+   the same failed disk is not an adequate backup. Hard-linked copies are
+   rejected by the verifier on Unix.
+2. Plan a **single feed**, default read-only:
+   `maple retire-sql-trips --feed-id FEED --backup-dir /backup/maple-snapshots`.
+   All completed production attempts are included. The verifier hashes
+   every declared object on primary and backup and compares sorted SQL
+   compressed trip bytes with disk records. The output lists immutable
+   source IDs, attempt IDs, manifest digests, row counts and a plan digest.
+3. Run parity/corruption tests on the exact deployed Aspen, Birch, Gentian,
+   Spruce, Edelweiss, Alpenrose, Globeflower and Maple versions, plus any
+   other consumer. Record deployment/build identifiers and test report
+   references for each in an operator-reviewed JSON file, e.g.
+   `{"plan_digest":"PLAN_HASH","readers":{"aspen":"deployment and test report reference",...}}`.
+   This is an operator attestation, not automatic network coordination.
+4. Only after successful review, rerun the same command with
+   `--apply-plan PLAN_HASH --reader-evidence /path/receipts.json`.
+   The feed advisory lock, serializable transaction, fresh parity
+   comparison, row-count check and ledger insertion make the deletion
+   atomic for the selected feed. The registry, attempts, calendars,
+   directions, itinerary metadata/timing, OSM and other feeds are retained.
+   The generation is pinned before deletion. Failed transactions leave
+   conservative pins but no committed schedule deletion.
+5. Restore with `maple restore-sql-trips --feed-id FEED` while the source
+   attempts remain production. Missing files must be restored from the
+   verified backup first; restore refuses conflicting SQL rows and
+   verifies the reinserted bytes before clearing the ledger. Pins are
+   deliberately not removed automatically. Maintain backups even after
+   normal supersession. No automatic VACUUM FULL; schedule ordinary
+   vacuum and assess heap/index reclaim separately.
+
+The shared trip reader fails closed for missing or mismatching retired
+manifests or trip-object read errors. Gentian aborts if it cannot open a
+retired trip snapshot. Old binaries and any remaining SQL-only readers
+cannot be protected by that check; do not activate retirement until their
+migration has been independently demonstrated. Provider-specific queries,
+Edelweiss response hydration, Globeflower and operational/reporting SQL
+remain audit items. Stage 2 retirement of timing, calendars, direction
+metadata and spatial data is **not** enabled by this command. In
+particular the packed native Maple v2 timing writer is outside this PR.
+
+The full test pipeline exercises mixed native/SQL queries and real PostGIS
+tile merging, then performs a guarded retire/restore round trip on its
+disposable VVS test database; unit fixtures exercise geometry, tags,
+source identity, corrupt snapshots and plan/evidence rejection. These tests
+are not production rollout evidence.

@@ -552,7 +552,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("maple-stops-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let m = Manifest {
-            version: FORMAT,
+            trips_retired: false, version: FORMAT,
             source_id: 17,
             feed: "feed".into(),
             attempt: "attempt".into(),

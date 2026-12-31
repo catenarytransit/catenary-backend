@@ -159,6 +159,18 @@ jobs:
           MAPLE_MIXED_TEST_CHATEAU: vvs~de
         run: cargo test --release --bin maple disk_ingest::tests::mixed_native_and_sql_readers -- --nocapture
 
+      - name: Verify guarded retirement and restoration in disposable database
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+          MAPLE_RETIREMENT_TEST_FEED: f-vvs~de
+          MAPLE_RETIREMENT_DISPOSABLE_DATABASE: "YES"
+          MAPLE_RETIREMENT_TEST_BACKUP: ${{ runner.temp }}/maple-retirement-backup
+          MAPLE_MIXED_TEST_CHATEAU: vvs~de
+        run: |
+          mkdir -p "$MAPLE_RETIREMENT_TEST_BACKUP"
+          cp -a "$MAPLE_SNAPSHOT_DIR/." "$MAPLE_RETIREMENT_TEST_BACKUP/"
+          cargo test --release --bin maple disk_ingest::tests::retire_and_restore_sql_trips_in_disposable_database -- --nocapture
+
       - name: Print Database Table Row Counts
         run: |
           export PGPASSWORD=postgres

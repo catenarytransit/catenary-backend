@@ -45,7 +45,12 @@ pub async fn feed_metadata_endpoint(
         .await
         .unwrap_or_else(|_| vec![]);
 
+    let native_attempts = match catenary::maple_store::discovery::native_feed_attempts(&mut conn, &query.feed_id).await {
+        Ok(rows) => rows,
+        Err(e) => { tracing::warn!(error=%e, "Native feed metadata unavailable"); return HttpResponse::ServiceUnavailable().finish(); }
+    };
     let response = json!({
+        "native_attempts": native_attempts,
         "ingested_static": ingested_static_records,
         "static_download_attempts": download_attempts
     });

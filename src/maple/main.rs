@@ -198,6 +198,19 @@ enum Commands {
         #[arg(long)]
         trip_id: Option<String>,
     },
+    /// Verify exact SQL shadow snapshots and plan or apply compressed-trip retirement.
+    RetireSqlTrips {
+        #[arg(long)] feed_id: String,
+        /// Independently retained, verified copy of MAPLE_SNAPSHOT_DIR.
+        #[arg(long)] backup_dir: PathBuf,
+        /// Without an exact plan digest, operate in read-only planning mode.
+        #[arg(long, requires = "reader_evidence")] apply_plan: Option<String>,
+        #[arg(long, requires = "apply_plan")] reader_evidence: Option<PathBuf>,
+    },
+    /// Restore source-qualified compressed trips; do not remove disk snapshots.
+    RestoreSqlTrips {
+        #[arg(long)] feed_id: String,
+    },
     /// Retire superseded successful imports without downloading or ingesting feeds.
     Cleanup {
         /// Restrict cleanup to a single static feed.
@@ -287,6 +300,26 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
     let args = Args::parse();
     if let Some(Commands::Cleanup { feed_id, dry_run }) = &args.command {
         return successful_cleanup::run(feed_id.as_deref(), *dry_run).await;
+    }
+
+    if let Some(Commands::RetireSqlTrips { feed_id, backup_dir, apply_plan, reader_evidence }) = &args.command {
+        let mut conn = feed_lock::acquire(feed_id).await?;
+        let p = match (apply_plan, reader_evidence) {
+            (Some(digest), Some(path)) => {
+                let evidence = serde_json::from_reader(std::fs::File::open(path)?)?;
+                catenary::maple_store::retirement::apply(&mut conn, feed_id, backup_dir, digest, evidence).await?
+            }
+            (None, None) => catenary::maple_store::retirement::plan(&mut conn, feed_id, backup_dir).await?,
+            _ => return Err("apply requires both a plan digest and reader evidence".into()),
+        };
+        println!("{}", serde_json::to_string_pretty(&p)?);
+        println!("Plan digest: {}", p.digest()?);
+        return Ok(());
+    }
+    if let Some(Commands::RestoreSqlTrips { feed_id }) = &args.command {
+        let mut conn = feed_lock::acquire(feed_id).await?;
+        println!("Restored {} compressed trips", catenary::maple_store::retirement::restore(&mut conn, feed_id).await?);
+        return Ok(());
     }
 
     // Native management must return before configuration, database pools,

@@ -35,7 +35,7 @@ fn route(g: &DiskGeneration, v: Value) -> io::Result<Route> {
         gtfs_desc_translations: None, url_translations: None,
     })
 }
-fn stop(g: &DiskGeneration, v: Value) -> io::Result<Stop> {
+pub(super) fn stop(g: &DiskGeneration, v: Value) -> io::Result<Stop> {
     let e = g.identity();
     let routes: Vec<Option<String>> = list(&v, "routes");
     let mut route_types: Vec<Option<i16>> = list(&v, "route_types");
@@ -194,6 +194,21 @@ where I: IntoIterator<Item=K>, K: AsRef<str> {
     extend(&mut rows, &native_generations(conn, Some(chateau)).await?, "agencies", Some(&ids), agency)?;
     Ok(rows)
 }
+pub async fn all_agencies(conn: &mut AsyncPgConnection, chateau: Option<&str>) -> QueryResult<Vec<Agency>> {
+    use crate::schema::gtfs::agencies::dsl as a;
+    let mut q = a::agencies.into_boxed();
+    if let Some(c) = chateau { q = q.filter(a::chateau.eq(c)); }
+    let mut rows = q.select(Agency::as_select()).load::<Agency>(conn).await?;
+    extend(&mut rows, &native_generations(conn, chateau).await?, "agencies", None, agency)?;
+    rows.sort_by(|a,b| (&a.agency_name,&a.static_onestop_id,&a.agency_id).cmp(&(&b.agency_name,&b.static_onestop_id,&b.agency_id)));
+    Ok(rows)
+}
+pub async fn native_feed_attempts(conn: &mut AsyncPgConnection, feed: &str) -> QueryResult<Vec<super::disk::DiskAttempt>> {
+    if !native_generations(conn, None).await?.iter().any(|g| g.identity().feed == feed) { return Ok(vec![]); }
+    let store = super::configured_native_store().map_err(native_error)?.ok_or_else(|| native_error(io::Error::other("native store missing")))?;
+    store.attempts(feed).map_err(native_error)
+}
+
 pub async fn feed_agencies(conn: &mut AsyncPgConnection, chateau: &str, feed: &str) -> QueryResult<Vec<Agency>> {
     use crate::schema::gtfs::agencies::dsl as a;
     let mut rows = a::agencies.filter(a::static_onestop_id.eq(feed)).select(Agency::as_select()).load(conn).await?;
@@ -220,11 +235,16 @@ pub async fn direction_rows(conn: &mut AsyncPgConnection, chateau: &str, ids: &[
 
 
 pub async fn itinerary_metadata(conn: &mut AsyncPgConnection, chateau: &str, id: &str) -> QueryResult<Vec<crate::models::ItineraryPatternMeta>> {
+    itinerary_metadata_batch(conn, chateau, &[id.to_owned()]).await
+}
+pub async fn itinerary_metadata_batch(conn: &mut AsyncPgConnection, chateau: &str, ids: &[String]) -> QueryResult<Vec<crate::models::ItineraryPatternMeta>> {
     use crate::schema::gtfs::itinerary_pattern_meta::dsl as i;
-    let mut rows = i::itinerary_pattern_meta.filter(i::chateau.eq(chateau)).filter(i::itinerary_pattern_id.eq(id))
+    let mut rows = i::itinerary_pattern_meta.filter(i::chateau.eq(chateau)).filter(i::itinerary_pattern_id.eq_any(ids))
         .select(crate::models::ItineraryPatternMeta::as_select()).load(conn).await?;
     for g in native_generations(conn, Some(chateau)).await? {
-        if let Some(m) = g.pattern_metadata(id).map_err(native_error)? { rows.push(m); }
+        for id in ids {
+            if let Some(m) = g.pattern_metadata(id).map_err(native_error)? { rows.push(m); }
+        }
     }
     Ok(rows)
 }

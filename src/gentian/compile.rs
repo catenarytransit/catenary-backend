@@ -1282,6 +1282,8 @@ fn compile_source(
         })?;
     } else {
         ensure!(source_id != 0, "native trip snapshot unavailable");
+        let retired: bool = client.query_one("SELECT EXISTS(SELECT 1 FROM gtfs.maple_trip_retirement WHERE source_id=$1)", &[&source_id])?.get(0);
+        ensure!(!retired, "retired trip snapshot unavailable; refusing incomplete timetable");
         query_source(
             client,
             "SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,

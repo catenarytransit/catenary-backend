@@ -75,6 +75,7 @@ async fn write_generation(
     let mut trips = Writer::new(&stage.join(TRIPS))?;
     let mut postings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut trip_count = 0u64;
+    let mut blocks = BTreeMap::<String, Vec<u64>>::new();
     let mut starts: BTreeMap<String, Vec<(u32, u64)>> = BTreeMap::new();
     {
         // PostgreSQL's C collation matches Rust's UTF-8 byte ordering.
@@ -90,6 +91,7 @@ async fn write_generation(
             let key = trip.trip_id.clone();
             let payload = TripPayload::from(trip);
             let ordinal = trips.push(&key, &encode(&payload)?)?;
+            if let Some(block) = &payload.block_id { blocks.entry(block.clone()).or_default().push(ordinal); }
             starts
                 .entry(payload.itinerary_pattern_id.clone())
                 .or_default()
@@ -106,6 +108,9 @@ async fn write_generation(
     for (key, ordinals) in postings {
         index.push(&key, &elias_fano::encode(&ordinals)?)?;
     }
+    index.finish()?;
+    let mut index = Writer::new(&stage.join(super::BLOCKS))?;
+    for (key, ordinals) in blocks { index.push(&key, &elias_fano::encode(&ordinals)?)?; }
     index.finish()?;
     let mut index = Writer::new(&stage.join(super::STARTS))?;
     for (key, mut entries) in starts {
@@ -248,6 +253,7 @@ async fn write_generation(
         TRIPS,
         POSTINGS,
         super::STARTS,
+        super::BLOCKS,
         SHAPES,
         SHAPE_TREE,
         CALENDARS,
@@ -284,7 +290,7 @@ async fn write_generation(
         );
     }
     let manifest = Manifest {
-        version: FORMAT,
+        trips_retired: false, version: FORMAT,
         source_id,
         feed: feed.to_owned(),
         attempt: attempt.to_owned(),
@@ -336,9 +342,11 @@ pub fn prune_retired(feed: &str, retained: &[String]) -> Result<()> {
             && m.feed == feed
             && path == attempt_dir(&root, feed, &m.attempt)
             && !retained.contains(m.attempt.as_str())
+            && !path.join(super::retirement::PIN).exists()
         {
             fs::remove_dir_all(path)?;
         }
     }
     Ok(())
 }
+

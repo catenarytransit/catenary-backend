@@ -2,6 +2,7 @@ use actix_web::middleware::DefaultHeaders;
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, middleware, web};
 use catenary::EtcdConnectionIps;
 use catenary::map_layer_category::MapLayerCategory;
+use catenary::maple_store::native_tiles::{self, TileKind};
 use catenary::models::IpToGeoAddr;
 use catenary::postgis_to_diesel::diesel_multi_polygon_to_geo;
 use catenary::postgres_tools::{CatenaryPostgresPool, make_async_pool};
@@ -48,9 +49,10 @@ pub async fn bus_stops(
     req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
     let query_str = build_stops_query(z, x, y, &stops_where(&[MapLayerCategory::Bus]));
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::Stops(MapLayerCategory::Bus), z,x,y).await
 }
 
 #[actix_web::get("/station_features")]
@@ -75,6 +77,7 @@ pub async fn station_features(
     req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
     let query_str = build_stops_query(
         z,
@@ -82,7 +85,7 @@ pub async fn station_features(
         y,
         "location_type=2 OR location_type=3 OR location_type=4",
     );
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::StationFeatures, z,x,y).await
 }
 
 #[actix_web::get("/railstops/{z}/{x}/{y}")]
@@ -91,6 +94,7 @@ pub async fn rail_stops(
     path: web::Path<(u8, u32, u32)>,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     if z < RAIL_STOPS_MIN_ZOOM {
         return empty_stop_tile();
@@ -103,7 +107,7 @@ pub async fn rail_stops(
         y,
         &stops_where(&[MapLayerCategory::Rail, MapLayerCategory::Metro]),
     );
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::RailStops, z,x,y).await
 }
 
 #[actix_web::get("/railstops")]
@@ -126,6 +130,7 @@ pub async fn other_stops(
     path: web::Path<(u8, u32, u32)>,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     if z < OTHER_STOPS_MIN_ZOOM {
         return empty_stop_tile();
@@ -133,7 +138,7 @@ pub async fn other_stops(
 
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
     let query_str = build_stops_query(z, x, y, &stops_where(&[MapLayerCategory::Other]));
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::Stops(MapLayerCategory::Other), z,x,y).await
 }
 
 #[actix_web::get("/otherstops")]
@@ -156,6 +161,7 @@ pub async fn unmatched_rail_stops(
     path: web::Path<(u8, u32, u32)>,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     if z < RAIL_STOPS_MIN_ZOOM {
         return empty_stop_tile();
@@ -171,7 +177,7 @@ pub async fn unmatched_rail_stops(
             stops_where(&[MapLayerCategory::Rail, MapLayerCategory::Metro])
         ),
     );
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::UnmatchedRailStops, z,x,y).await
 }
 
 #[actix_web::get("/unmatched_railstops")]
@@ -219,10 +225,7 @@ pub async fn shapes_intercity_rail(
         if let Ok(tile) = fetch_tile {
             if let Some(tile) = tile.get(0) {
                 if tile.mvt_data.len() > 0 {
-                    return HttpResponse::Ok()
-                        .insert_header(("Content-Type", "application/x-protobuf"))
-                        .insert_header(("Cache-Control", "max-age=600, public"))
-                        .body(tile.mvt_data.clone());
+                    return mixed_tile_response(sqlx_pool.as_ref().as_ref(), tile.mvt_data.clone(), 600, TileKind::Shapes(MapLayerCategory::Rail),z,x,y).await;
                 }
             }
         }
@@ -281,10 +284,7 @@ pub async fn shapes_intercity_rail(
                 });
             }
 
-            HttpResponse::Ok()
-                .insert_header(("Content-Type", "application/x-protobuf"))
-                .insert_header(("Cache-Control", format!("max-age={}, public", max_age)))
-                .body(mvt_bytes)
+            mixed_tile_response(sqlx_pool_ref,mvt_bytes,max_age,TileKind::Shapes(MapLayerCategory::Rail),z,x,y).await
         }
         Err(err) => HttpResponse::InternalServerError().body("Failed to fetch from postgres!"),
     }
@@ -298,6 +298,7 @@ pub async fn shapes_ferry(
     req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     if z < 4 {
         return HttpResponse::BadRequest().body("Zoom level too low");
@@ -324,7 +325,7 @@ pub async fn shapes_ferry(
         _ => 1000,
     };
 
-    fetch_mvt(sqlx_pool_ref, query_str, max_age).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, max_age, TileKind::Shapes(MapLayerCategory::Other), z,x,y).await
 }
 
 #[actix_web::get("/shapes_local_rail/{z}/{x}/{y}")]
@@ -335,6 +336,7 @@ pub async fn shapes_local_rail(
     req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     if z < 4 {
         return HttpResponse::BadRequest().body("Zoom level too low");
@@ -361,7 +363,7 @@ pub async fn shapes_local_rail(
         _ => 500,
     };
 
-    fetch_mvt(sqlx_pool_ref, query_str, max_age).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, max_age, TileKind::Shapes(MapLayerCategory::Metro), z,x,y).await
 }
 
 const BUS_SHAPES_MIN_ZOOM: u8 = 8;
@@ -372,6 +374,7 @@ pub async fn shapes_bus(
     path: web::Path<(u8, u32, u32)>,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     // Older clients may still request tiles below the advertised minimum.
     // Return an empty MVT without acquiring a database connection.
@@ -405,7 +408,7 @@ pub async fn shapes_bus(
         ),
     );
 
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::Shapes(MapLayerCategory::Bus), z,x,y).await
 }
 
 #[actix_web::get("/shapes_coach/{z}/{x}/{y}")]
@@ -416,6 +419,7 @@ pub async fn shapes_coach(
     req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
 
     if z < 4 {
         return HttpResponse::BadRequest().body("Zoom level too low");
@@ -445,7 +449,7 @@ pub async fn shapes_coach(
         ),
     );
 
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::Shapes(MapLayerCategory::Coach), z,x,y).await
 }
 
 #[actix_web::get("/shapes_coach")]
@@ -470,9 +474,10 @@ pub async fn coach_stops(
     req: HttpRequest,
 ) -> impl Responder {
     let (z, x, y) = path.into_inner();
+    if !native_tiles::valid_xyz(z,x,y) { return HttpResponse::BadRequest().body("Invalid tile coordinates"); }
     let sqlx_pool_ref = sqlx_pool.as_ref().as_ref();
     let query_str = build_stops_query(z, x, y, &stops_where(&[MapLayerCategory::Coach]));
-    fetch_mvt(sqlx_pool_ref, query_str, 1000).await
+    fetch_mixed_mvt(sqlx_pool_ref, query_str, 1000, TileKind::Stops(MapLayerCategory::Coach), z,x,y).await
 }
 
 #[actix_web::get("/coachstops")]
@@ -681,6 +686,36 @@ async fn fetch_mvt(
             eprintln!("{:?}", err);
             HttpResponse::InternalServerError().body("Failed to fetch from postgres!")
         }
+    }
+}
+
+async fn mixed_tile_response(
+    pool: &sqlx::PgPool, bytes: Vec<u8>, max_age: u32,
+    kind: TileKind, z: u8, x: u32, y: u32,
+) -> HttpResponse {
+    match native_tiles::merge_native(pool, bytes, kind, z, x, y).await {
+        Ok(bytes) => HttpResponse::Ok()
+            .insert_header(("Content-Type", "application/x-protobuf"))
+            .insert_header(("Cache-Control", format!("max-age={}, public",
+                if catenary::maple_store::configured_native_feeds().is_empty() { max_age } else { max_age.min(300) })))
+            .body(bytes),
+        Err(e) => {
+            log::warn!("native tile {z}/{x}/{y} failed: {e}");
+            HttpResponse::ServiceUnavailable().body("Native tile temporarily unavailable")
+        }
+    }
+}
+
+async fn fetch_mixed_mvt(
+    pool: &sqlx::PgPool, query: String, max_age: u32,
+    kind: TileKind, z: u8, x: u32, y: u32,
+) -> HttpResponse {
+    if !native_tiles::valid_xyz(z,x,y) {
+        return HttpResponse::BadRequest().body("Invalid tile coordinates");
+    }
+    match sqlx::query(sqlx::AssertSqlSafe(query)).fetch_one(pool).await {
+        Ok(row) => mixed_tile_response(pool, row.get(0), max_age, kind,z,x,y).await,
+        Err(e) => { log::warn!("SQL tile {z}/{x}/{y}: {e}"); HttpResponse::ServiceUnavailable().body("Tile temporarily unavailable") }
     }
 }
 
@@ -1107,12 +1142,13 @@ pub async fn rail_shapes_unprocessed_tile(
     if options.scope.as_deref().is_some_and(|s| s != "map") || !valid_rail_tile(z, x, y) {
         return HttpResponse::BadRequest().body("Invalid tile or scope");
     }
-    fetch_mvt(
-        pool.as_ref().as_ref(),
-        unprocessed_rail_shapes_query(z, x, y, mode),
-        300,
-    )
-    .await
+    let native_mode = match options.mode.as_deref().unwrap_or("all") {
+        "rail" => Some(MapLayerCategory::Rail),
+        "metro" => Some(MapLayerCategory::Metro),
+        _ => None,
+    };
+    fetch_mixed_mvt(pool.as_ref().as_ref(), unprocessed_rail_shapes_query(z,x,y,mode),
+        300, TileKind::UnprocessedRail(native_mode),z,x,y).await
 }
 
 #[actix_web::get("/rail_shape_segments")]
@@ -1384,10 +1420,10 @@ async fn unified_rail_tile(
         return HttpResponse::BadRequest().body("Invalid tile");
     }
     match super::rail_mvt::build_tile(pool, z, x, y, mode).await {
-        Ok(bytes) => HttpResponse::Ok()
-            .insert_header(("Content-Type", "application/x-protobuf"))
-            .insert_header(("Cache-Control", "max-age=300, public"))
-            .body(bytes),
+        Ok(bytes) => {
+            let category = match mode { super::rail_mvt::Mode::Rail => MapLayerCategory::Rail, super::rail_mvt::Mode::Local => MapLayerCategory::Metro };
+            mixed_tile_response(pool,bytes,300,TileKind::UnifiedRail(category),z,x,y).await
+        },
         Err(err) => {
             log::warn!("unified rail tile {z}/{x}/{y}: {err}");
             HttpResponse::ServiceUnavailable().body("Rail tile temporarily unavailable")

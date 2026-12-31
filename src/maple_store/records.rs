@@ -14,7 +14,7 @@ pub(super) struct TripPayload {
     service_id: CompactString,
     trip_short_name: Option<CompactString>,
     direction_id: Option<bool>,
-    block_id: Option<String>,
+    pub(super) block_id: Option<String>,
     wheelchair_accessible: i16,
     bikes_allowed: i16,
     frequencies: Option<Vec<u8>>,
@@ -41,7 +41,7 @@ impl From<CompressedTrip> for TripPayload {
     }
 }
 impl TripPayload {
-    fn to_row(self, key: &str, chateau: &str) -> CompressedTrip {
+    pub(super) fn to_row(self, key: &str, chateau: &str) -> CompressedTrip {
         CompressedTrip {
             trip_id: key.to_owned(),
             chateau: chateau.to_owned(),
@@ -114,6 +114,11 @@ impl ShapePayload {
     }
     pub(super) fn to_row(self, key: &str, m: &Manifest) -> io::Result<Shape> {
         use postgis_diesel::types::{LineString, Point};
+        // SQL shape imports start hidden and become visible during promotion.
+        // Native files are only opened after atomic catalog publication.
+        let native_visible = super::is_native(m)
+            && self.points.len() >= 2
+            && self.routes.as_ref().is_some_and(|r| r.iter().flatten().any(|id| !id.is_empty()));
         Ok(Shape {
             onestop_feed_id: m.feed.clone(),
             attempt_id: m.attempt.clone(),
@@ -137,7 +142,7 @@ impl ShapePayload {
                 .transpose()
                 .map_err(io::Error::other)?,
             text_color: self.text_color,
-            allowed_spatial_query: self.allowed_spatial_query,
+            allowed_spatial_query: self.allowed_spatial_query || native_visible,
             stop_to_stop_generated: self.stop_to_stop_generated,
             rail_segmented: self.rail_segmented,
         })
@@ -254,7 +259,7 @@ async fn load_trips(
                 out.extend(rows);
             }
             Err(e) => {
-                if super::is_native(&m) { return Err(super::native_error(e)); }
+                if super::is_native(&m) || m.trips_retired { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple trip snapshot unavailable; retaining PostgreSQL fallback")
             }
         }
@@ -290,6 +295,46 @@ async fn load_trips(
     );
     Ok(out)
 }
+/// Block IDs are feed-local. Preserve all sources; do not deduplicate by trip ID.
+pub async fn load_trips_by_block(conn: &mut AsyncPgConnection, chateau: &str, block: &str) -> QueryResult<Vec<CompressedTrip>> {
+    let mut out = Vec::new();
+    let mut covered = Vec::new();
+    for (m, dir) in sources(conn, chateau).await? {
+        if !super::is_native(&m) && !m.trips_retired && !m.objects.contains_key(super::BLOCKS) { continue; }
+        match read_block(&m, &dir, block) {
+            Ok(rows) => { out.extend(rows); if !super::is_native(&m) { covered.push(m.source_id); } }
+            Err(e) => { if super::is_native(&m) || m.trips_retired { return Err(super::native_error(e)); }
+                tracing::warn!(error=%e, "Maple block index unavailable; using PostgreSQL"); }
+        }
+    }
+    let mut q = CompressedTrip::query().filter(tc::chateau.eq(chateau)).filter(tc::block_id.eq(block)).into_boxed();
+    if !covered.is_empty() { q = q.filter(tc::source_id.ne_all(covered)); }
+    out.extend(q.select(CompressedTrip::as_select()).load::<CompressedTrip>(conn).await?);
+    Ok(out)
+}
+pub(super) fn read_block(m: &Manifest, dir: &Path, block: &str) -> io::Result<Vec<CompressedTrip>> {
+    let trips = super::open_table(m, dir, TRIPS)?;
+    let mut out = Vec::new();
+    let mut visit = |ordinal| -> io::Result<()> {
+        let (id, bytes) = trips.record(ordinal)?;
+        let payload: TripPayload = decode(bytes)?;
+        if payload.block_id.as_deref() == Some(block) { out.push(payload.to_row(id, &m.chateau)); }
+        else if m.objects.contains_key(super::BLOCKS) { return Err(io::Error::other("invalid block posting")); }
+        Ok(())
+    };
+    if m.objects.contains_key(super::BLOCKS) {
+        let index = super::open_table(m, dir, super::BLOCKS)?;
+        if let Some(bytes) = index.get(block)? {
+            let ef = EliasFano::open(bytes)?;
+            for i in 0..ef.len() { visit(usize::try_from(ef.get(i)?).map_err(io::Error::other)?)?; }
+        }
+    } else {
+        // Compatibility for earlier native imports; re-import for indexed lookup.
+        for i in 0..trips.len() { visit(i)?; }
+    }
+    Ok(out)
+}
+
 pub async fn load_trips_by_id(
     conn: &mut AsyncPgConnection,
     chateau: &str,
@@ -358,7 +403,7 @@ pub async fn load_shapes(
                 if !super::is_native(&m) { covered.push((m.feed, m.attempt)); }
             }
             Err(e) => {
-                if super::is_native(&m) { return Err(super::native_error(e)); }
+                if super::is_native(&m) || m.trips_retired { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple shape snapshot unavailable; retaining PostgreSQL fallback")
             }
         }
@@ -689,7 +734,7 @@ mod tests {
 
     fn manifest(trips: u64, shapes: u64) -> Manifest {
         Manifest {
-            version: FORMAT,
+            trips_retired: false, version: FORMAT,
             source_id: 42,
             feed: "example-feed".into(),
             attempt: "old".into(),
