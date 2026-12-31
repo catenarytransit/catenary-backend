@@ -439,7 +439,7 @@ Block lookups now use an Elias–Fano block-to-trip posting index. Older native
 generations can be scanned as a compatibility path; SQL mirrors without the
 index continue using SQL until their trips are retired. Re-import native
 generations for indexed lookup. Agency listings and feed metadata include
-native entries. Native and SQL block metadata, calendars and directions are
+native entries. If Elasticsearch is unavailable, native search can respond with an explicit partial-result header. Native and SQL block metadata, calendars and directions are
 hydrated through shared readers.
 
 ### Stage 1: exact SQL mirror, compressed trips only
@@ -489,9 +489,7 @@ The shared trip reader fails closed for missing or mismatching retired
 manifests or trip-object read errors. Gentian aborts if it cannot open a
 retired trip snapshot. Old binaries and any remaining SQL-only readers
 cannot be protected by that check; do not activate retirement until their
-migration has been independently demonstrated. Provider-specific queries,
-Edelweiss response hydration, Globeflower and operational/reporting SQL
-remain audit items. Stage 2 retirement of timing, calendars, direction
+migration has been independently demonstrated. SNCF train-number/NYCT suffix reconciliation uses indexed mixed readers, and Edelweiss hydrates exact native and retired compiled trip identities. Other provider-specific queries, Globeflower and operational/reporting SQL remain audit items. Stage 2 retirement of timing, calendars, direction
 metadata and spatial data is **not** enabled by this command. In
 particular the packed native Maple v2 timing writer is outside this PR.
 

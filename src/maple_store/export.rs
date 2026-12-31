@@ -76,6 +76,8 @@ async fn write_generation(
     let mut postings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut trip_count = 0u64;
     let mut blocks = BTreeMap::<String, Vec<u64>>::new();
+    let mut short_names = BTreeMap::<String, Vec<u64>>::new();
+    let mut suffixes = BTreeMap::<String, Vec<u64>>::new();
     let mut starts: BTreeMap<String, Vec<(u32, u64)>> = BTreeMap::new();
     {
         // PostgreSQL's C collation matches Rust's UTF-8 byte ordering.
@@ -91,6 +93,8 @@ async fn write_generation(
             let key = trip.trip_id.clone();
             let payload = TripPayload::from(trip);
             let ordinal = trips.push(&key, &encode(&payload)?)?;
+            if chateau=="sncf" { if let Some(name)=&payload.trip_short_name { short_names.entry(name.to_string()).or_default().push(ordinal); } }
+            if chateau=="nyct" { suffixes.entry(key.split_once('_').map_or(key.as_str(),|(_,s)|s).to_owned()).or_default().push(ordinal); }
             if let Some(block) = &payload.block_id { blocks.entry(block.clone()).or_default().push(ordinal); }
             starts
                 .entry(payload.itinerary_pattern_id.clone())
@@ -112,6 +116,9 @@ async fn write_generation(
     let mut index = Writer::new(&stage.join(super::BLOCKS))?;
     for (key, ordinals) in blocks { index.push(&key, &elias_fano::encode(&ordinals)?)?; }
     index.finish()?;
+    for (enabled,name,entries) in [(chateau=="sncf",super::SHORT_NAMES,short_names),(chateau=="nyct",super::NYCT_SUFFIXES,suffixes)] {
+        if enabled { let mut w=Writer::new(&stage.join(name))?; for (key,ordinals) in entries { w.push(&key,&elias_fano::encode(&ordinals)?)?; } w.finish()?; }
+    }
     let mut index = Writer::new(&stage.join(super::STARTS))?;
     for (key, mut entries) in starts {
         index.push(&key, &super::departure_index::encode(&mut entries)?)?;
@@ -249,6 +256,7 @@ async fn write_generation(
     // Hash with a bounded buffer instead of faulting the entire file into this
     // worker's address space. Remote replicas can verify bytes before mapping.
     let mut objects = BTreeMap::new();
+    let optional = [super::SHORT_NAMES,super::NYCT_SUFFIXES];
     for name in [
         TRIPS,
         POSTINGS,
@@ -267,7 +275,7 @@ async fn write_generation(
         super::stops::LEGACY_STOPS,
         super::directions::DIRECTIONS,
         super::directions::STOP_DIRECTIONS,
-    ] {
+    ].into_iter().chain(optional.into_iter().filter(|name| stage.join(name).is_file())) {
         use std::io::Read;
         let mut input = std::io::BufReader::new(File::open(stage.join(name))?);
         let mut hash = blake3::Hasher::new();

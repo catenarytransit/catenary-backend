@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, io, path::Path};
 #[derive(Deserialize, Serialize)]
 pub(super) struct TripPayload {
     service_id: CompactString,
-    trip_short_name: Option<CompactString>,
+    pub(super) trip_short_name: Option<CompactString>,
     direction_id: Option<bool>,
     pub(super) block_id: Option<String>,
     wheelchair_accessible: i16,
@@ -314,6 +314,7 @@ pub async fn load_trips_by_block(conn: &mut AsyncPgConnection, chateau: &str, bl
 }
 pub(super) fn read_block(m: &Manifest, dir: &Path, block: &str) -> io::Result<Vec<CompressedTrip>> {
     let trips = super::open_table(m, dir, TRIPS)?;
+    if trips.len() as u64 != m.trips { return Err(io::Error::other("trip count mismatch")); }
     let mut out = Vec::new();
     let mut visit = |ordinal| -> io::Result<()> {
         let (id, bytes) = trips.record(ordinal)?;
@@ -333,6 +334,73 @@ pub(super) fn read_block(m: &Manifest, dir: &Path, block: &str) -> io::Result<Ve
         for i in 0..trips.len() { visit(i)?; }
     }
     Ok(out)
+}
+
+#[derive(Clone,Copy)]
+enum ProviderLookup { ShortName, NyctSuffix }
+impl ProviderLookup {
+    fn section(self) -> &'static str { match self { Self::ShortName => super::SHORT_NAMES, Self::NyctSuffix => super::NYCT_SUFFIXES } }
+    fn key<'a>(self, id: &'a str, trip: &'a TripPayload) -> Option<&'a str> {
+        match self { Self::ShortName => trip.trip_short_name.as_deref(), Self::NyctSuffix => Some(id.split_once('_').map_or(id,|(_,s)|s)) }
+    }
+}
+fn provider_trips(m:&Manifest, dir:&Path, ids:&BTreeSet<&str>, lookup:ProviderLookup) -> io::Result<Vec<CompressedTrip>> {
+    let trips=super::open_table(m,dir,TRIPS)?;
+    if trips.len() as u64!=m.trips { return Err(io::Error::other("trip count mismatch")); }
+    let mut result=Vec::new();
+    if m.objects.contains_key(lookup.section()) {
+        let index=super::open_table(m,dir,lookup.section())?;
+        for key in ids {
+            if let Some(bytes)=index.get(key)? {
+                let ef=EliasFano::open(bytes)?;
+                for i in 0..ef.len() {
+                    let (id,data)=trips.record(usize::try_from(ef.get(i)?).map_err(io::Error::other)?)?;
+                    let t:TripPayload=decode(data)?;
+                    if lookup.key(id,&t)!=Some(*key) { return Err(io::Error::other("provider trip posting mismatch")); }
+                    result.push(t.to_row(id,&m.chateau));
+                }
+            }
+        }
+    } else {
+        // Retained older generations predate these indexes. One bounded
+        // sequential pass per batch, not a scan for each realtime trip.
+        for i in 0..trips.len() {
+            let (id,data)=trips.record(i)?;
+            let t:TripPayload=decode(data)?;
+            if lookup.key(id,&t).is_some_and(|k|ids.contains(k)) { result.push(t.to_row(id,&m.chateau)); }
+        }
+    }
+    Ok(result)
+}
+async fn load_provider_trips(conn:&mut AsyncPgConnection,chateau:&str,keys:&[impl AsRef<str>],lookup:ProviderLookup,routes:&[String]) -> QueryResult<Vec<CompressedTrip>> {
+    use diesel::sql_types::Text;
+    let ids:BTreeSet<_>=keys.iter().map(AsRef::as_ref).collect();
+    if ids.is_empty(){return Ok(vec![]);}
+    let mut out=Vec::new();let mut covered=Vec::new();
+    for (m,dir) in sources(conn,chateau).await? {
+        if !super::is_native(&m) && !m.trips_retired && !m.objects.contains_key(lookup.section()) { continue; }
+        match provider_trips(&m,&dir,&ids,lookup) {
+            Ok(rows)=>{out.extend(rows);if !super::is_native(&m){covered.push(m.source_id);}},
+            Err(e)=>{if super::is_native(&m)||m.trips_retired{return Err(super::native_error(e));}
+                tracing::warn!(error=%e,"Provider trip index unavailable; falling back to SQL");}
+        }
+    }
+    let ids:Vec<_>=ids.into_iter().collect();
+    let mut q=CompressedTrip::query().filter(tc::chateau.eq(chateau)).into_boxed();
+    q=match lookup {
+        ProviderLookup::ShortName=>q.filter(tc::trip_short_name.eq_any(&ids)),
+        ProviderLookup::NyctSuffix=>q.filter(diesel::dsl::sql::<Text>("substr(trip_id, strpos(trip_id, '_') + 1)").eq_any(&ids)),
+    };
+    if !covered.is_empty(){q=q.filter(tc::source_id.ne_all(covered));}
+    if !routes.is_empty(){q=q.filter(tc::route_id.eq_any(routes));out.retain(|t|routes.contains(&t.route_id));}
+    out.extend(q.select(CompressedTrip::as_select()).load::<CompressedTrip>(conn).await?);
+    Ok(out)
+}
+pub async fn load_trips_by_short_names(conn:&mut AsyncPgConnection,chateau:&str,keys:&[impl AsRef<str>]) -> QueryResult<Vec<CompressedTrip>> {
+    load_provider_trips(conn,chateau,keys,ProviderLookup::ShortName,&[]).await
+}
+pub async fn load_trips_by_nyct_suffix(conn:&mut AsyncPgConnection,chateau:&str,keys:&[impl AsRef<str>],routes:&[String]) -> QueryResult<Vec<CompressedTrip>> {
+    load_provider_trips(conn,chateau,keys,ProviderLookup::NyctSuffix,routes).await
 }
 
 pub async fn load_trips_by_id(
@@ -764,6 +832,34 @@ mod tests {
             route_id: "route".into(),
             start_time: time,
         }
+    }
+    #[test]
+    fn provider_indexes_match_legacy_scan_and_reject_wrong_postings() {
+        let dir=std::env::temp_dir().join(format!("maple-provider-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut w=Writer::new(&dir.join(TRIPS)).unwrap();
+        for id in ["a_same","b_other","c_same"] {
+            let mut t=trip(id,"p",100);
+            if id=="b_other" { t.trip_short_name=Some("104".into()); }
+            w.push(id,&encode(&TripPayload::from(t)).unwrap()).unwrap();
+        }
+        w.finish().unwrap();
+        let mut m=manifest(3,0);
+        let keys=BTreeSet::from(["same"]);
+        let scan=provider_trips(&m,&dir,&keys,ProviderLookup::NyctSuffix).unwrap();
+        assert_eq!(scan.iter().map(|t|t.trip_id.as_str()).collect::<Vec<_>>(),["a_same","c_same"]);
+        assert_eq!(provider_trips(&m,&dir,&BTreeSet::from(["103"]),ProviderLookup::ShortName).unwrap().len(),2);
+        let path=dir.join(super::super::NYCT_SUFFIXES);
+        let mut w=Writer::new(&path).unwrap();
+        w.push("same",&elias_fano::encode(&[0,2]).unwrap()).unwrap();w.finish().unwrap();
+        m.objects.insert(super::super::NYCT_SUFFIXES.into(),super::super::ObjectInfo{bytes:std::fs::metadata(&path).unwrap().len(),blake3:String::new()});
+        let indexed=provider_trips(&m,&dir,&keys,ProviderLookup::NyctSuffix).unwrap();
+        assert_eq!(indexed.iter().map(|t|t.trip_id.as_str()).collect::<Vec<_>>(),["a_same","c_same"]);
+        let path=dir.join(super::super::SHORT_NAMES);
+        let mut w=Writer::new(&path).unwrap();w.push("103",&elias_fano::encode(&[1]).unwrap()).unwrap();w.finish().unwrap();
+        m.objects.insert(super::super::SHORT_NAMES.into(),super::super::ObjectInfo{bytes:std::fs::metadata(&path).unwrap().len(),blake3:String::new()});
+        assert!(provider_trips(&m,&dir,&BTreeSet::from(["103"]),ProviderLookup::ShortName).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn trip_postings_preserve_identity_and_after_midnight_times() {

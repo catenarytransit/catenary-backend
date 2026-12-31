@@ -228,6 +228,21 @@ fn clip(a:[f64;2],b:[f64;2])->Option<([i32;2],[i32;2])>{
     (a!=b).then_some((a,b))
 }
 fn flush_part(out:&mut Vec<u32>,cursor:&mut [i32;2],part:&mut Vec<[i32;2]>)->io::Result<()>{
+    // Quantization often produces thousands of collinear vertices at low
+    // zoom. Remove only forward collinear points (preserve reversals/loops).
+    let mut write=0;
+    for read in 0..part.len() {
+        let p=part[read];
+        while write>=2 {
+            let a=part[write-2]; let b=part[write-1];
+            let (ux,uy)=(i64::from(b[0]-a[0]),i64::from(b[1]-a[1]));
+            let (vx,vy)=(i64::from(p[0]-b[0]),i64::from(p[1]-b[1]));
+            if ux*vy!=uy*vx || ux*vx+uy*vy<0 { break; }
+            write-=1;
+        }
+        part[write]=p; write+=1;
+    }
+    part.truncate(write);
     if part.len()>=2 {
         let steps=u32::try_from(part.len()-1).map_err(io::Error::other)?;
         if steps>MAX_GEOMETRY_WORDS as u32 { return Err(invalid("line part too long")); }

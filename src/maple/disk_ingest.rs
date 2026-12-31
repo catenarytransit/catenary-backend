@@ -317,8 +317,13 @@ mod tests {
         let chateau=std::env::var("MAPLE_MIXED_TEST_CHATEAU").unwrap();
         let mut conn=crate::feed_lock::acquire(&feed).await.unwrap();
         let before=trips::table.filter(trips::chateau.eq(&chateau)).count().get_result::<i64>(&mut conn).await.unwrap();
-        let trip=trips::table.filter(trips::chateau.eq(&chateau)).select(trips::trip_id).first::<String>(&mut conn).await.unwrap();
         let plan=maple_store::retirement::plan(&mut conn,&feed,&backup).await.unwrap();
+        let json=serde_json::to_value(&plan).unwrap();
+        let first=&json["attempts"][0];
+        let source_id=first["source_id"].as_i64().unwrap() as i32;
+        let attempt=first["attempt"].as_str().unwrap();
+        let trip=trips::table.filter(trips::source_id.eq(source_id)).select(trips::trip_id).first::<String>(&mut conn).await.unwrap();
+        let unrelated_before=trips::table.filter(trips::chateau.ne(&chateau)).count().get_result::<i64>(&mut conn).await.unwrap();
         let digest=plan.digest().unwrap();
         let missing=serde_json::from_value(serde_json::json!({"plan_digest":digest,"readers":{}})).unwrap();
         assert!(maple_store::retirement::apply(&mut conn,&feed,&backup,&digest,missing).await.is_err());
@@ -330,6 +335,17 @@ mod tests {
         let after=trips::table.filter(trips::chateau.eq(&chateau)).count().get_result::<i64>(&mut conn).await.unwrap();
         assert!(after<before);
         assert!(maple_store::load_trips_by_id(&mut conn,&chateau,&[trip.as_str()]).await.unwrap().iter().any(|t|t.trip_id==trip));
+        assert_eq!(trips::table.filter(trips::chateau.ne(&chateau)).count().get_result::<i64>(&mut conn).await.unwrap(),unrelated_before);
+        // Losing the retired manifest must fail closed, never silently return
+        // the (now empty) SQL result. Restore the file before any assertion.
+        let manifest=std::path::PathBuf::from(std::env::var("MAPLE_SNAPSHOT_DIR").unwrap())
+            .join(blake3::hash(feed.as_bytes()).to_hex().as_str())
+            .join(blake3::hash(attempt.as_bytes()).to_hex().as_str()).join("manifest.json");
+        let missing=manifest.with_extension("test-unavailable");
+        std::fs::rename(&manifest,&missing).unwrap();
+        let lookup=maple_store::load_trips_by_id(&mut conn,&chateau,&[trip.as_str()]).await;
+        std::fs::rename(&missing,&manifest).unwrap();
+        assert!(lookup.is_err());
         let count=maple_store::retirement::restore(&mut conn,&feed).await.unwrap();
         assert_eq!(count as i64,before-after);
         assert_eq!(trips::table.filter(trips::chateau.eq(&chateau)).count().get_result::<i64>(&mut conn).await.unwrap(),before);

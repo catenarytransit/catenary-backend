@@ -819,6 +819,12 @@ impl DiskGeneration {
             visit(records::decode::<ShapePayload>(bytes)?.to_row(key, &self.manifest)?)
         })
     }
+    /// Exact indexed native geometry lookup for journey HTTP hydration.
+    pub fn shape(&self, id: &str) -> io::Result<Option<Shape>> {
+        let table = super::open_table(&self.manifest, &self.dir, SHAPES)?;
+        if table.len() as u64 != self.manifest.shapes { return Err(invalid("shape count mismatch")); }
+        table.get(id)?.map(|bytes| records::decode::<ShapePayload>(bytes)?.to_row(id,&self.manifest)).transpose()
+    }
     pub fn shapes(&self, mut visit: impl FnMut(Shape) -> io::Result<()>) -> io::Result<()> {
         let table = super::open_table(&self.manifest, &self.dir, SHAPES)?;
         if table.len() as u64 != self.manifest.shapes { return Err(invalid("shape count mismatch")); }
@@ -835,6 +841,8 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
     let mut postings = BTreeMap::<String, Vec<u64>>::new();
     let mut starts = BTreeMap::<String, Vec<(u32, u64)>>::new();
     let mut blocks = BTreeMap::<String, Vec<u64>>::new();
+    let mut short_names = BTreeMap::<String, Vec<u64>>::new();
+    let mut suffixes = BTreeMap::<String, Vec<u64>>::new();
     // Sort lightweight references only, not decoded trip DTOs.
     let mut trips: Vec<_> = r.itineraries_to_trips.iter()
         .flat_map(|(pattern, trips)| trips.iter().map(move |t| (*pattern, t))).collect();
@@ -853,7 +861,10 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
             frequencies: (!t.frequencies.is_empty()).then(|| frequencies_to_protobuf(&t.frequencies).encode_to_vec()),
         };
         let trip_id = trip.trip_id.clone();
-        let ordinal = writer.push(&trip_id, &encode(&TripPayload::from(trip))?)?;
+        let payload=TripPayload::from(trip);
+        let ordinal = writer.push(&trip_id, &encode(&payload)?)?;
+        if m.chateau=="sncf" { if let Some(name)=&payload.trip_short_name { short_names.entry(name.to_string()).or_default().push(ordinal); } }
+        if m.chateau=="nyct" { suffixes.entry(trip_id.split_once('_').map_or(trip_id.as_str(),|(_,s)|s).to_owned()).or_default().push(ordinal); }
         if let Some(block) = &t.block_id { blocks.entry(block.clone()).or_default().push(ordinal); }
         postings.entry(key.clone()).or_default().push(ordinal);
         starts.entry(key).or_default().push((t.start_time, ordinal));
@@ -867,6 +878,9 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
     let mut writer = Writer::new(&dir.join(super::BLOCKS))?;
     for (key, ordinals) in blocks { writer.push(&key, &elias_fano::encode(&ordinals)?)?; }
     writer.finish()?;
+    for (enabled,name,entries) in [(m.chateau=="sncf",super::SHORT_NAMES,short_names),(m.chateau=="nyct",super::NYCT_SUFFIXES,suffixes)] {
+        if enabled { let mut w=Writer::new(&dir.join(name))?; for (key,ordinals) in entries { w.push(&key,&elias_fano::encode(&ordinals)?)?; } w.finish()?; }
+    }
     let mut writer = Writer::new(&dir.join(STARTS))?;
     for (key, mut entries) in starts {
         writer.push(&key, &super::departure_index::encode(&mut entries)?)?;

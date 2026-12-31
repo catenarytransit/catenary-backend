@@ -19,7 +19,7 @@ pub mod retirement;
 pub use export::{export_attempt, prune_retired};
 pub use records::{
     ShapeSnapshot, TripSnapshot, load_calendar_dates, load_calendars, load_shapes,
-    load_trips_by_id, load_trips_by_block, load_trips_by_pattern, load_trips_by_pattern_window,
+    load_trips_by_id, load_trips_by_block, load_trips_by_short_names, load_trips_by_nyct_suffix, load_trips_by_pattern, load_trips_by_pattern_window,
 };
 pub use timing::TimingSnapshot;
 pub(crate) use timing::load_v2_rows;
@@ -39,6 +39,8 @@ const FORMAT: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const TRIPS: &str = "trips.bin";
 const STARTS: &str = "departure_starts.bin";
+const SHORT_NAMES: &str = "trip_short_name_postings.bin";
+const NYCT_SUFFIXES: &str = "nyct_trip_suffix_postings.bin";
 const BLOCKS: &str = "block_postings.bin";
 const POSTINGS: &str = "pattern_postings.bin";
 const SHAPES: &str = "shapes.bin";
@@ -130,6 +132,22 @@ fn exact_generation(
         return Err(io::Error::other("wrong Maple generation"));
     }
     Ok(Some((m, dir)))
+}
+
+/// The caller obtained the approved digest from the retirement ledger.
+/// Unlike an ordinary SQL mirror, a retired generation must never fall back.
+pub fn verify_retired_manifest(feed: &str, attempt: &str, chateau: &str, source_id: i32, digest: &str) -> io::Result<()> {
+    let (m,dir)=exact_generation(feed,attempt,chateau,source_id)?.ok_or_else(||io::Error::other("retired Maple generation missing"))?;
+    let bytes=std::fs::read(dir.join(MANIFEST))?;
+    if blake3::hash(&bytes).to_hex().as_str()!=digest || m.source_id!=source_id {
+        return Err(io::Error::other("retired Maple manifest digest mismatch"));
+    }
+    Ok(())
+}
+pub fn retired_trips_by_id(feed: &str, attempt: &str, chateau: &str, source_id: i32, digest: &str, ids: &[&str]) -> io::Result<Vec<crate::models::CompressedTrip>> {
+    verify_retired_manifest(feed,attempt,chateau,source_id,digest)?;
+    let (m,dir)=exact_generation(feed,attempt,chateau,source_id)?.ok_or_else(||io::Error::other("retired Maple generation missing"))?;
+    records::read_trips(&m,&dir,ids,false,None)
 }
 
 fn root() -> Option<PathBuf> {

@@ -714,7 +714,10 @@ async fn fetch_mixed_mvt(
         return HttpResponse::BadRequest().body("Invalid tile coordinates");
     }
     match sqlx::query(sqlx::AssertSqlSafe(query)).fetch_one(pool).await {
-        Ok(row) => mixed_tile_response(pool, row.get(0), max_age, kind,z,x,y).await,
+        Ok(row) => match row.try_get::<Option<Vec<u8>>,_>(0) {
+            Ok(bytes) => mixed_tile_response(pool, bytes.unwrap_or_default(), max_age, kind,z,x,y).await,
+            Err(e) => { log::warn!("SQL tile decoding {z}/{x}/{y}: {e}"); HttpResponse::ServiceUnavailable().body("Tile temporarily unavailable") }
+        },
         Err(e) => { log::warn!("SQL tile {z}/{x}/{y}: {e}"); HttpResponse::ServiceUnavailable().body("Tile temporarily unavailable") }
     }
 }

@@ -357,6 +357,41 @@ fn needs_shape_colors(route: Option<&postgres::Row>) -> bool {
     })
 }
 
+/// Hydrate an exact compiled native attempt, rather than a different feed
+/// which happens to use the same public trip ID.
+fn native_trip_info(g: &catenary::maple_store::disk::DiskGeneration, key: &TripKey, detailed: bool, timing: bool) -> Result<TripInfo> {
+    let trip = g.trips_by_id(&[key.trip.as_str()])?.into_iter().next().context("native timetable trip missing")?;
+    let route_id = if key.route.is_empty() { trip.route_id.clone() } else { key.route.clone() };
+    let route = g.metadata("routes", &route_id)?.unwrap_or(Value::Null);
+    let get = |v: &Value, name: &str| v.get(name).and_then(Value::as_str).map(str::to_owned);
+    let agency_id = get(&route, "agency_id");
+    let agency = match agency_id.as_deref() { Some(id) => g.metadata("agencies",id)?.unwrap_or(Value::Null), None => Value::Null };
+    let pattern = g.pattern_metadata(&trip.itinerary_pattern_id)?.context("native timetable pattern missing")?;
+    let direction = match pattern.direction_pattern_id.as_deref() { Some(id) => g.metadata("directions",id)?.unwrap_or(Value::Null), None => Value::Null };
+    let fallback_id = get(&direction,"gtfs_shape_id").or_else(||pattern.direction_pattern_id.clone());
+    let primary = match pattern.shape_id.as_deref() { Some(id) => g.shape(id)?, None => None };
+    let fallback = match fallback_id.as_deref() { Some(id) if pattern.shape_id.as_deref()!=Some(id) => g.shape(id)?, _ => None };
+    let color = get(&route,"color");
+    let text_color = get(&route,"text_color");
+    let shape = if detailed {
+        primary.as_ref().or(fallback.as_ref()).map(|s| s.linestring.points.iter().map(|p|[p.x,p.y]).collect()).unwrap_or_default()
+    } else { Vec::new() };
+    let mut rows = if timing { g.pattern_rows(&[trip.itinerary_pattern_id.clone()])? } else { Vec::new() };
+    rows.sort_unstable_by_key(|r|r.stop_sequence);
+    Ok(TripInfo {
+        chateau: None, id: key.trip.clone(), route_id, short_name: get(&route,"short_name"),
+        long_name: get(&route,"long_name"), trip_short_name: trip.trip_short_name.map(|s|s.to_string()),
+        headsign: pattern.trip_headsign, agency_id, agency_name: get(&agency,"name"), agency_url: get(&agency,"url"),
+        route_color: first_normalized_color(&[color.as_deref(),primary.as_ref().and_then(|s|s.color.as_deref()),fallback.as_ref().and_then(|s|s.color.as_deref())]),
+        route_text_color: first_normalized_color(&[text_color.as_deref(),primary.as_ref().and_then(|s|s.text_color.as_deref()),fallback.as_ref().and_then(|s|s.text_color.as_deref())]),
+        route_type: route.get("route_type").and_then(Value::as_i64).and_then(|n|i16::try_from(n).ok()),
+        direction_id: trip.direction_id, shape, timezone: Some(pattern.timezone),
+        start_time: Some(i64::from(trip.start_time)), has_frequencies: trip.has_frequencies, frequencies: trip.frequencies,
+        stop_sequences: rows.iter().map(|r|i64::from(r.gtfs_stop_sequence)).collect(),
+        first_departure_offset: rows.first().and_then(|r|r.departure_time_since_start),
+    })
+}
+
 fn metadata_for_chateau_mode(
     url: &str,
     chateau: &str,
@@ -405,11 +440,49 @@ fn metadata_for_chateau_mode(
                     .isolation_level(postgres::IsolationLevel::RepeatableRead)
                     .read_only(true)
                     .start()?;
-                let trip_ids = keys.iter().map(|k| k.trip.clone()).collect::<BTreeSet<_>>();
+                let configured = catenary::maple_store::configured_native_feeds();
+                let key_feeds = keys.iter().map(|k|k.feed.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+                let source_rows = tx.query("SELECT s.onestop_feed_id,s.attempt_id,s.source_id,r.manifest_digest FROM gtfs.source_registry s LEFT JOIN gtfs.maple_trip_retirement r USING(source_id) WHERE s.onestop_feed_id=ANY($1)", &[&key_feeds])?;
+                let mut registered = BTreeSet::new();
+                let mut retired = HashMap::new();
+                for row in source_rows {
+                    let feed: String = row.get(0);
+                    registered.insert(feed.clone());
+                    if let Some(digest)=row.get::<_,Option<String>>(3) {
+                        retired.insert((feed,row.get::<_,String>(1)),(row.get::<_,i32>(2),digest));
+                    }
+                }
+                let mut native = BTreeMap::new();
+                let mut generations = HashMap::new();
+                let mut disk_trips = HashMap::new();
+                for key in keys {
+                    let identity=(key.feed.clone(),key.attempt.clone(),key.trip.clone());
+                    if configured.contains(&key.feed) && !registered.contains(&key.feed) {
+                        let generation_key=(key.feed.clone(),key.attempt.clone());
+                        if !generations.contains_key(&generation_key) {
+                            let g=catenary::maple_store::open_native_generation(&key.feed,&key.attempt,chateau)?.context("native timetable generation unavailable")?;
+                            generations.insert(generation_key.clone(),g);
+                        }
+                        native.insert(identity,native_trip_info(&generations[&generation_key],key,detailed,include_timing)?);
+                    } else if let Some((source_id,digest))=retired.get(&(key.feed.clone(),key.attempt.clone())) {
+                        let t=catenary::maple_store::retired_trips_by_id(&key.feed,&key.attempt,chateau,*source_id,digest,&[key.trip.as_str()])?
+                            .into_iter().next().context("retired timetable trip missing")?;
+                        disk_trips.insert(identity,t);
+                    }
+                }
+                let trip_ids = keys.iter().filter(|k|!native.contains_key(&(k.feed.clone(),k.attempt.clone(),k.trip.clone())))
+                    .map(|k| k.trip.clone()).collect::<BTreeSet<_>>();
                 let trips = public_rows(&mut tx, &statements[0], chateau, &trip_ids)
                     .context("trips")?;
+                let disk_trip = |k: &TripKey| disk_trips.get(&(k.feed.clone(),k.attempt.clone(),k.trip.clone()));
+                let route_for = |k: &TripKey| if k.route.is_empty() {
+                    disk_trip(k).map(|t|t.route_id.clone()).unwrap_or_else(||selected_route(k,trips.get(&k.trip)))
+                } else { k.route.clone() };
+                let pattern_for = |k: &TripKey| disk_trip(k).map(|t|t.itinerary_pattern_id.clone())
+                    .or_else(||optional_column(trips.get(&k.trip),3));
                 let route_ids = keys.iter()
-                    .map(|k| selected_route(k, trips.get(&k.trip)))
+                    .filter(|k|!native.contains_key(&(k.feed.clone(),k.attempt.clone(),k.trip.clone())))
+                    .map(|k|route_for(k))
                     .filter(|id| !id.is_empty()).collect::<BTreeSet<_>>();
                 let routes = public_rows(&mut tx, &statements[1], chateau, &route_ids)
                     .context("routes")?;
@@ -417,8 +490,7 @@ fn metadata_for_chateau_mode(
                     .filter_map(|r| r.get::<_, Option<String>>(3)).collect::<BTreeSet<_>>();
                 let agencies = public_rows(&mut tx, &statements[2], chateau, &agency_ids)
                     .context("agencies")?;
-                let pattern_ids = trips.values()
-                    .filter_map(|r| r.get::<_, Option<String>>(3)).collect::<BTreeSet<_>>();
+                let pattern_ids = keys.iter().filter_map(|k|pattern_for(k)).collect::<BTreeSet<_>>();
                 let patterns = public_rows(&mut tx, &statements[3], chateau, &pattern_ids)
                     .context("itinerary metadata")?;
 
@@ -426,12 +498,12 @@ fn metadata_for_chateau_mode(
                 // direction and shape reads whenever both route colours are
                 // already valid. Fetch fallback colours otherwise, even on WS.
                 let shape_patterns = keys.iter().filter_map(|key| {
-                    let trip = trips.get(&key.trip);
-                    let route = routes.get(&selected_route(key, trip));
+                    if native.contains_key(&(key.feed.clone(),key.attempt.clone(),key.trip.clone())) { return None; }
+                    let route = routes.get(&route_for(key));
                     if !detailed && !needs_shape_colors(route) {
                         return None;
                     }
-                    let id: String = optional_column(trip, 3)?;
+                    let id: String = pattern_for(key)?;
                     patterns.get(&id)
                 }).collect::<Vec<_>>();
                 let direction_ids = shape_patterns.iter()
@@ -488,12 +560,15 @@ fn metadata_for_chateau_mode(
                 let decoding = Instant::now();
                 let mut result = BTreeMap::new();
                 for key in keys {
+                    let identity=(key.feed.clone(),key.attempt.clone(),key.trip.clone());
+                    if let Some(info)=native.remove(&identity) { result.insert(identity,info); continue; }
                     let trip = trips.get(&key.trip);
-                    let route_id = selected_route(key, trip);
+                    let snapshot = disk_trip(key);
+                    let route_id = route_for(key);
                     let route = routes.get(&route_id);
                     let agency_id: Option<String> = optional_column(route, 3);
                     let agency = agency_id.as_ref().and_then(|id| agencies.get(id));
-                    let pattern_id: Option<String> = optional_column(trip, 3);
+                    let pattern_id: Option<String> = pattern_for(key);
                     let pattern = pattern_id.as_ref().and_then(|id| patterns.get(id));
                     let direction_id: Option<String> = optional_column(pattern, 4);
                     let direction = direction_id.as_ref().and_then(|id| directions.get(id));
@@ -514,7 +589,7 @@ fn metadata_for_chateau_mode(
                         route_id,
                         short_name: optional_column(route, 1),
                         long_name: optional_column(route, 2),
-                        trip_short_name: optional_column(trip, 2),
+                        trip_short_name: match snapshot { Some(t) => t.trip_short_name.as_ref().map(|s|s.to_string()), None => optional_column(trip,2) },
                         headsign: optional_column(pattern, 1),
                         agency_id,
                         agency_name: optional_column(agency, 1),
@@ -528,12 +603,12 @@ fn metadata_for_chateau_mode(
                             fallback.and_then(|s| s.1.as_deref()),
                         ]),
                         route_type: optional_column(route, 6),
-                        direction_id: optional_column(trip, 4),
+                        direction_id: match snapshot { Some(t) => t.direction_id, None => optional_column(trip,4) },
                         shape,
                         timezone: optional_column(pattern, 2),
-                        start_time: optional_column(trip, 5),
-                        has_frequencies: optional_column(trip, 6).unwrap_or(false),
-                        frequencies: optional_column(trip, 7),
+                        start_time: match snapshot { Some(t) => Some(i64::from(t.start_time)), None => optional_column(trip,5) },
+                        has_frequencies: match snapshot { Some(t) => t.has_frequencies, None => optional_column(trip,6).unwrap_or(false) },
+                        frequencies: match snapshot { Some(t) => t.frequencies.clone(), None => optional_column(trip,7) },
                         stop_sequences,
                         first_departure_offset,
                     });

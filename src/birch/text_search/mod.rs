@@ -265,10 +265,20 @@ pub async fn text_search_v1(
 
     let (stops_response_result, routes_response_result) =
         tokio::join!(stops_response_future, routes_response_future);
-    let stops_response = stops_response_result.unwrap();
-    let routes_response = routes_response_result.unwrap();
-
-    let response_body = stops_response.json::<serde_json::Value>().await.unwrap();
+    let mut partial = false;
+    let response_body = match stops_response_result {
+        Ok(response) if response.status_code().is_success() => response.json::<serde_json::Value>().await.ok(),
+        _ => None,
+    };
+    let response_body = match response_body {
+        Some(body) => body,
+        None if !catenary::maple_store::configured_native_feeds().is_empty() => {
+            partial = true;
+            tracing::warn!("Stop search index unavailable; serving native search only");
+            serde_json::Value::Null
+        }
+        None => return HttpResponse::ServiceUnavailable().body("Stop search unavailable"),
+    };
 
     let hits_list_stops = response_body
         .get("hits")
@@ -606,7 +616,19 @@ pub async fn text_search_v1(
         }
     }
 
-    let routes_response_body = routes_response.json::<serde_json::Value>().await.unwrap();
+    let routes_response_body = match routes_response_result {
+        Ok(response) if response.status_code().is_success() => response.json::<serde_json::Value>().await.ok(),
+        _ => None,
+    };
+    let routes_response_body = match routes_response_body {
+        Some(body) => body,
+        None if !catenary::maple_store::configured_native_feeds().is_empty() => {
+            partial = true;
+            tracing::warn!("Route search index unavailable; serving native search only");
+            serde_json::Value::Null
+        }
+        None => return HttpResponse::ServiceUnavailable().body("Route search unavailable"),
+    };
 
     println!("routes_response_body {:#?}", routes_response_body);
 
@@ -908,5 +930,7 @@ pub async fn text_search_v1(
         routes_section,
     };
 
-    HttpResponse::Ok().json(response_struct)
+    let mut response = HttpResponse::Ok();
+    if partial { response.insert_header(("X-Catenary-Search-Partial","true")); }
+    response.json(response_struct)
 }
