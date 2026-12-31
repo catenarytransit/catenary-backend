@@ -953,3 +953,36 @@ fn write_transfers(dir: &Path) -> io::Result<()> {
     }
     writer.finish()
 }
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    fn entry(start: &str, end: &str) -> DiskAttempt {
+        DiskAttempt {
+            feed: "fixture".into(), chateau: "fixture".into(),
+            attempt: uuid::Uuid::new_v4().to_string(), published_unix_ms: 0,
+            feed_start_date: None, feed_end_date: None, manifest_digest: "fixture".into(),
+            trips: 1, shapes: 0, service_start: Some(start.parse().unwrap()),
+            service_end: Some(end.parse().unwrap()), download_digest: None, importer_version: None,
+        }
+    }
+    #[test]
+    fn future_import_truncates_older_ownership_without_reviving_expired_schedule() {
+        let old = entry("2026-12-01", "2027-12-31");
+        let new = entry("2027-01-01", "2027-02-01");
+        let ranges = ownership(&[old.clone(), new.clone()]);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].attempt, old);
+        assert_eq!(ranges[0].end.to_string(), "2026-12-31");
+        assert_eq!(ranges[1].attempt, new);
+        assert_eq!(ranges[1].end.to_string(), "2027-02-01");
+    }
+    #[test]
+    fn newer_overlapping_import_replaces_same_date_range() {
+        let a = entry("2026-12-01", "2027-12-31");
+        let b = entry("2026-12-01", "2028-01-01");
+        let ranges = ownership(&[a, b.clone()]);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].attempt, b);
+    }
+}

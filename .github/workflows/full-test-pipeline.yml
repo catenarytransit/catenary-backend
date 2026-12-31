@@ -19,7 +19,7 @@ jobs:
     env:
       CC: gcc-14
       CXX: g++-14
-      MAPLE_SNAPSHOT_DIR: ${{ runner.temp }}/maple-snapshots
+      MAPLE_SNAPSHOT_DIR: ${{ github.workspace }}/temp/maple-snapshots
 
     services:
       postgres:
