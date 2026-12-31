@@ -119,6 +119,7 @@ pub async fn apply(conn:&mut AsyncPgConnection,feed:&str,backup:&Path,expected:&
             let dir=attempt_dir(&root,feed,&a.attempt);
             let pin=std::fs::File::create(dir.join(PIN))?; pin.sync_all()?;
             #[cfg(unix)] std::fs::File::open(&dir)?.sync_all()?;
+            ensure!(verify_generation(&dir,feed,&a.attempt,&a.chateau,a.source_id)?==a.manifest_digest,"manifest changed before deletion");
             let m=super::read_manifest(&dir)?;
             compare_sql(conn,&m,&dir).await?;
             let count=diesel::delete(tc::table.filter(tc::source_id.eq(a.source_id))).execute(conn).await?;

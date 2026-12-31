@@ -486,7 +486,7 @@ different native generation.
    vacuum and assess heap/index reclaim separately.
 
 The shared trip reader fails closed for missing or mismatching retired
-manifests or trip-object read errors. Gentian aborts if it cannot open a
+manifests or trip-object read errors. Retired trip objects are hashed on the first open per process and again if file identity changes; subsequent opens use bounded verification-cache entries. Allow for the initial disk I/O and warm the service before directing traffic to it. Gentian aborts if it cannot open a
 retired trip snapshot. Old binaries and any remaining SQL-only readers
 cannot be protected by that check; do not activate retirement until their
 migration has been independently demonstrated. SNCF train-number/NYCT suffix reconciliation uses indexed mixed readers, and Edelweiss hydrates exact native and retired compiled trip identities. Other provider-specific queries, Globeflower and operational/reporting SQL remain audit items. Stage 2 retirement of timing, calendars, direction

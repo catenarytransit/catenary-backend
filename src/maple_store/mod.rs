@@ -142,11 +142,16 @@ pub fn verify_retired_manifest(feed: &str, attempt: &str, chateau: &str, source_
     if blake3::hash(&bytes).to_hex().as_str()!=digest || m.source_id!=source_id {
         return Err(io::Error::other("retired Maple manifest digest mismatch"));
     }
+    for name in [TRIPS, POSTINGS] {
+        let info=m.objects.get(name).ok_or_else(||io::Error::other("retired trip object missing from manifest"))?;
+        verify_retired_object(&dir.join(name),info)?;
+    }
     Ok(())
 }
 pub fn retired_trips_by_id(feed: &str, attempt: &str, chateau: &str, source_id: i32, digest: &str, ids: &[&str]) -> io::Result<Vec<crate::models::CompressedTrip>> {
     verify_retired_manifest(feed,attempt,chateau,source_id,digest)?;
-    let (m,dir)=exact_generation(feed,attempt,chateau,source_id)?.ok_or_else(||io::Error::other("retired Maple generation missing"))?;
+    let (mut m,dir)=exact_generation(feed,attempt,chateau,source_id)?.ok_or_else(||io::Error::other("retired Maple generation missing"))?;
+    m.trips_retired=true;
     records::read_trips(&m,&dir,ids,false,None)
 }
 
@@ -166,19 +171,69 @@ fn read_manifest(dir: &Path) -> io::Result<Manifest> {
     serde_json::from_reader(file).map_err(io::Error::other)
 }
 
+// Retired trip data has no SQL fallback. Verify each trip object once per
+// process and reverify when its inode/metadata changes. The bounded cache
+// never holds a mapping or decoded table. Immutable publication is still a
+// prerequisite: writers must not edit/truncate live mapped objects.
+#[derive(Debug,Clone,PartialEq,Eq)]
+struct VerifiedFile {
+    bytes:u64, modified:std::time::SystemTime,
+    #[cfg(unix)] inode:(u64,u64,i64,i64),
+}
+fn file_identity(path:&Path)->io::Result<VerifiedFile> {
+    let m=std::fs::symlink_metadata(path)?;
+    if !m.is_file(){return Err(io::Error::other("retired object is not a regular file"));}
+    #[cfg(unix)] use std::os::unix::fs::MetadataExt;
+    Ok(VerifiedFile{bytes:m.len(), modified:m.modified()?,
+        #[cfg(unix)] inode:(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())})
+}
+fn verify_retired_object(path:&Path,info:&ObjectInfo)->io::Result<()> {
+    use std::{io::Read,sync::{Arc,Mutex,OnceLock},collections::HashMap};
+    type Verification=Arc<OnceLock<Result<(),String>>>;
+    type Cache=HashMap<(PathBuf,String),(VerifiedFile,Verification)>;
+    static CACHE:OnceLock<Mutex<Cache>>=OnceLock::new();
+    let fingerprint=file_identity(path)?;
+    if fingerprint.bytes!=info.bytes {return Err(io::Error::other("retired trip object length mismatch"));}
+    let key=(path.to_owned(),info.blake3.clone());
+    let verification={
+        let mut cache=CACHE.get_or_init(||Mutex::new(HashMap::new())).lock().map_err(|_|io::Error::other("retired verification cache poisoned"))?;
+        let existing=cache.get(&key).and_then(|(old,v)| (old==&fingerprint).then(||v.clone()));
+        existing.unwrap_or_else(|| {
+            if cache.len()>=16384 { if let Some(k)=cache.keys().next().cloned() { cache.remove(&k); } }
+            let verified=Arc::new(OnceLock::new());
+            cache.insert(key,(fingerprint.clone(),verified.clone()));
+            verified
+        })
+    };
+    let result=verification.get_or_init(||{
+        let check=(||->io::Result<()>{
+            let mut file=std::io::BufReader::new(std::fs::File::open(path)?);
+            let mut hash=blake3::Hasher::new();let mut buf=[0u8;65536];let mut size=0u64;
+            loop {let n=file.read(&mut buf)?;if n==0{break;}hash.update(&buf[..n]);size+=n as u64;}
+            if size!=info.bytes || hash.finalize().to_hex().as_str()!=info.blake3 || file_identity(path)?!=fingerprint {
+                return Err(io::Error::other("retired trip object digest/identity mismatch"));
+            }
+            Ok(())
+        })();
+        check.map_err(|e|e.to_string())
+    });
+    result.clone().map_err(io::Error::other)
+}
 // Length checks are cheap at query time. BLAKE3 hashes are for full-object
 // verification during replication or offline scrubbing; hashing a multi-GB
 // file on every open would destroy the benefit of demand paging.
 fn open_table(m: &Manifest, dir: &Path, name: &str) -> io::Result<std::sync::Arc<table::Table>> {
     let path = dir.join(name);
+    let retired_trip = m.trips_retired && [TRIPS,POSTINGS,STARTS,BLOCKS,SHORT_NAMES,NYCT_SUFFIXES].contains(&name);
     if let Some(info) = m.objects.get(name) {
+        if retired_trip { verify_retired_object(&path,info)?; }
         if std::fs::metadata(&path)?.len() != info.bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Maple object length mismatch",
             ));
         }
-    }
+    } else if retired_trip { return Err(io::Error::other("retired trip object missing from manifest")); }
     table::mapped(&path)
 }
 
@@ -383,6 +438,21 @@ fn verify_generation(
 #[cfg(test)]
 mod verification_tests {
     use super::*;
+    #[test]
+    fn retired_object_rechecks_same_size_mutations_after_cache_hit() {
+        let dir=std::env::temp_dir().join(format!("maple-retired-verify-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let f=dir.join(TRIPS);
+        std::fs::write(&f,b"original").unwrap();
+        let info=ObjectInfo{bytes:8,blake3:blake3::hash(b"original").to_hex().to_string()};
+        assert!(verify_retired_object(&f,&info).is_ok());
+        assert!(verify_retired_object(&f,&info).is_ok());
+        // Filesystem timestamps can be coarser than individual syscalls.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&f,b"modified").unwrap();
+        assert!(verify_retired_object(&f,&info).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn replica_verifier_rejects_missing_and_same_size_corrupt_objects() {
         let dir = std::env::temp_dir().join(format!("maple-verify-{}", uuid::Uuid::new_v4()));
