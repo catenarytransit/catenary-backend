@@ -57,14 +57,14 @@ impl From<MapleV2StopColumn> for Column {
     }
 }
 #[derive(QueryableByName)]
-struct MetadataRow {
+pub(super) struct MetadataRow {
     #[diesel(embed)]
-    metadata: ItineraryPatternMeta,
+    pub(super) metadata: ItineraryPatternMeta,
     #[diesel(sql_type=Nullable<SmallInt>)]
-    route_type: Option<i16>,
+    pub(super) route_type: Option<i16>,
 }
 #[derive(Serialize, Deserialize)]
-struct Metadata {
+pub(super) struct Metadata {
     trip_headsign: Option<String>,
     translations: Option<String>,
     shape_id: Option<String>,
@@ -310,7 +310,7 @@ pub(crate) async fn load(
 pub(super) const LEGACY: &str = "legacy_patterns.bin";
 pub(super) const LEGACY_STOPS: &str = "legacy_stop_postings.bin";
 #[derive(Serialize, Deserialize)]
-struct LegacyRow {
+pub(super) struct LegacyRow {
     sequence: i32,
     arrival: Option<i32>,
     departure: Option<i32>,
@@ -358,7 +358,7 @@ impl LegacyRow {
         }
     }
 }
-fn flush_legacy(
+pub(super) fn flush_legacy(
     w: &mut Writer,
     key: &str,
     rows: &[LegacyRow],
@@ -413,7 +413,7 @@ pub(super) async fn export_legacy(
 }
 /// When metadata is requested, apply the same join semantics as the legacy
 /// SQL stop query. Single-trip and compiler callers only need the rows.
-fn read_legacy(
+pub(super) fn read_legacy(
     m: &Manifest,
     dir: &Path,
     stops: Option<&[String]>,
@@ -655,3 +655,4 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+

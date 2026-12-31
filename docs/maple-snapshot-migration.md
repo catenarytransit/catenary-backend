@@ -182,3 +182,110 @@ indexes, realtime-correct departure merge iterators and frequency seeking,
 remaining SQL consumer migrations, regional catalog/replication, and a
 separately reviewed per-source live-row retirement migration. Drop the old
 tables only after the migration audit and parity benchmarks pass.
+
+
+## Native disk ingestion (no database connection)
+
+Maple now also has an explicitly isolated native-ingestion pilot. It shares
+the ordinary feed normalization, service optimization, pattern reduction
+and raw-shape rules, but does not construct a PostgreSQL connection pool,
+reserve a database source ID, insert into SQL, or query Elasticsearch. It
+accepts an already downloaded and unpacked directory of GTFS tables:
+
+```sh
+export MAPLE_DISK_DIR=/srv/catenary/maple-disk
+maple disk-ingest --feed-id f-example --chateau example \
+  --gtfs-dir /srv/gtfs/unpacked/example
+maple disk-list --feed-id f-example
+maple disk-list
+maple disk-verify --feed-id f-example --attempt <UUID>
+maple disk-verify --feed-id f-example --attempt <UUID> --trip-id <GTFS trip ID>
+```
+
+The input is copied into a private working directory before feed-specific
+preprocessing; it is never modified in place. Store paths must be absolute
+and on a local filesystem supporting kernel file locks, fsync, and atomic
+rename. The native layout is **separate** from `MAPLE_SNAPSHOT_DIR` even if both
+variables name the same enclosing directory:
+
+```text
+MAPLE_DISK_DIR/native-v1/
+  <BLAKE3(feed)>/
+    .writer.lock
+    catalog.json
+    <BLAKE3(attempt UUID)>/
+      manifest.json
+      trips.bin
+      departure_starts.bin
+      pattern_postings.bin
+      legacy_patterns.bin
+      legacy_stop_postings.bin
+      pattern_metadata.bin
+      directions.bin
+      stop_directions.bin
+      direction_metadata.native.bin
+      calendars.bin
+      calendar_dates.bin
+      shapes.bin
+      shapes.rtree
+      routes.native.bin
+      stops.native.bin
+      agencies.native.bin
+      ...retained GTFS tables and valid empty V2 objects...
+```
+
+The UUID, feed, château, publication timestamp, feed-info date range, object
+counts and acknowledged manifest digest are recorded in a per-feed atomic
+catalog. This is a durable registry independent of `gtfs.source_registry`.
+The existing wire manifest reserves `source_id=0` for the unregistered native
+layout; this is not a physical source ID and cannot authorize SQL exclusion
+or retirement. All generations are retained; catalog publication order is
+**not** date ownership. No existing SQL data or published generation is
+deleted. An abandoned staged transaction is removed while holding the same
+kernel-managed lock on the next import. A crash after generation rename but
+before catalog rename may leave an unreferenced generation; it never makes
+a partial generation visible. Leave these orphaned generations alone until
+an audited garbage collector is implemented.
+
+Ingestion writes trips, exact pattern timings and stop/direction postings,
+calendars, and canonical shapes directly using the same sorted MAPLET01
+tables and Elias–Fano/STR indexes, without the PostgreSQL export round trip.
+At this stage native timing storage uses the canonical legacy pattern
+representation (not the packed V2 column encoder). Lightweight route, stop,
+agency and direction metadata are directly indexed. Full GTFS working
+tables, including transfers, pathways and translations when present, are
+retained and verified as immutable objects so later native adapters can
+migrate their additional semantics without losing the inputs. These tables
+are not yet a replacement for the SQL-derived enrichments.
+
+Publication fsyncs and hashes all objects, then verifies those hashes and
+publishes the manifest digest through the catalog. `DiskStore::open_attempt`
+checks the complete generation against the acknowledged digest once when
+activating a generation. Its `DiskGeneration` API reads trips, stop/itinerary
+and direction rows, calendars, metadata, and streaming or bounded R-tree
+shape candidates directly without SQL. Native reads fail on an invalid
+generation and never silently produce empty schedules. These APIs are not
+wired into the previously SQL-authoritative service paths.
+
+### Remaining steps before normal Maple can run without PostgreSQL
+
+1. Move Atlas discovery/downloading, download deduplication, feed expiry and
+   date-range retention into this catalog; schedule periodic imports against
+   the disk registry.
+2. Write packed V2 timing sections directly from the reducer in bounded
+   batches rather than using PostgreSQL as the sort/staging engine.
+3. Add complete disk-native routes, stops, OSM station matching, transfers,
+   agencies, rail corridor and spatial enrichment. Preserve service-date
+   ownership and separate mutable spatial eligibility from immutable rows.
+4. Switch Aspen, Gentian, Birch, Spruce and all other consumers to the
+   disk-authoritative catalog with pinned generation identities. Add
+   replication acknowledgments, recovery and explicit retention before
+   enabling retirement.
+
+Do not use `disk-ingest` as a production replacement for the scheduled
+Maple job yet: it does not update any PostgreSQL service and is not a drop-in
+replacement for Atlas or the downstream spatial/search pipelines. Continue
+to run the existing scheduled ingestion until the reader migration and
+parity checks have passed. The native integration fixture exercises direct
+publication and retrieval, repeated imports, failed imports and corruption
+rejection without a database server.

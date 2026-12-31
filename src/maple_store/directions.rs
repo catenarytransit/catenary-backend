@@ -21,7 +21,7 @@ pub(super) const DIRECTIONS: &str = "directions.bin";
 pub(super) const STOP_DIRECTIONS: &str = "stop_directions.bin";
 
 #[derive(Serialize, Deserialize)]
-struct Row {
+pub(super) struct Row {
     stop_id: compact_str::CompactString,
     stop_sequence: u32,
     arrival: Option<i32>,
@@ -57,7 +57,7 @@ impl Row {
         }
     }
 }
-fn flush(
+pub(super) fn flush(
     writer: &mut Writer,
     key: &str,
     rows: &[Row],
@@ -112,7 +112,7 @@ pub(super) async fn export(
     writer.finish()?;
     Ok(())
 }
-fn read(
+pub(super) fn read(
     m: &Manifest,
     dir: &Path,
     patterns: Option<&[String]>,
@@ -184,3 +184,4 @@ pub(crate) async fn load(
     }
     Ok((rows, ids, feeds, attempts))
 }
+

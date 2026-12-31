@@ -217,6 +217,60 @@ impl MmapShapeReader {
         maybe_sort_by_sequence(&mut points);
         Some(points)
     }
+
+    /// Strict read for immutable native publication; errors must abort the import.
+    pub(crate) fn try_get_shape(&self, shape_id: &str) -> io::Result<Option<Vec<ShapePoint>>> {
+        let Some(&range) = self.index.get(shape_id) else { return Ok(None); };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid shape CSV column");
+        let reader = FileRangeReader {
+            file: &self.file,
+            pos: range.start,
+            end: range.end,
+        };
+
+        let mut rdr = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(reader);
+
+        let mut points = Vec::with_capacity(500);
+        let mut record = csv::ByteRecord::new();
+
+        while rdr.read_byte_record(&mut record).map_err(io::Error::other)? {
+            let lat: f64 = std::str::from_utf8(record.get(self.col_idx_lat).ok_or_else(invalid)?)
+                .map_err(io::Error::other)?
+                .parse()
+                .map_err(io::Error::other)?;
+            let lon: f64 = std::str::from_utf8(record.get(self.col_idx_lon).ok_or_else(invalid)?)
+                .map_err(io::Error::other)?
+                .parse()
+                .map_err(io::Error::other)?;
+            // Drop placeholders before any consumer checks shape length, jumps,
+            // station matching or bounding boxes.
+            if !catenary::is_valid_gtfs_coordinate(lon, lat) {
+                continue;
+            }
+
+            let seq: usize = std::str::from_utf8(record.get(self.col_idx_seq).ok_or_else(invalid)?)
+                .map_err(io::Error::other)?
+                .parse()
+                .map_err(io::Error::other)?;
+
+            let dist_traveled = self
+                .col_idx_dist
+                .and_then(|idx| record.get(idx))
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|s| s.parse().ok());
+
+            points.push(ShapePoint {
+                geometry: Point::new(lon, lat),
+                sequence: seq,
+                dist_traveled,
+            });
+        }
+
+        maybe_sort_by_sequence(&mut points);
+        Ok(Some(points))
+    }
 }
 
 struct FileRangeReader<'a> {
@@ -308,3 +362,4 @@ mod tests {
         assert!(invalid.is_empty());
     }
 }
+

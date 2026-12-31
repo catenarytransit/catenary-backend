@@ -112,7 +112,7 @@ impl ShapePayload {
         }
         Ok(Some(b))
     }
-    fn to_row(self, key: &str, m: &Manifest) -> io::Result<Shape> {
+    pub(super) fn to_row(self, key: &str, m: &Manifest) -> io::Result<Shape> {
         use postgis_diesel::types::{LineString, Point};
         Ok(Shape {
             onestop_feed_id: m.feed.clone(),
@@ -160,7 +160,7 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result
     }
     Ok(value)
 }
-fn read_trips(
+pub(super) fn read_trips(
     m: &Manifest,
     dir: &Path,
     ids: &[&str],
@@ -544,7 +544,7 @@ impl From<crate::models::Calendar> for CalendarPayload {
     }
 }
 impl CalendarPayload {
-    fn to_row(self, key: &str, m: &Manifest) -> io::Result<crate::models::Calendar> {
+    pub(super) fn to_row(self, key: &str, m: &Manifest) -> io::Result<crate::models::Calendar> {
         let day = |i: u8| self.weekdays & (1 << i) != 0;
         Ok(crate::models::Calendar {
             onestop_feed_id: m.feed.clone(),
@@ -876,3 +876,4 @@ mod tests {
         assert_eq!(format!("{row:?}"), format!("{original:?}"));
     }
 }
+

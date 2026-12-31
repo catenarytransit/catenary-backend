@@ -70,6 +70,7 @@ mod agency_metadata;
 mod assign_production_tables;
 mod chateau_postprocess;
 mod cleanup;
+mod disk_ingest;
 mod feed_lock;
 mod gtfs_handlers;
 mod gtfs_ingestion_sequence;
@@ -128,6 +129,37 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Compile an unpacked GTFS feed into the independent native disk catalog.
+    /// Does not initialize PostgreSQL or Elasticsearch.
+    DiskIngest {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        gtfs_dir: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+        #[arg(long)]
+        chateau: String,
+    },
+    /// List retained, published native generations for one feed.
+    DiskList {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        feed_id: Option<String>,
+    },
+    /// Verify a native generation and its acknowledged manifest; optionally
+    /// retrieve one compressed trip without a PostgreSQL connection.
+    DiskVerify {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        trip_id: Option<String>,
+    },
     /// Retire superseded successful imports without downloading or ingesting feeds.
     Cleanup {
         /// Restrict cleanup to a single static feed.
@@ -217,6 +249,34 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
     let args = Args::parse();
     if let Some(Commands::Cleanup { feed_id, dry_run }) = &args.command {
         return successful_cleanup::run(feed_id.as_deref(), *dry_run).await;
+    }
+
+    // Native management must return before configuration, database pools,
+    // network downloads, Elasticsearch or catalog initialization.
+    match &args.command {
+        Some(Commands::DiskIngest { store, gtfs_dir, feed_id, chateau }) => {
+            return disk_ingest::run(store, gtfs_dir, feed_id, chateau).await;
+        }
+        Some(Commands::DiskList { store, feed_id }) => {
+            let store = catenary::maple_store::disk::DiskStore::open(store)?;
+            let attempts = match feed_id {
+                Some(feed) => store.attempts(feed)?,
+                None => store.all_attempts()?,
+            };
+            println!("{}", serde_json::to_string_pretty(&attempts)?);
+            return Ok(());
+        }
+        Some(Commands::DiskVerify { store, feed_id, attempt, trip_id }) => {
+            let store = catenary::maple_store::disk::DiskStore::open(store)?;
+            let generation = store.open_attempt(feed_id, attempt)?;
+            if let Some(trip_id) = trip_id {
+                println!("{}", serde_json::to_string_pretty(&generation.trips_by_id(&[trip_id.as_str()])?)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(generation.identity())?);
+            }
+            return Ok(());
+        }
+        _ => {}
     }
 
     let catenary_config = catenaryconfig::config();
@@ -1635,3 +1695,4 @@ async fn run_match_only(feed_id: String) -> Result<(), Box<dyn Error + std::mark
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     run_ingest().await
 }
+

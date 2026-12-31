@@ -1,6 +1,7 @@
 //! Experimental, opt-in, per-feed-attempt immutable schedule storage.
 //! Postgres remains the publication authority during the transition.
 mod departure_index;
+pub mod disk;
 mod directions;
 pub(crate) use directions::load as load_directions;
 pub mod elias_fano;
@@ -303,3 +304,4 @@ mod verification_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
