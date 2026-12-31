@@ -31,6 +31,14 @@ jobs:
       run: cargo test --bin aspen track_number::metrolinx_platforms::tests -- --nocapture
     - name: Test Maple mapped storage and Elias–Fano
       run: cargo test --lib maple_store:: -- --nocapture
+    - name: Test Trenitalia platform snapshots and Aspen endpoint configuration
+      run: |
+        cargo test --bin aspen track_number::trenitalia::tests -- --nocapture
+        cargo test --lib catenaryconfig::platform_endpoint_tests -- --nocapture
+    - name: Test Aspen and Spruce trajectory eligibility
+      run: |
+        cargo test --bin aspen trajectory_route_tests -- --nocapture
+        cargo test --bin spruce trajectories::tests -- --nocapture
     - name: Test response size middleware
       run: cargo test --lib response_size::tests -- --nocapture
     - name: Test OSM station ranking regions
@@ -43,5 +51,6 @@ jobs:
       run: cargo test --bin edelweiss motis_response::tests -- --nocapture
     - name: Test Spruce PostgreSQL route metadata and Android wire contract
       run: |
+        cargo test --lib national_rail_labels::tests -- --nocapture
         cargo test --bin spruce route_metadata_lookup_tests -- --nocapture
         cargo test --bin spruce route_metadata_tests -- --nocapture

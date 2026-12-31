@@ -1098,6 +1098,11 @@ pub async fn new_rt_data(
     );
 
     let mut trip_ids_to_lookup: AHashSet<String> = AHashSet::new();
+    // The platform snapshot includes trains with no timing entity. Load their
+    // static trip and itinerary metadata alongside the normal realtime IDs.
+    if let TrackData::Trenitalia(snapshot) = &fetched_track_data {
+        trip_ids_to_lookup.extend(snapshot.values().flat_map(|trips| trips.keys().cloned()));
+    }
     let mut nyct_rt_trip_contexts: AHashMap<String, NyctRtTripContext> = AHashMap::new();
 
     for realtime_feed_id in this_chateau.realtime_feeds.iter().flatten() {
@@ -3485,9 +3490,12 @@ pub async fn new_rt_data(
                                                 let mut matching_ids = trip_update_ids
                                                     .iter()
                                                     .filter(|possible_match_trip_id| {
-                                                        if chateau_id == "upexpress"
+                                                        if (chateau_id == "upexpress"
                                                             && possible_match_trip_id
-                                                                .starts_with(UP_SYNTHETIC_PREFIX)
+                                                                .starts_with(UP_SYNTHETIC_PREFIX))
+                                                            || (chateau_id == "trenitalia"
+                                                                && possible_match_trip_id
+                                                                    .starts_with(trenitalia::SYNTHETIC_PREFIX))
                                                         {
                                                             return false;
                                                         }
@@ -4363,7 +4371,9 @@ pub async fn new_rt_data(
                 for (trip_update_id, old_trip_update) in previous_data.trip_updates().iter() {
                     // Board-only updates are rebuilt from the current board; they must
                     // never survive the generic restart grace period.
-                    if chateau_id == "upexpress" && trip_update_id.starts_with(UP_SYNTHETIC_PREFIX)
+                    if (chateau_id == "upexpress" && trip_update_id.starts_with(UP_SYNTHETIC_PREFIX))
+                        || (chateau_id == "trenitalia"
+                            && trip_update_id.starts_with(trenitalia::SYNTHETIC_PREFIX))
                     {
                         continue;
                     }
@@ -4489,6 +4499,86 @@ pub async fn new_rt_data(
             Err(error) => {
                 // Do not discard the primary RT snapshot if the supplementary query fails.
                 tracing::warn!(%error, "Unable to resolve UP Express departure board");
+            }
+        }
+    }
+
+    // Apply the full dated snapshot after all GTFS-RT and previous-data merges.
+    // Old platforms must not survive a missing/expired observation or a failed fetch.
+    if let TrackData::Trenitalia(snapshot) = &fetched_track_data {
+        for update in trip_updates.values_mut() {
+            for stop in &mut update.stop_time_update {
+                stop.platform_string = None;
+                stop.platform_info = None;
+            }
+        }
+        let now_ms = catenary::duration_since_unix_epoch().as_millis() as u64;
+        for (date, trips) in snapshot {
+            for (trip_id, records) in trips {
+                let Some(static_trip) =
+                    compressed_trip_internal_cache.compressed_trips.get(trip_id)
+                else {
+                    continue;
+                };
+                let Some((_, rows)) =
+                    accumulated_itinerary_patterns.get(&static_trip.itinerary_pattern_id)
+                else {
+                    continue;
+                };
+
+                let mut matched = false;
+                if let Some(ids) =
+                    trip_updates_lookup_by_trip_id_to_trip_update_ids.get(trip_id.as_str())
+                {
+                    for id in ids {
+                        if let Some(update) = trip_updates.get_mut(id) {
+                            // Match the original GTFS service day, including after midnight.
+                            // A cancelled/modified instance also prevents a competing synthetic trip.
+                            if trenitalia::matches_instance(update, trip_id, *date) {
+                                matched = true;
+                                trenitalia::apply_platforms(update, records, rows);
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    let route_id = static_trip.route_id.as_str();
+                    let Some(update) = trenitalia::platform_only_update(
+                        trip_id, route_id, *date, records, rows, now_ms,
+                    ) else {
+                        continue;
+                    };
+                    let entity_id = format!(
+                        "{}{}:{}",
+                        trenitalia::SYNTHETIC_PREFIX,
+                        date.format("%Y%m%d"),
+                        trip_id,
+                    );
+                    index_trip_update_id(
+                        &mut trip_updates_lookup_by_trip_id_to_trip_update_ids,
+                        trip_id,
+                        &entity_id,
+                    );
+                    index_trip_update_id(
+                        &mut trip_updates_lookup_by_route_id_to_trip_update_ids,
+                        route_id,
+                        &entity_id,
+                    );
+                    trip_updates.insert(CompactString::new(&entity_id), update);
+                    if let Some(route) = route_id_to_route.get(route_id) {
+                        vehicle_routes_cache
+                            .entry(static_trip.route_id.clone())
+                            .or_insert_with(|| AspenisedVehicleRouteCache {
+                                route_desc: route.gtfs_desc.clone(),
+                                route_short_name: route.short_name.clone(),
+                                route_long_name: route.long_name.clone(),
+                                route_type: route.route_type,
+                                route_colour: route.color.clone(),
+                                route_text_colour: route.text_color.clone(),
+                                agency_id: route.agency_id.clone(),
+                            });
+                    }
+                }
             }
         }
     }

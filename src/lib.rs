@@ -62,6 +62,7 @@ pub mod maple_store;
 pub mod maple_syrup;
 pub mod maple_v2_reader;
 pub mod models;
+pub mod national_rail_labels;
 pub mod mta_gtfs_rt;
 pub mod pasque;
 pub mod postgis_to_diesel;

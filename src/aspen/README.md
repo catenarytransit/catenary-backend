@@ -49,3 +49,28 @@ Data is matched against the GTFS schedules stored in Postgres data, and addition
 Only the `f-metrolinktrains~rt` vehicle feed loads `metrolink-invalid-positions.txt` (relative to Aspen's working directory) on its first use. Set `ASPEN_METROLINK_INVALID_POSITIONS_FILE` to override the path. Each line contains an exact `latitude,longitude` pair; blank lines and `#` comments are supported.
 
 Deploy the file alongside Aspen and restart after editing it; no rebuild is needed. A missing, unreadable or malformed file logs a warning and disables filtering. Only the GTFS-RT position field is cleared; supplemental PTC processing is unchanged.
+
+
+### Trenitalia platform assignments
+
+Add the full endpoint URL to the existing `[aspen]` section of
+`catenaryconfig.toml` and restart Aspen:
+
+```toml
+[aspen]
+trenitalia_platforms_url = "http://localhost:8080/platforms"
+```
+
+Replace the example host and port with the deployed trenitalia-gtfs-rt service.
+Use its dated `/platforms` endpoint (not the retired `/platforms-v2`).
+Omitting the setting or leaving it blank disables the integration.
+
+Aspen fetches the full snapshot for the `trenitalia` chateau on realtime
+rebuilds, matching the exact GTFS service date, canonical trip ID, stop
+sequence and stop ID. Overnight services retain their original service date.
+The effective assignment is displayed when present, otherwise the scheduled
+assignment; both are preserved in `platform_info` and a change is marked only
+when both are known and differ. A platform-only observation creates a dated
+scheduled trip update without fabricated times when its static trip and
+stop are known. A missing observation or failed snapshot fetch does not retain
+stale platform assignments; ordinary GTFS-RT processing continues.

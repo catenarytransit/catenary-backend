@@ -8,6 +8,7 @@ pub mod lirr_mnr;
 pub mod metrolinx_platforms;
 pub mod nyct_subway;
 pub mod sncf_siri;
+pub mod trenitalia;
 pub mod viarail;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,6 +30,7 @@ pub enum TrackData {
     Metrolink(Option<MetrolinkOutputTrackData>),
     Amtrak(AmtrakTrackDataMultisource),
     NationalRail(HashMap<String, Vec<PlatformInfo>>),
+    Trenitalia(trenitalia::PlatformSnapshot),
     IleDeFrance(HashMap<String, Vec<CommonPlatformInfo>>),
     Danmark(HashMap<String, Vec<CommonPlatformInfo>>),
     Schweiz(HashMap<String, Vec<CommonPlatformInfo>>),
@@ -324,6 +326,12 @@ pub async fn fetch_track_data(chateau_id: &str, pool: &CatenaryPostgresPool) -> 
             multisource.lirr_mnr = lirr_mnr::fetch_lirr_mnr_track_data(chateau_id, pool).await;
 
             TrackData::Amtrak(multisource)
+        }
+        "trenitalia" => {
+            match catenary::catenaryconfig::config().aspen.trenitalia_platforms_url() {
+                Some(url) => TrackData::Trenitalia(trenitalia::fetch(url).await),
+                None => TrackData::None,
+            }
         }
         "nationalrailuk" => {
             let url = catenary::catenaryconfig::config()

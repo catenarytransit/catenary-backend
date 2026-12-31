@@ -11,6 +11,7 @@ pub const ALLOWED_CHATEAUX: &[&str] = &[
     "sncf",
     "nationalrailuk",
     "schweiz",
+    "trenitalia",
     "île~de~france~mobilités",
     "sncb",
     "tisséo",
@@ -396,7 +397,7 @@ pub async fn get_single_chateau_trajectories(
                                         }
                                     }
 
-                                    crate::national_rail_labels::apply_trajectory_label(
+                                    catenary::national_rail_labels::apply_trajectory_label(
                                         &traj.chateau_id,
                                         traj.route_type,
                                         traj.route_id.as_deref(),
@@ -724,7 +725,7 @@ pub async fn get_trajectories(
                                                 }
                                             }
 
-                                            crate::national_rail_labels::apply_trajectory_label(
+                                            catenary::national_rail_labels::apply_trajectory_label(
                                                 &traj.chateau_id,
                                                 traj.route_type,
                                                 traj.route_id.as_deref(),
@@ -800,6 +801,14 @@ pub async fn get_trajectories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trenitalia_trajectories_are_enabled() {
+        let chateau = "trenitalia";
+        assert!(ALLOWED_CHATEAUX.contains(&chateau));
+        assert!(trajectory_route_allowed(chateau, Some("rail")));
+        assert!(trajectory_route_allowed(chateau, None));
+    }
 
     #[test]
     fn bay_area_trajectories_are_bart_only() {

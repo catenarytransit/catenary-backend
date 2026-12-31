@@ -16,7 +16,6 @@ use live_websocket::LiveLocationsWebSocket;
 mod chateau_rtree;
 mod departures_shared;
 mod map_coordinator;
-mod national_rail_labels;
 mod nearby_departures;
 pub mod trajectories;
 
