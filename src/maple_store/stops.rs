@@ -90,7 +90,7 @@ impl From<MetadataRow> for Metadata {
     }
 }
 impl Metadata {
-    fn row(self, m: &Manifest, key: &str) -> io::Result<ItineraryPatternMeta> {
+    pub(super) fn row(self, m: &Manifest, key: &str) -> io::Result<ItineraryPatternMeta> {
         Ok(ItineraryPatternMeta {
             onestop_feed_id: m.feed.clone(),
             attempt_id: m.attempt.clone(),
@@ -293,10 +293,10 @@ pub(crate) async fn load(
         ) {
             Ok(rows) => {
                 out.extend(rows);
-                feeds.push(m.feed);
-                attempts.push(m.attempt);
+                if !super::is_native(&m) { feeds.push(m.feed); attempts.push(m.attempt); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed,attempt=%m.attempt,error=%e,"Maple stop index unavailable; retaining SQL fallback")
             }
         }
@@ -339,7 +339,7 @@ impl From<ItineraryPatternRow> for LegacyRow {
     }
 }
 impl LegacyRow {
-    fn row(self, m: &Manifest, key: &str) -> ItineraryPatternRow {
+    pub(super) fn row(self, m: &Manifest, key: &str) -> ItineraryPatternRow {
         ItineraryPatternRow {
             onestop_feed_id: m.feed.clone(),
             attempt_id: m.attempt.clone(),
@@ -516,9 +516,10 @@ pub(crate) async fn load_legacy(
         match read_legacy(&m, &dir, stops, patterns, filters) {
             Ok(result) => {
                 rows.extend(result);
-                covered.push((m.feed, m.attempt));
+                if !super::is_native(&m) { covered.push((m.feed, m.attempt)); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed,attempt=%m.attempt,error=%e,"Maple legacy stop index unavailable; retaining SQL fallback")
             }
         }
@@ -551,7 +552,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("maple-stops-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let m = Manifest {
-            version: FORMAT,
+            trips_retired: false, version: FORMAT,
             source_id: 17,
             feed: "feed".into(),
             attempt: "attempt".into(),

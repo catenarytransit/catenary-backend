@@ -473,6 +473,154 @@ pub(super) struct CoverageBuilder {
 }
 
 impl CoverageBuilder {
+    /// Common coverage certification used by both SQL and native schedules.
+    fn add_occurrence(
+        &mut self, source: &ChateauSource, local: &mut SourceCoverage,
+        meta: &CoverageMeta, stop: Option<LocationIdx>, pos: i32,
+        explicit: Option<&str>, index: Option<i32>, pickup: Option<i16>, dropoff: Option<i16>,
+    ) -> Result<()> {
+        if meta.route_type != 3 {
+            if let Some(stop) = stop {
+                self.non_bus[stop.idx()] = true;
+            }
+            return Ok(());
+        }
+        let indexed = index
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| meta.headsigns.as_ref()?.get(i)?.as_deref());
+        let stop_headsign = explicit.or(indexed);
+        let destination = stop_headsign
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&meta.headsign);
+        let service_key = (
+            meta.route.clone(),
+            meta.direction.clone(),
+            destination.to_owned(),
+        );
+        let service = match local.services.entry(service_key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let base = self.next_role;
+                self.next_role =
+                    base.checked_add(2).context("too many bus service roles")?;
+                let operator_key =
+                    (source.onestop_feed_id.clone(), meta.agency.clone());
+                let next = u32::try_from(self.operators.len())?;
+                let operator = *self.operators.entry(operator_key).or_insert(next);
+                let service = local.patterns.len();
+                local.patterns.push(PatternBuilder::new(base, operator));
+                e.insert(service);
+                service
+            }
+        };
+        // Unknown locations invalidate geographic certificates,
+        // but contribute no boarding/alighting witness.
+        let location = stop.map_or(MISSING, |s| s.0);
+        local
+            .groups
+            .entry((service, location))
+            .or_insert_with(|| CoverageAggregate::new(pos, meta.count))
+            .add(
+                pos,
+                meta.count,
+                pickup,
+                dropoff,
+                index.is_some(),
+                stop_headsign,
+            );
+        Ok(())
+    }
+
+    fn finish_source(&mut self, mut local: SourceCoverage) -> usize {
+        for ((service, location), group) in local.groups {
+            let stop = (location != MISSING).then_some(LocationIdx(location));
+            let board = group.board.any_true;
+            let alight = group.alight.any_true;
+            let pattern = &mut local.patterns[service];
+            pattern.add(
+                stop,
+                i64::from(group.min_pos),
+                i64::from(group.max_pos),
+                i64::from(group.min_count),
+                i64::from(group.max_count),
+                board,
+                alight,
+                group.uniform(),
+            );
+            if let Some(stop) = stop {
+                if group.exceptional {
+                    self.exceptional[stop.idx()] = true;
+                }
+                if board {
+                    self.pairs.push((stop.0, pattern.base));
+                }
+                if alight {
+                    self.pairs.push((stop.0, pattern.base + 1));
+                }
+            }
+        }
+        let mut directions = HashMap::<(&str, &str), usize>::new();
+        for (route, direction, _) in local.services.keys() {
+            *directions
+                .entry((route.as_str(), direction.as_str()))
+                .or_default() += 1;
+        }
+        let services = local.services.len();
+        let mut eligible = vec![false; services];
+        for ((route, direction, _), &service) in &local.services {
+            eligible[service] = directions.get(&(route.as_str(), direction.as_str())) == Some(&1);
+        }
+        for (service, pattern) in local.patterns.into_iter().enumerate() {
+            if eligible[service] {
+                if let Some(pattern) = pattern.complete() {
+                    self.patterns.push(pattern);
+                }
+            }
+        }
+        services
+    }
+
+    pub(super) fn load_native(
+        &mut self, source: &ChateauSource,
+        generation: &catenary::maple_store::disk::DiskGeneration,
+        tt: &TimetableOwned, lookup: &HashMap<String, LocationIdx>,
+        active: &HashSet<String>,
+    ) -> Result<()> {
+        self.non_bus.resize(tt.coordinates.len(), false);
+        self.exceptional.resize(tt.coordinates.len(), false);
+        let mut local = SourceCoverage::default();
+        let mut occurrences = 0usize;
+        generation.visit_coverage_patterns(active, |m, route, direction, headsigns, rows| {
+            let string = |value: &serde_json::Value, key: &str| value.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
+            let route_type = route.get("route_type").and_then(|v| v.as_i64())
+                .and_then(|v| i16::try_from(v).ok()).unwrap_or(-1);
+            let dir = direction.as_ref().and_then(|d| d.get("direction_id")).and_then(|d| d.as_bool())
+                .map(|id| format!("d:{id}"))
+                .or_else(|| m.direction_pattern_id.as_ref().map(|id| format!("p:{id}")))
+                .unwrap_or_else(|| format!("i:{}", m.itinerary_pattern_id));
+            let mut headsign = m.trip_headsign.unwrap_or_default();
+            if headsign.is_empty() {
+                headsign = direction.as_ref().map(|d| string(d, "headsign_or_destination")).unwrap_or_default();
+            }
+            let meta = CoverageMeta {
+                route: m.route_id.to_string(), count: m.row_count, route_type,
+                agency: string(&route, "agency_id"), direction: dir, headsign, headsigns,
+            };
+            for row in rows {
+                occurrences += 1;
+                self.add_occurrence(source, &mut local, &meta, lookup.get(row.stop_id.as_str()).copied(),
+                    row.stop_sequence, None, row.stop_headsign_idx.map(i32::from),
+                    Some(row.pickup_type), Some(row.drop_off_type))
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+        let services = self.finish_source(local);
+        eprintln!("Gentian native directional coverage: feed={} active_itineraries={} services={} occurrences={}",
+            source.onestop_feed_id, active.len(), services, occurrences);
+        Ok(())
+    }
+
     pub(super) fn load_source(
         &mut self,
         client: &mut Client,
@@ -598,105 +746,13 @@ impl CoverageBuilder {
                     let dropoff: Option<i16> = row.get(6);
                     for meta in &structures[key] {
                         occurrences += 1;
-                        if meta.route_type != 3 {
-                            if let Some(stop) = stop {
-                                self.non_bus[stop.idx()] = true;
-                            }
-                            continue;
-                        }
-                        let indexed = index
-                            .and_then(|i| usize::try_from(i).ok())
-                            .and_then(|i| meta.headsigns.as_ref()?.get(i)?.as_deref());
-                        let stop_headsign = explicit.or(indexed);
-                        let destination = stop_headsign
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&meta.headsign);
-                        let service_key = (
-                            meta.route.clone(),
-                            meta.direction.clone(),
-                            destination.to_owned(),
-                        );
-                        let service = match local.services.entry(service_key) {
-                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let base = self.next_role;
-                                self.next_role =
-                                    base.checked_add(2).context("too many bus service roles")?;
-                                let operator_key =
-                                    (source.onestop_feed_id.clone(), meta.agency.clone());
-                                let next = u32::try_from(self.operators.len())?;
-                                let operator = *self.operators.entry(operator_key).or_insert(next);
-                                let service = local.patterns.len();
-                                local.patterns.push(PatternBuilder::new(base, operator));
-                                e.insert(service);
-                                service
-                            }
-                        };
-                        // Unknown locations invalidate geographic certificates,
-                        // but contribute no boarding/alighting witness.
-                        let location = stop.map_or(MISSING, |s| s.0);
-                        local
-                            .groups
-                            .entry((service, location))
-                            .or_insert_with(|| CoverageAggregate::new(pos, meta.count))
-                            .add(
-                                pos,
-                                meta.count,
-                                pickup,
-                                dropoff,
-                                index.is_some(),
-                                stop_headsign,
-                            );
+                        self.add_occurrence(source, &mut local, meta, stop, pos, explicit, index, pickup, dropoff)?;
                     }
                 }
             }
         }
         tx.commit()?;
-        for ((service, location), group) in local.groups {
-            let stop = (location != MISSING).then_some(LocationIdx(location));
-            let board = group.board.any_true;
-            let alight = group.alight.any_true;
-            let pattern = &mut local.patterns[service];
-            pattern.add(
-                stop,
-                i64::from(group.min_pos),
-                i64::from(group.max_pos),
-                i64::from(group.min_count),
-                i64::from(group.max_count),
-                board,
-                alight,
-                group.uniform(),
-            );
-            if let Some(stop) = stop {
-                if group.exceptional {
-                    self.exceptional[stop.idx()] = true;
-                }
-                if board {
-                    self.pairs.push((stop.0, pattern.base));
-                }
-                if alight {
-                    self.pairs.push((stop.0, pattern.base + 1));
-                }
-            }
-        }
-        let mut directions = HashMap::<(&str, &str), usize>::new();
-        for (route, direction, _) in local.services.keys() {
-            *directions
-                .entry((route.as_str(), direction.as_str()))
-                .or_default() += 1;
-        }
-        let services = local.services.len();
-        let mut eligible = vec![false; services];
-        for ((route, direction, _), &service) in &local.services {
-            eligible[service] = directions.get(&(route.as_str(), direction.as_str())) == Some(&1);
-        }
-        for (service, pattern) in local.patterns.into_iter().enumerate() {
-            if eligible[service] {
-                if let Some(pattern) = pattern.complete() {
-                    self.patterns.push(pattern);
-                }
-            }
-        }
+        let services = self.finish_source(local);
         let elapsed = started.elapsed();
         eprintln!(
             "Gentian directional bus coverage: feed={} active_itineraries={} services={} roles={} elapsed_ms={} chateau={} structures={} legacy_itineraries={} occurrences={} db_read_ms={} rust_other_ms={}",
@@ -1009,6 +1065,27 @@ impl RowPruner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_native_coverage_marks_non_bus_and_unknown_headsigns() {
+        let source = ChateauSource { chateau: "test".into(), onestop_feed_id: "feed".into(), attempt_id: "native".into(),
+            service_start_date: None, service_end_date: None };
+        let mut builder = CoverageBuilder::default();
+        builder.non_bus.resize(3,false);
+        builder.exceptional.resize(3,false);
+        let mut local = SourceCoverage::default();
+        let mut meta = CoverageMeta { route: "r".into(), count: 3, route_type: 3, agency: "a".into(),
+            direction: "d:0".into(), headsign: "Terminal".into(), headsigns: None };
+        for pos in 0..3 {
+            builder.add_occurrence(&source,&mut local,&meta,Some(LocationIdx(pos as u32)),pos,None,
+                (pos==1).then_some(0),Some(0),Some(0)).unwrap();
+        }
+        meta.route_type=2;
+        builder.add_occurrence(&source,&mut local,&meta,Some(LocationIdx(2)),2,None,None,Some(0),Some(0)).unwrap();
+        assert_eq!(builder.finish_source(local),1);
+        assert!(builder.exceptional[1]);
+        assert!(builder.non_bus[2]);
+    }
 
     #[test]
     fn directional_aggregation_preserves_permissions_and_exceptions() {

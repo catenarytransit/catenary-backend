@@ -587,11 +587,7 @@ pub async fn fetch_trip_information(
                         .flatten()
                         .collect::<Vec<_>>();
 
-                    let stops_data = stops_pg_schema::dsl::stops
-                        .filter(stops_pg_schema::dsl::chateau.eq(&chateau))
-                        .filter(stops_pg_schema::dsl::gtfs_id.eq_any(&stop_ids_to_lookup))
-                        .select(crate::models::Stop::as_select())
-                        .load(conn)
+                    let stops_data = crate::maple_store::discovery::stops(conn, &chateau, &stop_ids_to_lookup)
                         .await;
 
                     if let Err(stops_data_err) = &stops_data {
@@ -694,11 +690,7 @@ pub async fn fetch_trip_information(
                         .map(|x| x.name.clone())
                         .flatten();
 
-                    let route_query = routes_pg_schema::dsl::routes
-                        .filter(routes_pg_schema::dsl::chateau.eq(&chateau))
-                        .filter(routes_pg_schema::dsl::route_id.eq(route_id.as_str()))
-                        .select(crate::models::Route::as_select())
-                        .load(conn)
+                    let route_query = crate::maple_store::discovery::routes(conn, &chateau, [route_id.as_str()])
                         .await;
 
                     if let Err(route_err) = &route_query {
@@ -713,11 +705,7 @@ pub async fn fetch_trip_information(
 
                     let mut agency_id = String::new();
                     let mut agency_name = String::new();
-                    let agency = crate::schema::gtfs::agencies::dsl::agencies
-                        .filter(crate::schema::gtfs::agencies::dsl::chateau.eq(&chateau))
-                        .select(crate::models::Agency::as_select())
-                        .load(conn)
-                        .await;
+                    let agency = crate::maple_store::discovery::feed_agencies(conn, &chateau, &route.onestop_feed_id).await;
 
                     let tz = match agency {
                         Ok(agencies) => {
@@ -829,21 +817,8 @@ pub async fn fetch_trip_information(
     // multiple queries on any single connection sequentially.
     let ((itin_meta, calendar_req), itin_rows, (route, calendar_dates)) = futures::join!(
         async {
-            let itin_meta = itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_meta
-                .filter(itinerary_pattern_meta_pg_schema::dsl::chateau.eq(&chateau))
-                .filter(
-                    itinerary_pattern_meta_pg_schema::dsl::itinerary_pattern_id
-                        .eq(&trip_compressed.itinerary_pattern_id),
-                )
-                .select(crate::models::ItineraryPatternMeta::as_select())
-                .load(conn)
-                .await;
-            let calendar_req = calendar_pg_schema::dsl::calendar
-                .filter(calendar_pg_schema::dsl::chateau.eq(&chateau))
-                .filter(calendar_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
-                .select(crate::models::Calendar::as_select())
-                .load(conn)
-                .await;
+            let itin_meta = crate::maple_store::discovery::itinerary_metadata(conn, &chateau, &trip_compressed.itinerary_pattern_id).await;
+            let calendar_req = crate::maple_store::load_calendars(conn, &chateau, &[&trip_compressed.service_id]).await;
             (itin_meta, calendar_req)
         },
         crate::maple_v2_reader::load_trip_rows(
@@ -852,18 +827,9 @@ pub async fn fetch_trip_information(
             std::slice::from_ref(&trip_compressed.itinerary_pattern_id),
         ),
         async {
-            let route = routes_pg_schema::dsl::routes
-                .filter(routes_pg_schema::dsl::chateau.eq(&chateau))
-                .filter(routes_pg_schema::dsl::route_id.eq(&trip_compressed.route_id))
-                .select(crate::models::Route::as_select())
-                .load(conn3)
+            let route = crate::maple_store::discovery::routes(conn3, &chateau, [&trip_compressed.route_id])
                 .await;
-            let calendar_dates = calendar_dates_pg_schema::dsl::calendar_dates
-                .filter(calendar_dates_pg_schema::dsl::chateau.eq(&chateau))
-                .filter(calendar_dates_pg_schema::dsl::service_id.eq(&trip_compressed.service_id))
-                .select(crate::models::CalendarDate::as_select())
-                .load(conn3)
-                .await;
+            let calendar_dates = crate::maple_store::load_calendar_dates(conn3, &chateau, &[&trip_compressed.service_id], None).await;
             (route, calendar_dates)
         },
     );
@@ -887,13 +853,7 @@ pub async fn fetch_trip_information(
 
     let mut agency_id = String::new();
     let mut agency_name = String::new();
-    let agencies_query = crate::schema::gtfs::agencies::dsl::agencies
-        .filter(crate::schema::gtfs::agencies::dsl::chateau.eq(&chateau))
-        .filter(crate::schema::gtfs::agencies::dsl::static_onestop_id.eq(&route.onestop_feed_id))
-        .filter(crate::schema::gtfs::agencies::dsl::attempt_id.eq(&route.attempt_id))
-        .select(crate::models::Agency::as_select())
-        .load(conn)
-        .await;
+    let agencies_query = crate::maple_store::discovery::feed_agencies(conn, &chateau, &route.onestop_feed_id).await.map(|rows| rows.into_iter().filter(|a| a.attempt_id == route.attempt_id).collect::<Vec<_>>());
 
     if let Ok(agencies) = agencies_query {
         let selected_agency = match &route.agency_id {
@@ -961,25 +921,11 @@ pub async fn fetch_trip_information(
         Result<Vec<crate::models::Stop>, diesel::result::Error>,
         Option<crate::models::Shape>,
     ) = futures::join!(
-        stops_pg_schema::dsl::stops
-            .filter(stops_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(stops_pg_schema::dsl::gtfs_id.eq_any(&stop_ids_to_lookup))
-            .select(crate::models::Stop::as_select())
-            .load(conn),
+        crate::maple_store::discovery::stops(conn, &chateau, &stop_ids_to_lookup),
         async {
             match itin_meta.shape_id {
                 Some(shape_id_to_lookup) => {
-                    let shape_query = crate::schema::gtfs::shapes::dsl::shapes
-                        .filter(crate::schema::gtfs::shapes::dsl::shape_id.eq(shape_id_to_lookup))
-                        .filter(crate::schema::gtfs::shapes::dsl::chateau.eq(&chateau))
-                        .select(crate::models::Shape::as_select())
-                        .first(conn2)
-                        .await;
-
-                    match shape_query {
-                        Ok(shape_query) => Some(shape_query.clone()),
-                        Err(_) => None,
-                    }
+                    crate::maple_store::load_shapes(conn2, &chateau, &[shape_id_to_lookup]).await.ok().and_then(|rows| rows.into_iter().next())
                 }
                 None => None,
             }
@@ -1467,14 +1413,7 @@ pub async fn fetch_trip_information(
                                             .collect::<BTreeSet<_>>();
 
                                         let stops_data_for_modifications_from_postgres =
-                                            stops_pg_schema::dsl::stops
-                                                .filter(stops_pg_schema::dsl::chateau.eq(&chateau))
-                                                .filter(
-                                                    stops_pg_schema::dsl::gtfs_id
-                                                        .eq_any(&stops_to_fetch),
-                                                )
-                                                .select(crate::models::Stop::as_select())
-                                                .load(conn)
+                                            crate::maple_store::discovery::stops(conn, &chateau, &stops_to_fetch)
                                                 .await;
 
                                         let stops_still_missing = stops_to_fetch
@@ -2045,11 +1984,7 @@ pub async fn fetch_trip_information(
         .collect();
 
     if !parent_stops.is_empty() {
-        let parent_stops_pg: Vec<crate::models::Stop> = stops_pg_schema::dsl::stops
-            .filter(stops_pg_schema::dsl::chateau.eq(&chateau))
-            .filter(stops_pg_schema::dsl::gtfs_id.eq_any(&parent_stops))
-            .select(crate::models::Stop::as_select())
-            .load(conn)
+        let parent_stops_pg: Vec<crate::models::Stop> = crate::maple_store::discovery::stops(conn, &chateau, &parent_stops)
             .await
             .unwrap();
 

@@ -1294,17 +1294,7 @@ async fn fetch_chateau_data_optimized(
         async { selected_rows },
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-                .filter(
-                    catenary::schema::gtfs::direction_pattern_meta::chateau.eq(chateau_clone_dm),
-                )
-                .filter(
-                    catenary::schema::gtfs::direction_pattern_meta::direction_pattern_id
-                        .eq_any(&direction_pattern_ids_clone),
-                )
-                .select(catenary::models::DirectionPatternMeta::as_select())
-                .load::<catenary::models::DirectionPatternMeta>(&mut conn)
-                .await
+            catenary::maple_store::discovery::directions(&mut conn, &chateau_clone_dm, &direction_pattern_ids_clone).await
                 .unwrap_or_default()
         },
         async {
@@ -1323,12 +1313,7 @@ async fn fetch_chateau_data_optimized(
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::routes::dsl::routes
-                .filter(catenary::schema::gtfs::routes::chateau.eq(chateau_clone_routes))
-                .filter(catenary::schema::gtfs::routes::route_id.eq_any(&route_ids))
-                .select(catenary::models::Route::as_select())
-                .load::<catenary::models::Route>(&mut conn)
-                .await
+            catenary::maple_store::discovery::routes(&mut conn, &chateau_clone_routes, &route_ids).await
                 .unwrap_or_default()
         },
         trips_task
@@ -1341,12 +1326,7 @@ async fn fetch_chateau_data_optimized(
         .collect();
     let agencies_result: Vec<catenary::models::Agency> = if !agency_ids.is_empty() {
         let mut conn = pool.get().await.unwrap();
-        catenary::schema::gtfs::agencies::dsl::agencies
-            .filter(catenary::schema::gtfs::agencies::chateau.eq(chateau_clone_agencies))
-            .filter(catenary::schema::gtfs::agencies::agency_id.eq_any(&agency_ids))
-            .select(catenary::models::Agency::as_select())
-            .load(&mut conn)
-            .await
+        catenary::maple_store::discovery::agencies(&mut conn, &chateau_clone_agencies, &agency_ids).await
             .unwrap_or_default()
     } else {
         vec![]

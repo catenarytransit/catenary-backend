@@ -70,13 +70,10 @@ pub async fn block_api(
 
     //query trips compressed using the block id and chateau idx
 
-    let trips: Vec<catenary::models::CompressedTrip> = catenary::models::CompressedTrip::query()
-        .filter(catenary::schema::gtfs::trips_compressed::dsl::block_id.eq(&query.block_id))
-        .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(&query.chateau))
-        .select(catenary::models::CompressedTrip::as_select())
-        .load(conn)
-        .await
-        .unwrap();
+    let trips = match catenary::maple_store::load_trips_by_block(conn, &query.chateau, &query.block_id).await {
+        Ok(rows) => rows,
+        Err(e) => { tracing::warn!(error=%e, "Block schedules unavailable"); return HttpResponse::ServiceUnavailable().finish(); }
+    };
 
     if trips.len() == 0 {
         return HttpResponse::NotFound().body("No trips found for block");
@@ -97,17 +94,10 @@ pub async fn block_api(
             .await
             .unwrap();
 
-    let itin_metas: Vec<catenary::models::ItineraryPatternMeta> =
-        catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta
-            .filter(
-                catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_id
-                    .eq_any(&itin_id_list),
-            )
-            .filter(catenary::schema::gtfs::itinerary_pattern_meta::dsl::chateau.eq(&query.chateau))
-            .select(catenary::models::ItineraryPatternMeta::as_select())
-            .load(conn)
-            .await
-            .unwrap();
+    let itin_metas = match catenary::maple_store::discovery::itinerary_metadata_batch(conn, &query.chateau, &itin_ids).await {
+        Ok(rows) => rows,
+        Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
 
     let service_ids = trips
         .iter()
@@ -132,8 +122,8 @@ pub async fn block_api(
 
     //get tz
 
-    let tz =
-        catenary::time_compat::Tz::from_str_insensitive(itin_metas[0].timezone.as_str()).unwrap();
+    let Some(first_meta) = itin_metas.first() else { return HttpResponse::ServiceUnavailable().body("Missing block itinerary"); };
+    let Ok(tz) = catenary::time_compat::Tz::from_str_insensitive(first_meta.timezone.as_str()) else { return HttpResponse::ServiceUnavailable().body("Invalid block timezone"); };
 
     //sort itin rows into a HashMap of vecs
 
@@ -178,12 +168,7 @@ pub async fn block_api(
         .map(|x| x.clone())
         .collect::<BTreeSet<CompactString>>();
 
-    let stops: Vec<catenary::models::Stop> = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&stop_ids_to_lookup))
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(&query.chateau))
-        .select(catenary::models::Stop::as_select())
-        .load(conn)
-        .await
+    let stops: Vec<catenary::models::Stop> = catenary::maple_store::discovery::stops(conn, &query.chateau, &stop_ids_to_lookup).await
         .unwrap();
 
     //sort into HashMap
@@ -194,25 +179,17 @@ pub async fn block_api(
         stops_map.insert(stop.gtfs_id.clone(), stop);
     }
 
-    let calendar: Vec<catenary::models::Calendar> = catenary::schema::gtfs::calendar::dsl::calendar
-        .filter(catenary::schema::gtfs::calendar::dsl::service_id.eq_any(&service_ids))
-        .filter(catenary::schema::gtfs::calendar::dsl::chateau.eq(&query.chateau))
-        .select(catenary::models::Calendar::as_select())
-        .load(conn)
-        .await
-        .unwrap();
-
-    let calendar_dates: Vec<catenary::models::CalendarDate> =
-        catenary::schema::gtfs::calendar_dates::dsl::calendar_dates
-            .filter(catenary::schema::gtfs::calendar_dates::dsl::service_id.eq_any(&service_ids))
-            .filter(catenary::schema::gtfs::calendar_dates::dsl::chateau.eq(&query.chateau))
-            .select(catenary::models::CalendarDate::as_select())
-            .load(conn)
-            .await
-            .unwrap();
+    let service_ids: Vec<_> = service_ids.into_iter().collect();
+    let calendar = match catenary::maple_store::load_calendars(conn, &query.chateau, &service_ids).await {
+        Ok(rows) => rows, Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
+    let calendar_dates = match catenary::maple_store::load_calendar_dates(conn, &query.chateau, &service_ids, Some((naive_date, naive_date))).await {
+        Ok(rows) => rows, Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+    };
 
     let calendar_hashmap: AHashMap<String, Vec<catenary::models::Calendar>> = calendar
         .into_iter()
+        .sorted_by(|a,b| a.service_id.cmp(&b.service_id))
         .chunk_by(|x| x.service_id.clone())
         .into_iter()
         .map(|(key, group)| (key, group.collect()))
@@ -221,7 +198,8 @@ pub async fn block_api(
     let calendar_dates_hashmap: AHashMap<String, Vec<catenary::models::CalendarDate>> =
         calendar_dates
             .into_iter()
-            .chunk_by(|x| x.service_id.clone())
+            .sorted_by(|a,b| a.service_id.cmp(&b.service_id))
+        .chunk_by(|x| x.service_id.clone())
             .into_iter()
             .map(|(key, group)| (key, group.collect()))
             .collect();
@@ -299,23 +277,17 @@ pub async fn block_api(
 
         is_active
     }) {
-        let itin_rows = itin_row_map.get(&trip.itinerary_pattern_id).unwrap();
-        let itin_meta = itin_meta_map.get(&trip.itinerary_pattern_id).unwrap();
-
-        let first_stop = stops_map.get(itin_rows[0].stop_id.as_str()).unwrap();
-        let last_stop = stops_map
-            .get(itin_rows[itin_rows.len() - 1].stop_id.as_str())
-            .unwrap();
+        let Some(itin_rows) = itin_row_map.get(&trip.itinerary_pattern_id) else { return HttpResponse::ServiceUnavailable().body("Missing block timing"); };
+        let Some(itin_meta) = itin_meta_map.get(&trip.itinerary_pattern_id) else { return HttpResponse::ServiceUnavailable().body("Missing block metadata"); };
+        let Some(first_stop) = itin_rows.first().and_then(|r| stops_map.get(r.stop_id.as_str())) else { return HttpResponse::ServiceUnavailable().body("Missing block first stop"); };
+        let Some(last_stop) = itin_rows.last().and_then(|r| stops_map.get(r.stop_id.as_str())) else { return HttpResponse::ServiceUnavailable().body("Missing block last stop"); };
 
         let start_time = trip.start_time as u64 + reference_midnight.as_second() as u64;
 
-        let end_time_offset = itin_rows[itin_rows.len() - 1]
-            .arrival_time_since_start
-            .unwrap_or(
-                itin_rows[itin_rows.len() - 1]
-                    .departure_time_since_start
-                    .unwrap(),
-            ) as u64;
+        let Some(end_time_offset) = itin_rows.last().and_then(|r| r.arrival_time_since_start.or(r.departure_time_since_start)) else {
+            return HttpResponse::ServiceUnavailable().body("Missing block arrival/departure offset");
+        };
+        let end_time_offset = end_time_offset as u64;
 
         let end_time = start_time + end_time_offset;
 
@@ -358,12 +330,7 @@ pub async fn block_api(
         .unique()
         .collect::<Vec<String>>();
 
-    let routes: Vec<catenary::models::Route> = catenary::schema::gtfs::routes::dsl::routes
-        .filter(catenary::schema::gtfs::routes::dsl::route_id.eq_any(&route_ids))
-        .filter(catenary::schema::gtfs::routes::dsl::chateau.eq(&query.chateau))
-        .select(catenary::models::Route::as_select())
-        .load(conn)
-        .await
+    let routes: Vec<catenary::models::Route> = catenary::maple_store::discovery::routes(conn, &query.chateau, &route_ids).await
         .unwrap();
 
     let mut routes_map: AHashMap<String, catenary::models::Route> = AHashMap::new();

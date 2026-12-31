@@ -104,13 +104,17 @@ fn resolve_source_id(client: &mut Client, source: &ChateauSource) -> Result<i32>
              WHERE onestop_feed_id = $1 AND attempt_id = $2",
             &[&source.onestop_feed_id, &source.attempt_id],
         )
-        .context("resolving PostgreSQL source ID (apply source_ids migration first)")?
-        .with_context(|| {
-            format!(
-                "Missing source registry entry for {}/{}; refusing to compile incomplete timetable",
-                source.onestop_feed_id, source.attempt_id
-            )
-        })?;
+        .context("resolving PostgreSQL source ID (apply source_ids migration first)")?;
+    let Some(row) = row else {
+        // No SQL registration is allowed for an independent native feed.
+        let collision = client.query_opt(
+            "SELECT source_id FROM gtfs.source_registry WHERE onestop_feed_id=$1 LIMIT 1",
+            &[&source.onestop_feed_id],
+        )?;
+        ensure!(collision.is_none(), "feed {} has SQL registrations but no exact attempt {}", source.onestop_feed_id, source.attempt_id);
+        super::native_source::open(source)?;
+        return Ok(0); // local dispatch sentinel only, never a SQL source query
+    };
     let id: i32 = row.get(0);
     ensure!(id > 0, "invalid PostgreSQL source ID");
     Ok(id)
@@ -217,6 +221,7 @@ fn query_source_timings(
         }
         keys.push(key);
     }
+    ensure!(source_id != 0 || keys.is_empty(), "missing native itinerary timings; refusing incomplete timetable");
     for chunk in keys.chunks(256) {
         let ids = chunk.iter().map(|id| id.as_str()).collect::<Vec<_>>();
         let expected = chunk.iter().map(|id| counts[*id]).collect::<Vec<_>>();
@@ -290,6 +295,27 @@ fn load_stops(client: &mut Client, source_id: i32) -> Result<Vec<Stop>> {
             Ok(())
         },
     )?;
+    Ok(stops)
+}
+
+fn native_stops(generation: &catenary::maple_store::disk::DiskGeneration) -> Result<Vec<Stop>> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        name: Option<String>, latitude: Option<f64>, longitude: Option<f64>,
+        parent_station: Option<String>, location_type: i16,
+    }
+    let mut stops = Vec::new();
+    generation.visit_metadata("stops", |id, value| {
+        let row: Row = serde_json::from_value(value).map_err(std::io::Error::other)?;
+        if let (Some(lat), Some(lon)) = (row.latitude, row.longitude) {
+            if !matches!(row.location_type, 2 | 3) {
+                if !lat.is_finite() || !lon.is_finite() { return Err(std::io::Error::other("invalid stop coordinates")); }
+                stops.push(Stop { id: id.to_owned(), name: row.name.unwrap_or_else(|| id.to_owned()),
+                    lat, lon, parent: row.parent_station, kind: row.location_type });
+            }
+        }
+        Ok(())
+    })?;
     Ok(stops)
 }
 
@@ -394,6 +420,29 @@ fn load_calendars(
     for calendar in calendars.values_mut() {
         calendar.ownership = ownership;
     }
+    Ok(calendars)
+}
+
+fn native_calendars(
+    generation: &catenary::maple_store::disk::DiskGeneration,
+    source: &ChateauSource,
+) -> Result<HashMap<String, Calendar>> {
+    let mut calendars = HashMap::<String, Calendar>::new();
+    generation.visit_calendars(|row| {
+        calendars.insert(row.service_id, Calendar {
+            weekdays: [row.monday,row.tuesday,row.wednesday,row.thursday,row.friday,row.saturday,row.sunday],
+            range: Some((row.gtfs_start_date, row.gtfs_end_date)),
+            ..Default::default()
+        });
+        Ok(())
+    })?;
+    generation.visit_exceptions(|row| {
+        if !matches!(row.exception_type, 1 | 2) { return Err(std::io::Error::other("invalid native calendar exception")); }
+        calendars.entry(row.service_id).or_default().exceptions.insert(row.gtfs_date, row.exception_type == 1);
+        Ok(())
+    })?;
+    let ownership = source.service_date_bounds()?;
+    for calendar in calendars.values_mut() { calendar.ownership = ownership; }
     Ok(calendars)
 }
 
@@ -1029,7 +1078,8 @@ fn compile_source(
 ) -> Result<()> {
     let source_started = Instant::now();
     source_stage(source, "stops");
-    let stops = load_stops(client, source_id)?;
+    let native = if source_id == 0 { Some(super::native_source::open(source)?) } else { None };
+    let stops = match &native { Some(g) => native_stops(g)?, None => load_stops(client, source_id)? };
     let lookup = add_locations(tt, source_idx, &stops)?;
     drop(stops); // The source-local lookup owns IDs; release the duplicate stop records now.
     let collect_bus = bus_coverage.is_some();
@@ -1037,11 +1087,23 @@ fn compile_source(
     // than retaining directional metadata per expanded frequency trip.
     let mut active_bus_patterns = HashSet::<String>::new();
     source_stage(source, "transfer_rules");
-    super::transfer_rules::load(client, source, source_id, &lookup, tt, transfer_rules)?;
+    if let Some(g) = &native {
+        super::transfer_rules::load_native(g, &lookup, tt, transfer_rules)?;
+    } else {
+        super::transfer_rules::load(client, source, source_id, &lookup, tt, transfer_rules)?;
+    }
     source_stage(source, "calendars");
-    let calendars = load_calendars(client, source, source_id)?;
+    let calendars = match &native { Some(g) => native_calendars(g, source)?, None => load_calendars(client, source, source_id)? };
     source_stage(source, "routes");
     let mut route_types = HashMap::new();
+    if let Some(g) = &native {
+        g.visit_metadata("routes", |id, value| {
+            let ty = value.get("route_type").and_then(|v| v.as_i64())
+                .ok_or_else(|| std::io::Error::other("native route type missing"))?;
+            route_types.insert(id.to_owned(), i16::try_from(ty).map_err(std::io::Error::other)?);
+            Ok(())
+        })?;
+    } else {
     query_source(
         client,
         "
@@ -1054,44 +1116,37 @@ fn compile_source(
             Ok(())
         },
     )?;
+    }
     source_stage(source, "itinerary_metadata");
     let mut counts = HashMap::<String, i32>::new();
     let mut patterns = HashMap::<String, Pattern>::new();
     let mut invalid_metadata_patterns = HashSet::<String>::new();
-    query_source(
-        client,
-        "
-        SELECT itinerary_pattern_id, route_id, timezone, row_count
-        FROM gtfs.source_itinerary_pattern_meta
-        WHERE source_id = $1
-    ",
-        source_id,
-        |r| {
-            let itinerary: String = r.get(0);
-            let route_id: String = r.get(1);
-            let tz: String = r.get(2);
-            let Some(&route_type) = route_types.get(&route_id) else {
-                invalid_metadata_patterns.insert(itinerary);
-                return Ok(());
-            };
-            let Ok(timezone) = tz.parse::<Tz>() else {
-                invalid_metadata_patterns.insert(itinerary);
-                return Ok(());
-            };
-            counts.insert(itinerary.clone(), r.get(3));
-            patterns.insert(
-                itinerary,
-                Pattern {
-                    route_type,
-                    route_id,
-                    timezone,
-                    stops: Vec::new(),
-                    stop_sequences: Vec::new(),
-                },
-            );
+    let mut add_meta = |itinerary: String, route_id: String, tz: String, count: i32| {
+        let Some(&route_type) = route_types.get(&route_id) else {
+            invalid_metadata_patterns.insert(itinerary);
+            return;
+        };
+        let Ok(timezone) = tz.parse::<Tz>() else {
+            invalid_metadata_patterns.insert(itinerary);
+            return;
+        };
+        counts.insert(itinerary.clone(), count);
+        patterns.insert(itinerary, Pattern { route_type, route_id, timezone,
+            stops: Vec::new(), stop_sequences: Vec::new() });
+    };
+    if let Some(g) = &native {
+        g.visit_pattern_metadata(|m| {
+            add_meta(m.itinerary_pattern_id, m.route_id.to_string(), m.timezone, m.row_count);
             Ok(())
-        },
-    )?;
+        })?;
+    } else {
+        query_source(client, "
+            SELECT itinerary_pattern_id, route_id, timezone, row_count
+            FROM gtfs.source_itinerary_pattern_meta WHERE source_id = $1", source_id, |r| {
+                add_meta(r.get(0), r.get(1), r.get(2), r.get(3));
+                Ok(())
+            })?;
+    }
     source_stage(source, "itinerary_timings");
     let mut negative_patterns = HashSet::<String>::new();
     query_source_timings(
@@ -1209,6 +1264,12 @@ fn compile_source(
         }
         Ok(())
     };
+    let retired_digest: Option<String> = if source_id != 0 {
+        client.query_opt("SELECT manifest_digest FROM gtfs.maple_trip_retirement WHERE source_id=$1", &[&source_id])?.map(|r|r.get(0))
+    } else { None };
+    if let Some(digest)=&retired_digest {
+        catenary::maple_store::verify_retired_manifest(&source.onestop_feed_id,&source.attempt_id,&source.chateau,source_id,digest)?;
+    }
     if let Some(snapshot) = catenary::maple_store::TripSnapshot::open(
         &source.onestop_feed_id,
         &source.attempt_id,
@@ -1226,6 +1287,8 @@ fn compile_source(
             )
         })?;
     } else {
+        ensure!(source_id != 0, "native trip snapshot unavailable");
+        ensure!(retired_digest.is_none(), "retired trip snapshot unavailable; refusing incomplete timetable");
         query_source(
             client,
             "SELECT trip_id, itinerary_pattern_id, service_id, start_time::bigint,
@@ -1240,7 +1303,11 @@ fn compile_source(
     drop(patterns);
     if let Some(coverage) = bus_coverage {
         source_stage(source, "directional_coverage");
-        coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
+        if let Some(g) = &native {
+            coverage.load_native(source, g, tt, &lookup, &active_bus_patterns)?;
+        } else {
+            coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
+        }
     }
     if skipped_bad_data_trips > 0 {
         eprintln!(
@@ -1350,6 +1417,26 @@ fn load_platform_metadata(
             source.onestop_feed_id
         );
         let mut route_labels = HashMap::<String, String>::new();
+        if source_id == 0 {
+            let generation = super::native_source::open(source)?;
+            generation.visit_metadata("routes", |id, value| {
+                let label = value.get("short_name").and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty()).unwrap_or(id);
+                route_labels.insert(id.to_owned(), label.to_owned());
+                Ok(())
+            })?;
+            let source_idx = u16::try_from(source_idx)?;
+            generation.visit_metadata("stops", |id, value| {
+                if let Some(&i) = index.get(&(source_idx, id)) {
+                    let code = value.get("platform_code").and_then(|v| v.as_str()).unwrap_or_default();
+                    let names = value.get("routes").and_then(|v| v.as_array()).into_iter().flatten()
+                        .filter_map(|v| v.as_str()).map(|r| route_labels.get(r).cloned().unwrap_or_else(|| r.to_owned())).collect();
+                    out[i] = PlatformStopMeta { platform_code: code.to_owned(), route_names: names };
+                }
+                Ok(())
+            })?;
+            continue;
+        }
         query_source(
             client,
             "
@@ -2545,3 +2632,4 @@ mod tests {
         assert!(!non_overtaking(&a, &b));
     }
 }
+

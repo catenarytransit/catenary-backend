@@ -104,13 +104,7 @@ pub async fn export_route_geom(
     };
     let conn = &mut conn;
 
-    let route_rows = catenary::schema::gtfs::routes::dsl::routes
-        .filter(catenary::schema::gtfs::routes::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::routes::dsl::route_id.eq(&query.route_id))
-        .limit(1)
-        .select(Route::as_select())
-        .load::<Route>(conn)
-        .await;
+    let route_rows = catenary::maple_store::discovery::routes(conn, &query.chateau, [&query.route_id]).await;
 
     let route = match route_rows {
         Ok(mut routes) => match routes.pop() {
@@ -127,14 +121,7 @@ pub async fn export_route_geom(
     };
 
     let direction_patterns =
-        catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-            .filter(catenary::schema::gtfs::direction_pattern_meta::dsl::chateau.eq(&query.chateau))
-            .filter(
-                catenary::schema::gtfs::direction_pattern_meta::dsl::route_id.eq(&query.route_id),
-            )
-            .select(DirectionPatternMeta::as_select())
-            .load::<DirectionPatternMeta>(conn)
-            .await;
+        catenary::maple_store::discovery::route_directions(conn, &query.chateau, &query.route_id).await;
 
     let direction_patterns = match direction_patterns {
         Ok(patterns) => patterns,
@@ -282,15 +269,7 @@ async fn fetch_stops(
     }
 
     let direction_rows =
-        catenary::schema::gtfs::source_direction_pattern::dsl::source_direction_pattern
-            .filter(catenary::schema::gtfs::source_direction_pattern::dsl::chateau.eq(chateau))
-            .filter(
-                catenary::schema::gtfs::source_direction_pattern::dsl::direction_pattern_id
-                    .eq_any(&direction_pattern_ids),
-            )
-            .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-            .load::<DirectionPatternRow>(conn)
-            .await;
+        catenary::maple_store::discovery::direction_rows(conn, chateau, &direction_pattern_ids).await;
 
     let direction_rows = match direction_rows {
         Ok(rows) => rows,
@@ -314,12 +293,7 @@ async fn fetch_stops(
         return Ok(Vec::new());
     }
 
-    let stop_rows = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(chateau))
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&stop_ids))
-        .select(Stop::as_select())
-        .load::<Stop>(conn)
-        .await;
+    let stop_rows = catenary::maple_store::discovery::stops(conn, chateau, &stop_ids).await;
 
     let stop_rows = match stop_rows {
         Ok(stops) => stops,

@@ -884,23 +884,13 @@ pub async fn get_rt_of_route(
 
     let mut itinerary_to_direction_id: AHashMap<String, String> = AHashMap::new();
 
-    let itineraries_fetch =
-        catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_meta
-            .filter(catenary::schema::gtfs::itinerary_pattern_meta::dsl::chateau.eq(&query.chateau))
-            .filter(
-                catenary::schema::gtfs::itinerary_pattern_meta::dsl::itinerary_pattern_id
-                    .eq_any(&itineraries_to_fetch),
-            )
-            .select(catenary::models::ItineraryPatternMeta::as_select())
-            .load(conn)
-            .await
-            .unwrap();
+    let itineraries_fetch = catenary::maple_store::discovery::itinerary_metadata_batch(
+        conn, &query.chateau, &itineraries_to_fetch).await.unwrap();
 
     for itinerary in itineraries_fetch {
-        itinerary_to_direction_id.insert(
-            itinerary.itinerary_pattern_id.clone(),
-            itinerary.direction_pattern_id.clone().unwrap(),
-        );
+        if let Some(direction) = itinerary.direction_pattern_id {
+            itinerary_to_direction_id.insert(itinerary.itinerary_pattern_id, direction);
+        }
     }
 
     let directions_to_fetch = itinerary_to_direction_id
@@ -908,17 +898,8 @@ pub async fn get_rt_of_route(
         .cloned()
         .collect::<ahash::AHashSet<String>>();
 
-    let directions_fetch =
-        catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-            .filter(catenary::schema::gtfs::direction_pattern_meta::dsl::chateau.eq(&query.chateau))
-            .filter(
-                catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_id
-                    .eq_any(&directions_to_fetch),
-            )
-            .select(catenary::models::DirectionPatternMeta::as_select())
-            .load::<catenary::models::DirectionPatternMeta>(conn)
-            .await
-            .unwrap();
+    let directions_fetch = catenary::maple_store::discovery::directions(
+        conn, &query.chateau, &directions_to_fetch).await.unwrap();
 
     let direction_id_to_direction = directions_fetch
         .into_iter()

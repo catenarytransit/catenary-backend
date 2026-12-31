@@ -705,7 +705,20 @@ async fn fetch_route(
     .fetch_optional(pool)
     .await?;
 
-    row.as_ref().map(route_from_row).transpose()
+    if let Some(row) = row.as_ref() { return route_from_row(row).map(Some); }
+    let native_feeds = catenary::maple_store::configured_native_feeds();
+    if native_feeds.is_empty() { return Ok(None); }
+    let registered = sqlx::query_scalar::<_,String>(
+        "SELECT DISTINCT onestop_feed_id FROM gtfs.source_registry WHERE onestop_feed_id=ANY($1)")
+        .bind(&native_feeds).fetch_all(pool).await?.into_iter().collect();
+    let routes = catenary::maple_store::discovery::native_routes_excluding_registered(Some(chateau),None,Some(route_id),&registered)
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+    Ok(routes.into_iter().next().map(|r| RouteDb {
+        url_slug_for_unified_agency:r.url_slug_for_unified_agency,onestop_feed_id:r.onestop_feed_id,
+        chateau:r.chateau,route_id:r.route_id,short_name:r.short_name,long_name:r.long_name,description:r.gtfs_desc,
+        route_type:r.route_type,url:r.url,agency_id:r.agency_id,color:r.color,text_color:r.text_color,
+        gtfs_order:r.gtfs_order.map(i64::from),
+    }))
 }
 
 async fn fetch_route_agency(

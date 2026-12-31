@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "main", "master" ]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "codex/maple-immutable-snapshot-transition" ]
   schedule:
     - cron: '0 0 * * *'
   workflow_dispatch:
@@ -19,6 +19,7 @@ jobs:
     env:
       CC: gcc-14
       CXX: g++-14
+      MAPLE_SNAPSHOT_DIR: ${{ github.workspace }}/temp/maple-snapshots
 
     services:
       postgres:
@@ -80,7 +81,7 @@ jobs:
 
       - name: Build binaries
         run: |
-          cargo build --release --bin maple --bin spruce --bin birch --bin alpenrose --bin aspen --bin aspenleader
+          cargo build --release --bin maple --bin spruce --bin birch --bin alpenrose --bin aspen --bin aspenleader --bin gentian
 
       - name: Direct native Maple disk ingestion round trip
         env:
@@ -147,6 +148,28 @@ jobs:
       - name: Run Ingest (Maple)
         run: |
           ./target/release/maple
+          # Require an actual snapshot, not a passing PostgreSQL-only test.
+          test -n "$(find "$MAPLE_SNAPSHOT_DIR" -name manifest.json -print -quit)"
+
+      - name: Verify mixed native and SQL feed reads
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+          MAPLE_DISK_DIR: ${{ runner.temp }}/maple-native-mixed
+          MAPLE_NATIVE_FEEDS: f-native-test-fixture
+          MAPLE_MIXED_TEST_CHATEAU: vvs~de
+        run: cargo test --release --bin maple disk_ingest::tests::mixed_native_and_sql_readers -- --nocapture
+
+      - name: Verify guarded retirement and restoration in disposable database
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
+          MAPLE_RETIREMENT_TEST_FEED: f-vvs~de
+          MAPLE_RETIREMENT_DISPOSABLE_DATABASE: "YES"
+          MAPLE_RETIREMENT_TEST_BACKUP: ${{ runner.temp }}/maple-retirement-backup
+          MAPLE_MIXED_TEST_CHATEAU: vvs~de
+        run: |
+          mkdir -p "$MAPLE_RETIREMENT_TEST_BACKUP"
+          cp -a "$MAPLE_SNAPSHOT_DIR/." "$MAPLE_RETIREMENT_TEST_BACKUP/"
+          cargo test --release --bin maple disk_ingest::tests::retire_and_restore_sql_trips_in_disposable_database -- --nocapture
 
       - name: Print Database Table Row Counts
         run: |

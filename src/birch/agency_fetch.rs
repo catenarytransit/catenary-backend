@@ -10,13 +10,7 @@ async fn routesofchateau(
 
     let chateau_id = path.into_inner();
 
-    use catenary::schema::gtfs::routes as routes_pg_schema;
-
-    let routes = routes_pg_schema::dsl::routes
-        .filter(routes_pg_schema::dsl::chateau.eq(&chateau_id))
-        .select(catenary::models::Route::as_select())
-        .load::<catenary::models::Route>(conn)
-        .await
+    let routes = catenary::maple_store::discovery::all_routes(conn, &chateau_id).await
         .unwrap();
 
     HttpResponse::Ok()

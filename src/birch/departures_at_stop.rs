@@ -143,31 +143,21 @@ pub async fn departures_at_stop(
     };
 
     let stops: diesel::prelude::QueryResult<Vec<catenary::models::Stop>> =
-        catenary::schema::gtfs::stops::dsl::stops
-            .filter(catenary::schema::gtfs::stops::chateau.eq(query.chateau_id.clone()))
-            .filter(catenary::schema::gtfs::stops::gtfs_id.eq(query.stop_id.clone()))
-            .select(catenary::models::Stop::as_select())
-            .load::<catenary::models::Stop>(conn)
-            .await;
+        catenary::maple_store::discovery::stops(conn, &query.chateau_id.clone(), [query.stop_id.clone()]).await;
 
     let stops = stops.unwrap();
 
-    let mut stop = stops[0].clone();
+    let Some(mut stop) = stops.into_iter().next() else { return HttpResponse::NotFound().body("Stop not found"); };
 
     //get stops to search
 
     let mut parent: Option<catenary::models::Stop> = match &stop.parent_station {
         Some(parent_station) => {
             let parent: diesel::prelude::QueryResult<Vec<catenary::models::Stop>> =
-                catenary::schema::gtfs::stops::dsl::stops
-                    .filter(catenary::schema::gtfs::stops::chateau.eq(query.chateau_id.clone()))
-                    .filter(catenary::schema::gtfs::stops::gtfs_id.eq(parent_station))
-                    .select(catenary::models::Stop::as_select())
-                    .load::<catenary::models::Stop>(conn)
-                    .await;
+                catenary::maple_store::discovery::stops(conn, &query.chateau_id.clone(), [parent_station]).await;
 
             let parent = parent.unwrap();
-            Some(parent[0].clone())
+            parent.into_iter().next()
         }
         None => None,
     };
@@ -190,7 +180,7 @@ pub async fn departures_at_stop(
 
     //search all stops within 20 m of the stop
 
-    let point_raw = stop.point.clone().unwrap();
+    let Some(point_raw) = stop.point.clone() else { return HttpResponse::BadRequest().body("Stop has no coordinates"); };
 
     let latitude = point_raw.y;
     let longitude = point_raw.x;
@@ -199,19 +189,8 @@ pub async fn departures_at_stop(
     let spatial_resolution_in_degs =
         catenary::make_degree_length_as_distance_from_point(&point, 50.0);
 
-    let where_query_for_stops = format!(
-        "ST_DWithin(gtfs.stops.point, 'SRID=4326;POINT({} {})', {}) AND allowed_spatial_query = TRUE",
-        point.x(),
-        point.y(),
-        spatial_resolution_in_degs
-    );
-
     let stops_nearby: diesel::prelude::QueryResult<Vec<catenary::models::Stop>> =
-        catenary::schema::gtfs::stops::dsl::stops
-            .filter(sql::<Bool>(&where_query_for_stops))
-            .select(catenary::models::Stop::as_select())
-            .load::<catenary::models::Stop>(conn)
-            .await;
+        catenary::maple_store::discovery::nearby_stops(conn, longitude, latitude, spatial_resolution_in_degs).await;
     let stops_nearby = stops_nearby.unwrap();
 
     //get all children ids

@@ -105,12 +105,7 @@ pub async fn fetch_alerts_with_hydrated_data(
 
             let routes_map: HashMap<String, catenary::models::Route> = if !route_ids.is_empty() {
                 let routes_vec: Vec<catenary::models::Route> =
-                    catenary::schema::gtfs::routes::dsl::routes
-                        .filter(catenary::schema::gtfs::routes::chateau.eq(&query.chateau))
-                        .filter(catenary::schema::gtfs::routes::route_id.eq_any(&route_ids))
-                        .select(catenary::models::Route::as_select())
-                        .load(conn)
-                        .await
+                    catenary::maple_store::discovery::routes(conn, &query.chateau, &route_ids).await
                         .unwrap_or_default();
 
                 routes_vec
@@ -123,12 +118,7 @@ pub async fn fetch_alerts_with_hydrated_data(
 
             let stops_map: HashMap<String, catenary::SerializableStop> = if !stop_ids.is_empty() {
                 let stops_vec: Vec<catenary::models::Stop> =
-                    catenary::schema::gtfs::stops::dsl::stops
-                        .filter(catenary::schema::gtfs::stops::chateau.eq(&query.chateau))
-                        .filter(catenary::schema::gtfs::stops::gtfs_id.eq_any(&stop_ids))
-                        .select(catenary::models::Stop::as_select())
-                        .load(conn)
-                        .await
+                    catenary::maple_store::discovery::stops(conn, &query.chateau, &stop_ids).await
                         .unwrap_or_default();
 
                 stops_vec

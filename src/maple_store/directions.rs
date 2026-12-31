@@ -173,11 +173,14 @@ pub(crate) async fn load(
         match read(&m, &dir, patterns, stops) {
             Ok(data) => {
                 rows.extend(data);
-                ids.push(m.source_id);
-                feeds.push(m.feed);
-                attempts.push(m.attempt);
+                if !super::is_native(&m) {
+                    ids.push(m.source_id);
+                    feeds.push(m.feed);
+                    attempts.push(m.attempt);
+                }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed,attempt=%m.attempt,error=%e,"Maple directions unavailable; retaining SQL fallback")
             }
         }

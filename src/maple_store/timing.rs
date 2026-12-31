@@ -143,10 +143,10 @@ pub(crate) async fn load_v2_rows(
         match read_source(&m, &dir, patterns) {
             Ok(result) => {
                 rows.extend(result);
-                feeds.push(m.feed);
-                attempts.push(m.attempt);
+                if !super::is_native(&m) { feeds.push(m.feed); attempts.push(m.attempt); }
             }
             Err(e) => {
+                if super::is_native(&m) { return Err(super::native_error(e)); }
                 tracing::warn!(feed=%m.feed, attempt=%m.attempt, error=%e, "Maple v2 timings unavailable; retaining PostgreSQL fallback")
             }
         }
@@ -168,17 +168,7 @@ pub struct TimingSnapshot {
 }
 impl TimingSnapshot {
     pub fn open(feed: &str, attempt: &str, chateau: &str, source_id: i32) -> Option<Self> {
-        let root = super::root()?;
-        let dir = super::attempt_dir(&root, feed, attempt);
-        let m = super::read_manifest(&dir).ok()?;
-        if m.version != super::FORMAT
-            || m.feed != feed
-            || m.attempt != attempt
-            || m.chateau != chateau
-            || m.source_id != source_id
-        {
-            return None;
-        }
+        let (m, dir) = super::exact_generation(feed, attempt, chateau, source_id).ok()??;
         let timings = super::open_table(&m, &dir, TIMINGS).ok()?;
         let structures = super::open_table(&m, &dir, STRUCTURES).ok()?;
         if timings.len() as u64 != m.timings || structures.len() as u64 != m.structures {
@@ -229,3 +219,4 @@ impl TimingSnapshot {
         Ok(Some(rows))
     }
 }
+

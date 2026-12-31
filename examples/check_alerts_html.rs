@@ -21,10 +21,10 @@ async fn main() -> Result<()> {
 
     // 2. Fetch all Châteaux
     println!("Fetching active chateaux...");
-    use catenary::schema::gtfs::chateaux::dsl::*;
-    let all_chateaux: Vec<String> = chateaux.select(chateau).load(&mut conn).await?;
+    use catenary::schema::gtfs::chateaus::dsl::*;
+    let all_chateaus: Vec<String> = chateaus.select(chateau).load(&mut conn).await?;
 
-    println!("Found {} chateaux.", all_chateaux.len());
+    println!("Found {} chateaux.", all_chateaus.len());
 
     // 3. Initialize Etcd Client
     let etcd_urls_env = env::var("ETCD_URLS").unwrap_or_else(|_| "localhost:2379".to_string());

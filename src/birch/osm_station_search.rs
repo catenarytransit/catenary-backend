@@ -250,12 +250,7 @@ pub async fn osm_station_search(
         }
 
         let mut chateau_routes: Vec<catenary::models::Route> =
-            catenary::schema::gtfs::routes::dsl::routes
-                .filter(catenary::schema::gtfs::routes::dsl::chateau.eq(&chateau))
-                .filter(catenary::schema::gtfs::routes::dsl::route_id.eq_any(&route_ids))
-                .select(catenary::models::Route::as_select())
-                .load::<catenary::models::Route>(&mut conn)
-                .await
+            catenary::maple_store::discovery::routes(&mut conn, &chateau, &route_ids).await
                 .unwrap_or_default();
 
         routes.append(&mut chateau_routes);

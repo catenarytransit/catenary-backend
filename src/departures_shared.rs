@@ -383,17 +383,7 @@ pub async fn fetch_stop_data_for_chateau(
 
         let direction_meta_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            crate::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-                .filter(
-                    crate::schema::gtfs::direction_pattern_meta::chateau.eq(chateau_id_clone_dirs),
-                )
-                .filter(
-                    crate::schema::gtfs::direction_pattern_meta::direction_pattern_id
-                        .eq_any(&direction_ids_clone1),
-                )
-                .select(crate::models::DirectionPatternMeta::as_select())
-                .load::<crate::models::DirectionPatternMeta>(&mut conn)
-                .await
+            crate::maple_store::discovery::directions(&mut conn, &chateau_id_clone_dirs, &direction_ids_clone1).await
                 .unwrap_or_default()
         };
 
@@ -414,12 +404,7 @@ pub async fn fetch_stop_data_for_chateau(
 
         let routes_task = async {
             let mut conn = pool_for_join.get().await.unwrap();
-            crate::schema::gtfs::routes::dsl::routes
-                .filter(crate::schema::gtfs::routes::chateau.eq(chateau_id_clone_routes))
-                .filter(crate::schema::gtfs::routes::route_id.eq_any(&route_ids))
-                .select(crate::models::Route::as_select())
-                .load::<crate::models::Route>(&mut conn)
-                .await
+            crate::maple_store::discovery::routes(&mut conn, &chateau_id_clone_routes, &route_ids).await
                 .unwrap_or_default()
         };
 
@@ -449,12 +434,7 @@ pub async fn fetch_stop_data_for_chateau(
                 .filter_map(|x| x.agency_id.clone())
                 .collect();
 
-            crate::schema::gtfs::agencies::dsl::agencies
-                .filter(crate::schema::gtfs::agencies::chateau.eq(chateau_id_clone_agencies))
-                .filter(crate::schema::gtfs::agencies::agency_id.eq_any(&agency_ids))
-                .select(crate::models::Agency::as_select())
-                .load::<crate::models::Agency>(&mut conn)
-                .await
+            crate::maple_store::discovery::agencies(&mut conn, &chateau_id_clone_agencies, &agency_ids).await
                 .unwrap_or_default()
         };
 

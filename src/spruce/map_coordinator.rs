@@ -268,44 +268,14 @@ async fn load_route_metadata(
     chateau_id: &str,
     requested_ids: &BTreeSet<String>,
 ) -> Result<RouteRows, Box<dyn std::error::Error + Send + Sync>> {
-    use catenary::schema::gtfs::routes::dsl as r;
-    if requested_ids.is_empty() {
-        return Ok(AHashMap::new());
-    }
+    if requested_ids.is_empty() { return Ok(AHashMap::new()); }
     let mut conn = pool.get().await?;
-    let ids: Vec<&str> = requested_ids.iter().map(String::as_str).collect();
-    let rows = r::routes
-        .filter(r::chateau.eq(chateau_id))
-        .filter(r::route_id.eq_any(ids))
-        // The wire identity is (chateau, route_id). In the rare case of
-        // duplicate static rows, choose deterministically rather than
-        // oscillating across query executions.
-        .order((
-            r::route_id.asc(),
-            r::onestop_feed_id.asc(),
-            r::attempt_id.desc(),
-        ))
-        .select((
-            r::route_id,
-            r::short_name,
-            r::long_name,
-            r::color,
-            r::text_color,
-            r::route_type,
-            r::agency_id,
-        ))
-        .load::<(
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i16,
-            Option<String>,
-        )>(&mut *conn)
-        .await?;
+    let mut rows = catenary::maple_store::discovery::routes(&mut conn, chateau_id, requested_ids).await?;
+    rows.sort_by(|a,b| a.route_id.cmp(&b.route_id).then(a.onestop_feed_id.cmp(&b.onestop_feed_id))
+        .then(b.attempt_id.cmp(&a.attempt_id)));
     let mut result = AHashMap::with_capacity(requested_ids.len());
-    for (id, short_name, long_name, color, text_color, route_type, agency_id) in rows {
+    for route in rows {
+        let catenary::models::Route { route_id: id, short_name, long_name, color, text_color, route_type, agency_id, .. } = route;
         let short_name = catenary::national_rail_labels::map_short_name(
             chateau_id,
             i32::from(route_type),

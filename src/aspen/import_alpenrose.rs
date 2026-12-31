@@ -622,9 +622,7 @@ pub async fn new_rt_data(
     >,
     sbb_formation_store: crate::sbb_downloads::SbbFormationStore,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    use diesel::dsl::sql;
     use diesel::prelude::*;
-    use diesel::sql_types::Text;
     use diesel_async::RunQueryDsl;
 
     let total_started = Instant::now();
@@ -1359,17 +1357,7 @@ pub async fn new_rt_data(
                     .collect::<Vec<&str>>();
 
                 if !sncf_train_nums.is_empty() {
-                    let missing_sncf_trips = catenary::models::CompressedTrip::query()
-                        .filter(
-                            catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(chateau_id),
-                        )
-                        .filter(
-                            catenary::schema::gtfs::trips_compressed::dsl::trip_short_name
-                                .eq_any(&sncf_train_nums),
-                        )
-                        .select(catenary::models::CompressedTrip::as_select())
-                        .load::<catenary::models::CompressedTrip>(conn)
-                        .await?;
+                    let missing_sncf_trips = catenary::maple_store::load_trips_by_short_names(conn,chateau_id,&sncf_train_nums).await?;
 
                     let candidate_service_ids = missing_sncf_trips
                         .iter()
@@ -1378,26 +1366,8 @@ pub async fn new_rt_data(
                         .into_iter()
                         .collect::<Vec<String>>();
 
-                    let candidate_calendars = catenary::schema::gtfs::calendar::dsl::calendar
-                        .filter(catenary::schema::gtfs::calendar::dsl::chateau.eq(chateau_id))
-                        .filter(
-                            catenary::schema::gtfs::calendar::dsl::service_id
-                                .eq_any(&candidate_service_ids),
-                        )
-                        .load::<catenary::models::Calendar>(conn)
-                        .await?;
-
-                    let candidate_calendar_dates =
-                        catenary::schema::gtfs::calendar_dates::dsl::calendar_dates
-                            .filter(
-                                catenary::schema::gtfs::calendar_dates::dsl::chateau.eq(chateau_id),
-                            )
-                            .filter(
-                                catenary::schema::gtfs::calendar_dates::dsl::service_id
-                                    .eq_any(&candidate_service_ids),
-                            )
-                            .load::<catenary::models::CalendarDate>(conn)
-                            .await?;
+                    let candidate_calendars = catenary::maple_store::load_calendars(conn,chateau_id,&candidate_service_ids).await?;
+                    let candidate_calendar_dates = catenary::maple_store::load_calendar_dates(conn,chateau_id,&candidate_service_ids,None).await?;
 
                     let calendar_structure =
                         catenary::make_calendar_structure_from_pg_single_chateau(
@@ -1471,26 +1441,7 @@ pub async fn new_rt_data(
                     .into_iter()
                     .collect::<Vec<String>>();
 
-                let mut query = catenary::models::CompressedTrip::query().into_boxed();
-
-                query = query
-                    .filter(catenary::schema::gtfs::trips_compressed::dsl::chateau.eq(chateau_id))
-                    .filter(
-                        sql::<Text>("substr(trip_id, strpos(trip_id, '_') + 1)")
-                            .eq_any(&missing_nyct_trip_ids),
-                    );
-
-                if !route_ids_to_match.is_empty() {
-                    query = query.filter(
-                        catenary::schema::gtfs::trips_compressed::dsl::route_id
-                            .eq_any(&route_ids_to_match),
-                    );
-                }
-
-                let nyct_candidate_trips = query
-                    .select(catenary::models::CompressedTrip::as_select())
-                    .load::<catenary::models::CompressedTrip>(conn)
-                    .await?;
+                let nyct_candidate_trips = catenary::maple_store::load_trips_by_nyct_suffix(conn,chateau_id,&missing_nyct_trip_ids,&route_ids_to_match).await?;
 
                 let candidate_service_ids = nyct_candidate_trips
                     .iter()
@@ -1499,24 +1450,8 @@ pub async fn new_rt_data(
                     .into_iter()
                     .collect::<Vec<String>>();
 
-                let nyct_candidate_calendars = catenary::schema::gtfs::calendar::dsl::calendar
-                    .filter(catenary::schema::gtfs::calendar::dsl::chateau.eq(chateau_id))
-                    .filter(
-                        catenary::schema::gtfs::calendar::dsl::service_id
-                            .eq_any(&candidate_service_ids),
-                    )
-                    .load::<catenary::models::Calendar>(conn)
-                    .await?;
-
-                let nyct_candidate_calendar_dates =
-                    catenary::schema::gtfs::calendar_dates::dsl::calendar_dates
-                        .filter(catenary::schema::gtfs::calendar_dates::dsl::chateau.eq(chateau_id))
-                        .filter(
-                            catenary::schema::gtfs::calendar_dates::dsl::service_id
-                                .eq_any(&candidate_service_ids),
-                        )
-                        .load::<catenary::models::CalendarDate>(conn)
-                        .await?;
+                let nyct_candidate_calendars = catenary::maple_store::load_calendars(conn,chateau_id,&candidate_service_ids).await?;
+                let nyct_candidate_calendar_dates = catenary::maple_store::load_calendar_dates(conn,chateau_id,&candidate_service_ids,None).await?;
 
                 let nyct_calendar_structure =
                     catenary::make_calendar_structure_from_pg_single_chateau(

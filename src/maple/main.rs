@@ -71,6 +71,7 @@ mod assign_production_tables;
 mod chateau_postprocess;
 mod cleanup;
 mod disk_ingest;
+mod disk_sync;
 mod feed_lock;
 mod gtfs_handlers;
 mod gtfs_ingestion_sequence;
@@ -141,6 +142,43 @@ enum Commands {
         #[arg(long)]
         chateau: String,
     },
+    /// Download/import Atlas schedules using the disk catalog only.
+    DiskSync {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long, env = "TRANSITLAND")]
+        atlas: String,
+        /// Repeat for a controlled feed-by-feed rollout.
+        #[arg(long)]
+        feed_id: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show non-overlapping service-date ownership without connecting to SQL.
+    DiskOwners {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+    },
+    /// Stage and verify a native feed on a local replica, then atomically advance its catalog.
+    DiskReplicate {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+    },
+    /// Report expiry/supersession candidates. Never remove live mapped data.
+    DiskRetentionPlan {
+        #[arg(long, env = "MAPLE_DISK_DIR")]
+        store: PathBuf,
+        #[arg(long)]
+        feed_id: String,
+        #[arg(long)]
+        cutoff: jiff::civil::Date,
+    },
     /// List retained, published native generations for one feed.
     DiskList {
         #[arg(long, env = "MAPLE_DISK_DIR")]
@@ -159,6 +197,19 @@ enum Commands {
         attempt: String,
         #[arg(long)]
         trip_id: Option<String>,
+    },
+    /// Verify exact SQL shadow snapshots and plan or apply compressed-trip retirement.
+    RetireSqlTrips {
+        #[arg(long)] feed_id: String,
+        /// Independently retained, verified copy of MAPLE_SNAPSHOT_DIR.
+        #[arg(long)] backup_dir: PathBuf,
+        /// Without an exact plan digest, operate in read-only planning mode.
+        #[arg(long, requires = "reader_evidence")] apply_plan: Option<String>,
+        #[arg(long, requires = "apply_plan")] reader_evidence: Option<PathBuf>,
+    },
+    /// Restore source-qualified compressed trips; do not remove disk snapshots.
+    RestoreSqlTrips {
+        #[arg(long)] feed_id: String,
     },
     /// Retire superseded successful imports without downloading or ingesting feeds.
     Cleanup {
@@ -251,11 +302,51 @@ async fn run_ingest() -> Result<(), Box<dyn Error + std::marker::Send + Sync>> {
         return successful_cleanup::run(feed_id.as_deref(), *dry_run).await;
     }
 
+    if let Some(Commands::RetireSqlTrips { feed_id, backup_dir, apply_plan, reader_evidence }) = &args.command {
+        let mut conn = feed_lock::acquire(feed_id).await?;
+        let p = match (apply_plan, reader_evidence) {
+            (Some(digest), Some(path)) => {
+                let evidence = serde_json::from_reader(std::fs::File::open(path)?)?;
+                catenary::maple_store::retirement::apply(&mut conn, feed_id, backup_dir, digest, evidence).await?
+            }
+            (None, None) => catenary::maple_store::retirement::plan(&mut conn, feed_id, backup_dir).await?,
+            _ => return Err("apply requires both a plan digest and reader evidence".into()),
+        };
+        println!("{}", serde_json::to_string_pretty(&p)?);
+        println!("Plan digest: {}", p.digest()?);
+        return Ok(());
+    }
+    if let Some(Commands::RestoreSqlTrips { feed_id }) = &args.command {
+        let mut conn = feed_lock::acquire(feed_id).await?;
+        println!("Restored {} compressed trips", catenary::maple_store::retirement::restore(&mut conn, feed_id).await?);
+        return Ok(());
+    }
+
     // Native management must return before configuration, database pools,
     // network downloads, Elasticsearch or catalog initialization.
     match &args.command {
         Some(Commands::DiskIngest { store, gtfs_dir, feed_id, chateau }) => {
             return disk_ingest::run(store, gtfs_dir, feed_id, chateau).await;
+        }
+        Some(Commands::DiskSync { store, atlas, feed_id, force }) => {
+            disk_sync::run(store, atlas, feed_id, *force).await?;
+            return Ok(());
+        }
+        Some(Commands::DiskOwners { store, feed_id }) => {
+            let store = catenary::maple_store::disk::DiskStore::open_reader(store)?;
+            println!("{}", serde_json::to_string_pretty(&store.owners(feed_id)?)?);
+            return Ok(());
+        }
+        Some(Commands::DiskReplicate { store, destination, feed_id }) => {
+            let source = catenary::maple_store::disk::DiskStore::open_reader(store)?;
+            let replica = catenary::maple_store::disk::DiskStore::open(destination)?;
+            println!("{}", serde_json::to_string_pretty(&source.replicate_feed(&replica, feed_id)?)?);
+            return Ok(());
+        }
+        Some(Commands::DiskRetentionPlan { store, feed_id, cutoff }) => {
+            let store = catenary::maple_store::disk::DiskStore::open_reader(store)?;
+            println!("{}", serde_json::to_string_pretty(&store.retirement_candidates(feed_id, *cutoff)?)?);
+            return Ok(());
         }
         Some(Commands::DiskList { store, feed_id }) => {
             let store = catenary::maple_store::disk::DiskStore::open(store)?;
