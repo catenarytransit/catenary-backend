@@ -410,6 +410,19 @@ macro_rules! timed_nearby_sql {
     }};
 }
 
+macro_rules! timed_discovery {
+    ($timings:expr, $request_started:expr, $chateau:expr, $name:literal, $inputs:expr, $pool:expr, $method:ident, $ids:expr) => {{
+        let count = $inputs;
+        let checkout = Instant::now();
+        let mut conn = ($pool).get().await.unwrap();
+        let started = Instant::now();
+        let result = crate::maple_store::discovery::$method(&mut conn, $chateau, $ids).await;
+        record_sql_timing(&$timings, $request_started, Some(($chateau).to_string()),
+            $name, count, checkout, started, &result);
+        result
+    }};
+}
+
 async fn load_pattern_batches<Id, Row, Load, LoadFuture>(
     ids: &[Id],
     query_slots: &tokio::sync::Semaphore,
@@ -752,16 +765,9 @@ pub async fn prepare_nearby(
     let input_point = geo::Point::new(query.lon, query.lat);
     let radius = query.radius.unwrap_or(5000.0);
     let spatial_resolution = crate::make_degree_length_as_distance_from_point(&input_point, radius);
-    let where_query = format!(
-        "ST_DWithin(gtfs.stops.point, 'SRID=4326;POINT({} {})', {}) AND allowed_spatial_query = TRUE",
-        query.lon, query.lat, spatial_resolution
-    );
+
     let stops_start = Instant::now();
-    let stops_result = crate::schema::gtfs::stops::dsl::stops
-        .filter(sql::<Bool>(&where_query))
-        .select(crate::models::Stop::as_select())
-        .load::<crate::models::Stop>(&mut conn)
-        .await;
+    let stops_result = crate::maple_store::discovery::nearby_stops(&mut conn, query.lon, query.lat, spatial_resolution).await;
     let stop_sql_timing = sql_timing(
         start,
         None,
@@ -1815,19 +1821,7 @@ async fn fetch_chateau_data(
         .into_iter()
         .collect();
     let routes_result: Vec<crate::models::Route> = {
-        timed_nearby_sql!(
-            sql_timings,
-            request_started,
-            &chateau,
-            "routes",
-            candidate_route_ids.len(),
-            pool,
-            crate::schema::gtfs::routes::dsl::routes
-                .filter(crate::schema::gtfs::routes::chateau.eq(&chateau))
-                .filter(crate::schema::gtfs::routes::route_id.eq_any(&candidate_route_ids))
-                .select(crate::models::Route::as_select()),
-            crate::models::Route
-        )
+        timed_discovery!(sql_timings, request_started, &chateau, "routes", candidate_route_ids.len(), pool, routes, &candidate_route_ids)
         .unwrap_or_default()
     };
     let route_types: HashMap<_, _> = routes_result
@@ -1869,22 +1863,7 @@ async fn fetch_chateau_data(
         &direction_pattern_ids,
         &query_slots,
         |pattern_batch| async {
-            timed_nearby_sql!(
-                sql_timings,
-                request_started,
-                &chateau,
-                "direction_metadata",
-                pattern_batch.len(),
-                pool,
-                crate::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-                    .filter(crate::schema::gtfs::direction_pattern_meta::chateau.eq(&chateau))
-                    .filter(
-                        crate::schema::gtfs::direction_pattern_meta::direction_pattern_id
-                            .eq_any(pattern_batch)
-                    )
-                    .select(crate::models::DirectionPatternMeta::as_select()),
-                crate::models::DirectionPatternMeta
-            )
+            timed_discovery!(sql_timings, request_started, &chateau, "direction_metadata", pattern_batch.len(), pool, directions, pattern_batch)
         },
     )
     .await
@@ -2170,19 +2149,7 @@ async fn fetch_chateau_data(
         .values()
         .filter_map(|r| r.agency_id.clone())
         .collect();
-    let agencies_list: Vec<crate::models::Agency> = timed_nearby_sql!(
-        sql_timings,
-        request_started,
-        &chateau,
-        "agencies",
-        agency_ids.len(),
-        pool,
-        crate::schema::gtfs::agencies::dsl::agencies
-            .filter(crate::schema::gtfs::agencies::chateau.eq(chateau.clone()))
-            .filter(crate::schema::gtfs::agencies::agency_id.eq_any(&agency_ids))
-            .select(crate::models::Agency::as_select()),
-        crate::models::Agency
-    )
+    let agencies_list: Vec<crate::models::Agency> = timed_discovery!(sql_timings, request_started, &chateau, "agencies", agency_ids.len(), pool, agencies, &agency_ids)
     .unwrap_or_default();
     let agencies: BTreeMap<String, crate::models::Agency> = agencies_list
         .into_iter()
@@ -2324,22 +2291,7 @@ async fn fetch_chateau_data(
             .collect();
 
         if !last_stop_ids.is_empty() {
-            let stop_names: Vec<(String, Option<String>)> = timed_nearby_sql!(
-                sql_timings,
-                request_started,
-                &chateau,
-                "paris_terminal_stop_names",
-                last_stop_ids.len(),
-                pool,
-                crate::schema::gtfs::stops::dsl::stops
-                    .filter(crate::schema::gtfs::stops::chateau.eq(chateau.clone()))
-                    .filter(crate::schema::gtfs::stops::gtfs_id.eq_any(&last_stop_ids))
-                    .select((
-                        crate::schema::gtfs::stops::gtfs_id,
-                        crate::schema::gtfs::stops::name,
-                    )),
-                (String, Option<String>)
-            )
+            let stop_names: Vec<(String, Option<String>)> = timed_discovery!(sql_timings, request_started, &chateau, "paris_terminal_stop_names", last_stop_ids.len(), pool, stops, &last_stop_ids).map(|rows| rows.into_iter().map(|s| (s.gtfs_id, s.name)).collect())
             .unwrap_or_default();
 
             let mut stop_names_map = HashMap::new();
@@ -3187,11 +3139,22 @@ impl PreparedNearby {
                         let rows = crate::departures_shared::load_departure_direction_rows(
                             &mut conn,&chateau,None,Some(&ids)
                         ).await.map_err(|e|e.to_string())?;
-                        let (directions,stops):(Vec<_>,Vec<_>)=rows.into_iter().map(|r|(r.direction_pattern_id,r.stop_id)).unzip();
-                        let statement = format!("WITH stop_rows AS MATERIALIZED (SELECT DISTINCT direction_pattern_id,stop_id FROM unnest($2::text[],$4::text[]) AS k(direction_pattern_id,stop_id)) {PRIORITY_ROUTE_SUFFIX}");
-                        sql_query(statement).bind::<Text,_>(&chateau).bind::<Array<Text>,_>(&directions)
-                            .bind::<SmallInt,_>(COACH_ROUTE_TYPE).bind::<Array<Text>,_>(&stops)
-                            .load::<NearbyPriorityRouteRow>(&mut conn).await
+                        let direction_ids: Vec<_> = rows.iter().map(|r| &r.direction_pattern_id).collect();
+                        let meta = crate::maple_store::discovery::directions(&mut conn, &chateau, direction_ids)
+                            .await.map_err(|e| e.to_string())?;
+                        let route_ids: Vec<_> = meta.iter().filter_map(|d| d.route_id.as_ref()).collect();
+                        let routes = crate::maple_store::discovery::routes(&mut conn, &chateau, route_ids)
+                            .await.map_err(|e| e.to_string())?;
+                        let direction_routes: HashMap<_, _> = meta.iter().filter_map(|d|
+                            Some((d.direction_pattern_id.as_str(), d.route_id.as_ref()?.as_str()))).collect();
+                        let routes: HashMap<_, _> = routes.iter().map(|r| (r.route_id.as_str(), r)).collect();
+                        Ok(rows.into_iter().filter_map(|row| {
+                            let route = routes.get(direction_routes.get(row.direction_pattern_id.as_str())?)?;
+                            if route.route_type == COACH_ROUTE_TYPE { return None; }
+                            Some(NearbyPriorityRouteRow { stop_id: row.stop_id, route_id: route.route_id.clone(),
+                                route_type: route.route_type, agency_id: route.agency_id.clone() })
+                        }).collect::<Vec<_>>())
+
                     } else {
                         sql_query(direction_storage.priority_sql())
                             .bind::<Text, _>(&chateau)

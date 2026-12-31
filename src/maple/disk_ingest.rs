@@ -158,7 +158,20 @@ mod tests {
         assert_eq!(trips[0].start_time, 8 * 3600);
         let pattern = trips[0].itinerary_pattern_id.clone();
         assert_eq!(generation.trips_by_pattern(&[&pattern]).unwrap().len(), 1);
-        assert_eq!(generation.pattern_rows(&[pattern]).unwrap().len(), 3);
+        assert_eq!(generation.pattern_rows(std::slice::from_ref(&pattern)).unwrap().len(), 3);
+        let mut covered = 0;
+        generation.visit_coverage_patterns(&std::collections::HashSet::from([pattern.clone()]), |meta, route, direction, _, rows| {
+            assert_eq!(meta.itinerary_pattern_id, pattern);
+            assert!(route.get("route_type").and_then(|x| x.as_i64()).is_some());
+            assert!(direction.is_some());
+            assert_eq!(rows.len(), 3);
+            covered += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(covered, 1);
+        let mut matching = Vec::new();
+        generation.search_metadata("stops", "S2", 100, |id,_| { matching.push(id.to_owned()); Ok(()) }).unwrap();
+        assert!(matching.contains(&"S2".to_owned()));
         assert_eq!(generation.stop_rows(&["S2".to_owned()]).unwrap().len(), 1);
         assert!(generation.metadata("stops", "S2").unwrap().is_some());
         assert!(generation.metadata("routes", "R").unwrap().is_some());
@@ -235,6 +248,22 @@ mod tests {
         let fixture = found.iter().filter(|t| t.trip_id == "T").collect::<Vec<_>>();
         assert_eq!(fixture.len(), 1);
         assert_eq!(fixture[0].start_time, 8 * 3600);
+        // No SQL GTFS metadata rows exist for the native fixture. A mixed
+        // reader must nevertheless include the native route and station.
+        let routes = maple_store::discovery::all_routes(&mut conn, &chateau).await.unwrap();
+        assert!(routes.iter().any(|r| r.onestop_feed_id != "f-native-test-fixture"));
+        assert!(routes.iter().any(|r| r.onestop_feed_id == "f-native-test-fixture" && r.route_id == "R"));
+        let stops = maple_store::discovery::stops(&mut conn, &chateau, ["S2"]).await.unwrap();
+        assert!(stops.iter().any(|s| s.onestop_feed_id == "f-native-test-fixture" && s.routes.contains(&Some("R".into()))));
+        let nearby = maple_store::discovery::nearby_stops(&mut conn, -118.1, 34.2, 0.01).await.unwrap();
+        assert!(nearby.iter().any(|s| s.onestop_feed_id == "f-native-test-fixture" && s.gtfs_id == "S2"));
+        let directions = maple_store::discovery::route_directions(&mut conn, &chateau, "R").await.unwrap();
+        let ids: Vec<_> = directions.iter().filter(|d| d.onestop_feed_id == "f-native-test-fixture").map(|d| d.direction_pattern_id.clone()).collect();
+        assert!(!ids.is_empty());
+        assert!(maple_store::discovery::direction_rows(&mut conn, &chateau, &ids).await.unwrap()
+            .iter().any(|r| r.onestop_feed_id == "f-native-test-fixture" && r.stop_id.as_str() == "S2"));
+        assert!(maple_store::discovery::native_search(&mut conn, "stops", "S2").await.unwrap()
+            .contains(&(chateau.clone(), "S2".to_owned())));
         let store = DiskStore::open_reader(&storage).unwrap();
         let attempt = store.attempts("f-native-test-fixture").unwrap().pop().unwrap();
         let generation = store.open_attempt(&attempt.feed, &attempt.attempt).unwrap();

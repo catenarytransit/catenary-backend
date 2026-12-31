@@ -1,6 +1,7 @@
 //! Experimental, opt-in, per-feed-attempt immutable schedule storage.
 //! SQL mirror generations and opt-in native generations have separate authority.
 mod departure_index;
+pub mod discovery;
 pub mod disk;
 mod directions;
 pub(crate) use directions::load as load_directions;
@@ -206,9 +207,17 @@ async fn sources(
             }
         }));
     }
-    if native_feeds.is_empty() { return Ok(result); }
-    let root = native_root().ok_or_else(|| native_error(io::Error::other("MAPLE_NATIVE_FEEDS requires MAPLE_DISK_DIR")))?;
-    let store = disk::DiskStore::open_reader(&root).map_err(native_error)?;
+    result.extend(native_generations(conn, Some(chateau)).await?
+        .into_iter().map(|g| g.into_manifest()));
+    Ok(result)
+}
+
+/// The same authority rules govern native HTTP metadata and schedule rows.
+async fn native_generations(
+    conn: &mut AsyncPgConnection, chateau: Option<&str>,
+) -> QueryResult<Vec<disk::DiskGeneration>> {
+    let native_feeds = native_feeds();
+    if native_feeds.is_empty() { return Ok(Vec::new()); }
     // A native generation does not prove equivalence to any SQL attempt.
     // Block all registered feeds, including retired attempts whose physical
     // rows may still exist. Exact SQL mirrors above remain usable. This guard
@@ -225,14 +234,23 @@ async fn sources(
         .bind::<Array<Text>, _>(&native_feeds)
         .load::<Registered>(conn).await?
         .into_iter().map(|s| s.feed).collect::<std::collections::HashSet<_>>();
+    native_generations_excluding(chateau, &registered).map_err(native_error)
+}
+
+/// Shared catalog selection for clients using another PostgreSQL driver.
+/// Callers MUST obtain the registered feed set before invoking this helper.
+fn native_generations_excluding(chateau: Option<&str>, registered: &std::collections::HashSet<String>) -> io::Result<Vec<disk::DiskGeneration>> {
+    let native_feeds = native_feeds();
+    let Some(store) = configured_native_store()? else { return Ok(Vec::new()); };
+    let mut result = Vec::new();
     let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
     for feed in native_feeds {
         if registered.contains(&feed) { continue; }
-        let attempts = store.attempts(&feed).map_err(native_error)?;
-        if !attempts.iter().any(|a| a.chateau == chateau) { continue; }
-        let Some(entry) = store.transition_owner(&feed, today).map_err(native_error)? else { continue; };
-        if entry.chateau != chateau { continue; }
-        result.push(store.transition_manifest(&entry).map_err(native_error)?);
+        let attempts = store.attempts(&feed)?;
+        if chateau.is_some_and(|c| !attempts.iter().any(|a| a.chateau == c)) { continue; }
+        let Some(entry) = store.transition_owner(&feed, today)? else { continue; };
+        if chateau.is_some_and(|c| entry.chateau != c) { continue; }
+        result.push(store.open_verified(&entry)?);
     }
     Ok(result)
 }

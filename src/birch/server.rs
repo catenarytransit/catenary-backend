@@ -256,13 +256,7 @@ async fn routesofchateau(
 
     let chateau_id = path.into_inner();
 
-    use catenary::schema::gtfs::routes as routes_pg_schema;
-
-    let routes = routes_pg_schema::dsl::routes
-        .filter(routes_pg_schema::dsl::chateau.eq(&chateau_id))
-        .select(catenary::models::Route::as_select())
-        .load::<catenary::models::Route>(conn)
-        .await
+    let routes = catenary::maple_store::discovery::all_routes(conn, &chateau_id).await
         .unwrap();
 
     HttpResponse::Ok()
@@ -303,13 +297,7 @@ async fn routesofchateauwithagencyv2(
 
     let chateau_id = params.chateau.clone();
 
-    use catenary::schema::gtfs::routes as routes_pg_schema;
-
-    let routes = routes_pg_schema::dsl::routes
-        .filter(routes_pg_schema::dsl::chateau.eq(&chateau_id))
-        .select(catenary::models::Route::as_select())
-        .load::<catenary::models::Route>(conn)
-        .await
+    let routes = catenary::maple_store::discovery::all_routes(conn, &chateau_id).await
         .unwrap();
 
     let uses_only_one_agency = match &routes
@@ -374,13 +362,7 @@ async fn routesofchateauwithagency(
 
     let chateau_id = path.into_inner();
 
-    use catenary::schema::gtfs::routes as routes_pg_schema;
-
-    let routes = routes_pg_schema::dsl::routes
-        .filter(routes_pg_schema::dsl::chateau.eq(&chateau_id))
-        .select(catenary::models::Route::as_select())
-        .load::<catenary::models::Route>(conn)
-        .await
+    let routes = catenary::maple_store::discovery::all_routes(conn, &chateau_id).await
         .unwrap();
 
     let uses_only_one_agency = match &routes
@@ -597,8 +579,19 @@ async fn chateaus(
 
     formatted_chateaux.sort_by_key(|x| x.chateau.clone());
 
+    let native_inventory = match catenary::maple_store::discovery::native_feed_inventory(conn).await {
+        Ok(inventory) => inventory,
+        Err(e) => return HttpResponse::InternalServerError().body(format!("Native feed inventory: {e}")),
+    };
+    let mut native_only = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (chateau, feed) in native_inventory {
+        if let Some(existing) = formatted_chateaux.iter_mut().find(|x| x.chateau == chateau) {
+            if !existing.schedule_feeds.contains(&feed) { existing.schedule_feeds.push(feed); }
+        } else { native_only.entry(chateau).or_default().push(feed); }
+    }
+
     // conversion to `geojson` structs
-    let features = formatted_chateaux
+    let mut features = formatted_chateaux
         .iter()
         .map(|chateau| {
             let value = geojson::Value::from(&chateau.hull);
@@ -657,6 +650,14 @@ async fn chateaus(
             }
         })
         .collect::<Vec<Feature>>();
+
+    for (chateau, feeds) in native_only {
+        let properties = serde_json::json!({"chateau":chateau,"schedule_feeds":feeds,
+            "realtime_feeds":[],"languages_avaliable":[]});
+        features.push(geojson::Feature { bbox: None, geometry: None,
+            id: Some(geojson::feature::Id::String(chateau)),
+            properties: properties.as_object().cloned(), foreign_members: None });
+    }
 
     // formation of final object
     let feature_collection = geojson::FeatureCollection {
@@ -719,6 +720,19 @@ async fn chateaus_no_geom(
                 .collect(),
         })
         .collect::<Vec<ChateauToSendNoGeom>>();
+
+    let native_inventory = match catenary::maple_store::discovery::native_feed_inventory(conn).await {
+        Ok(inventory) => inventory,
+        Err(e) => return HttpResponse::InternalServerError().body(format!("Native feed inventory: {e}")),
+    };
+    for (chateau, feed) in native_inventory {
+        if let Some(existing) = formatted_chateaux.iter_mut().find(|x| x.chateau == chateau) {
+            if !existing.schedule_feeds.contains(&feed) { existing.schedule_feeds.push(feed); }
+        } else {
+            formatted_chateaux.push(ChateauToSendNoGeom { chateau, schedule_feeds: vec![feed],
+                realtime_feeds: vec![], languages_avaliable: vec![] });
+        }
+    }
 
     formatted_chateaux.sort_by_key(|x| x.chateau.clone());
 

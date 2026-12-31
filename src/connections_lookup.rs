@@ -118,24 +118,8 @@ pub async fn connections_lookup(
 
                 let mut conn = conn_pre.unwrap();
 
-                let points_str = cluster
-                    .iter()
-                    .map(|(_, lat, lon)| format!("{} {}", lon, lat))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let multipoint_wkt = format!("SRID=4326;MULTIPOINT({})", points_str);
-
-                let where_query_for_stops = format!(
-                    "ST_DWithin(gtfs.stops.point, '{}', {}) \
-                         AND allowed_spatial_query = TRUE",
-                    multipoint_wkt, TRANSFER_SEARCH_RADIUS_DEGREES
-                );
-
-                let nearby: Vec<crate::models::Stop> = stops_pg_schema::dsl::stops
-                    .filter(sql::<Bool>(&where_query_for_stops))
-                    .select(crate::models::Stop::as_select())
-                    .load(&mut conn)
-                    .await
+                let points: Vec<_> = cluster.iter().map(|(_,lat,lon)| (*lon,*lat)).collect();
+                let nearby: Vec<crate::models::Stop> = crate::maple_store::discovery::nearby_stop_cluster(&mut conn, &points, TRANSFER_SEARCH_RADIUS_DEGREES).await
                     .unwrap_or_else(|e| {
                         eprintln!(
                             "error computing transfers for cluster (trip endpoint): {}",
@@ -326,15 +310,7 @@ pub async fn connections_lookup(
                 continue;
             }
 
-            let connecting_routes_pg: Vec<crate::models::Route> = routes_pg_schema::dsl::routes
-                .filter(routes_pg_schema::dsl::chateau.eq(&chateau_key))
-                .filter(
-                    routes_pg_schema::dsl::route_id
-                        .eq_any(&routes_to_lookup.iter().cloned().collect::<Vec<String>>()),
-                )
-                .select(crate::models::Route::as_select())
-                .load(conn)
-                .await
+            let connecting_routes_pg: Vec<crate::models::Route> = crate::maple_store::discovery::routes(conn, &chateau_key, &routes_to_lookup).await
                 .unwrap();
 
             let mut connecting_routes_map: BTreeMap<String, crate::models::Route> = BTreeMap::new();

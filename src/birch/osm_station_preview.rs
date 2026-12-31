@@ -189,12 +189,7 @@ pub async fn osm_station_preview(
             continue;
         }
 
-        let queried_children = catenary::schema::gtfs::stops::table
-            .filter(catenary::schema::gtfs::stops::chateau.eq(chateau))
-            .filter(catenary::schema::gtfs::stops::gtfs_id.eq_any(&missing_children))
-            .select(catenary::models::Stop::as_select())
-            .load::<catenary::models::Stop>(&mut conn)
-            .await;
+        let queried_children = catenary::maple_store::discovery::stops(&mut conn, chateau, &missing_children).await;
 
         if let Ok(children) = queried_children {
             for stop in children {
@@ -265,12 +260,7 @@ pub async fn osm_station_preview(
                 let conn_pre = conn_pool.get().await;
                 let conn = &mut conn_pre.unwrap();
 
-                let diesel_route_query = catenary::schema::gtfs::routes::table
-                    .filter(catenary::schema::gtfs::routes::chateau.eq(&chateau))
-                    .filter(catenary::schema::gtfs::routes::route_id.eq_any(routes))
-                    .select(catenary::models::Route::as_select())
-                    .load(conn)
-                    .await;
+                let diesel_route_query = catenary::maple_store::discovery::routes(conn, &chateau, routes).await;
 
                 match diesel_route_query {
                     Ok(routes) => {

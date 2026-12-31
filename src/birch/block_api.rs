@@ -178,12 +178,7 @@ pub async fn block_api(
         .map(|x| x.clone())
         .collect::<BTreeSet<CompactString>>();
 
-    let stops: Vec<catenary::models::Stop> = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&stop_ids_to_lookup))
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(&query.chateau))
-        .select(catenary::models::Stop::as_select())
-        .load(conn)
-        .await
+    let stops: Vec<catenary::models::Stop> = catenary::maple_store::discovery::stops(conn, &query.chateau, &stop_ids_to_lookup).await
         .unwrap();
 
     //sort into HashMap
@@ -358,12 +353,7 @@ pub async fn block_api(
         .unique()
         .collect::<Vec<String>>();
 
-    let routes: Vec<catenary::models::Route> = catenary::schema::gtfs::routes::dsl::routes
-        .filter(catenary::schema::gtfs::routes::dsl::route_id.eq_any(&route_ids))
-        .filter(catenary::schema::gtfs::routes::dsl::chateau.eq(&query.chateau))
-        .select(catenary::models::Route::as_select())
-        .load(conn)
-        .await
+    let routes: Vec<catenary::models::Route> = catenary::maple_store::discovery::routes(conn, &query.chateau, &route_ids).await
         .unwrap();
 
     let mut routes_map: AHashMap<String, catenary::models::Route> = AHashMap::new();

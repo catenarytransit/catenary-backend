@@ -385,14 +385,26 @@ feed's bounding box. Gentian compiles each date-owned native attempt
 alongside SQL attempts, reading native stops, routes, calendars, timing
 patterns, trips, stop-level transfer constraints and platform labels. An
 unavailable native timing/trip is a build error, not a query of SQL source
-zero. The redundant-bus directional-coverage pruning option still needs
-a native adapter; a mixed build requesting it is rejected. Region resolution
+zero. The redundant-bus directional-coverage pruner now uses the same service-role,
+permission, exception and geographic-certification builder for SQL and native
+active itineraries. Native headsign indices use an itinerary-local dictionary;
+older snapshots with unresolved headsigns are conservatively exceptional. Region resolution
 for SQL sources continues to require PostgreSQL.
 
-Native-only spatial/route/station discovery and provider-specific paths in
-Aspen, Birch and Spruce still require adapters before serving newly imported
-native-only feeds end to end. Existing SQL-backed feeds remain fully on the
-existing transitional paths. No PostgreSQL data is deleted by this follow-up.
+Mixed HTTP metadata is available for routes, stops, agencies, and direction
+patterns, including route detail, stop preview, nearby departure prioritization,
+trip information, route export, transfer lookup, alerts, and Spruce route labels.
+Native point searches use the stop/shape R-trees and exact point or segment
+distance refinement. Native text search uses bounded Elias–Fano prefix postings;
+existing native generations must be reimported to obtain these indexes, station
+children/modes, and the itinerary headsign dictionary. SQL-backed OSM station
+matching, enriched spatial metadata, directory agency slugs and rail corridor
+membership remain PostgreSQL responsibilities. Native-only châteaux without
+a SQL hull have null GeoJSON geometry. Native text search scores are not tuned
+to Elasticsearch ranking. Network coordination is out of scope. Existing
+SQL-backed feeds remain on the existing transitional paths. No PostgreSQL data
+is deleted by this follow-up. Do not enable mass deletion or native-only map
+tiles until endpoint and tile parity have been verified.
 
 DiskReplicate is a local stage-and-verify copy suitable for a replica
 directory on a destination filesystem. It accepts an empty or exact-prefix

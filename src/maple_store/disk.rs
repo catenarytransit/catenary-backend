@@ -35,6 +35,10 @@ const ROUTES: &str = "routes.native.bin";
 const STOPS: &str = "stops.native.bin";
 const AGENCIES: &str = "agencies.native.bin";
 const DIRECTION_META: &str = "direction_metadata.native.bin";
+const ITINERARY_HEADSIGNS: &str = "itinerary_headsigns.native.bin";
+const ROUTE_SEARCH: &str = "route_search.native.bin";
+const STOP_SEARCH: &str = "stop_search.native.bin";
+const ROUTE_DIRECTIONS: &str = "route_directions.native.bin";
 const STOP_TREE: &str = "stops.native.rtree";
 const TRANSFERS: &str = "transfers.native.bin";
 
@@ -587,6 +591,7 @@ pub struct DiskGeneration {
     entry: DiskAttempt,
 }
 impl DiskGeneration {
+    pub(super) fn into_manifest(self) -> (Manifest, PathBuf) { (self.manifest, self.dir) }
     pub fn identity(&self) -> &DiskAttempt { &self.entry }
     pub fn trips_by_id(&self, ids: &[&str]) -> io::Result<Vec<CompressedTrip>> {
         records::read_trips(&self.manifest, &self.dir, ids, false, None)
@@ -615,6 +620,18 @@ impl DiskGeneration {
         let t = super::open_table(&self.manifest, &self.dir, name)?;
         t.get(id)?.map(|bytes| serde_json::from_slice(bytes).map_err(io::Error::other)).transpose()
     }
+    pub fn visit_selected_metadata(&self, section: &str, ids: &[String], mut visit: impl FnMut(&str, serde_json::Value) -> io::Result<()>) -> io::Result<()> {
+        let name = match section { "routes" => ROUTES, "stops" => STOPS,
+            "agencies" => AGENCIES, "directions" => DIRECTION_META,
+            _ => return Err(invalid("unknown native metadata section")) };
+        let table = super::open_table(&self.manifest, &self.dir, name)?;
+        for id in ids {
+            if let Some(bytes) = table.get(id)? {
+                visit(id, serde_json::from_slice(bytes).map_err(io::Error::other)?)?;
+            }
+        }
+        Ok(())
+    }
     /// Sequential metadata traversal, without materializing a feed-sized DTO vector.
     pub fn visit_metadata(&self, section: &str, mut visit: impl FnMut(&str, serde_json::Value) -> io::Result<()>) -> io::Result<()> {
         let name = match section { "routes" => ROUTES, "stops" => STOPS,
@@ -624,6 +641,65 @@ impl DiskGeneration {
         for i in 0..table.len() {
             let (key, bytes) = table.record(i)?;
             visit(key, serde_json::from_slice(bytes).map_err(io::Error::other)?)?;
+        }
+        Ok(())
+    }
+    pub fn visit_route_directions(&self, route: &str, mut visit: impl FnMut(&str, serde_json::Value) -> io::Result<()>) -> io::Result<()> {
+        if self.manifest.objects.contains_key(ROUTE_DIRECTIONS) {
+            let index = super::open_table(&self.manifest, &self.dir, ROUTE_DIRECTIONS)?;
+            if let Some(bytes) = index.get(route)? {
+                let ids: Vec<String> = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+                self.visit_selected_metadata("directions", &ids, visit)?;
+            }
+            Ok(())
+        } else {
+            self.visit_metadata("directions", |id, v| {
+                if v.get("route_id").and_then(|x| x.as_str()) == Some(route) { visit(id, v)?; }
+                Ok(())
+            })
+        }
+    }
+    /// Intersect mmap-backed prefix postings, starting from the rarest term.
+    /// The candidate budget prevents a single common prefix dominating CPU.
+    pub fn search_metadata(&self, section: &str, query: &str, limit: usize, mut visit: impl FnMut(&str, serde_json::Value) -> io::Result<()>) -> io::Result<()> {
+        let (index_name, table_name, fields) = match section {
+            "routes" => (ROUTE_SEARCH, ROUTES, ["route_id", "short_name", "long_name"]),
+            "stops" => (STOP_SEARCH, STOPS, ["stop_id", "name", "code"]),
+            _ => return Err(invalid("unknown search section")),
+        };
+        let terms: BTreeSet<String> = search_words(query).map(|w| w.chars().take(12).collect()).collect();
+        if terms.is_empty() || terms.len() > 12 || limit == 0 { return Ok(()); }
+        // Older immutable snapshots are readable but must be reimported for
+        // indexed full-text search. Never scan millions of stops per request.
+        if !self.manifest.objects.contains_key(index_name) { return Ok(()); }
+        let index = super::open_table(&self.manifest, &self.dir, index_name)?;
+        let table = super::open_table(&self.manifest, &self.dir, table_name)?;
+        let mut postings = Vec::new();
+        for term in &terms {
+            let Some(data) = index.get(term)? else { return Ok(()); };
+            postings.push(elias_fano::EliasFano::open(data)?);
+        }
+        postings.sort_by_key(|p| p.len());
+        let mut count = 0;
+        for i in 0..postings[0].len().min(50_000) {
+            let ordinal = postings[0].get(i)?;
+            let mut matches = true;
+            for posting in &postings[1..] {
+                let (mut lo, mut hi) = (0, posting.len());
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if posting.get(mid)? < ordinal { lo = mid + 1; } else { hi = mid; }
+                }
+                if lo == posting.len() || posting.get(lo)? != ordinal { matches = false; break; }
+            }
+            if !matches { continue; }
+            let (id, bytes) = table.record(usize::try_from(ordinal).map_err(io::Error::other)?)?;
+            let value: serde_json::Value = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+            let words: Vec<_> = fields.iter().filter_map(|f| value.get(f)?.as_str()).flat_map(search_words).collect();
+            if !search_words(query).all(|term| words.iter().any(|w| w.starts_with(&term))) { continue; }
+            visit(id, value)?;
+            count += 1;
+            if count == limit { break; }
         }
         Ok(())
     }
@@ -642,6 +718,51 @@ impl DiskGeneration {
             for date in self.calendar_exceptions(key)? { visit(date)?; }
         }
         Ok(())
+    }
+    /// Stream active itinerary coverage using pinned table mappings. The stop
+    /// headsign dictionary is itinerary-local (legacy indices do not refer to
+    /// an arbitrary other itinerary sharing the direction). Old native files
+    /// lack this optional dictionary; callers must treat unresolved indices
+    /// as exceptional rather than certify them for pruning.
+    pub fn visit_coverage_patterns(
+        &self,
+        ids: &std::collections::HashSet<String>,
+        mut visit: impl FnMut(ItineraryPatternMeta, serde_json::Value, Option<serde_json::Value>,
+            Option<Vec<Option<String>>>, Vec<ItineraryPatternRow>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let metadata = super::open_table(&self.manifest, &self.dir, stops::METADATA)?;
+        let routes = super::open_table(&self.manifest, &self.dir, ROUTES)?;
+        let directions = super::open_table(&self.manifest, &self.dir, DIRECTION_META)?;
+        let legacy = super::open_table(&self.manifest, &self.dir, stops::LEGACY)?;
+        let dictionary = if self.manifest.objects.contains_key(ITINERARY_HEADSIGNS) {
+            Some(super::open_table(&self.manifest, &self.dir, ITINERARY_HEADSIGNS)?)
+        } else { None };
+        let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).map_err(io::Error::other);
+        for id in ids {
+            let meta = records::decode::<Metadata>(metadata.get(id)?.ok_or_else(|| invalid("active itinerary metadata missing"))?)?
+                .row(&self.manifest, id)?;
+            let route = routes.get(meta.route_id.as_str())?.map(json).transpose()?
+                .ok_or_else(|| invalid("active itinerary route missing"))?;
+            let direction = match meta.direction_pattern_id.as_deref() {
+                Some(key) => directions.get(key)?.map(json).transpose()?,
+                None => None,
+            };
+            let headsigns = match &dictionary {
+                Some(table) => table.get(id)?.map(|bytes| serde_json::from_slice(bytes).map_err(io::Error::other)).transpose()?,
+                None => None,
+            };
+            let rows = records::decode::<Vec<LegacyRow>>(legacy.get(id)?.ok_or_else(|| invalid("active itinerary stop rows missing"))?)?;
+            if rows.len() != usize::try_from(meta.row_count).map_err(io::Error::other)? {
+                return Err(invalid("active itinerary coverage row count differs"));
+            }
+            visit(meta, route, direction, headsigns,
+                rows.into_iter().map(|row| row.row(&self.manifest, id)).collect())?;
+        }
+        Ok(())
+    }
+    pub fn pattern_metadata(&self, id: &str) -> io::Result<Option<ItineraryPatternMeta>> {
+        let table = super::open_table(&self.manifest, &self.dir, stops::METADATA)?;
+        table.get(id)?.map(|bytes| records::decode::<stops::Metadata>(bytes)?.row(&self.manifest, id)).transpose()
     }
     pub fn visit_pattern_metadata(&self, mut visit: impl FnMut(ItineraryPatternMeta) -> io::Result<()>) -> io::Result<()> {
         let table = super::open_table(&self.manifest, &self.dir, stops::METADATA)?;
@@ -751,6 +872,7 @@ fn write_trips(dir: &Path, m: &mut Manifest, r: &ResponseFromReduce) -> io::Resu
 fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &ResponseFromReduce) -> io::Result<()> {
     let mut legacy = Writer::new(&dir.join(stops::LEGACY))?;
     let mut meta = Writer::new(&dir.join(stops::METADATA))?;
+    let mut headsigns = Writer::new(&dir.join(ITINERARY_HEADSIGNS))?;
     let mut postings = BTreeMap::new();
     let itins: BTreeMap<_, _> = r.itineraries.iter().map(|(&id, i)| (encode_pattern_id(id), i)).collect();
     for (id, itin) in itins {
@@ -769,6 +891,9 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
             row_count: i32::try_from(itin.stop_sequences.len()).map_err(io::Error::other)?,
         };
         meta.push(&id, &encode(&Metadata::from(MetadataRow { metadata, route_type: Some(itin.route_type) }))?)?;
+        if let Some(values) = &itin.stop_headsigns_unique_list {
+            headsigns.push(&id, &serde_json::to_vec(values).map_err(io::Error::other)?)?;
+        }
         let mut rows = Vec::with_capacity(itin.stop_sequences.len());
         for (idx, stop) in itin.stop_sequences.iter().enumerate() {
             rows.push(LegacyRow::from(ItineraryPatternRow {
@@ -787,6 +912,7 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
     }
     legacy.finish()?;
     meta.finish()?;
+    headsigns.finish()?;
     let mut writer = Writer::new(&dir.join(stops::LEGACY_STOPS))?;
     for (key, ordinals) in postings { writer.push(&key, &elias_fano::encode(&ordinals)?)?; }
     writer.finish()?;
@@ -794,6 +920,7 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
     let mut writer = Writer::new(&dir.join(directions::DIRECTIONS))?;
     let mut meta = Writer::new(&dir.join(DIRECTION_META))?;
     let mut postings = BTreeMap::new();
+    let mut route_directions = BTreeMap::<String, Vec<String>>::new();
     let dirs: BTreeMap<_, _> = r.direction_patterns.iter()
         .map(|(&id, d)| (encode_pattern_id(id), (id, d))).collect();
     for (key, (id, d)) in dirs {
@@ -820,6 +947,7 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
                 .and_then(|s| gtfs.stops.get(s.stop_id.as_str())).and_then(|s| s.name.clone()),
             _ => d.headsign_or_destination.clone(),
         };
+        route_directions.entry(crate::route_id_transform(&m.feed, itin.route_id.to_string())).or_default().push(key.clone());
         meta.push(&key, &serde_json::to_vec(&serde_json::json!({
             "direction_pattern_id": key, "headsign_or_destination": headsign.unwrap_or_default(),
             "gtfs_shape_id": d.gtfs_shape_id.as_deref().unwrap_or(&key),
@@ -831,6 +959,9 @@ fn write_patterns(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, r: &Respon
     }
     writer.finish()?;
     meta.finish()?;
+    let mut index = Writer::new(&dir.join(ROUTE_DIRECTIONS))?;
+    for (id, dirs) in route_directions { index.push(&id, &serde_json::to_vec(&dirs).map_err(io::Error::other)?)?; }
+    index.finish()?;
     let mut writer = Writer::new(&dir.join(directions::STOP_DIRECTIONS))?;
     for (key, ordinals) in postings { writer.push(&key, &elias_fano::encode(&ordinals)?)?; }
     writer.finish()
@@ -872,20 +1003,56 @@ fn write_calendars(dir: &Path, m: &mut Manifest, gtfs: &gtfs_rapide::Gtfs) -> io
     writer.finish()
 }
 
+fn search_words(text: &str) -> impl Iterator<Item=String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).map(str::to_lowercase)
+}
+fn search_prefixes(text: &str, keys: &mut BTreeSet<String>) {
+    for word in search_words(text) {
+        let mut prefix = String::new();
+        for c in word.chars().take(12) {
+            prefix.push(c);
+            keys.insert(prefix.clone());
+        }
+    }
+}
+fn index_search(postings: &mut BTreeMap<String, Vec<u64>>, ordinal: u64, names: &[&str]) {
+    let mut keys = BTreeSet::new();
+    for name in names { search_prefixes(name, &mut keys); }
+    for key in keys { postings.entry(key).or_default().push(ordinal); }
+}
+fn write_search_index(dir: &Path, file: &str, postings: BTreeMap<String, Vec<u64>>) -> io::Result<()> {
+    let mut writer = Writer::new(&dir.join(file))?;
+    for (word, ordinals) in postings { writer.push(&word, &elias_fano::encode(&ordinals)?)?; }
+    writer.finish()
+}
+
 fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, reduction: &ResponseFromReduce) -> io::Result<()> {
     let json = |value: serde_json::Value| serde_json::to_vec(&value).map_err(io::Error::other);
     let mut writer = Writer::new(&dir.join(ROUTES))?;
     let routes: BTreeMap<_, _> = gtfs.routes.iter()
         .map(|(id, route)| (crate::route_id_transform(&m.feed, id.to_string()), route)).collect();
+    let mut route_shapes = BTreeMap::<String, BTreeSet<String>>::new();
+    for itinerary in reduction.itineraries.values() {
+        if let Some(shape) = &itinerary.shape_id {
+            route_shapes.entry(crate::route_id_transform(&m.feed, itinerary.route_id.to_string()))
+                .or_default().insert(shape.clone());
+        }
+    }
+    let mut route_search = BTreeMap::new();
     for (id, route) in routes {
-        writer.push(&id, &json(serde_json::json!({
+        let ordinal = writer.push(&id, &json(serde_json::json!({
             "route_id": id, "agency_id": route.agency_id, "short_name": route.short_name,
             "long_name": route.long_name, "description": route.desc, "url": route.url,
             "route_type": crate::enum_to_int::route_type_to_int(&route.route_type),
             "order": route.order,
+            "color": format!("#{:02x}{:02x}{:02x}", route.color.r, route.color.g, route.color.b),
+            "text_color": format!("#{:02x}{:02x}{:02x}", route.text_color.r, route.text_color.g, route.text_color.b),
+            "shapes": route_shapes.get(&id),
         }))?)?;
+        index_search(&mut route_search, ordinal, &[&id, route.short_name.as_deref().unwrap_or(""), route.long_name.as_deref().unwrap_or("")]);
     }
     writer.finish()?;
+    write_search_index(dir, ROUTE_SEARCH, route_search)?;
     let mut writer = Writer::new(&dir.join(STOPS))?;
     let mut stop_routes = BTreeMap::<String, BTreeSet<String>>::new();
     for itinerary in reduction.itineraries.values() {
@@ -894,9 +1061,22 @@ fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, reduction:
             stop_routes.entry(stop.stop_id.to_string()).or_default().insert(route.clone());
         }
     }
+    let route_types: BTreeMap<_, _> = gtfs.routes.iter().map(|(id, route)|
+        (crate::route_id_transform(&m.feed, id.to_string()), crate::enum_to_int::route_type_to_int(&route.route_type))).collect();
+    let mut children = BTreeMap::<String, BTreeSet<String>>::new();
+    for (id, stop) in &gtfs.stops {
+        if let Some(parent) = &stop.parent_station {
+            children.entry(parent.to_string()).or_default().insert(id.to_string());
+        }
+    }
     let stops: BTreeMap<_, _> = gtfs.stops.iter().collect();
     let mut bounds = Vec::new();
+    let mut stop_search = BTreeMap::new();
     for (id, stop) in stops {
+        let types = |stop_id: &str| stop_routes.get(stop_id).into_iter().flatten()
+            .filter_map(|route| route_types.get(route).copied()).collect::<BTreeSet<_>>();
+        let child_types: BTreeSet<_> = children.get(id.as_str()).into_iter().flatten()
+            .flat_map(|child| types(child)).collect();
         let ordinal = writer.push(id.as_str(), &json(serde_json::json!({
             "stop_id": id, "name": stop.name, "latitude": stop.latitude,
             "longitude": stop.longitude, "parent_station": stop.parent_station,
@@ -904,8 +1084,11 @@ fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, reduction:
             "url": stop.url, "platform_code": stop.platform_code, "timezone": stop.timezone,
             "location_type": crate::enum_to_int::location_type_conversion(&stop.location_type),
             "routes": stop_routes.get(id.as_str()),
+            "route_types": types(id.as_str()), "children": children.get(id.as_str()),
+            "children_route_types": child_types,
             "wheelchair_boarding": crate::enum_to_int::availability_to_int(&stop.wheelchair_boarding),
         }))?)?;
+        index_search(&mut stop_search, ordinal, &[id.as_str(), stop.name.as_deref().unwrap_or(""), stop.code.as_deref().unwrap_or("")]);
         if let Some((lon, lat)) = stop.longitude.zip(stop.latitude) {
             if lon.is_finite() && lat.is_finite() && lon.abs() <= 180. && lat.abs() <= 90. {
                 bounds.push((super::Bounds::new(lon, lat, lon, lat)?, ordinal));
@@ -914,6 +1097,7 @@ fn write_metadata(dir: &Path, m: &Manifest, gtfs: &gtfs_rapide::Gtfs, reduction:
     }
     writer.finish()?;
     super::spatial::write(&dir.join(STOP_TREE), bounds)?;
+    write_search_index(dir, STOP_SEARCH, stop_search)?;
     write_transfers(dir)?;
     let mut writer = Writer::new(&dir.join(AGENCIES))?;
     let mut agencies = BTreeMap::new();
@@ -985,4 +1169,34 @@ mod catalog_tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].attempt, b);
     }
+    #[test]
+    fn native_search_and_selected_routes_use_mapped_metadata() {
+        let dir = std::env::temp_dir().join(format!("maple-discovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let entry = entry("2026-12-01", "2027-01-01");
+        let mut manifest = Manifest { version: FORMAT, source_id: NO_SQL_SOURCE, feed: entry.feed.clone(),
+            attempt: entry.attempt.clone(), chateau: entry.chateau.clone(), trips: 0, shapes: 0,
+            calendars: 0, date_services: 0, timings: 0, structures: 0, objects: Default::default() };
+        let mut writer = Writer::new(&dir.join(ROUTES)).unwrap();
+        let mut postings = BTreeMap::new();
+        for (id,name) in [("a","Central Station"),("b","Central Park"),("c","East Station")] {
+            let v = serde_json::json!({"route_id":id,"long_name":name,"route_type":3});
+            let ordinal = writer.push(id,&serde_json::to_vec(&v).unwrap()).unwrap();
+            index_search(&mut postings,ordinal,&[id,name]);
+        }
+        writer.finish().unwrap();
+        write_search_index(&dir,ROUTE_SEARCH,postings).unwrap();
+        for name in [ROUTES,ROUTE_SEARCH] {
+            manifest.objects.insert(name.into(),ObjectInfo { bytes:fs::metadata(dir.join(name)).unwrap().len(),blake3:String::new() });
+        }
+        let generation = DiskGeneration { dir:dir.clone(),manifest,entry };
+        let mut hits = Vec::new();
+        generation.search_metadata("routes","centr stat",10,|id,_| { hits.push(id.to_owned()); Ok(()) }).unwrap();
+        assert_eq!(hits,vec!["a"]);
+        let mut selected = Vec::new();
+        generation.visit_selected_metadata("routes",&["b".into(),"missing".into()],|id,_| { selected.push(id.to_owned()); Ok(()) }).unwrap();
+        assert_eq!(selected,vec!["b"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
 }

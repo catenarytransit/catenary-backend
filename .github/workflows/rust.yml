@@ -32,6 +32,8 @@ jobs:
     - name: Test Maple mapped storage and Elias–Fano
       run: |
         cargo test --lib maple_store:: -- --nocapture
+    - name: Test Gentian redundant bus footpath coverage
+      run: cargo test --bin gentian bus_footpath_pruning::tests -- --nocapture
     - name: Test direct native Maple ingestion without PostgreSQL
       run: cargo test --bin maple disk_ingest::tests -- --nocapture
     - name: Test Trenitalia platform snapshots and Aspen endpoint configuration

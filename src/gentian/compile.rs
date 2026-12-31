@@ -1296,7 +1296,11 @@ fn compile_source(
     drop(patterns);
     if let Some(coverage) = bus_coverage {
         source_stage(source, "directional_coverage");
-        coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
+        if let Some(g) = &native {
+            coverage.load_native(source, g, tt, &lookup, &active_bus_patterns)?;
+        } else {
+            coverage.load_source(client, source, source_id, tt, &lookup, &active_bus_patterns)?;
+        }
     }
     if skipped_bad_data_trips > 0 {
         eprintln!(
@@ -1529,10 +1533,6 @@ pub fn build(
         .iter()
         .map(|source| resolve_source_id(client, source))
         .collect::<Result<Vec<_>>>()?;
-    // The directional-coverage pruner still uses SQL-only metadata. Never
-    // compile incorrect native bus coverage or run a source_id=0 SQL query.
-    ensure!(!prune_redundant_bus_footpaths || !source_ids.contains(&0),
-        "native Gentian feeds require --prune-redundant-bus-footpaths disabled until native directional coverage is implemented");
     let mut tt = TimetableOwned::empty(first_utc_day, day_count);
     let scratch_root = scratch_dir.unwrap_or_else(|| {
         output

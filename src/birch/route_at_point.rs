@@ -42,6 +42,7 @@ fn hit_radius_m(latitude: f64, zoom: f64) -> f64 {
 pub async fn routes_at_point(
     query: web::Query<RouteHitQuery>,
     pool: web::Data<Arc<sqlx::Pool<sqlx::Postgres>>>,
+    native_pool: web::Data<Arc<catenary::postgres_tools::CatenaryPostgresPool>>,
 ) -> HttpResponse {
     let q = query.into_inner();
     if !q.latitude.is_finite()
@@ -129,7 +130,7 @@ pub async fn routes_at_point(
              WHERE ids.route_id IS NOT NULL AND ids.route_id <> ''
              ORDER BY h.chateau, ids.route_id, h.distance_m
         )
-        SELECT chateau, route_id, colour, name, route_type
+        SELECT chateau, route_id, colour, name, route_type, distance_m
           FROM unique_routes
          ORDER BY distance_m, chateau, route_id
          LIMIT 32
@@ -177,16 +178,35 @@ pub async fn routes_at_point(
 
     match result {
         Ok(rows) => {
-            let routes: Vec<RouteHit> = rows
-                .into_iter()
-                .map(|row| RouteHit {
-                    chateau: row.get("chateau"),
-                    route_id: row.get("route_id"),
-                    colour: row.get("colour"),
-                    name: row.get("name"),
-                    route_type: row.get("route_type"),
-                })
-                .collect();
+            let mut routes: Vec<(RouteHit, f64)> = rows.into_iter().map(|row| (
+                RouteHit { chateau: row.get("chateau"), route_id: row.get("route_id"),
+                    colour: row.get("colour"), name: row.get("name"), route_type: row.get("route_type") },
+                row.get("distance_m"),
+            )).collect();
+            drop(transaction);
+            if !catenary::maple_store::configured_native_feeds().is_empty() {
+                let layers: Vec<_> = [
+                    (q.bus,MapLayerCategory::Bus),(q.local_rail,MapLayerCategory::Metro),
+                    (q.intercity_rail,MapLayerCategory::Rail),(q.coach,MapLayerCategory::Coach),(q.other,MapLayerCategory::Other),
+                ].into_iter().filter_map(|(show,layer)| show.then_some(layer)).collect();
+                let bounds = catenary::maple_store::Bounds::new(q.longitude-lon_delta,q.latitude-lat_delta,
+                    q.longitude+lon_delta,q.latitude+lat_delta).expect("validated map bounds");
+                let mut conn = match native_pool.get().await {
+                    Ok(conn) => conn,
+                    Err(_) => return HttpResponse::ServiceUnavailable().finish(),
+                };
+                match catenary::maple_store::discovery::native_route_hits(&mut conn,q.longitude,q.latitude,radius_m,bounds,&layers).await {
+                    Ok(hits) => for (r,d) in hits {
+                        let name = r.short_name.filter(|s| !s.is_empty()).or(r.long_name).unwrap_or_else(|| r.route_id.clone());
+                        routes.push((RouteHit { chateau:r.chateau,route_id:r.route_id, colour:r.color.unwrap_or_else(|| "FFFFFF".into()),
+                            name,route_type:i32::from(r.route_type) },d));
+                    },
+                    Err(err) => { log::warn!("native route hit test failed: {err}"); return HttpResponse::ServiceUnavailable().finish(); }
+                }
+            }
+            routes.sort_by(|a,b| a.1.total_cmp(&b.1).then(a.0.chateau.cmp(&b.0.chateau)).then(a.0.route_id.cmp(&b.0.route_id)));
+            let mut seen = std::collections::BTreeSet::new();
+            let routes: Vec<_> = routes.into_iter().map(|(r,_)|r).filter(|r| seen.insert((r.chateau.clone(),r.route_id.clone()))).take(32).collect();
             HttpResponse::Ok()
                 .insert_header(("Cache-Control", "no-store"))
                 .json(routes)

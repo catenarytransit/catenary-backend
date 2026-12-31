@@ -337,6 +337,25 @@ pub async fn getroutesperagency(
                             });
                         }
 
+                        let native_feeds = catenary::maple_store::configured_native_feeds();
+                        if native_feeds.iter().any(|f| f == req_feed_id) {
+                            let registered = match client.query("SELECT DISTINCT onestop_feed_id FROM gtfs.source_registry WHERE onestop_feed_id=ANY($1)", &[&native_feeds]).await {
+                                Ok(rows) => rows.into_iter().map(|r| r.get::<_,String>(0)).collect(),
+                                Err(e) => return HttpResponse::ServiceUnavailable().body(format!("Native route authority: {e}")),
+                            };
+                            match catenary::maple_store::discovery::native_routes_excluding_registered(None,Some(req_feed_id),None,&registered) {
+                                Ok(routes) => result.extend(routes.into_iter().map(|r| RouteOutPostgres {
+                                    onestop_feed_id:r.onestop_feed_id,route_id:r.route_id,short_name:r.short_name.unwrap_or_default(),
+                                    long_name:r.long_name.unwrap_or_default(),desc:r.gtfs_desc,route_type:r.route_type,url:r.url,
+                                    agency_id:r.agency_id,gtfs_order:r.gtfs_order.and_then(|o| i32::try_from(o).ok()),
+                                    color:r.color.unwrap_or_default(),text_color:r.text_color.unwrap_or_default(),
+                                    continuous_pickup:r.continuous_pickup,continuous_drop_off:r.continuous_drop_off,
+                                    shapes_list:r.shapes_list.unwrap_or_default().into_iter().flatten().collect(),
+                                })),
+                                Err(e) => return HttpResponse::ServiceUnavailable().body(format!("Native route lookup: {e}")),
+                            }
+                        }
+
                         let json_string = to_string(&json!(result)).unwrap();
 
                         HttpResponse::Ok()

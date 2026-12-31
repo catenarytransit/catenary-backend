@@ -81,7 +81,7 @@ pub async fn run(
         anyhow::ensure!(feeds.iter().any(|f| f.id == *id), "requested feed {id} not eligible in Atlas");
     }
     if only.is_empty() {
-        anyhow::ensure!(atlas.list_of_bad_files.is_empty(), "refusing unscoped sync with malformed Atlas entries");
+        anyhow::ensure!(atlas.list_of_bad_files.as_ref().is_none_or(Vec::is_empty), "refusing unscoped sync with malformed Atlas entries");
     }
 
     let scratch_root = root.join("download-staging");

@@ -339,7 +339,7 @@ impl From<ItineraryPatternRow> for LegacyRow {
     }
 }
 impl LegacyRow {
-    fn row(self, m: &Manifest, key: &str) -> ItineraryPatternRow {
+    pub(super) fn row(self, m: &Manifest, key: &str) -> ItineraryPatternRow {
         ItineraryPatternRow {
             onestop_feed_id: m.feed.clone(),
             attempt_id: m.attempt.clone(),

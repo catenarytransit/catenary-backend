@@ -76,12 +76,7 @@ pub async fn osm_station_lookup(
 
     // Query the stop to get its osm_station_id
     let stop_result: diesel::prelude::QueryResult<Vec<catenary::models::Stop>> =
-        catenary::schema::gtfs::stops::dsl::stops
-            .filter(catenary::schema::gtfs::stops::chateau.eq(&query.chateau_id))
-            .filter(catenary::schema::gtfs::stops::gtfs_id.eq(&query.gtfs_stop_id))
-            .select(catenary::models::Stop::as_select())
-            .load::<catenary::models::Stop>(&mut conn)
-            .await;
+        catenary::maple_store::discovery::stops(&mut conn, &query.chateau_id, [&query.gtfs_stop_id]).await;
 
     let stops = match stop_result {
         Ok(s) => s,

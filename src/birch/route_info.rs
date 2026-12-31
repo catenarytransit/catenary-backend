@@ -85,12 +85,7 @@ pub async fn route_info(
     // fetch route information
 
     let route_information_pg: Result<Vec<catenary::models::Route>, _> =
-        catenary::schema::gtfs::routes::dsl::routes
-            .filter(catenary::schema::gtfs::routes::dsl::chateau.eq(&query.chateau))
-            .filter(catenary::schema::gtfs::routes::dsl::route_id.eq(&route_id))
-            .select(catenary::models::Route::as_select())
-            .load(conn)
-            .await;
+        catenary::maple_store::discovery::routes(conn, &query.chateau, [&route_id]).await;
 
     if let Err(route_information_pg) = &route_information_pg {
         eprintln!("{}", route_information_pg);
@@ -112,12 +107,7 @@ pub async fn route_info(
     match &route.agency_id {
         Some(agency_id) => {
             let agency_pg: Result<Vec<catenary::models::Agency>, _> =
-                catenary::schema::gtfs::agencies::dsl::agencies
-                    .filter(catenary::schema::gtfs::agencies::dsl::chateau.eq(&query.chateau))
-                    .filter(catenary::schema::gtfs::agencies::dsl::agency_id.eq(agency_id))
-                    .select(catenary::models::Agency::as_select())
-                    .load(conn)
-                    .await;
+                catenary::maple_store::discovery::agencies(conn, &query.chateau, [agency_id]).await;
 
             if let Err(agency_pg) = &agency_pg {
                 eprintln!("{}", agency_pg);
@@ -133,14 +123,7 @@ pub async fn route_info(
         }
         None => {
             let agency_pg: Result<Vec<catenary::models::Agency>, _> =
-                catenary::schema::gtfs::agencies::dsl::agencies
-                    .filter(
-                        catenary::schema::gtfs::agencies::dsl::static_onestop_id
-                            .eq(&route.onestop_feed_id),
-                    )
-                    .select(catenary::models::Agency::as_select())
-                    .load(conn)
-                    .await;
+                catenary::maple_store::discovery::feed_agencies(conn, &query.chateau, &route.onestop_feed_id).await;
 
             if let Err(agency_pg) = &agency_pg {
                 eprintln!("{}", agency_pg);
@@ -159,12 +142,7 @@ pub async fn route_info(
     // fetch directions
 
     let direction_patterns_pg: Vec<catenary::models::DirectionPatternMeta> =
-        catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-            .filter(catenary::schema::gtfs::direction_pattern_meta::dsl::chateau.eq(&query.chateau))
-            .filter(catenary::schema::gtfs::direction_pattern_meta::dsl::route_id.eq(&route_id))
-            .select(catenary::models::DirectionPatternMeta::as_select())
-            .load(conn)
-            .await
+        catenary::maple_store::discovery::route_directions(conn, &query.chateau, &route_id).await
             .unwrap();
 
     let mut list_of_direction_patterns = direction_patterns_pg
@@ -185,15 +163,7 @@ pub async fn route_info(
 
     list_of_shape_ids.dedup();
 
-    let direction_rows = catenary::schema::gtfs::source_direction_pattern::table
-        .filter(catenary::schema::gtfs::source_direction_pattern::dsl::chateau.eq(&query.chateau))
-        .filter(
-            catenary::schema::gtfs::source_direction_pattern::dsl::direction_pattern_id
-                .eq_any(&list_of_direction_patterns),
-        )
-        .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-        .load::<DirectionPatternRow>(conn)
-        .await
+    let direction_rows = catenary::maple_store::discovery::direction_rows(conn, &query.chateau, &list_of_direction_patterns).await
         .unwrap();
 
     let directions_zipped: BTreeMap<String, DirectionsSummary> = {
@@ -258,12 +228,7 @@ pub async fn route_info(
         .map(|x| x.stop_id.clone())
         .collect::<HashSet<CompactString>>();
 
-    let stops_pg: Vec<catenary::models::Stop> = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&list_of_stop_ids))
-        .select(catenary::models::Stop::as_select())
-        .load(conn)
-        .await
+    let stops_pg: Vec<catenary::models::Stop> = catenary::maple_store::discovery::stops(conn, &query.chateau, &list_of_stop_ids).await
         .unwrap();
 
     let known_transfers_same_stop: AHashMap<String, Vec<String>> = stops_pg
@@ -323,12 +288,7 @@ pub async fn route_info(
         );
     }
 
-    let parent_stops_pg: Vec<catenary::models::Stop> = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&parent_stops))
-        .select(catenary::models::Stop::as_select())
-        .load(conn)
-        .await
+    let parent_stops_pg: Vec<catenary::models::Stop> = catenary::maple_store::discovery::stops(conn, &query.chateau, &parent_stops).await
         .unwrap();
 
     for stop in parent_stops_pg {
@@ -600,12 +560,7 @@ pub async fn route_info_v2(
     // fetch route information
 
     let route_information_pg: Result<Vec<catenary::models::Route>, _> =
-        catenary::schema::gtfs::routes::dsl::routes
-            .filter(catenary::schema::gtfs::routes::dsl::chateau.eq(&query.chateau))
-            .filter(catenary::schema::gtfs::routes::dsl::route_id.eq(&route_id))
-            .select(catenary::models::Route::as_select())
-            .load(conn)
-            .await;
+        catenary::maple_store::discovery::routes(conn, &query.chateau, [&route_id]).await;
 
     if let Err(route_information_pg) = &route_information_pg {
         eprintln!("{}", route_information_pg);
@@ -627,12 +582,7 @@ pub async fn route_info_v2(
     match &route.agency_id {
         Some(agency_id) => {
             let agency_pg: Result<Vec<catenary::models::Agency>, _> =
-                catenary::schema::gtfs::agencies::dsl::agencies
-                    .filter(catenary::schema::gtfs::agencies::dsl::chateau.eq(&query.chateau))
-                    .filter(catenary::schema::gtfs::agencies::dsl::agency_id.eq(agency_id))
-                    .select(catenary::models::Agency::as_select())
-                    .load(conn)
-                    .await;
+                catenary::maple_store::discovery::agencies(conn, &query.chateau, [agency_id]).await;
 
             if let Err(agency_pg) = &agency_pg {
                 eprintln!("{}", agency_pg);
@@ -648,14 +598,7 @@ pub async fn route_info_v2(
         }
         None => {
             let agency_pg: Result<Vec<catenary::models::Agency>, _> =
-                catenary::schema::gtfs::agencies::dsl::agencies
-                    .filter(
-                        catenary::schema::gtfs::agencies::dsl::static_onestop_id
-                            .eq(&route.onestop_feed_id),
-                    )
-                    .select(catenary::models::Agency::as_select())
-                    .load(conn)
-                    .await;
+                catenary::maple_store::discovery::feed_agencies(conn, &query.chateau, &route.onestop_feed_id).await;
 
             if let Err(agency_pg) = &agency_pg {
                 eprintln!("{}", agency_pg);
@@ -674,12 +617,7 @@ pub async fn route_info_v2(
     // fetch directions
 
     let direction_patterns_pg: Vec<catenary::models::DirectionPatternMeta> =
-        catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-            .filter(catenary::schema::gtfs::direction_pattern_meta::dsl::chateau.eq(&query.chateau))
-            .filter(catenary::schema::gtfs::direction_pattern_meta::dsl::route_id.eq(&route_id))
-            .select(catenary::models::DirectionPatternMeta::as_select())
-            .load(conn)
-            .await
+        catenary::maple_store::discovery::route_directions(conn, &query.chateau, &route_id).await
             .unwrap();
 
     let mut list_of_direction_patterns = direction_patterns_pg
@@ -700,15 +638,7 @@ pub async fn route_info_v2(
 
     list_of_shape_ids.dedup();
 
-    let direction_rows = catenary::schema::gtfs::source_direction_pattern::table
-        .filter(catenary::schema::gtfs::source_direction_pattern::dsl::chateau.eq(&query.chateau))
-        .filter(
-            catenary::schema::gtfs::source_direction_pattern::dsl::direction_pattern_id
-                .eq_any(&list_of_direction_patterns),
-        )
-        .select(catenary::schema::gtfs::SOURCE_DIRECTION_PATTERN_COLUMNS)
-        .load::<DirectionPatternRow>(conn)
-        .await
+    let direction_rows = catenary::maple_store::discovery::direction_rows(conn, &query.chateau, &list_of_direction_patterns).await
         .unwrap();
 
     let directions_zipped: BTreeMap<String, DirectionsSummary> = {
@@ -773,12 +703,7 @@ pub async fn route_info_v2(
         .map(|x| x.stop_id.clone())
         .collect::<HashSet<CompactString>>();
 
-    let stops_pg: Vec<catenary::models::Stop> = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&list_of_stop_ids))
-        .select(catenary::models::Stop::as_select())
-        .load(conn)
-        .await
+    let stops_pg: Vec<catenary::models::Stop> = catenary::maple_store::discovery::stops(conn, &query.chateau, &list_of_stop_ids).await
         .unwrap();
 
     let known_transfers_same_stop: AHashMap<String, Vec<String>> = stops_pg
@@ -838,12 +763,7 @@ pub async fn route_info_v2(
         );
     }
 
-    let parent_stops_pg: Vec<catenary::models::Stop> = catenary::schema::gtfs::stops::dsl::stops
-        .filter(catenary::schema::gtfs::stops::dsl::chateau.eq(&query.chateau))
-        .filter(catenary::schema::gtfs::stops::dsl::gtfs_id.eq_any(&parent_stops))
-        .select(catenary::models::Stop::as_select())
-        .load(conn)
-        .await
+    let parent_stops_pg: Vec<catenary::models::Stop> = catenary::maple_store::discovery::stops(conn, &query.chateau, &parent_stops).await
         .unwrap();
 
     for stop in parent_stops_pg {

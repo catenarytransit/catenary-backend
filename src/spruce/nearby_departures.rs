@@ -254,17 +254,10 @@ pub async fn nearby_from_coords_v3(
     let spatial_resolution =
         catenary::make_degree_length_as_distance_from_point(&input_point, radius);
 
-    let where_query = format!(
-        "ST_DWithin(gtfs.stops.point, 'SRID=4326;POINT({} {})', {}) AND allowed_spatial_query = TRUE",
-        query.lon, query.lat, spatial_resolution
-    );
+
 
     let stops_fetch_start = Instant::now();
-    let stops: Vec<catenary::models::Stop> = match catenary::schema::gtfs::stops::dsl::stops
-        .filter(sql::<Bool>(&where_query))
-        .select(catenary::models::Stop::as_select())
-        .load::<catenary::models::Stop>(&mut conn)
-        .await
+    let stops: Vec<catenary::models::Stop> = match catenary::maple_store::discovery::nearby_stops(&mut conn, query.lon, query.lat, spatial_resolution).await
     {
         Ok(s) => s,
         Err(e) => {
@@ -572,27 +565,12 @@ async fn fetch_chateau_intermediate(
     let (direction_meta_result, routes_result) = tokio::join!(
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::direction_pattern_meta::dsl::direction_pattern_meta
-                .filter(
-                    catenary::schema::gtfs::direction_pattern_meta::chateau.eq(chateau_clone_dm),
-                )
-                .filter(
-                    catenary::schema::gtfs::direction_pattern_meta::direction_pattern_id
-                        .eq_any(&direction_pattern_ids),
-                )
-                .select(catenary::models::DirectionPatternMeta::as_select())
-                .load::<catenary::models::DirectionPatternMeta>(&mut conn)
-                .await
+            catenary::maple_store::discovery::directions(&mut conn, &chateau_clone_dm, &direction_pattern_ids).await
                 .unwrap_or_default()
         },
         async {
             let mut conn = pool_clone.get().await.unwrap();
-            catenary::schema::gtfs::routes::dsl::routes
-                .filter(catenary::schema::gtfs::routes::chateau.eq(chateau_clone_routes))
-                .filter(catenary::schema::gtfs::routes::route_id.eq_any(&route_ids))
-                .select(catenary::models::Route::as_select())
-                .load::<catenary::models::Route>(&mut conn)
-                .await
+            catenary::maple_store::discovery::routes(&mut conn, &chateau_clone_routes, &route_ids).await
                 .unwrap_or_default()
         }
     );
@@ -745,12 +723,7 @@ async fn fetch_chateau_intermediate(
         .collect();
     let mut agency_conn = pool.get().await.unwrap();
     let agencies_list: Vec<catenary::models::Agency> =
-        catenary::schema::gtfs::agencies::dsl::agencies
-            .filter(catenary::schema::gtfs::agencies::chateau.eq(chateau.clone()))
-            .filter(catenary::schema::gtfs::agencies::agency_id.eq_any(&agency_ids))
-            .select(catenary::models::Agency::as_select())
-            .load(&mut agency_conn)
-            .await
+        catenary::maple_store::discovery::agencies(&mut agency_conn, &chateau.clone(), &agency_ids).await
             .unwrap_or_default();
     let agencies: BTreeMap<String, catenary::models::Agency> = agencies_list
         .into_iter()
@@ -906,16 +879,7 @@ async fn fetch_chateau_intermediate(
 
         if !last_stop_ids.is_empty() {
             let stop_names: Vec<(String, Option<String>)> =
-                catenary::schema::gtfs::stops::dsl::stops
-                    .filter(catenary::schema::gtfs::stops::chateau.eq(chateau.clone()))
-                    .filter(catenary::schema::gtfs::stops::gtfs_id.eq_any(&last_stop_ids))
-                    .select((
-                        catenary::schema::gtfs::stops::gtfs_id,
-                        catenary::schema::gtfs::stops::name,
-                    ))
-                    .load(&mut conn)
-                    .await
-                    .unwrap_or_default();
+                catenary::maple_store::discovery::stops(&mut conn, &chateau, &last_stop_ids).await.unwrap_or_default().into_iter().map(|s| (s.gtfs_id, s.name)).collect();
 
             let mut stop_names_map = HashMap::new();
             for (sid, name) in stop_names {
@@ -981,17 +945,10 @@ pub async fn get_nearby_departures_stream(
     let spatial_resolution =
         catenary::make_degree_length_as_distance_from_point(&input_point, radius);
 
-    let where_query = format!(
-        "ST_DWithin(gtfs.stops.point, 'SRID=4326;POINT({} {})', {}) AND allowed_spatial_query = TRUE",
-        params.lon, params.lat, spatial_resolution
-    );
+
 
     let stops_fetch_start = Instant::now();
-    let stops: Vec<catenary::models::Stop> = match catenary::schema::gtfs::stops::dsl::stops
-        .filter(sql::<Bool>(&where_query))
-        .select(catenary::models::Stop::as_select())
-        .load::<catenary::models::Stop>(&mut conn)
-        .await
+    let stops: Vec<catenary::models::Stop> = match catenary::maple_store::discovery::nearby_stops(&mut conn, params.lon, params.lat, spatial_resolution).await
     {
         Ok(s) => s,
         Err(_) => return Box::pin(futures::stream::iter(Vec::new())),
